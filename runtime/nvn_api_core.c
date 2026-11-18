@@ -873,6 +873,10 @@ NVN_API(nvnQueueSubmitCommands) {
     int n = (int)arg_x(c, 1);
     const uint64_t *h = arg_p(c, 2);
     if (n < 0 || (n && !h)) rt_fatal("nvn: QueueSubmitCommands with %d handles at %p", n, (const void *)h);
+    {   // nvn_api_obj.c: the presenting thread's first submission after its present is the game's handover
+        void nvn_present_handover(void);
+        nvn_present_handover();
+    }
     // the replay below is this thread's host work: with folded cores its slot stands for the replay's processor
     // (kernel.c kern_core_away_soft); queued for the replay thread, the submit only waits
     __attribute__((cleanup(kern_core_back))) int nvn_away_ = gfx_replay_async() ? kern_core_away() : kern_core_away_soft();

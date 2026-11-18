@@ -364,7 +364,8 @@ static void world_clock(double dt, double step) {
 }
 
 // ---- DEBUG-PACELOG: REKARINA_PACELOG=<file>, CSV at exit: frame, the moments in microseconds from the first acquire
-// (acquire, call, return, flip, gpu, visible, blit, GPU timestamp; 0: not seen; pacelog.h), the step in microseconds. A store or two per moment.
+// (acquire, call, return, flip, gpu, visible, blit, GPU timestamp, the game's handover, the display slot the pacer gave;
+// 0: not seen; pacelog.h), the step in microseconds. A store or two per moment.
 #define PL_CAP (1u << 18)   // about 45 minutes at 95 fps; later frames overwrite the oldest
 static struct PlRec { uint64_t t[PL_N]; uint64_t frame; float step, d[PLD_N]; } *pl;
 static int pl_state = -1;
@@ -405,7 +406,7 @@ void pacelog_write(void) {
     if (pl_state <= 0) return;
     FILE *f = fopen(cfg_get("REKARINA_PACELOG"), "w");
     if (!f) return;
-    fprintf(f, "frame,acq_us,call_us,ret_us,flip_us,gpu_us,vis_us,blit_us,gts_us,step_us,pad_us,upd_us,hold_us,mwait_us,qwait_us,psync_us,gwait_us,glast_us\n");
+    fprintf(f, "frame,acq_us,call_us,ret_us,flip_us,gpu_us,vis_us,blit_us,gts_us,step_us,pad_us,upd_us,hand_us,slot_us,hold_us,mwait_us,qwait_us,psync_us,gwait_us,glast_us\n");
     uint64_t lo = ~0ull, hi = 0;
     for (uint32_t i = 0; i < PL_CAP; i++)
         if (pl[i].frame) lo = pl[i].frame < lo ? pl[i].frame : lo, hi = pl[i].frame > hi ? pl[i].frame : hi;

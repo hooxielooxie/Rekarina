@@ -861,6 +861,60 @@ NVN_API(nvnWindowSetCrop) {
 // ready, at most at the frame limit (REKARINA_FPS_LIMIT: 30 to 240 per second or the monitor's rate): holding it to the
 // 2nd or 3rd tick would only add latency and 50 ms frames.
 #define VSYNC_HZ 60ull
+static int u32cmp(const void *a, const void *b) { uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b; return x < y ? -1 : x > y; }
+
+// ---- The present held to a steady offset after the game's handover (REKARINA_PRESENT_HOLD=1; ab for an in-run A/B)
+// OoT's frame passes through two of its threads: its main thread runs the game's cycle with the module workers and
+// sends a message to the presenting thread (the handover); the presenting thread then makes a few small submissions,
+// the big one (our replay, 6-10 ms) and the present, and sleeps until the next message. Where the CPU side is the limit
+// (the Market square, 2026-11-18, agent T's trace) the cycle is steady (handover to handover p50 11.2 ms, |change| p90
+// 2.4 ms) while the replay's length varies (5.9 / 7.0 / 9.5 ms p10/50/90, the texture pool updates of the game's
+// texture compaction are its largest variable part), and the presenting thread idles 1.7-5.7 ms before each handover.
+// The present lands at handover + replay, so the shown intervals carry both: |change| p90 5.6 ms, the jerk the player
+// sees. Here the display time of a present is held to handover + O, O the 90th percentile of the last 48 replay
+// lengths (handover to present call) plus 0.3 ms: a frame whose replay was short waits for the slot of a long one and
+// the shown cadence is the game's cycle. The hold is at most the idle the presenting thread had before each of its
+// last 48 handovers (the 10th percentile): where the replay or the GPU is the limit there is no idle and so no hold, and a
+// hold never runs into the next frame. A replay longer than O presents at once. Only the display (the back end's
+// flip) waits; the presenting thread does not, so the game's cycle and the frame rate are untouched. The real-time step
+// follows the held display times. Off with frame generation and while an arrival holds frames.
+int vk_fg_generating(void);   // vk_fg.cpp
+static int ho_on = -1;
+static uint32_t ho_tid;          // the thread that presents
+static uint64_t ho_h, ho_ret;    // its first submission after its last present (the handover), its last present's return
+static uint32_t ho_r[48], ho_i[48];
+static uint64_t ho_n;
+void nvn_present_handover(void) {   // nvn_api_core.c nvnQueueSubmitCommands, at its start
+    if (ho_on <= 0 || ho_h || !ho_tid || plat_thread_id() != ho_tid) return;
+    ho_h = kern_now_ns();
+}
+static uint32_t pct48(const uint32_t *src, unsigned n, unsigned p) {
+    uint32_t v[48];
+    memcpy(v, src, n * sizeof v[0]);
+    qsort(v, n, sizeof v[0], u32cmp);
+    return v[n * p / 100];
+}
+// The display time a present is held to (0: none). At the present call, before the pacer.
+static uint64_t hold_until(uint64_t now, int held) {
+    if (ho_on < 0) {
+        ho_on = rt_knob("PRESENT_HOLD", "0");
+        if (ho_on) rt_log("nvn: present held to a steady offset after the game's handover (REKARINA_PRESENT_HOLD%s)", ho_on == 2 ? "=ab" : "");
+    }
+    if (!ho_on) return 0;
+    uint32_t me = plat_thread_id();
+    uint64_t h = ho_h, r = h && now > h ? now - h : 0, idle = h && ho_ret && h > ho_ret ? h - ho_ret : 0;
+    if (me != ho_tid) ho_tid = me, ho_n = 0, h = 0;   // another presenting thread: start over
+    if (__builtin_expect(pacelog_on(), 0) && h) pacelog_mark(PL_HAND, __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1, h);
+    if (!h || held || r > 100000000ull || idle > 100000000ull) { ho_n = 0; return 0; }   // a load, a pause, a held frame
+    ho_r[ho_n % 48] = (uint32_t)r, ho_i[ho_n % 48] = (uint32_t)idle, ho_n++;
+    if (ho_n < 16 || !RT_KNOB_ON(ho_on) || vk_fg_generating()) return 0;
+    unsigned n = ho_n < 48 ? (unsigned)ho_n : 48;
+    uint64_t o = (uint64_t)pct48(ho_r, n, 90) + 300000ull, spare = pct48(ho_i, n, 10);
+    if (o <= r) return 0;   // the replay was as long as the offset: present at once
+    uint64_t hold = o - r < spare ? o - r : spare;
+    return hold > 100000ull ? now + hold : 0;
+}
+
 static uint64_t present_period(const win_t *o) {
     if (frame_step_realtime()) return frame_step_cap_ns();
     return (o->interval > 0 ? (uint64_t)o->interval : 1ull) * 1000000000ull / VSYNC_HZ;
@@ -995,6 +1049,11 @@ NVN_API(nvnQueuePresentTexture) {
     int held = gfx_arrive_hold_next();
     uint64_t period = held ? 0 : present_period(o), now = kern_now_ns();
     uint64_t slot = now + pace(&o->pace, now, period);
+    {   // the steady offset after the handover (hold_until): a later display time, and the pacer's phase follows it
+        uint64_t hu = hold_until(now, held);
+        if (hu > slot) slot = o->pace = hu;
+    }
+    if (__builtin_expect(pacelog_on(), 0)) pacelog_mark(PL_SLOT, __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1, slot);   // DEBUG-PACELOG
     int crop[4] = {o->crop[0], o->crop[1], o->crop[2], o->crop[3]};
 #ifdef GAME_NS2
     {   // the compositor's enlargement of a game that draws at 3/4 or 1/2 of its window (ns2_host.c host_graphics_tier)
@@ -1090,6 +1149,7 @@ NVN_API(nvnQueuePresentTexture) {
     }
     o->ticket[idx] = o->presents;
     o->avail[idx] = slot + period;
+    if (ho_on > 0 && plat_thread_id() == ho_tid) ho_h = 0, ho_ret = kern_now_ns();   // the next submission is the next handover
     if (__builtin_expect(pacelog_on(), 0)) pacelog_mark(PL_RET, __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), kern_now_ns());   // DEBUG-PACELOG
     frame_step_present(slot, o->interval);   // frame_rate.c: the real-time step follows the display times
     if (__builtin_expect(pacelog_on(), 0)) pacelog_step(__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), frame_step_now());   // DEBUG-PACELOG
