@@ -60,6 +60,8 @@ static void frame_blit_done(void *arg) {
     uint64_t g = gfx_blit_gpu_ns(frame);   // the GPU's own end of the blit; 0: unknown (REKARINA_FRAME_CLOCK=seen, no query)
     uint64_t fl = __atomic_load_n(&flip_at[frame % 16], __ATOMIC_ACQUIRE);
     perf_shown(frame, (g ? g : now) > fl ? (g ? g : now) : fl);
+    void nvn_frame_ready(uint64_t frame, uint64_t ns);   // nvn_api_obj.c: the held present's anchor
+    nvn_frame_ready(frame, g ? g : now);
     if (__builtin_expect(pacelog_on(), 0)) {   // DEBUG-PACELOG
         pacelog_mark(PL_GPU, frame, now);
         if (g) pacelog_mark(PL_GTS, frame, g);
