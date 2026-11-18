@@ -882,6 +882,7 @@ static int u32cmp(const void *a, const void *b) { uint32_t x = *(const uint32_t 
 // the presenting thread does not, so the game's cycle and the frame rate are untouched. The real-time step follows the
 // held display times. Off with frame generation and while an arrival holds frames.
 int vk_fg_generating(void);   // vk_fg.cpp
+int vk_dlssg_active(void);    // vk_dlssg.c
 static int ho_on = -1, ho_meas;   // ho_meas: the hold or the pacing log (which records the handover without holding)
 static uint32_t ho_tid;          // the thread that presents
 static uint64_t ho_h, ho_hprev;  // its first submission after its last present (the handover), the one before
@@ -925,7 +926,7 @@ static uint64_t hold_until(uint64_t now, int held) {
     if (!h || held || !c || c > 100000000ull || now - h > 100000000ull) { ho_cn = 0; return 0; }   // a load, a pause, a held frame
     ho_c[ho_cn % 48] = (uint32_t)c, ho_cn++;
     uint64_t dn = __atomic_load_n(&ho_dn, __ATOMIC_RELAXED);
-    if (ho_cn < 16 || dn < 16 || !RT_KNOB_ON(ho_on) || vk_fg_generating()) return 0;
+    if (ho_cn < 16 || dn < 16 || !RT_KNOB_ON(ho_on) || vk_fg_generating() || vk_dlssg_active()) return 0;
     uint64_t at = h + (uint64_t)pct48(ho_d, dn < 48 ? (unsigned)dn : 48, 90) + 300000ull;
     if (at <= now) return 0;
     uint64_t cap = pct48(ho_c, ho_cn < 48 ? (unsigned)ho_cn : 48, 10), hold = at - now < cap ? at - now : cap;
