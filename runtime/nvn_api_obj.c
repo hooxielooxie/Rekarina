@@ -882,7 +882,7 @@ static int u32cmp(const void *a, const void *b) { uint32_t x = *(const uint32_t 
 // the presenting thread does not, so the game's cycle and the frame rate are untouched. The real-time step follows the
 // held display times. Off with frame generation and while an arrival holds frames.
 int vk_fg_generating(void);   // vk_fg.cpp
-static int ho_on = -1;
+static int ho_on = -1, ho_meas;   // ho_meas: the hold or the pacing log (which records the handover without holding)
 static uint32_t ho_tid;          // the thread that presents
 static uint64_t ho_h, ho_hprev;  // its first submission after its last present (the handover), the one before
 static struct { volatile uint64_t frame, h; } ho_hf[64];   // the handover of each recent frame (by frame number)
@@ -890,12 +890,12 @@ static volatile uint32_t ho_d[48], ho_c[48];               // handover to ready 
 static volatile uint64_t ho_dn;
 static uint64_t ho_cn;
 void nvn_present_handover(void) {   // nvn_api_core.c nvnQueueSubmitCommands, at its start
-    if (ho_on <= 0 || ho_h || !ho_tid || plat_thread_id() != ho_tid) return;
+    if (!ho_meas || ho_h || !ho_tid || plat_thread_id() != ho_tid) return;
     ho_h = kern_now_ns();
 }
 // vk_backend.c frame_blit_done (the completion thread): frame's blit ended on the GPU at ns, so it could be shown.
 void nvn_frame_ready(uint64_t frame, uint64_t ns) {
-    if (ho_on <= 0) return;
+    if (!ho_meas) return;
     uint64_t h = ho_hf[frame % 64].h;
     if (ho_hf[frame % 64].frame != frame || !h || ns <= h || ns - h > 100000000ull) return;
     uint64_t k = __atomic_fetch_add(&ho_dn, 1, __ATOMIC_RELAXED);
@@ -912,8 +912,9 @@ static uint64_t hold_until(uint64_t now, int held) {
     if (ho_on < 0) {
         ho_on = rt_knob("PRESENT_HOLD", "0");
         if (ho_on) rt_log("nvn: present held to a steady offset after the game's handover (REKARINA_PRESENT_HOLD%s)", ho_on == 2 ? "=ab" : "");
+        ho_meas = ho_on || pacelog_on();
     }
-    if (!ho_on) return 0;
+    if (!ho_meas) return 0;
     uint32_t me = plat_thread_id();
     uint64_t h = ho_h, frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
     if (me != ho_tid) ho_tid = me, ho_cn = 0, ho_hprev = 0, h = 0;   // another presenting thread: start over
@@ -1165,7 +1166,7 @@ NVN_API(nvnQueuePresentTexture) {
     }
     o->ticket[idx] = o->presents;
     o->avail[idx] = slot + period;
-    if (ho_on > 0 && plat_thread_id() == ho_tid) ho_h = 0;   // the next submission is the next handover
+    if (ho_meas && plat_thread_id() == ho_tid) ho_h = 0;   // the next submission is the next handover
     if (__builtin_expect(pacelog_on(), 0)) pacelog_mark(PL_RET, __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), kern_now_ns());   // DEBUG-PACELOG
     frame_step_present(slot, o->interval);   // frame_rate.c: the real-time step follows the display times
     if (__builtin_expect(pacelog_on(), 0)) pacelog_step(__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), frame_step_now());   // DEBUG-PACELOG
