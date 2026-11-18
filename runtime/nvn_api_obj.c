@@ -878,7 +878,8 @@ static int u32cmp(const void *a, const void *b) { uint32_t x = *(const uint32_t 
 // of its blit, vk_backend.c frame_blit_done -> nvn_frame_ready) measured from its handover: the display time is
 // handover + O, O the 90th percentile of the last 48 handover-to-ready times plus 0.3 ms; a frame ready later than that
 // is shown when ready. The hold (the display time minus the present call) is at most the 10th percentile of the last 48
-// handover-to-handover cycles, so it never reaches into the frame after. Only the display (the back end's flip) waits;
+// handover-to-handover cycles, so it never reaches into the frame after, and there is none where the game's threads wait
+// for the GPU (the GPU sets the cadence there). Only the display (the back end's flip) waits;
 // the presenting thread does not, so the game's cycle and the frame rate are untouched. The real-time step follows the
 // held display times. Off with frame generation and while an arrival holds frames.
 int vk_fg_generating(void);   // vk_fg.cpp
@@ -889,6 +890,8 @@ static uint64_t ho_h, ho_hprev;  // its first submission after its last present 
 static struct { volatile uint64_t frame, h; } ho_hf[64];   // the handover of each recent frame (by frame number)
 static volatile uint32_t ho_d[48], ho_c[48];               // handover to ready (completion thread), handover to handover
 static volatile uint64_t ho_dn;
+static uint32_t ho_g[48];        // per frame: how long the acquire and the present waited for the GPU
+static uint64_t ho_gn, ho_acqw;
 static uint64_t ho_cn;
 void nvn_present_handover(void) {   // nvn_api_core.c nvnQueueSubmitCommands, at its start
     if (!ho_meas || ho_h || !ho_tid || plat_thread_id() != ho_tid) return;
@@ -927,6 +930,9 @@ static uint64_t hold_until(uint64_t now, int held) {
     ho_c[ho_cn % 48] = (uint32_t)c, ho_cn++;
     uint64_t dn = __atomic_load_n(&ho_dn, __ATOMIC_RELAXED);
     if (ho_cn < 16 || dn < 16 || !RT_KNOB_ON(ho_on) || vk_fg_generating() || vk_dlssg_active()) return 0;
+    // Where the game's threads wait for the GPU (the median frame waited over 0.3 ms in the acquire or the present), the
+    // GPU sets the cadence and there is no idle to use: no hold.
+    if (ho_gn >= 16 && pct48(ho_g, ho_gn < 48 ? (unsigned)ho_gn : 48, 50) > 300000u) return 0;
     uint64_t at = h + (uint64_t)pct48(ho_d, dn < 48 ? (unsigned)dn : 48, 90) + 300000ull;
     if (at <= now) return 0;
     uint64_t cap = pct48(ho_c, ho_cn < 48 ? (unsigned)ho_cn : 48, 10), hold = at - now < cap ? at - now : cap;
@@ -1006,7 +1012,11 @@ NVN_API(nvnWindowAcquireTexture) {
                 ft_waited = 1;
                 uint64_t w0 = kern_now_ns();
                 gb->fence_wait(s->fence, UINT64_MAX);
-                fs_w += kern_now_ns() - w0;
+                {
+                    uint64_t wd = kern_now_ns() - w0;
+                    fs_w += wd;
+                    ho_acqw += wd;   // the held present's GPU-bound test (hold_until)
+                }
                 perf_end(PERF_PACE, p0);
             }
         } else {
@@ -1137,7 +1147,7 @@ NVN_API(nvnQueuePresentTexture) {
             if (us < 0) { const char *e = cfg_get("REKARINA_PRESENT_SLEEP_US"); us = e ? atoll(e) : 0; }
             if (us > 0) plat_sleep_ms((uint32_t)((us + 999) / 1000));
         }
-        uint64_t waited = 0;
+        uint64_t waited = 0, gw0 = kern_now_ns();
         if (pf) {
             b->finish();
             b->cpu_synced(b->fence_done());
@@ -1163,6 +1173,11 @@ NVN_API(nvnQueuePresentTexture) {
             }
         }
         back[o->presents % 8] = last;
+        if (ho_meas) {   // this frame's waits for the GPU (the acquire's and this present's): the held present's GPU-bound test
+            uint64_t g = ho_acqw + (kern_now_ns() - gw0);
+            ho_g[ho_gn++ % 48] = (uint32_t)(g < 100000000ull ? g : 100000000ull);
+            ho_acqw = 0;
+        }
         if (b->present_end) b->present_end(waited);
     }
     o->ticket[idx] = o->presents;
