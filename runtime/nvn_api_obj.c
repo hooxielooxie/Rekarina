@@ -911,8 +911,25 @@ static uint32_t pct48(const volatile uint32_t *src, unsigned n, unsigned p) {
     qsort(v, n, sizeof v[0], u32cmp);
     return v[n * p / 100];
 }
-// The display time a present is held to (0: none). At the present call, before the pacer.
+// The display time a present is held to (0: none). At the present call, before the pacer. Every 1,200 presents a log
+// line counts how the frames went: held, ready later than the slot, GPU-bound, not measured (loads, frame generation).
+static uint64_t ho_cnt[4];
+static int ho_why;   // why hold_until_ gave no hold: 1 ready later than the slot, 2 GPU-bound, 3 not measured
+static uint64_t hold_until_(uint64_t now, int held);
 static uint64_t hold_until(uint64_t now, int held) {
+    uint64_t r = hold_until_(now, held);
+    if (ho_on > 0) {
+        static uint64_t n;
+        ho_cnt[r ? 0 : ho_why]++;
+        if (++n % 1200 == 0) {
+            rt_log("nvn: held present, last 1200 frames: held %llu, ready later than the slot %llu, GPU-bound %llu, not measured %llu",
+                   (unsigned long long)ho_cnt[0], (unsigned long long)ho_cnt[1], (unsigned long long)ho_cnt[2], (unsigned long long)ho_cnt[3]);
+            memset(ho_cnt, 0, sizeof ho_cnt);
+        }
+    }
+    return r;
+}
+static uint64_t hold_until_(uint64_t now, int held) {
     if (ho_on < 0) {
         ho_on = rt_knob("PRESENT_HOLD", "0");
         if (ho_on) rt_log("nvn: present held to a steady offset after the game's handover (REKARINA_PRESENT_HOLD%s)", ho_on == 2 ? "=ab" : "");
@@ -926,13 +943,16 @@ static uint64_t hold_until(uint64_t now, int held) {
     ho_hf[frame % 64].h = 0, ho_hf[frame % 64].frame = frame, ho_hf[frame % 64].h = held ? 0 : h;
     uint64_t c = h && ho_hprev && h > ho_hprev ? h - ho_hprev : 0;
     ho_hprev = h;
+    ho_why = 3;
     if (!h || held || !c || c > 100000000ull || now - h > 100000000ull) { ho_cn = 0; return 0; }   // a load, a pause, a held frame
     ho_c[ho_cn % 48] = (uint32_t)c, ho_cn++;
     uint64_t dn = __atomic_load_n(&ho_dn, __ATOMIC_RELAXED);
     if (ho_cn < 16 || dn < 16 || !RT_KNOB_ON(ho_on) || vk_fg_generating() || vk_dlssg_active()) return 0;
     // Where the game's threads wait for the GPU (the median frame waited over 0.3 ms in the acquire or the present), the
     // GPU sets the cadence and there is no idle to use: no hold.
+    ho_why = 2;
     if (ho_gn >= 16 && pct48(ho_g, ho_gn < 48 ? (unsigned)ho_gn : 48, 50) > 300000u) return 0;
+    ho_why = 1;
     uint64_t at = h + (uint64_t)pct48(ho_d, dn < 48 ? (unsigned)dn : 48, 90) + 300000ull;
     if (at <= now) return 0;
     uint64_t cap = pct48(ho_c, ho_cn < 48 ? (unsigned)ho_cn : 48, 10), hold = at - now < cap ? at - now : cap;
