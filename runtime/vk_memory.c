@@ -579,6 +579,32 @@ void vk_mem_fault_report(uint64_t addr, uint64_t precision) {
         rt_log("vk: fault address %#llx is in no pool buffer, live or among the last %u destroyed (the nearest live ones end "
                "at %#llx and start at %#llx): an image or another buffer", (unsigned long long)addr,
                ngone < GONE_N ? ngone : GONE_N, (unsigned long long)below, (unsigned long long)above);
+    {   // The address as a guest GPU address: a shader that skipped the pool table (or found no entry) reads it as it is,
+        // so the pool that covers it and what backs that page say which case this was.
+        const pidx_ent *g = pidx_find(&pool_index, (uintptr_t)addr, 0);
+        const PoolRec *gr = g ? g->buf : NULL;
+        if (!gr) {
+            rt_log("vk: fault address %#llx as a guest address: no pool covers it", (unsigned long long)addr);
+        } else if (gr->kind == POOL_VIRT) {
+            uint64_t pg = (addr - gr->lo) / NVN_VPOOL_PAGE, mapped = 0;
+            for (uint64_t k = 0; k < gr->npages; k++) mapped += gr->pt[k].phys != NULL;
+            const VPage *v = pg < gr->npages ? &gr->pt[pg] : NULL;
+            if (v && v->phys)
+                rt_log("vk: fault address %#llx as a guest address: virtual pool %#llx+%#llx (flags %#x), page %llu maps physical "
+                       "pool %#llx offset %#llx (%llu of %llu pages mapped)", (unsigned long long)addr, (unsigned long long)gr->lo,
+                       (unsigned long long)gr->size, gr->flags, (unsigned long long)pg, (unsigned long long)v->phys->lo,
+                       (unsigned long long)v->off, (unsigned long long)mapped, (unsigned long long)gr->npages);
+            else
+                rt_log("vk: fault address %#llx as a guest address: virtual pool %#llx+%#llx (flags %#x), page %llu is NOT mapped "
+                       "(%llu of %llu pages mapped)", (unsigned long long)addr, (unsigned long long)gr->lo,
+                       (unsigned long long)gr->size, gr->flags, (unsigned long long)pg, (unsigned long long)mapped,
+                       (unsigned long long)gr->npages);
+        } else {
+            rt_log("vk: fault address %#llx as a guest address: pool %#llx+%#llx kind %d flags %#x, buffer %s, device address "
+                   "%#llx", (unsigned long long)addr, (unsigned long long)gr->lo, (unsigned long long)gr->size, (int)gr->kind,
+                   gr->flags, gr->buf ? "present" : "NONE", (unsigned long long)gr->da[0]);
+        }
+    }
     if (locked) plat_mutex_unlock_shared(&pool_lock);
 }
 
