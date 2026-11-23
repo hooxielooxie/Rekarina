@@ -57,6 +57,23 @@ def process_table():
         finally:
             k.CloseHandle(snap)
         return table
+    if os.path.isdir('/proc/self'):
+        # Linux: /proc/<pid>/stat holds "pid (comm) state ppid ...", and it is there where ps is not (a container, a
+        # minimal system)
+        for entry in os.listdir('/proc'):
+            if not entry.isdigit():
+                continue
+            try:
+                with open(f'/proc/{entry}/stat', encoding='utf-8', errors='replace') as f:
+                    stat = f.read()
+            except OSError:
+                continue   # gone meanwhile, or not ours to read
+            close = stat.rfind(')')
+            rest = stat[close + 2:].split()
+            if stat.find('(') < 0 or close < 0 or len(rest) < 2 or not rest[1].isdigit():
+                continue
+            table[int(entry)] = (int(rest[1]), stat[stat.find('(') + 1:close])
+        return table
     try:
         out = subprocess.run(['ps', '-e', '-o', 'pid=,ppid=,comm='], capture_output=True, text=True, timeout=10).stdout
     except (OSError, subprocess.SubprocessError):
