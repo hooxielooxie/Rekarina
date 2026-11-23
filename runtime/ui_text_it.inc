@@ -444,6 +444,12 @@
                                  "Automatica sceglie in base alla memoria video lasciata libera dagli altri programmi all'avvio del gioco.",
     [UI_MENU_TEX_QUALITY_AUTO] = "Automatica", [UI_MENU_TEX_QUALITY_FULL] = "Piena", [UI_MENU_TEX_QUALITY_HALF] = "Metà",
     [UI_MENU_TEX_QUALITY_QUARTER] = "Un quarto",
+    [UI_MENU_SUN_SHADOW] = "Risoluzione ombre",
+    [UI_MENU_SUN_SHADOW_DESC] = "La dimensione della mappa delle ombre del sole per alberi, cespugli ed erba: più grande disegna le "
+                                "loro ombre più fini e più calme mentre la telecamera si muove, per un po' di memoria video. A 3072 "
+                                "le ombre più vicine all'eroe restano anche ferme nel mondo. Automatica sceglie in base alla "
+                                "memoria video della scheda: la dimensione del gioco sotto 8 GB, 2200 con 8 o 10 GB, 3072 da 12 GB.",
+    [UI_MENU_SUN_SHADOW_AUTO] = "Automatica", [UI_MENU_SUN_SHADOW_GAME] = "Gioco (1600)",
     [UI_MENU_ASTC] = "Decodifica texture ASTC", [UI_MENU_ASTC_DESC] = "Dove vengono decodificate le texture compresse ASTC.",
     [UI_MENU_ASTC_AUTO] = "Automatica", [UI_MENU_ASTC_GPU] = "Shader GPU", [UI_MENU_ASTC_NATIVE] = "Nativa",
     [UI_MENU_ASTC_CPU] = "CPU",

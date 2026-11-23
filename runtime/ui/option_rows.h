@@ -1,7 +1,8 @@
 // Settings pages in two panes (ui/option_rows.cpp): option rows on the left, the selected (controller) or hovered (mouse)
 // row's description on the right. Each row shows a setting of the cfg table (cfg.h) and changes it through cfg_set: A or
-// a click steps it (toggle, next value), left and right step it. A row marks the default value, says "after restart" when
-// the setting is read at start, and is greyed out with a note when an environment variable fixes it.
+// a click steps it (toggle, next value), left and right step it. A setting read at start (cfg.c RESTART) does not change
+// on a click or A: they show its values to pick from (opt_pick_open). A row marks the default value, says "after
+// restart" when the setting is read at start, and is greyed out with a note when an environment variable fixes it.
 //
 //   opt_begin("##screen", scale);
 //   opt_toggle("REKARINA_FULLSCREEN", UI_MENU_FULLSCREEN, UI_MENU_FULLSCREEN_DESC);
@@ -38,6 +39,9 @@ void opt_reserve_bottom(float h);
 float opt_bottom(void);
 // The next page's first row takes the controller's cursor (opening the menu, switching tabs).
 void opt_focus_first(void);
+// The values of a setting read at start are shown to pick from, or were in the last frame: B and Esc close that list, not
+// the menu, and L / R stay on the page.
+bool opt_pick_open(void);
 // The row of key (or button id) takes the cursor, scrolled into view, when it is next drawn.
 void opt_focus_key(const char *key);
 // The key of the row the cursor is on in this frame's page (as opt_focus_key takes it), "" when none is.
@@ -92,6 +96,9 @@ bool opt_slider(const char *key, UiTextId label, float lo, float hi, UiTextId de
 // The value bar of the slider row the cursor is on, as last drawn (screen pixels); false when the cursor is on no slider
 // row since the menu opened. For the menu's test script (REKARINA_MENU_SCRIPT dragbar).
 bool opt_focused_bar(ImVec2 *a, ImVec2 *b);
+// The row the cursor is on (its whole strip), as last drawn; false when none was in the last two frames. For the menu's
+// test script (REKARINA_MENU_SCRIPT winrow).
+bool opt_focused_row(ImVec2 *a, ImVec2 *b);
 
 // Binding rows (remapping on the Controls tab): a label and three cells, each selectable on its own (left / right move between them).
 // opt_bind_header: the column titles above them. opt_bind_row: key is the setting's name without REKARINA_ (BIND_A; the

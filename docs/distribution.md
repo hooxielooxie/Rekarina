@@ -32,7 +32,8 @@ Its files stop at 25 MiB each, and a release's two programs are about 150 MB eac
     https://rekarina.dev/releases/latest.json                         the newest release's record
     https://rekarina.dev/download                                     a redirect to the newest Rekarina.exe
     https://rekarina.dev/releases/                                    every version: date, notes, files, SHA-256
-    https://rekarina.dev/releases/releases.json                       the history that page is made from
+    https://rekarina.dev/releases/releases.json                       the history that page is made from; the launcher's
+                                                                      Versions page lists it (docs/installer.md)
     https://dl.rekarina.dev/releases/<version>/Rekarina.exe
     https://dl.rekarina.dev/releases/<version>/Rekarina-Setup-<version>-windows.zip
     https://dl.rekarina.dev/releases/<version>/SHA256SUMS

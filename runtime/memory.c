@@ -133,6 +133,7 @@ static void thaw_range_locked(uint64_t a, uint64_t n, int why) {
 
 static void lazy_touch_range(uint64_t addr, uint64_t n);
 void mem_thaw(uint64_t a, uint64_t n) {
+    mem_heap_need(a, n);   // a kernel write fails on a reserved page too: the heap's regions under it are committed
     plat_mutex_lock(&frz_lock);   // also when nothing is frozen: the hold keeps a read's buffer writable
     thaw_range_locked(a, n, 2);
     plat_mutex_unlock(&frz_lock);
@@ -324,6 +325,24 @@ static void commit(uint64_t a, uint64_t n, const char *what) {
     thaw_range_locked(a, n, 3);
     int ok = !n || plat_mem_commit(a, n);
     plat_mutex_unlock(&frz_lock);
+    // Refused at the system's commit limit (RAM plus page file): a page file that Windows manages grows in steps, and a
+    // commit asked for while it grows is refused for that moment. A player's 16 GB PC ended here at "the system 34580 of
+    // 34594 MB" (2026-11-23). Asked again in pauses for up to 3 s before the game ends.
+    uint64_t t0 = ok ? 0 : plat_now_ns();
+    int tries = 0;
+    for (; !ok && tries < 14; tries++) {
+        plat_sleep_ms(tries < 4 ? 50 : 250);
+        plat_mutex_lock(&frz_lock);
+        ok = plat_mem_commit(a, n);
+        plat_mutex_unlock(&frz_lock);
+    }
+    if (t0) {
+        static volatile int32_t said;
+        if (plat_inc32(&said) <= 16)
+            rt_log("memory: commit %s %#llx+%#llx refused by the system: %s after %d more tries in %.0f ms", what,
+                   (unsigned long long)a, (unsigned long long)n, ok ? "made" : "still refused", tries,
+                   (plat_now_ns() - t0) / 1e6);
+    }
     if (!ok) rt_fatal("memory: commit %s %#llx+%#llx failed", what, (unsigned long long)a, (unsigned long long)n);
 }
 
@@ -342,6 +361,65 @@ static void protect(uint64_t a, uint64_t n, int prot, const char *what) {
     int ok = !n || plat_mem_protect(a, n, prot);
     plat_mutex_unlock(&frz_lock);
     if (!ok) rt_fatal("memory: protect %s %#llx+%#llx failed", what, (unsigned long long)a, (unsigned long long)n);
+}
+
+// ---- the heap committed at its first use
+// The game sets its heap once at boot to what its pool leaves (OoT: about 7.4 GiB) and touches a part of it: 4.5 of
+// 7.4 GiB were in the working set after a tour on a 62 GB PC (2026-11-14). Windows charges every committed page against
+// the system's commit limit (RAM plus page file), touched or not, and players' 16 GB PCs reached that limit with the
+// process at 21 to 23 GB of commit. So a grown heap stays reserved and is committed by 2 MiB region at the first access
+// to it: a read or write of a reserved heap page faults, heap_fault commits the region and the access runs again. A
+// buffer the kernel or the driver uses cannot fault (a file read into it, a file write from it, a host pointer import),
+// so mem_thaw and mem_heap_need commit its regions first. REKARINA_HEAP_COMMIT=all commits the heap whole at
+// SetHeapSize, as before, and so does a platform without the fault hook (Linux charges no commit for untouched pages).
+#define HZ_SHIFT 21
+static volatile uint8_t hz_made[HEAP_CAP >> HZ_SHIFT];   // 1: the region is committed
+static int hz_on;
+static volatile uint64_t hz_size;                         // heap_size for the fault hook, which takes no lock
+static volatile int64_t hz_regions, hz_by_fault;
+
+// Commits region r of the heap (its part below hz_size). No lock: two threads may commit the same region at once, and a
+// commit of committed pages leaves them as they are.
+static int hz_commit(uint64_t r) {
+    uint64_t size = __atomic_load_n(&hz_size, __ATOMIC_ACQUIRE), off = r << HZ_SHIFT;
+    if (off >= size) return 0;
+    uint64_t n = size - off < (1ull << HZ_SHIFT) ? size - off : 1ull << HZ_SHIFT;
+    int ok = plat_mem_commit(L.heap.base + off, (size_t)n);
+    for (int tries = 0; !ok && tries < 14; tries++) {   // refused while Windows grows the page file: as commit() does
+        plat_sleep_ms(tries < 4 ? 50 : 250);
+        ok = plat_mem_commit(L.heap.base + off, (size_t)n);
+    }
+    if (!ok) rt_fatal("memory: commit heap %#llx+%#llx failed", (unsigned long long)(L.heap.base + off), (unsigned long long)n);
+    if (!__atomic_exchange_n(&hz_made[r], 1, __ATOMIC_ACQ_REL)) plat_inc64(&hz_regions);
+    return 1;
+}
+
+// plat_mem_commit_hook: an access to a reserved page of the heap commits its region. A region committed meanwhile by
+// another thread: the access runs again if it would pass now (a write to a frozen page goes on to thaw_fault).
+static int heap_fault(uint64_t a) {
+    uint64_t off = a - L.heap.base;
+    if (a < L.heap.base || off >= __atomic_load_n(&hz_size, __ATOMIC_ACQUIRE)) return 0;
+    if (__atomic_load_n(&hz_made[off >> HZ_SHIFT], __ATOMIC_ACQUIRE)) {
+        uint64_t end;
+        return plat_mem_state(a & ~(PAGE - 1), (a & ~(PAGE - 1)) + PAGE, &end) == PLAT_PROT_RW;
+    }
+    plat_inc64(&hz_by_fault);
+    return hz_commit(off >> HZ_SHIFT);
+}
+
+void mem_heap_need(uint64_t a, uint64_t n) {
+    if (!hz_on || !n) return;
+    uint64_t size = __atomic_load_n(&hz_size, __ATOMIC_ACQUIRE), b = L.heap.base;
+    if (a + n <= b || a >= b + size) return;
+    uint64_t lo = a > b ? a - b : 0, hi = a + n - b < size ? a + n - b : size;
+    for (uint64_t r = lo >> HZ_SHIFT; r <= (hi - 1) >> HZ_SHIFT; r++)
+        if (!__atomic_load_n(&hz_made[r], __ATOMIC_ACQUIRE)) hz_commit(r);
+}
+
+void mem_heap_commit(uint64_t *committed, uint64_t *size) {
+    *size = __atomic_load_n(&hz_size, __ATOMIC_ACQUIRE);
+    uint64_t c = (uint64_t)__atomic_load_n(&hz_regions, __ATOMIC_RELAXED) << HZ_SHIFT;
+    *committed = hz_on ? (c < *size ? c : *size) : *size;
 }
 
 // The process is re-run when a region is taken: Windows places DLLs, heaps and thread stacks at random addresses,
@@ -397,6 +475,8 @@ void mem_init(void) {
         .pool = pool ? strtoull(pool, NULL, 0) : DEFAULT_POOL + res_heap_extra_bytes(),   // resolution.c
     };
     if (!L.pool) rt_fatal("memory: REKARINA_APP_POOL is 0");
+    const char *hc = cfg_get("REKARINA_HEAP_COMMIT");
+    hz_on = !(hc && !strcmp(hc, "all")) && plat_mem_commit_hook(heap_fault);
 }
 
 const RtGuestLayout *mem_layout(void) { return &L; }
@@ -786,9 +866,21 @@ uint32_t mem_set_heap_size(uint64_t size, uint64_t *addr) {
         plat_mutex_unlock(&lock);
         return R_INVALID_STATE;
     }
-    if (size > heap_size) commit(L.heap.base + heap_size, size - heap_size, "heap");
-    if (size < heap_size) decommit(L.heap.base + size, heap_size - size, "heap");
+    if (size > heap_size && !hz_on) commit(L.heap.base + heap_size, size - heap_size, "heap");
+    if (size > heap_size && hz_on) {
+        static int said;
+        if (!said++)
+            rt_log("memory: the heap (%llu MiB) is committed by 2 MiB region at its first use (REKARINA_HEAP_COMMIT=all: "
+                   "whole)", (unsigned long long)(size >> 20));
+    }
+    if (size < heap_size) {
+        __atomic_store_n(&hz_size, size, __ATOMIC_RELEASE);   // the fault hook commits nothing above it from here on
+        decommit(L.heap.base + size, heap_size - size, "heap");
+        for (uint64_t r = size >> HZ_SHIFT; r < (heap_size + (1ull << HZ_SHIFT) - 1) >> HZ_SHIFT; r++)
+            if (__atomic_exchange_n(&hz_made[r], 0, __ATOMIC_ACQ_REL)) plat_dec64(&hz_regions);
+    }
     heap_size = size;
+    __atomic_store_n(&hz_size, size, __ATOMIC_RELEASE);
     plat_mutex_unlock(&lock);
     if (addr) *addr = L.heap.base;
     return R_OK;

@@ -263,8 +263,8 @@ extern "C" VkResult vk_fg_get_images(VkSwapchainKHR sc, uint32_t *n, VkImage *im
     return F.fn.pOutGetSwapchainImagesKHR(vk_ctx()->device, sc, n, img);
 }
 
-extern "C" VkResult vk_fg_acquire(VkSwapchainKHR sc, uint64_t timeout, VkSemaphore sem, uint32_t *idx) {
-    return F.fn.pOutAcquireNextImageKHR(vk_ctx()->device, sc, timeout, sem, VK_NULL_HANDLE, idx);
+extern "C" VkResult vk_fg_acquire(VkSwapchainKHR sc, uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t *idx) {
+    return F.fn.pOutAcquireNextImageKHR(vk_ctx()->device, sc, timeout, sem, fence, idx);
 }
 
 extern "C" VkResult vk_fg_present(const VkPresentInfoKHR *pi) {

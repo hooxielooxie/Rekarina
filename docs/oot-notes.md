@@ -4499,3 +4499,620 @@ sets keep their numbers and only the two functions' chunks change. A new set cha
 update with it makes the setup translate the game code again (the lift step). `REKARINA_DASH_LOG=1` logs the hero's
 flags, dash, state id and the given input at each change (`DASHLOG`), for a run with A held beside one with the
 stick's press.
+
+## 2026-11-22: test warps to any map, any arrival point and any spot; the hero's place in the log
+
+Players' reports name places ("right after the graveyard", "the fountain square"), and a run here has to stand there.
+`REKARINA_WARP_AT=<seconds>:<what>[;...]` (`runtime/oot_warp.c`) takes:
+
+- a named place (`market`, `field`, the tour's `dungeon1` ...), as before;
+- `<map>/<point>[/<event>]` with the game's own names; without the event, the one the game's own entrances to that
+  point play, from the place list (below). A point no entrance leads to (a scene's, the temple's, a boss room's) goes
+  by the carrier: the event `DefaultParentEvent` with no arguments, and once it is taken the next map and start
+  position queued as the game data's `Sequence_ReservedNextBanc` / `Sequence_ReservedNextStartPosName` through the
+  game's own String64 setter (`main+0xd24e50`), which the sequence loads when the event ends (Hookshot's finding, our
+  code). The plain arrival event at such a point left the screen black (a run on 2026-11-19); the carrier arrived lit
+  (the temple's point in the Market, a boss room). `carrier` as the event asks for it at any point;
+- `<map>` alone: the point the most entrances lead to;
+- any of them with `@x,y,z[,yaw]`: the hero arrives at the map's point nearest to x, y, z (points some entrance leads
+  to first), and once he stands there (1.5 s of scene with no event playing and no map loading) he is put at x, y, z
+  through his character controller (actor `+0x270`, then `+80`, `+32`, `+16`, `+8`; its vtable `main+0x4c34f10` has
+  the game's change of position `main+0x6b2530` at `+0xe8`, which keeps the body's rotation). The stick is then held
+  towards the facing asked for a quarter of a second (the game turns him; a turn it did not take, on stairs, is asked
+  again), he is put back, and the target button (ZL) puts the camera behind him. A fall of more than 2 m below the spot
+  puts him back (up to four times), and the log then says where he stands, how far from the spot, how high, whether he
+  still moves, and the camera's facing. `@x,y,z[,yaw]` alone does the same in the map he is in;
+- `list` logs every map with its points (`*`: no entrance leads there).
+
+The hero is the actor the actor manager's player object names at `+0x18` (as `oot_dash.c`); his position is at actor
+`+0x31c` and his rotation, three rows of three floats, at `+0x328` (the movement update `main+0x2c215e0` copies both
+into his matrix), so his facing is `atan2(+0x330, +0x348)` and his front `(sin, cos)` in x and z. The camera's right is
+at `+8` / `+16` of the first game camera's view (`main+0x4c86bc0` -> manager `+40` -> camera `+120`); its front is the
+right turned a quarter, and the stick that turns the hero is the facing asked in the camera's right and front. The
+facing read and the one `tools/oot_places.py` computes from a start position's rotation angles agreed at the village's
+point from the graveyard (-94 degrees both).
+
+The place list is `warp-places.txt` beside the game (`REKARINA_WARP_PLACES=<file>` names another), written by
+`tools/oot_places.py --nup <dump> --out <folder>` from the player's own dump: every start position of every map is in
+`Banc/BancBasedResource/StartPos.byml.zs` (map -> point -> `Trans`, `Rot`), 80 maps and 415 points; a point's arrival
+event is what the entrances (actors whose `Dynamic` names `NextBancParamName[Child|Adult]`, `NextStartPosName` and
+`NextEventName`) ask for, and 135 points have one. Nothing of it goes into the repository.
+
+Checked on the owner's save (child, the forest): flat ground (the fountain square, 30 m from the arrival point), a
+building (the treasure game room, 67 m; a start inside the ranch house, 176 m across the field: no fall while the field
+streamed in), a slope on the mountain trail and the stairs of a dungeon room (a player's save's spot, 142 m) all ended
+standing within 0.4 m of the spot and 0.03 m of its height. A warp that loads another map than the one asked says so
+(`warp: LANDED ELSEWHERE`) with what may have decided it: no entrance leads to the point, night, the age changed with
+the map, another map reserved. The towns at night no longer send the hero to the field: `REKARINA_DAYTIME=22:00` now
+sets the towns' time-of-day bools too, and a warp to the Market arrived there at 20:00.
+
+Every run's log has the hero's place at each arrival in a map and every 60 s (`REKARINA_PLACE_LOG_S` changes the
+period): `place: arrived in <map> at x y z facing f, camera facing c, child, 06:00; for a test run:
+REKARINA_WARP_AT=<seconds>:<map>@x,y,z,f`. The problem report's `system.txt` has the latest (`The hero's place:`), and
+Esc > Advanced > "Log where I am" writes it into the log and copies it (`REKARINA_WARP_REPORT=1` does both buttons' work
+in a test run once the hero stands). `REKARINA_WARP_SHOTS=<count>:<step>[:<delay>]` takes shots (into
+`REKARINA_SHOTS_DIR`) from the moment the hero stands where a warp put him, or from a warp's arrival. For OoT
+`--seconds` counts wall time from the first present (there is no world clock): a warp at 25 s needs `--seconds` of 120
+or more to see the arrival.
+
+## 2026-11-23: foliage shadows: the cascades, the mask and the shimmer in motion
+
+Players reported tree and bush shadows that "boil" in motion on NVIDIA cards (DLSS and DLAA mostly), and shadows that
+end sooner than in other ports. Measured on the RTX 5070, 1080p, at the village (a warp to a spot by the cliff).
+
+What draws the shadows (a frame dump):
+- foliage (tree crowns, bushes, grass cards): the sun's three cascades, one D16 array of three layers, 1600 texels a
+  side (the game's quality level 1; its table holds 1000/1400/1600, 1600/2000/2200 and 3072). Cascade 0 covers the view
+  to 9.8 m and is orthographic; cascades 1 (to 32.3 m) and 2 (to 160 m) carry a perspective warp along the view. The
+  cascades hold nothing else;
+- buildings, terrain and trunks: a static 12288x12288 map made at the load;
+- characters and moving objects (the hero, a chicken, a villager, the windmill): square maps the game sizes every frame;
+  the grass: a 2400x2400 map of its own;
+- one screen-space mask, RGBA8 at the scene's size, gathers all of them before the lighting reads it: five full-screen
+  passes with the scene depth attached (the grass's and the characters' maps) and one without (the cascades and the
+  static map), MIN-blended; green holds the hard shadows, blue the grass's soft one, red the occlusion.
+
+Why they shimmer in motion: the game fits each cascade to the view every frame (main+0x713120): the two sideways axes of
+its light basis follow the camera's direction, and the box is the tightest around the cascade's slice. A world point in
+front of the camera moves in every cascade's map by 1.7 to 1.9 texels a frame while the camera turns (the field's
+drawbridge, 60 fps; median, 78 % of frame pairs more than 0.1 texel), by 1.23 / 0.55 / 0.10 texel in cascades 0 / 1 / 2
+while the hero walks, and not at all while both stand (the cascades as guest memory holds them, every frame:
+REKARINA_SUNFIT_DUMP, runtime/oot_sunfit.c). Less the whole texels the move is 0.34 texel at the median (the village):
+every frame each leaf's shadow lands on another sub-texel phase of the grid. The jitter DLSS gets does not reach the fit
+(the camera projection the fit reads stays constant in DLAA). In the mask (captured every frame with
+REKARINA_MASK_SERIES; its green warped onto the next frame by the picture's optical flow; a toggle is a step up then
+down, or down then up, of more than 24/255), base mode: 0.57 % of pixel-frames toggle standing still, 2.27 % turning,
+2.08 % walking. The console's own temporal upscaler hides most of it.
+
+In DLAA the mask toggles in about 3.1 % of pixel-frames whatever the camera does (9 % of the pixels flip in more than
+a tenth of the frames standing still): the jitter samples shadow detail finer than a pixel's footprint (on the far
+ground one pixel spans several cascade texels along the view). That is the signal DLSS integrates; standing still it
+does (the picture toggles in 0.3-0.4 % of pixel-frames, against 2.1 % in base mode). Moving the mask passes by the
+frame's jitter, so that their rays meet the jittered depth (a test build), did not lower it.
+
+What we had added on top: REKARINA_FOLIAGE_SHADOW_CULL (from cascade 1 on, one side of the double-sided cards) and
+REKARINA_FOLIAGE_SHADOW_VRS (from cascade 2 on, 2x2 shading). A card is one plane, so the cull removed the shadow of
+every card whose culled side faced the sun: beyond 9.8 m every tree's shadow had about half its cards, and the far
+ground's share in shadow rose from 6.59 % to 7.83 % of the upper half of the picture with both off. The 2x2 rate decided
+each leaf's cut-out per block of 2x2 texels, blocks that the moving grid shifted every frame. With both off, base mode:
+the mask's toggles 0.56 / 2.08 / 1.97 % (still / turn / walk), the picture's 1.69 / 4.28 / 3.35 % against 2.13 / 5.37 /
+3.55 %; DLAA, the picture's while turning 1.25 % against 1.48 and 1.62 % (whole-picture flow toggles, three runs).
+
+Both are off by default on NVIDIA now (vk_exec_draw.c foliage_shadow_default), where they bought no frame rate. Base
+mode, 1080p, 240 fps limit, the camera turning, 1,500 frames from 1,000 after the arrival, ABBA (default, off, off,
+default): the village 131.1 / 130.1 against 132.1 / 130.5 fps (1 % low 97.8 / 97.0 against 100.9 / 91.0), the forest
+127.6 / 131.4 against 131.8 / 131.0 (87.7 / 99.8 against 92.5 / 96.5), the field's drawbridge 117.8 / 109.8 against
+116.8 / 117.2 (57.9 / 62.3 against 62.0 / 60.3). The three cascades' passes take 0.07 ms of GPU a frame either way
+(REKARINA_GPU_PASSTIME, two frames: the forest 0.130 against 0.120 ms, the village 0.148 against 0.150 ms). Other cards
+keep the shortcuts (nothing measured there; a Radeon RX 9060 XT player reported frames lost with both off).
+
+The distance: the cascades end where the game ends them (9.8 / 32.3 / 160 m in the mask pass's uniform block), as in
+the other ports, none of which changes it; what looked shorter here was the culled cards.
+
+Tried first and kept out of the tree then (since in, as the Shadow resolution row: "Shadow resolution (set `sunfit`)"
+below): the game's own larger
+maps (its table's 2200 and 3072, through the size the sun's shadow object picks at main+0x4729f0) and a steady cascade 0
+(a light basis fixed in the world and carried with the sun, a square box of one size on whole texels: the approach of
+the Longshot project, own code). The steady fit kept cascade 0's texels on their points of the world (the move less
+whole texels, p50 0.000 against 0.33, turning and walking), but the mask's flicker at the village did not drop with it:
+the motion flicker is in the far half of the picture, cascades 1 and 2, which carry the perspective warp and cannot be
+held still without losing resolution (a steady square at 1600 gives 9.9 texels a metre on the ground sideways at 10 m,
+where cascade 1 has 27). The larger map lowered the mask's flicker everywhere (shortcuts off, still / turn / walk): 0.64
+/ 2.18 / 1.92 % at 1600, 0.52 / 1.93 / 1.71 % at 2200, 0.45 / 1.86 / 1.54 % at 3072 (with the steady cascade 0), at no
+cost seen on the RTX 5070: the cascades' passes take 0.07 to 0.09 ms of GPU a frame at any of the three sizes, and the
+frame rate stayed within run-to-run noise (the village 128.3 / 131.7 / 129.9 fps at 1600 / 2200 / 3072, the forest 124.8
+/ 131.5 / 131.0).
+
+## 2026-11-23: a refused allocation does not end the game
+
+Players on 4 GB cards and 16 GB PCs ended on allocations the driver refused in play (VK_ERROR_OUT_OF_DEVICE_MEMORY): a
+staging buffer of 0.2 to 2 MB (two RTX 3050 4 GB), a descriptor set, the global memory pool table (4.6 MB); images of
+the field's 90-layer terrain arrays and of the 12288x12288 shadow map were refused too and showed the stand-in. In one
+of those logs the system's commit had room (33 of 48 GB): the refusal came from the card's share of system memory
+(Windows gives a discrete card half of the RAM, its second heap, 7.9 GB on a 16 GB PC), which the upload staging, the
+pools' host imports and the video memory Windows moves out of a full card all take. Video memory was 1.3 GB over the
+budget there, and the staging pool's 64 MiB blocks were made and freed 259 times in 15 frames: VMA frees an empty block
+at once while its heap is over the budget.
+
+What each site does now (vk_memory.c "A refused allocation"):
+- vk_mem_give_back: the staging of the upload batches the GPU has finished, the deferred objects it is past and the
+  reaper's queue are freed on the spot, and the texture cache's next 16 pressure sweeps act as at a full budget
+  (vk_texture.c vk_texture_refused: the image cache emptied, released entries dropped, the textures no draw named for
+  COLD_SHORT presents evicted up to the refused size plus 64 MiB). The same sweeps run while the driver's use is past 97
+  % of the budget (Longshot's arbiter asks its pools at 90 % and 97 %; ours have their own lines below 90 %).
+- A texture's upload and a texel read take vk_staging_or_null: refused after the give-back, the texture keeps what it
+  had and is uploaded whole at its next use, without a wait; in a frame where one was refused the next ones take room in
+  the pool's blocks or nothing (no new block asked of the driver at every look-up). WriteTexels into an image keeps
+  vk_staging (its bytes exist nowhere else).
+- An image: one more try after the give-back; refused again, its bindings show the stand-in as before.
+- A descriptor pool or set, a transient chunk: a new pool after the give-back, then the GPU's earlier work waited for
+  (half a second at most) so that its completions put pools and chunks back on the spare lists.
+- The global memory pool table: the kept buffers too small for it are freed and the give-back made, then the table
+  before stays for that submission.
+- A queue submit refused for memory: made again after the GPU's earlier work and a give-back, three tries, as Longshot
+  makes them (vk_sync.c queue_submit; REKARINA_SUBMIT_RETRY=0: as before).
+- A render target view: one more try after the give-back.
+- The guest's own memory commit (memory.c commit): asked again in pauses for up to 3 s (a page file Windows manages
+  grows in steps; a 16 GB PC ended at "the system 34580 of 34594 MB") before the game ends.
+
+Test switches: REKARINA_VMA_HEAP_MB=<heap 0>[,<heap 1>...] (VMA's own heap limit: the allocator refuses past it; with
+REKARINA_VRAM_BUDGET_MB the budget fits it; memory made without VMA is not counted), REKARINA_SUBMIT_REFUSE=<n> (the
+first try of every n-th submit refused), REKARINA_STAGING_REFUSE=<MiB>|<KiB>k (now for the uploads too).
+
+Measured on the RTX 5070, 1080p, base mode, 240 fps limit, a warp chain through the Market, the field, the village, the
+forest and the castle (35 s each). With the allocator refusing past 3.5 GiB of device-local and 1 GiB of host memory and
+a 3.5 GiB budget, the code before this ended at the field's loading screen on "the global memory pool table (4608000
+bytes) could not be allocated" (a 4 GB player's FATAL); now the chain runs to its end: 100,608, 24,576 and 12,288
+refusals answered in three runs, most of them small images, the 12288 shadow map's 288 MiB, the field's arrays, the
+table, 3,328 and 6,400 uploads left for later, no FATAL, no lost device. Every 97th submit refused at its first try:
+2,304 refused, all taken at the second. What degrades with both heaps that full: textures show the stand-in or a lower
+level, and before the table freed its kept buffers first the village's entrance stairs were missing for over 10 s in one
+run (draws whose data the table before did not reach: the table was refused 16 times or more there, twice in a run with
+the kept buffers freed, and the stairs were there); the frame rate falls with what the GPU reads from host memory.
+Frames 2,100 to the end (the loading screens included): uncapped 116.5 fps, 1 % low 54.5 / 56.9, 71 / 57 frames over 25
+ms (two runs); capped 96.5 / 83.0 / 87.6 fps, 1 % low 39.1 / 12.2 / 14.3, 178 / 602 / 591 over 25 ms (most of the long
+frames wait for the GPU). With 2 GiB of host memory instead the allocator moved images into host memory and nothing was
+refused: 100.7 fps, 1 % low 55.4, 58 frames over 25 ms.
+
+## 2026-11-23: DLSS that failed to start is tried again
+
+NGX refused the DLSS feature on a 4 GB RTX 3050 in about half of one player's runs, at the first scene (960x540 into
+1440x810) and in one run 22,206 frames in, at another output size right after a device-local allocation had been
+refused; dl_fail then left the game's own scaling of the 960x540 scene for the rest of the run, the "grainy" picture he
+saw, also from the middle of a session on. His log said 00000000: the call site passed 0, not NGX's answer.
+
+Now NGX's answer is logged (bad0000d: FAIL_OutOfGPUMemory), memory is given back (vk_mem_give_back: the texture cache's
+next sweeps act as at a full budget), and the frames take the game's own path until the next try: after 1, 2, 4, 8 and
+16 s, then every 30 s, or as soon as a loading screen ends; 12 more tries, counted again after a frame that worked, and
+again when the player switches DLSS off and on (vk_dlaa.c dl_pause; REKARINA_DLSS_RETRY=0: off for the run, as before).
+The same holds for DLSS's work images, its parameter object, an evaluation NGX refuses and FSR 3.1's context. A try's
+first four frames are not jittered, so one that fails again shows no shake; at the scaling dispatch a failed try lets
+the game's own dispatch run (it was skipped before, and nothing was written into its picture for that frame).
+REKARINA_DLSS_CREATE_REFUSE=<n> (a test switch) answers the first n creations as NGX's FAIL_OutOfGPUMemory.
+
+Checked on the RTX 5070, DLSS quality, the Market, the first three creations refused: tries at 1, 2 and 4 s after each
+failure, then "DLSS feature created ... after a failed try" for the scene's size and the pause screens' full size; 92.5
+fps, 1 % low 60.6 in the last 30 s, no FATAL.
+
+## 2026-11-23: FSR 4 where AMD's library offers it, not only on the RX 9000 cards
+
+AMD's library offered FSR 4 to a Radeon 8060S (RDNA 3.5: "upscaler versions on this device: 4.1.2, 3.1.6"), and FSR 3.1
+ran: the device was made with FSR 4's extensions only where both VK_KHR_cooperative_matrix and VK_EXT_shader_float8
+exist, which only the RX 9000 cards have, and fsr_version took 3.1 wherever they were missing. FSR 4.1 brings a model
+per card class besides the 8-bit float one (the providers Longshot's gpu/vk/fsr4_models.h names: FP8, INT8, INT8 Navi 2,
+Lite), and the library offers FSR 4 by the card, not by what the application enabled. vk_device.c now enables, on AMD
+cards only, VK_KHR_cooperative_matrix where the driver has it and VK_EXT_shader_float8 where it has that too (the 16-bit
+float, 8-bit integer and integer dot product features are core and on with the rest of the chain), and FSR 4 may run
+where cooperative matrices are there (fsr4_ready). The library chooses the model; vk_ffx.cpp takes FSR 3.1 from then on
+where the library refuses FSR 4's context or its dispatch (fsr4_refused), so a refusal leaves FSR 3.1 running, and the
+menu's FSR 4 row says it cannot run. NVIDIA and Intel cards are not touched (no extension is added there, and the
+library lists 3.1.6 and 2.3.4 on the RTX 5070).
+
+Checked here: the integrated Radeon (device 0x13c0, RDNA 2, AMD's driver 2026.04.17) has VK_KHR_cooperative_matrix
+(cooperativeMatrix on) and no VK_EXT_shader_float8; the device is made with the first, and the library lists 3.1.6 and
+2.3.4 for it, no FSR 4, so FSR 3.1 runs as before (19.3 ms of GPU a frame for 1280x720 into 1920x1080 on its two compute
+units, the same with the version asked for). On the RTX 5070 the extensions stay off and FSR 3.1.6 runs as before (0.39
+ms a frame). FSR 4 itself has not run on a card here: whether the library's INT8 models run right with what is enabled
+(the 8060S, the 780M, RX 7000 and RX 6000 cards) needs a player's run; its log says "FSR 4's extensions on (...)" with
+the features and "FSR upscaling at ... (4.1.2)".
+
+Since 2.0 the gate no longer asks for cooperative matrices at all: the RX 6000 cards (RDNA 2) have none in hardware,
+and FSR 4.1's model for them (INT8 Navi 2) works on 8-bit integer dot products. On an AMD card FSR 4 may run with 16-bit
+floats, 8-bit integers and either cooperative matrices or integer dot products (vk_device.c fsr4_ready), VK_KHR_
+cooperative_matrix and VK_EXT_shader_float8 are still enabled where the driver has them, and the library decides
+whether it lists FSR 4 for the card at all; FSR 3.1 runs where it does not, and where it refuses FSR 4's context or
+dispatch (as before). The log line is now "vk: FSR 4 on this AMD card (VK_KHR_cooperative_matrix: ...; VK_EXT_shader_
+float8: ...; shaderFloat16 1, shaderInt8 1, shaderIntegerDotProduct 1): FSR 4 ...". An RX 6000 card's log should show
+it with "can run where the library lists it" (a driver without the cooperative matrix extension) or "can run (8-bit
+integer models ...)", then "ffx: upscaler versions on this device: 4.1.x, 3.1.6, ..." and "ffx: FSR upscaling at ...
+(4.1.x)"; a refusal shows "FSR context creation ... failed" or "FSR dispatch failed" followed by "the library offers
+FSR 4, which it refused on this device: FSR 3.1 runs".
+
+## 2026-11-23: device memory made and freed, counted
+
+With REKARINA_TRACE=perf the line "mem: device memory frame N, so far" counts the device memory VMA made and freed by
+memory type, host memory included (VMA's pfnAllocate and pfnFree callbacks, now always installed; the headroom thread's
+work still happens only with REKARINA_VRAM_HEADROOM=1). A 16 GB player's log had the staging pool's 64 MiB blocks made
+and freed 259 times in 15 frames at an arrival (VMA frees an empty block at once while its heap is over the budget),
+3 to 5 ms each. On the RTX 5070 with 62 GB, a 10-minute tour of 13 warps at 1440p (base mode): host-cached memory (the
+staging pool's blocks, large staging) 337 made and 330 freed, 21.3 GB in all, about one every 2 s and in bursts at the
+arrivals, though no heap was near its budget (the pool keeps two blocks, and VMA keeps one more empty one); device-local
+memory 4,759 made and 4,408 freed (36.8 GB), the textures' own allocations.
+
+## 2026-11-23: what holds the process's commit, and the heap committed at its first use
+
+Players' logs on 16 GB PCs (laptops with 6 GB cards) showed the game process at 21 to 23 GB of commit with the system's
+commit full (RAM plus page file): "commit physical memory ... failed" at 34,580 of 34,594 MB, staging buffers and the
+memory pool table refused. A census of the running process (scratch vmcensus: VirtualQueryEx and QueryWorkingSetEx every
+30 s; RTX 5070, 1440p, base mode, a 10-minute tour of 13 warps through the forest, the woods, the field, the Market, the
+village and the castle), MiB committed with the resident part in brackets, the heap committed whole as before:
+
+| what | committed (resident) |
+|---|---|
+| the process: at the title, at the first scene, for the rest of the tour | 14,890; 21,806; 21.5 to 23.3 GiB |
+| the guest heap (SetHeapSize) | 7,596 (7,462) |
+| the guest's physical memory (MapPhysicalMemory, the alias region) | 2,675 (all) |
+| the driver's blocks of 16 and 32 MiB, which follow the video memory in use | 6.3 to 7.2 GiB (about 0.33 GiB) |
+| two 1 GiB reservations of the driver (its compiler's arenas) | 1,565 rising to 1,642 (95 %) |
+| the snapshot ring (host memory, 512 MiB on PCs of 20 GiB and more) | 522 |
+| the staging pool's 64 MiB blocks (two kept) | 218 to 666 |
+| other private memory of 2 to 64 MiB (ours and the driver's heaps) | 1.9 to 2.2 GiB |
+
+The driver's blocks are NVIDIA's commit for device-local memory: VMA's device-local blocks were 5.4 to 6.6 GiB at the
+same moments, and the driver charges about as much commit again, in blocks nothing touches. The commit does not keep
+growing in play (a second round of the same places adds 0.3 to 0.5 GiB); the jump comes with the save's load.
+
+The heap. memory.c committed it whole when the game set it (7,596 MiB at 1440p), and a committed page counts against the
+limit whether or not it is ever touched. Of it 3,245 to 4,303 MiB were resident at the title and all of it after the
+load, because the live prompt switch at the start (romfs.c live_find, "button prompts changed to ... in the running
+game") reads every committed page from 0x10000 up to the font table, which lies above the heap in the alias region:
+2,602 ms of reading, and 3 GiB of pages the game never used made resident (the action hint's and the song screen's image
+searches read the same way). Now a grown heap stays reserved and is committed by 2 MiB region at its first use: a read
+or write of a reserved heap page faults, memory.c heap_fault (through plat_mem_commit_hook, a vectored handler that runs
+before the write hook and the crash handler; Windows only) commits that region and the access runs again. What the
+kernel or the driver uses cannot fault there: a file read into the heap and a pool's host pointer import go through
+mem_thaw, which commits the regions under the buffer first, and a file write from guest memory calls mem_heap_need. A
+scan that reads only committed memory (live_find walks plat_mem_state) passes the reserved regions.
+REKARINA_HEAP_COMMIT=all commits the heap whole as before. Linux keeps the whole commit (it charges no commit for pages
+never touched). The arrival line ends with the process's commit, the heap's committed part and the system's commit.
+
+The same tour with the heap committed at first use: the heap 4,658 MiB at the first scene, 4,908 after ten minutes
+(4,741 resident), the process 18,832 MiB at the first scene and 18.7 to 20.4 GiB for the rest; after each arrival (the
+arrival line, GB) 18.1 / 18.2 / 19.1 / 19.4 / 19.6 / 20.0 for the forest, the woods, the field, the Market, the village
+and the castle against 20.6 / 21.2 / 21.8 / 22.0 / 22.6 / 22.6: 2.3 to 3.0 GB less at every arrival, and about as much
+less in the working set. The prompt search took 925 to 942 ms instead of 2,332 to 2,735, and the save's scene came 3.3
+to 3.9 s sooner after the process started: 13.1 to 13.5 s against 16.4 to 17.2 s in eleven runs (1.2.10's included).
+That moved a test trap: input scripts that pressed the title's button up to 25 s of game time now pressed it in play,
+and the hero talked to a neighbour (the warps then wait for the dialogue to end); the test scripts now stop at 9 s.
+
+The integration gate's tour (the forest, the woods, the field, the Market, the village; 1440p, base mode, 240 fps limit,
+camera turns), the same exe, REKARINA_HEAP_COMMIT=all against the default, A B B A after a warm-up; fps / 1 % low /
+frames over 25 ms, the two runs' means: the forest 112.0 / 96.1 / 0 against 112.4 / 96.5 / 0; the woods 123.0 / 91.4 / 1
+and 1 against 123.8 / 92.4 / 0 and 0; the field 97.5 / 64.4 / 6 and 2 against 99.8 / 62.7 / 4 and 3; the Market 97.9 /
+59.8 / 9 and 9 against 100.4 / 62.3 / 1 and 3; the village 110.6 / 74.6 / 1 and 2 against 112.0 / 76.1 / 0 and 0. The
+commit after the arrivals 21.0 to 22.4 GB against 18.0 to 19.7, the largest working set 14.4 GB against 11.6 to 11.7,
+the largest commit 22.3 to 22.5 GB against 19.7 to 19.8.
+
+### The pipeline cache object after the entry step
+
+The census's next cut was ReLink's lean start (no pipeline cache file handed to the driver). On NVIDIA the object the
+file is loaded into holds about the file's size for the whole run. REKARINA_PIPELINE_CACHE_LOAD=none (a test switch)
+builds without any object; =0 still hands the driver an empty one, which fills again with what the run builds. The
+gate's tour, ABBA, warm driver cache, a 431 MiB file: the largest commit 19.66 / 19.76 GB with the file against 19.27 /
+19.20 without an object, the largest working set 11.72 / 11.65 against 11.24 / 11.23 (=0: 19.57 and 11.55); fps and
+frames over 25 ms the same, nothing built in play and no pipeline wait at an arrival in any of them; the entry step's
+graphics builds 1.9 s of thread time with the file, 10.2 s in the first run without (what had come from the file was not
+in the driver's own cache yet) and 2.2 s in the next. On a cold driver cache (a new exe name) the file still decides the
+start: the entry step's graphics builds took 26.5 s of thread time and ended 2.2 s after the builders started with it,
+1,651 s and 152 s without it (mesh 316 s and 20.6 s, compute 224 s and 57.6 s), and the save's scene came at 168 s
+instead of 21.
+
+So the file stays and the object goes once the entry step is done: vk_pipeline_cache_drop (boot.c, after
+vk_pipeline_prewarm in a game run; NVIDIA only, not in the setup's preparation, not when no file was loaded) saves the
+file once more when the entry step added to the object, then starts a thread that takes cache_rw exclusively when no
+build holds it (every build through P.cache holds it shared, and the thread only tries the exclusive lock, so the builds
+of play are never held back), sets P.cache to none and destroys the object. Play builds through the driver's own disk
+cache, as the stage libraries did already; the game does not write pipeline-cache.bin again in that run, and the next
+start loads it as before. REKARINA_PIPELINE_CACHE_KEEP=1 keeps the object.
+
+The gate's tour, the same exe, REKARINA_PIPELINE_CACHE_KEEP=1 against the default, A B B A after the earlier runs: the
+largest commit 19.78 / 19.72 GB kept against 19.45 / 19.42 let go, the largest working set 11.64 / 11.66 against 11.32 /
+11.34, the commit after the arrivals 18.1 to 19.7 GB against 17.5 to 19.3; fps / 1 % low, the means: the forest 112.1 /
+95.3 against 111.6 / 95.7, the woods 121.7 / 90.6 against 121.7 / 91.9, the field 100.0 / 68.0 against 99.4 / 67.6, the
+Market 98.3 / 62.1 against 99.0 / 61.9, the village 111.2 / 75.0 against 111.7 / 78.4; frames over 25 ms 0 to 6 a place
+in both; nothing built in play in any run; the save's scene 12.9 to 13.1 s after the start against 13.1 to 13.4.
+
+## 2026-11-23: staging blocks kept through an arrival
+
+The staging pool (vk_memory.c staging_get) keeps two 64 MiB blocks of host-cached memory; VMA made every block past them
+when an upload needed it and freed it the moment it was empty again (it keeps one empty block, none while the heap is
+over its budget). An arrival uploads in bursts, so the same blocks were made and freed frame after frame: 337 made and
+330 freed in a 10-minute tour on the RTX 5070 (21 GB through the driver), 259 made and freed in 15 frames of one arrival
+on a 16 GB player's PC, each a driver call of up to tens of milliseconds ("sec: vkAllocateMemory ... type 3").
+
+The pool now makes no block past its two (maxBlockCount), and each block beyond them is a VMA pool of its own of exactly
+one block (min and max block count 1): made once, by vmaCreatePool, and kept while a buffer is in it and for 30 s after it
+was last found empty; then the kept blocks go one per look (every 250 ms at most, from a staging request and once a frame
+from vk_mem_census). Where memory is tight (the staging heap past 85 % of its budget, or the system's commit within 3 GB of
+its limit) an empty block stays 2 s, enough to carry an arrival's uploads from one frame to the next, and at most 8 stay
+empty; elsewhere at most 24, and no more than a quarter of what the commit has left past those 3 GB. One thread makes a
+block at a time and the others look again once it is there: five stream threads that each made one at the first arrival
+waited for each other in the driver (6, 20, 34, 48 and 62 ms). A buffer from a kept block is an ordinary VMA allocation,
+freed with vmaDestroyBuffer as before. The perf line "mem: device memory" ends with the kept blocks made, let go, kept now
+and at most. REKARINA_STAGING_KEEP=0: VMA makes and frees them as before; =tight: always as where memory is tight.
+
+The gate's tour (RTX 5070, 62 GB, 1440p base mode, the forest, the woods, the field, the Market and the village, 45 s
+each with the camera turning), the same exe, REKARINA_STAGING_KEEP=0 against the default, A B B A after a warm-up:
+host-cached memory made / freed 95 / 88 and 97 / 90 against 39 / 26 and 37 / 27 (the kept blocks: 28 and 26 made, at
+most 10 and 9 at once); the driver calls for it the section timer logged 90 and 92 (105 and 147 ms, the longest 14.5 and
+15.2 ms) against 34 and 32 (34 and 26 ms, the longest 13.0 and 7.6). The arrivals' frames over 25 ms 19 and 14 against 8
+and 19, the areas' 16 in all against 12; fps and 1 % low, the means: the forest 112.0 / 94.7 against 112.0 / 96.0, the
+woods 121.5 / 90.4 against 122.0 / 92.5, the field 97.2 / 60.9 against 97.8 / 66.4, the Market 99.1 / 61.4 against 99.4
+/ 63.6, the village 113.8 / 80.2 against 112.0 / 78.3. The cost: the largest commit 18.72 / 18.76 GB against 19.33 /
+19.09 (the kept blocks, up to 0.6 GB on this PC; less where the commit has less room, see above).
+
+## 2026-11-23: a 4 GB card: what holds its video memory, and evictions that come back soon
+
+A player's RTX 3050 Laptop (4 GB: a 3,962 MiB heap, a budget of 3,360 MiB with 8 MiB held by other programs), a 1080p
+window, Quarter textures, FSR at the quality mode with FSR 3.1 frame generation, handheld mode: 2,462 MiB in use at the
+first scene, 4,226 at the end; 15,375 textures evicted (4.60 GiB) and 7,777 of them brought back by a draw; 255 pools
+left in host memory ("device-local allocation of N MiB failed (-2)"), mirrors made past the heap's size ("3975 of 3962
+MiB in use"), and the field at 18-19 fps with 40 ms of GPU time a frame: the driver had moved video memory to system
+memory.
+
+The same settings on the RTX 5070 with the budget the game reads capped to 3,360 MiB (REKARINA_VRAM_BUDGET_MB) and the
+texture heap's growth without device memory as on every card under 8.5 GiB (REKARINA_HEAP_GROWTH_MIN_MB=16384; the 5070
+would back it, 561 MiB of physical pool against the small card's 305), the tour Market, field, castle, field, Market,
+field (45 s each, the camera turning): the driver counts 4.0-4.9 GB for the game at the ends of the stays against the
+3.36 GB budget. What holds it (VMA's map, REKARINA_VMA_DUMP, in the field): the physical pool 305 MiB
+and its twin 305; the mirrors 0.76-0.89 GB (they grow with each map and stay: 0.57 at the first Market, 0.89 after the
+castle); the field's two baked-lighting arrays (1365 x 1365 x 90) 526 MiB at full size, since texture quality takes
+plain 2D textures only (vk_texture.c texq_shape1); the far shadow map of the towns (12288 x 12288 D16) 288 MiB, read
+through its slot for as long as the map is on screen; CPU textures 0.8 GB; render targets 0.3-0.6 GB; 0.4-0.55 GB of
+holes in VMA's blocks (a block goes back only when empty); and outside VMA (pipelines, frame generation's resources,
+the driver's own) 0.6 GB after the entry step, 0.77-0.98 GB in play. What the game cannot let go of is past the
+budget before a texture of the view is counted, so the sweeps evict without end: what the camera turned away from 10 s
+ago (COLD_SHORT presents at 60 fps), which the next turn brings back as a new image and a new upload.
+
+So the time of each eviction is noted per texture (vk_texture.c evict_at), a texture a draw brings back within 60 s of
+its eviction is marked (hot_keys), and the short-cold sweeps leave a marked one until it is long cold (COLD_LONG, as the
+textures of a map the player left; behind a loading screen it goes as any other). And the short-cold age follows what
+comes back: per 256 short-cold evictions, when more than 40 % came back within 60 s the age doubles (up to COLD_LONG),
+under 15 % it halves (down to COLD_SHORT). REKARINA_TEX_HOT=0: neither, as before.
+
+The 4 GB tour, the same code with REKARINA_TEX_HOT=0 (three runs) against the marks alone (two runs, the first build),
+and the marks with the age that follows what comes back (two runs), the counts at the end of the 5-minute tour and the
+driver's count at the ends of the six stays: evicted 11,466 textures (5.14 GiB) and 3,781 brought back (the means)
+before; with the marks 10,588 (4.38 GiB) and 3,102 back; with the age as well 6,394 (2.66 GiB) and 1,157 back (5,659 /
+7,128 evicted, 813 / 1,501 back). In use at the stays' ends, the mean 4,532 MiB before, 4,566 with the marks, 4,570 with
+both; the largest 4,891, 4,908, 5,046 (the runs of one arm differ by up to 120). So 44 % fewer evictions, half the
+bytes evicted (each brought back is uploaded again) and 69 % fewer brought back, for 40 MiB more held on average and 155
+at the most. The frame rate in the
+emulation is 60 in every run and says nothing of a 4 GB card's.
+
+Not done, and why. Nothing here gets the game under a 4 GB card's budget: what it holds besides the textures of the
+view is past it. The leads, each a decision or a larger change: texture quality for arrays (the field's lighting arrays
+at Quarter would give ~400 MiB back, but Automatic is Quarter on every card under 7 GiB, so that lowers the default
+picture there); mirrors given back by use (REKARINA_MIRROR_COLD exists, off: in the 2026-11-20 test the freed room
+became holes the textures filled, so the textures' line has to move with it); holes in VMA's blocks (a compaction of
+the small textures out of the emptiest blocks); and the driver's own part, which grows from 0.6 to nearly 1.0 GB over
+the tour. The capped run on a 12 GB card cannot give a 4 GB card's frame rate (60 fps in every arm here: frame generation
+halves the 120 limit and the 5070 holds it).
+
+## 2026-11-23: Shadow resolution (set `sunfit`)
+
+The Screen tab's Shadow resolution row sets the size of the sun's three cascades, the map of the foliage's shadows
+("foliage shadows" above): Automatic (the default), the game's 1600, or 2200 and 3072, the largest sizes of the game's
+two upper quality levels. The patch set `sunfit` (recomp/patches-oot-v111.txt) calls the host right after the
+instruction that rounds the size the sun's shadow object picks each frame (main+0x4729f0); runtime/oot_sunfit.c raises
+w23 to the row's size for that object only, so the game's own render target, the shaders' texel size, the filter and
+the culling follow, and nothing is written to the game's memory. The row is read again whenever a setting changes
+(cfg_version), so a change applies at the next frame: switched game, 3072, 2200, game, Automatic while the game ran at
+the field's drawbridge, by the settings and through the menu's row, each size came at once, with no lost device.
+
+Automatic goes by the card's own video memory (vk_memory.c vk_mem_card_gib, as Texture quality takes it): the game's
+below 7 GiB (cards of 4 and 6 GB) and on an integrated GPU, 2200 below 11 GiB (8 and 10 GB), 3072 from there (12 GB
+and up), the tiers the Longshot project chose. The row's note says the size Automatic took ("in use: 3072" on the RTX
+5070). REKARINA_SUN_SHADOW is the setting (rekarina.ini sun_shadow; any size from 1600 to 4096 for a test).
+
+At 3072 cascade 0 is also held still in the world (the Longshot project's steady fit, own code): a light basis carried
+with the sun and an anchor that moves by whole texels, a square box around the slice's bounding sphere in half-metre
+steps, shrinking only after 90 fits that could do with a fifth less. Below 3072 the square is coarser standing still
+than the game's own fit (30.1 against 42.7 texels a metre sideways at the drawbridge at 1600), so the game's fit stays
+there. REKARINA_SUN_STEADY=0 / 1 (a test switch): the game's fit at every size / the steady one at every size. The fit
+dump (REKARINA_SUNFIT_DUMP, tools of the 2026-11-23 boil lane) at the drawbridge, the share of frame pairs in which a
+world point's place in cascade 0 moves by more than 0.1 texel less whole texels: turning 73 % at 1600, 76 % at 2200, 0 %
+at 3072 (p50 0.001 texel); walking 76 %, 75 %, 0 %. Cascades 1 and 2 keep the game's fit at every size (72-87 %).
+
+The shadow mask's toggles (REKARINA_MASK_SERIES, its green warped by the shots' optical flow, 1080p base mode, a 1/30 s
+game step; still / turning / walking; lower 40 % of the picture | upper half):
+
+| place, size | still | turning | walking |
+|---|---|---|---|
+| the forest, 1600 | 0.16 % | 2.20 % (1.08 \| 2.95) | 1.91 % (1.83 \| 1.65) |
+| the forest, 2200 | 0.23 % | 2.15 % (1.01 \| 2.93) | 1.85 % (1.82 \| 1.56) |
+| the forest, 3072 | 0.18 % | 2.02 % (0.84 \| 2.83) | 1.64 % (1.53 \| 1.36) |
+| the drawbridge, 1600 | 0.03 % | 0.54 % (0.17 \| 0.72) | 0.40 % (0.43 \| 0.31) |
+| the drawbridge, 2200 | 0.14 % | 0.51 % (0.14 \| 0.66) | 0.32 % (0.39 \| 0.18) |
+| the drawbridge, 3072 | 0.06 % | 0.50 % (0.12 \| 0.65) | 0.30 % (0.33 \| 0.19) |
+
+At 3072 the near ground (the lower 40 %, cascade 0 and the start of 1) toggles 22-29 % less turning and 16-23 % less
+walking than at 1600; the far half, cascades 1 and 2, 4-10 % less turning and 18-39 % less walking. Standing still all
+sizes stay within the series' noise (wind).
+
+The texture heap: the game makes the sun's array anew every frame, at one place in its render target heap (600 arrays in
+600 frames, REKARINA_HEAP_USE_LOG, nvn_api_obj.c), 15.2 MiB at 1600, 29.1 at 2200, 54.0 at 3072, and every target
+placed after it moves up by the difference (the field's highest end +74 MiB handheld at the game's size, about 1000
+texels, +97 MiB at 2200). The room of pots, where the game's targets need the most of the heap (448 MiB played at 1440p
+and 384 ran out, 2026-11-20), walked in at 3072 with the heap as made (561 MiB) and twice with it cut to 448 MiB
+(REKARINA_TEX_HEAP_MIB; one of the two walks went in, the other missed the door): no crash, so the larger array fits
+the margin the heap has and it is not grown for it. Video memory: the array lies in the heap's part that every card backs,
+so a larger map costs no device memory of its own; on the 4 GB emulation (lane O5's settings, budget 3,360 MiB) the
+allocator's blocks at the end of the field stay were 3,562 / 3,609 / 3,621 MiB at the game's size / 2200 / 3072,
+within the run-to-run spread of its evictions (922-1,484 textures evicted in the stay).
+
+Still to come (no frame rate could be measured while another program used the GPU): the cascades' GPU time per size and
+the gate tour's frame rate at the game's size against Automatic. Lane BOIL measured 0.07-0.09 ms of GPU a frame for the
+cascades at each size and no frame rate lost (village and forest, RTX 5070).
+
+The update: a new patch set changes the lift's input, so every player's setup translates the game code again once
+(2-4 minutes) and compiles the three chunks whose code changed (main_0062, main_0063, main_0089) and the runtime; the
+shaders are not translated again (tools/update_cost.py).
+
+## 2026-11-23: the sun's cascade layers that read back as zero on Radeon RDNA 3 / 4
+
+BatzZie's three frame dumps (1.2.9, RX 7900 XTX, AMD 26.11.1 with its LLPC compiler, frame 16000 of his save) copy the
+sun's cascade array (D16, 1600 x 1600, three layers, the same storage in all three) after each of the five passes that
+draw it: layer 0 in one pass, layers 1 and 2 in two each (the second after the replay's split of a long pass into
+another part). Read back, layer 0 holds the clear's 1.0 with the foliage's depths in it in every dump (94-95 % at 1.0);
+layer 2 is 0.0 everywhere after both of its passes in all three dumps, and layer 1 after both of its passes in one of
+the three (31,000-34,000 distinct values where a layer is drawn, one where it reads zero). Zero is neither the clear's
+value nor anything the draws write: the layer was neither cleared nor drawn over where it was read. No draw of those
+passes carries a GPU render condition, and the RTX 5070 and the integrated Radeon (RDNA 2, an older driver branch)
+read every layer drawn.
+
+What can leave a depth layer at zero, and what our code does (vk_exec.c unless named):
+- a clear inside an open pass after draws (vkCmdClearAttachments is ordered only with the attachments' own writes):
+  the cascades' clears never come there. REKARINA_CLEAR_LOG (below) on the RTX 5070: each layer's clear comes with no
+  pass open. REKARINA_CLEAR_AFTER_DRAWS=pass (ec8b4b5) therefore changes nothing for them (dumped: the same layers).
+- the clear's range: outside a pass clear_ds clears a whole target with vkCmdClearDepthStencilImage on the target's
+  level and its own layers (base 1 or 2, one layer, of the three-layer image); inside a pass vkCmdClearAttachments takes
+  base 0 and the pass's layer count, relative to the layer view: both right.
+- the render area (the targets' smallest size) and the load and store ops (always LOAD / STORE): right.
+- the attachment view: vk_exec_draw.c target_view_setup keys the view cache by image, serial, base layer and count.
+- depth bias, clamp and the other depth state: dynamic state, set again in each new command buffer (a part's).
+- conditional rendering: none on these passes (the dumps print every condition).
+- an image made anew within the frame: an image with memory of its own starts at 0.0 (vk_texture.c init_image clears
+  a new depth image to zero), so a layer drawn into one image and read from another would read that zero. The dump's
+  target lines now end with the image and its serial; on the RTX 5070 all the cascade passes of a frame use one image.
+- the transfer clear of one layer of a D16 array in the general layout: the path every cascade layer's clear takes here
+  (vkCmdClearDepthStencilImage, a fast clear of a layer range kept in the image's depth compression metadata on AMD).
+  The Longshot project, whose build does not flicker on BatzZie's card at the same place, never clears a game target
+  that way: its depth clears are vkCmdClearAttachments in a pass (gpu/vk/vk_draw.cpp clear_depth_stencil).
+- the foliage shortcuts kept on cards other than NVIDIA's (cull from layer 1, 2x2 shading from layer 2) line up with the
+  zero layers (2 always, 1 once), but BatzZie's run with both off (1.2.8) still flickered.
+
+REKARINA_DEPTH_CLEAR=layers (a test switch; image, the default, as before) clears a depth target that is part of a
+layered image in a pass with vkCmdClearAttachments, =pass every depth target; REKARINA_CLEAR_LOG=<from>-<to> logs each
+depth clear of those frames (storage, image and serial, layers of how many, transfer clear or in a pass, the draws of
+the open pass before it). RTX 5070, the forest, frame dumps at frame 2400 (the default / layers / pass): a clear-only
+pass (read back all 1.0) comes before each layer's draws, and the layers read back the same (distinct values 35,266 /
+34,555 / 24,924 on the default path, 35,193 / 34,768 / 25,060 with layers, 35,179 / 34,643 / 25,079 with pass; the
+smallest depths 0.12 / 0 / 0.27 in all); the integrated Radeon at frame 1300: 35,375 / 34,532 / 20,195 on the default path, 35,197 / 34,275 / 20,095 with
+layers, 35,007 / 34,567 / 20,085 with pass, its layer 2 shaded 2x2 by default). The shots of those frames show the same
+picture. One image serial in all of a frame's cascade passes on both. The frame rate of the switches is still to come.
+
+A Radeon RDNA 3 / 4 player's frame dump with a build of this change decides it: with
+REKARINA_DEPTH_CLEAR=layers the log says "vk: depth clears of a part of a layered target are made in a pass", the clear
+log names each cascade layer's clear "in a pass", passes.txt shows a clear-only pass (all 1.0) before each layer's draw
+passes; the fix holds when layers 1 and 2 read back drawn after their draw passes (images.txt: max 1 and thousands of
+distinct values, as layer 0) in each of three dumps, and the far ground's sunlight stops flickering in play. If they
+still read 0.0 with clears in a pass, the clear is ruled out and the image serials of the five passes say whether the
+image changed within the frame.
+
+## 2026-11-23: text speed, the stick camera's speed, the game's voice option after a restart
+
+Three patch sets (2.0) give players what the game lacks or loses. The game steps the letters of a text pane in
+main+0xafe140 with the frame's time in s0; past the early returns, the letters' block (main+0xafe1b4) moves the letters'
+clock (+0x60 += the message's rate +0x4c times the time) and counts a pause down (+0x58). Set `textspeed` calls
+runtime/oot_options.c after the block's first load and multiplies s0 by the Game tab's Text speed (normal, 2x, 4x,
+instant: a page at once, a pause ending in one frame); with Faster dialogue (the pauses left out of the messages) it
+makes the dialogue as quick as players asked. The auto-advance timer, before the site, keeps the game's time.
+
+The right stick turns the camera by the stick times a speed that four functions return in s0 (main+0x623f10,
+main+0x623b60, and main+0x2e821f0 / main+0x2e82220 on the path taken while the stick's actor has the flag at +0x218),
+each from the game's own camera speed option in a table. Set `camspeed` multiplies that speed after its load in each of
+them by the Controls tab's Stick camera speed (0.1 to 3, the row TotK has for its camera pack). The mouse camera does
+not go through them; its stick emulation divides by the same factor (camera_speed.c cam_speed_applied), so the mouse
+keeps its own speed. Both sets are off in the patch file and switched on only while their row is not the game's own
+value (oot_options_live, on a settings change), so the defaults run the game's code. Which functions to touch for
+both is from the Longshot project's notes (nx2/oot_patches.py, read for what the game does).
+
+The game's own Voice language option did not survive a restart (a player: Korean text, Japanese voices chosen, English
+heard after the next start). The voice resource's update (main+0xa7ca30) applies the text language's default at its
+first update and after that applies the option only when GameDataMgr lists it among the values written since its last
+pass (main+0xa7d1c0, asked at main+0xa7ca98). The saved options are read later and put into the options without being
+listed, so the saved choice stood in the option while the voices stayed the default. Set `voiceopt` (on) calls the host
+in place of that question: the game's answer, and yes at its first question (here the saved options may stand in the
+option by then already) and when the option's value is not the one it had at the update before.
+REKARINA_VOICE_OPTION_FOLLOW=0 leaves the game's answer alone. The cause is from Longshot's notes
+(host/oot_voice.c). The Game tab's Voice language row (REKARINA_VOICE_LANG, voice_lang.c, after a restart) serves one
+language's voice files whatever the game asks for; Automatic leaves the choice to the game's option.
+
+## 2026-11-23: the window's shape in fullscreen, and pictures narrower than 16:9
+
+A player's "window" picture shape drew 16:9 on a 2622x1206 screen in fullscreen: widescreen.c reads the shape at start,
+before the window exists, and gfx_window_monitor_size answered only for an existing window, so the log said "the
+screen's size is unknown; the game's own 16:9". Before the window exists it now answers the primary monitor, where a
+new window opens (gfx_window_win.c; the SDL back end the primary display once SDL's video is up); --probe-dpi checks it.
+
+Shapes narrower than 16:9 (a 1920x1200 screen showed bars) go through the same five sets since 2.0. The height stays the
+game's and the width shrinks (16:10 at 1440 lines: 2304x1440, the scene 1728x1080; 4:3 the narrowest). The HUD and the
+menus keep 16:9 across the whole width and are squeezed from top and bottom instead of from the sides: wide_hud
+multiplies the UI projection's second row by four lanes at page +224 under the same mask as the first (three more
+words at the site), and wide_movie letterboxes a movie at the viewport's top and bottom by the margin at +196 (the
+rect main+0x9cc020 fills holds x0, y0, x1, y1 at +8..+0x14; nine more words). The camera keeps the 16:9 view across and
+sees more above and below (Vert+): wide_aspect gives it the picture's ratio, and the set fov widens the vertical angle
+by (16/9) / ratio (wide_fov_factor, res_fov_live, times the Field of view row). That factor multiplies the angle, not
+its tangent: exact for small angles, and 1 to 2 % more across than 16:9 for a 45 to 60 degree view at 16:10. The
+Picture shape row offers 16:10, and "window" takes a narrower window or screen. What it costs: the lift step runs for
+every player at the update (the two sites changed), nothing else; a 16:9 or wider picture writes 1.0 and 0 to the new
+page words and runs as before.
+
+## 2026-11-23: page write generations in 64 bits
+
+Every check whether guest memory under a texture or a mirror was written since its last upload compares page stamps
+with a generation (vk_memory.c: gen_now, the page table gen_chunk, the per-region maximum reg_max, the mirrors' and
+shadows' mgen / sgen, the textures' wgen / gpu_gen). The generation counts every check and every stamp, tens of
+thousands a second, and was 32 bits: it passed 2^32 after 15 to 66 hours of play (another port of the game found the same), and
+from then on a page stamped after the wrap read as older than a texture's last check, so a write to it was missed (a
+texture that stops changing on screen) while every page stamped before the wrap read as new. VkMemGen (vk.h) is 64
+bits wherever a generation is kept or compared, and the page table's slots grow from 4 to 8 bytes (0.2 % of the guest
+memory that is tracked). REKARINA_GEN_SEED=<n> (a test switch) starts the count at n; --probe-vkmem with it set just
+below 2^32 (4294967040) crosses the boundary and checks that a check made before it still sees a write made after it,
+on the snapshot path too, and that a check after it sees nothing older.
+
+## 2026-11-23: the game's end, guarded
+
+Two players with FSR frame generation on 8 GB cards (RTX 3070, 3070 Ti) had a frozen game whose process could not be
+ended. Every exit path (the window's close and the menu's Quit, the game's own exit through svc ExitProcess, the end of a
+--seconds run) now arms a guard before its flushes (main.c rt_exit_guard): if the process still runs 30 s later,
+something the exit waits for does not come back (a stalled present, a driver call), and the log says so and the process
+ends without the rest (plat_terminate: TerminateProcess, so no library's own end runs either). What the flushes write
+survives a cut: saves commit through ready-<n> folders that the next start rolls forward (fs_host.c), the pipeline cache
+through a file that replaces the old one whole. 30 s leaves a 0.6 GB pipeline cache time to reach a slow disk.
+REKARINA_EXIT_GRACE_MS sets the wait and REKARINA_TEST_EXIT_HANG=1 makes an exit wait for ever once the guard is armed
+(test switches).
+
+## 2026-11-23: the swapchain image waited for on the CPU (a test switch for Radeon players)
+
+A player's Radeon 8060S (FSR frame generation on, borderless fullscreen) lost the device right after the window got the
+focus back from 2 s away. AMD's Windows driver returns from vkAcquireNextImageKHR at once and leaves the wait for the
+image to the acquire's semaphore, which the present's copy waits on in the game's own queue (c->gfx_queue); a window the
+system stops presenting then holds that queue, and every submission of the game's work queued behind it, until the image
+comes back. REKARINA_PRESENT_FENCE=1 (gfx_present.c acquire_image) makes the acquire signal a fence instead: the CPU
+waits up to 250 ms for it before the copy is recorded and the submission waits for nothing; an image not back in time is
+held, the frame is not shown, and the next present looks at the same image again without a second acquire. AMD's frame
+generation swapchain takes the fence too (vk_fg_acquire); DLSS Frame Generation keeps the semaphore. Off by default until
+a player's run shows that it keeps the device and costs nothing on a window that is shown. The ReLink project made the
+same change for the same report (gpu/vk/vk_replay.cpp present_one). REKARINA_TEST_FOCUS=<lose>,<gain>,<period> repeats
+the game's focus loss and gain every period frames (in the process only: the window stays where it is).
+
+## 2026-11-23: a right stick that moves the hero (not reproduced)
+
+A player's DualShock 4 (054c:09cc; the Compatibility driver in one log, Automatic in the next; an "XBOX Synthetic
+Gamepad Bus" in Device Manager) made the hero step forward and attack while only the right stick was held after a run.
+The input code has no path from the right stick to the move axes: pad_read reads SDL's named axes, only the first
+gamepad is read while "use the controller pressed last" is off (his setting; his log names the PS4 Controller), and
+poll_merged keeps the two sticks apart through the keyboard's, the mouse camera's, the script's and the warp's parts.
+Scripted sticks do not reproduce it: the child in the field and the grown-up in the village (with his dead zones of
+13 %) stand still under a right stick held full left, up, right and down and after
+a run, with the sticks' direction bits 16-23 in the buttons word (stick_bits, a TotK inheritance) and without them;
+an earlier run with a virtual PS4 pad through SDL's own drivers found the same. The other port of the game, which the player
+says does not do it, leaves those bits out (Longshot, host/nn_hid.c: the game takes bits 16-19 as the D-pad, and A
+while running forward did not roll there). Here the bits change nothing seen: the pause screen's cursor follows the
+left stick and A while running forward rolls, with and without them, so they stay by default. Two test switches go
+to the player: REKARINA_STICK_BITS=0 leaves the bits out, and REKARINA_STICK_TRACE=1 (input.c stick_trace)
+logs where a move of the hero's stick comes from: the keyboard and mouse, a script or the warp while the gamepad's own
+left stick rests (another program that types keys for the controller shows there), or the gamepad's own left stick
+leaving its rest while its right stick is held (the controller or its driver), each with SDL's raw axes.

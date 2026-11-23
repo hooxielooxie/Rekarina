@@ -88,6 +88,8 @@ from . import ed25519, net
 REPO = 'hooxielooxie/Rekarina'
 API = 'https://api.github.com'
 FEED = 'https://rekarina.dev/releases/latest.json'   # the site's release record; '' leaves GitHub as the only source
+HOME = 'https://rekarina.dev/'
+DOWNLOADS = 'https://dl.rekarina.dev/releases'   # the files of the site's history (docs/distribution.md)
 # hex Ed25519 public keys of tools/release_sign.py keygen; () takes unsigned releases. The first signs the releases;
 # the second is the spare whose private half is kept offline, for a release after the first is lost or leaked.
 SIGNING_KEYS = ('3d2c5774c8f60fc0067af2a9f51480a7ca11f29f01c71bfdca15abbc5426a2e5',
@@ -251,14 +253,23 @@ def check(root=None, force=False, now=None):
     """Is a newer release out? Never raises and never waits longer than CHECK_TIMEOUT per source (the site's feed
     when there is one, then GitHub).
 
-    Returns {'status': 'available' | 'current' | 'unknown', 'available', 'current', 'version' (the newest known, ''
+    Returns {'status': 'available' | 'current' | 'kept' | 'unknown', 'available', 'current', 'version' (the newest known, ''
     when none), 'notes', 'page', 'asset', 'sums_url', 'sig_url', 'checked', 'can_apply', 'reason'}. 'unknown' (offline, rate
     limit, no release published yet, an answer that makes no sense) carries its reason for the log, not for the
     player: the window shows nothing alarming. A failed check still says 'available' when an earlier answer named a
-    newer release. force skips the six-hour reuse and a rate limit's waiting time."""
+    newer release. force skips the six-hour reuse and a rate limit's waiting time. 'kept': the folder runs the
+    earlier version the player keeps (kept_version): nothing is asked and no update is offered; force lets it go."""
     current = net.local_version(root)
     now = int(time.time() if now is None else now)
     cache = load_cache()
+    kept = kept_version()   # an earlier version the player installed from the Versions page and keeps
+    if kept and (force or parse_version(kept) != parse_version(current)):
+        set_kept_version('')   # Check for updates lets it go; another version than the kept one runs here now
+    elif kept:
+        if newer(cache.get('latest') or '', current):   # the game's notice reads update.json: no newer one is named
+            cache = {**cache, 'latest': current, 'available': False}
+            save_cache(cache)
+        return {**result(cache, current, 'kept', root=root), 'kept': kept}
     if not force:
         if cache.get('current') == current and cache.get('latest') and 0 <= now - int(cache.get('checked') or 0) < CACHE_SECONDS:
             return result(cache, current, 'current', root=root)
@@ -450,6 +461,178 @@ def install(info, root=None, report=None, cancel=None):
 
 
 STEPS = ('update_download', 'update_unpack', 'update_restart')
+
+
+# ---- an earlier version --------------------------------------------------------------------------------------------
+# The launcher's Versions page (gui_oot.py) lists every release and installs the one the player picks, an earlier one
+# included, the way an update is installed: install() with that release's info, so the archive is downloaded and checked
+# against the signed checksum list exactly as an update's, and stage() takes only an archive of the version asked for.
+# The list is the site's history, releases.json beside its latest.json (website/publish_release.py keeps it: every
+# published version with its date, notes and files), else GitHub's list of releases. An earlier version stays: the
+# launcher keeps it (launcher.json "kept_version") and check() offers no update while the folder runs that version,
+# until Check for updates (check(force=True)) lets it go. A version older than the one that brings this flag offers
+# updates again by itself: it does not know the flag.
+
+def releases_url():
+    """The site's list of releases: REKARINA_UPDATE_RELEASES, else releases.json beside the feed; '' without a feed."""
+    url = os.environ.get('REKARINA_UPDATE_RELEASES', '').strip()
+    if url:
+        return url
+    url = feed()
+    return url.rsplit('/', 1)[0] + '/releases.json' if '/' in url else ''
+
+
+def downloads():
+    """Where the site's history says the files are: <downloads>/<version>/<name> (docs/distribution.md)."""
+    return (os.environ.get('REKARINA_UPDATE_DOWNLOADS', '').strip() or DOWNLOADS).rstrip('/')
+
+
+def release_entry(record):
+    """read_release()'s fields of one record plus 'date' (YYYY-MM-DD, '' unknown) and 'xlate_id' (the translator's
+    identity; '' unknown). A record is GitHub's shape (tag_name, assets, published_at) or the site history's
+    (website/publish_release.py: version, date, notes, files of name, size and sha256, each at <downloads>/<version>/;
+    SHA256SUMS.sig beside them, unlisted). ValueError when it is neither."""
+    if isinstance(record, dict) and 'tag_name' not in record and isinstance(record.get('version'), str):
+        version = record['version'].strip().lstrip('vV')
+        if not parse_version(version) or not isinstance(record.get('files'), list):
+            raise ValueError('not a release of the history')
+        base = f'{downloads()}/{version}'
+        assets = [{'name': f['name'], 'browser_download_url': f'{base}/{f["name"]}', 'size': int(f.get('size') or 0),
+                   'digest': 'sha256:' + f['sha256'] if f.get('sha256') else ''}
+                  for f in record['files'] if isinstance(f, dict) and isinstance(f.get('name'), str)]
+        if any(a['name'] == 'SHA256SUMS' for a in assets):
+            assets.append({'name': 'SHA256SUMS.sig', 'browser_download_url': f'{base}/SHA256SUMS.sig'})
+        record = {'tag_name': 'v' + version, 'body': record.get('notes') or '', 'assets': assets,
+                  'html_url': f'{HOME}releases/', 'published_at': record.get('date') or '',
+                  'xlate_id': record.get('xlate_id') or ''}
+    fields = read_release(record)
+    date = record.get('published_at') or record.get('created_at') or ''
+    return {**fields, 'date': date[:10] if isinstance(date, str) else '',
+            'xlate_id': record.get('xlate_id') if isinstance(record.get('xlate_id'), str) else ''}
+
+
+def ask_releases():
+    """[release_entry] of every release, the newest first, and the source ('feed' or 'github'). The errors of the
+    GitHub request are the caller's to sort."""
+    def entries(data):
+        records = data.get('releases') if isinstance(data, dict) else data
+        if not isinstance(records, list):
+            raise ValueError('no list of releases')
+        out = []
+        for r in records:
+            try:
+                out.append(release_entry(r))
+            except (ValueError, TypeError):
+                continue   # a draft or a record of another shape: left out, the rest stay
+        if not out:
+            raise ValueError('no release in the list')
+        return sorted(out, key=lambda e: parse_version(e['latest']), reverse=True)
+
+    url = releases_url()
+    if url:
+        try:
+            with net.open_url(url, CHECK_TIMEOUT, {'Accept': 'application/json'}) as r:
+                return entries(json.loads(r.read(8 << 20).decode('utf-8'))), 'feed'
+        except net.NET_ERRORS as e:
+            if isinstance(e, urllib.error.HTTPError):
+                e.close()
+        except (ValueError, TypeError, UnicodeDecodeError):
+            pass
+    with net.open_url(f'{api()}/repos/{repo()}/releases?per_page=50', CHECK_TIMEOUT,
+                      {'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28'}) as r:
+        return entries(json.loads(r.read(8 << 20).decode('utf-8'))), 'github'
+
+
+def xlate_id(root=None):
+    """The translator identity of this release folder (bin/rekarina_xlate.id, an older folder's totk_xlate.id); ''."""
+    root = Path(root or net.ROOT)
+    for name in ('rekarina_xlate.id', 'totk_xlate.id'):
+        try:
+            return (root / 'bin' / name).read_text(encoding='utf-8').strip()
+        except OSError:
+            continue
+    return ''
+
+
+def list_releases(root=None):
+    """Every release for the Versions page: {'status': 'listed' | 'unknown', 'reason', 'current', 'kept', 'releases':
+    [{'version', 'date', 'notes', 'page', 'asset', 'sums_url', 'sig_url', 'installed', 'newest', 'shaders' ('same': the same
+    translator as this folder's, 'other': another one, the shaders are prepared again; '': not known), 'can_apply'}]}.
+    Never raises, never waits longer than CHECK_TIMEOUT per source."""
+    current = net.local_version(root)
+    out = {'status': 'unknown', 'reason': '', 'current': current, 'kept': kept_version() == current, 'releases': []}
+    try:
+        entries, _ = ask_releases()
+    except urllib.error.HTTPError as e:
+        e.close()
+        out['reason'] = 'rate_limit' if e.code in (403, 429) else 'no_release' if e.code == 404 else f'http_{e.code}'
+        return out
+    except net.NET_ERRORS:
+        out['reason'] = 'offline'
+        return out
+    except (ValueError, TypeError, UnicodeDecodeError):
+        out['reason'] = 'bad_reply'
+        return out
+    mine, apply = xlate_id(root), can_apply(root)
+    for i, e in enumerate(entries):
+        installed = parse_version(e['latest']) == parse_version(current)
+        shaders = '' if not (mine and e['xlate_id']) else 'same' if e['xlate_id'] == mine else 'other'
+        out['releases'].append({'version': e['latest'], 'date': e['date'], 'notes': e['notes'], 'page': e['page'],
+                                'asset': e['asset'], 'sums_url': e['sums_url'], 'sig_url': e['sig_url'],
+                                'installed': installed, 'newest': i == 0, 'shaders': shaders, 'can_apply': apply})
+    out['status'] = 'listed'
+    return out
+
+
+def launcher_state_path():
+    """launcher.json in the user's application data: the launcher window's remembered state (gui_oot.py)."""
+    return state_dir() / 'launcher.json'
+
+
+def kept_version():
+    """The earlier version the player chose to keep ('' none): check() offers no update while the folder runs it."""
+    try:
+        data = json.loads(launcher_state_path().read_text(encoding='utf-8'))
+        value = data.get('kept_version') if isinstance(data, dict) else ''
+        return value if isinstance(value, str) else ''
+    except (OSError, ValueError):
+        return ''
+
+
+def set_kept_version(version):
+    """Keep version (the one being installed from the Versions page), or '' to let it go. The other keys of
+    launcher.json stay. False when the file could not be written."""
+    path = launcher_state_path()
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        data = data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        data = {}
+    if version:
+        data['kept_version'] = version
+    else:
+        data.pop('kept_version', None)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + '.tmp')
+        with open(tmp, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(data, f, indent=1)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        return False
+
+
+def install_version(entry, root=None, report=None, cancel=None):
+    """install() of a release the Versions page lists (an earlier one or the newest): the same download, signature
+    check and staging as an update. An earlier version is kept (set_kept_version) once it is staged; the newest lets
+    the kept one go."""
+    info = {'version': entry['version'], 'asset': entry['asset'], 'sums_url': entry['sums_url'],
+            'sig_url': entry['sig_url']}
+    new = install(info, root, report, cancel)
+    newest = entry.get('newest', False)
+    set_kept_version('' if newest else entry['version'])
+    return new
 
 
 def restart(root=None, arguments=()):

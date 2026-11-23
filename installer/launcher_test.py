@@ -10,6 +10,7 @@ import http.server
 import io
 import json
 import os
+import shutil
 import struct
 import tempfile
 import threading
@@ -561,6 +562,173 @@ class StageTest(Sandbox):
         self.assertFalse((root / 'update-staging' / 'download').exists())           # the archive is gone once unpacked
         self.assertEqual(update.staged_version(root), '1.0.1')
         self.assertGreater(len(archive), 0)
+
+
+class VersionsTest(Sandbox):
+    """The Versions page's list and install (update.list_releases, install_version), from a local copy of the site:
+    releases.json in the shape website/publish_release.py writes, the files under <downloads>/<version>/, each
+    release's SHA256SUMS signed with SignedTest's key."""
+    SEED = SignedTest.SEED
+
+    def setUp(self):
+        super().setUp()
+        update.SIGNING_KEYS = (ed25519.public_key(self.SEED).hex(),)
+        self.saved.update({k: os.environ.get(k) for k in ('REKARINA_UPDATE_RELEASES', 'REKARINA_UPDATE_DOWNLOADS')})
+        os.environ.pop('REKARINA_UPDATE_RELEASES', None)
+        os.environ['REKARINA_UPDATE_FEED'] = self.server.url + '/releases/latest.json'
+        os.environ['REKARINA_UPDATE_DOWNLOADS'] = self.server.url + '/dl'
+        self.archives = {}
+
+    def site(self, versions=('1.0.0', '1.0.1', '1.0.2'), xlate=None, seed=None):
+        """The site's history of versions (the oldest first, as publish_release.py appends) and latest.json naming
+        the last; xlate maps a version to the translator identity its record carries."""
+        history = []
+        for v in versions:
+            archive = self.archives.setdefault(v, release_zip(v, extra={'bin/rekarina_xlate.id': f'id-{v}\n'}))
+            name = update.asset_name(v)
+            sums = f'{hashlib.sha256(archive).hexdigest()}  {name}\n'.encode()
+            for path, body in ((name, archive), ('SHA256SUMS', sums),
+                               ('SHA256SUMS.sig', ed25519.sign(seed or self.SEED, sums).hex().encode() + b'\n')):
+                self.server.routes[f'/dl/{v}/{path}'] = (200, {}, body)
+            entry = {'version': v, 'date': f'2026-11-{10 + len(history):02d}', 'notes': f'Rekarina {v}\n- a change',
+                     'files': [{'name': 'Rekarina.exe', 'size': 1, 'sha256': '0' * 64},
+                               {'name': name, 'size': len(archive), 'sha256': hashlib.sha256(archive).hexdigest()},
+                               {'name': 'SHA256SUMS', 'size': len(sums), 'sha256': hashlib.sha256(sums).hexdigest()}]}
+            if xlate and v in xlate:
+                entry['xlate_id'] = xlate[v]
+            history.append(entry)
+        self.server.routes['/releases/releases.json'] = (200, {'Content-Type': 'application/json'},
+                                                         json.dumps({'releases': history}).encode())
+        newest = versions[-1]
+        latest = release_record(newest, self.archives[newest], digest=False, sums=True, sig=True, base=self.server.url + '/dl/' + newest)
+        for a in latest['assets']:   # the feed names the same files as the history: <downloads>/<version>/<name>
+            a['browser_download_url'] = a['browser_download_url'].replace('/download/', '/')
+        self.server.routes['/releases/latest.json'] = (200, {'Content-Type': 'application/json'}, json.dumps(latest).encode())
+
+    def swap(self, root):
+        """What the launcher exe does with a staged release at its next start, as far as these checks need: the staged
+        VERSION and translator identity become the folder's."""
+        new = root / update.STAGING / update.NEW
+        (root / 'bin').mkdir(exist_ok=True)
+        (root / 'VERSION').write_bytes((new / 'VERSION').read_bytes())
+        (root / 'bin' / 'rekarina_xlate.id').write_bytes((new / 'bin' / 'rekarina_xlate.id').read_bytes())
+        shutil.rmtree(root / update.STAGING)
+
+    def pick(self, listed, version):
+        return next(r for r in listed['releases'] if r['version'] == version)
+
+    def test_list_from_the_site(self):
+        self.site(xlate={'1.0.0': 'id-1.0.0', '1.0.2': 'id-1.0.2'})
+        root = self.root('1.0.2')
+        (root / 'bin').mkdir()
+        (root / 'bin' / 'rekarina_xlate.id').write_bytes(b'id-1.0.2\n')
+        listed = update.list_releases(root)
+        self.assertEqual(listed['status'], 'listed')
+        self.assertEqual([r['version'] for r in listed['releases']], ['1.0.2', '1.0.1', '1.0.0'])   # the newest first
+        self.assertEqual([(r['installed'], r['newest']) for r in listed['releases']], [(True, True), (False, False), (False, False)])
+        self.assertEqual([r['shaders'] for r in listed['releases']], ['same', '', 'other'])          # 1.0.1 carries no identity
+        old = self.pick(listed, '1.0.1')
+        self.assertEqual((old['date'], old['notes']), ('2026-11-11', 'Rekarina 1.0.1\n- a change'))
+        self.assertEqual(old['asset']['url'], f'{self.server.url}/dl/1.0.1/{update.asset_name("1.0.1")}')
+        self.assertEqual((old['sums_url'], old['sig_url']),
+                         (f'{self.server.url}/dl/1.0.1/SHA256SUMS', f'{self.server.url}/dl/1.0.1/SHA256SUMS.sig'))
+        self.assertEqual(self.server.hits, ['/releases/releases.json'])            # GitHub was not asked
+
+    def test_falls_back_to_github(self):
+        root = self.root('1.0.1')
+        records = [release_record(v, release_zip(v), base=self.server.url) for v in ('1.0.1', '1.0.2', '1.0.0')]
+        records[0]['published_at'] = '2026-11-12T10:00:00Z'
+        self.server.routes[f'/repos/{update.REPO}/releases?per_page=50'] = (200, {}, json.dumps(records).encode())
+        listed = update.list_releases(root)                                          # the site has no releases.json
+        self.assertEqual([r['version'] for r in listed['releases']], ['1.0.2', '1.0.1', '1.0.0'])
+        self.assertEqual(self.pick(listed, '1.0.1')['date'], '2026-11-12')
+        self.server.routes['/releases/releases.json'] = (200, {}, b'<html>a parked domain')
+        self.assertEqual(len(update.list_releases(root)['releases']), 3)
+        os.environ['REKARINA_UPDATE_FEED'] = 'http://127.0.0.1:9/latest.json'      # the site is down
+        os.environ['REKARINA_UPDATE_API'] = 'http://127.0.0.1:9'                   # and GitHub too
+        self.assertEqual(update.list_releases(root)['status'], 'unknown')
+
+    @unittest.skipUnless(os.name == 'nt', 'the launcher updates itself on Windows only')
+    def test_earlier_and_back(self):
+        """1.0.2 runs; the player installs 1.0.1 from the page, keeps it, then goes back to the newest."""
+        self.site()
+        root = self.root('1.0.2')
+        (root / 'bin').mkdir()
+        (root / 'bin' / 'rekarina_xlate.id').write_bytes(b'id-1.0.2\n')
+        settings = update.launcher_state_path()
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        settings.write_text(json.dumps({'game': 'D:/game', 'dest': 'D:/Rekarina'}), encoding='utf-8')   # the window's own keys
+        self.assertEqual(update.check(root, now=1)['status'], 'current')            # update.json names 1.0.2
+
+        steps = []
+        new = update.install_version(self.pick(update.list_releases(root), '1.0.1'), root,
+                                     lambda step, state, done, total: steps.append((step, state)))
+        self.assertEqual((new / 'VERSION').read_text().strip(), '1.0.1')
+        self.assertEqual(update.staged_version(root), '1.0.1')
+        self.assertIn(f'/dl/1.0.1/SHA256SUMS.sig', self.server.hits)                # checked as an update is
+        self.assertEqual(update.kept_version(), '1.0.1')
+        self.assertEqual(json.loads(settings.read_text(encoding='utf-8')),
+                         {'game': 'D:/game', 'dest': 'D:/Rekarina', 'kept_version': '1.0.1'})
+        self.assertEqual([s for s in steps if s[1] != 'progress'][-1], ('update_unpack', 'done'))
+
+        self.swap(root)
+        self.server.hits.clear()
+        info = update.check(root, force=False, now=2)
+        self.assertEqual((info['status'], info['available'], info['kept']), ('kept', False, '1.0.1'))
+        self.assertEqual(self.server.hits, [])                                       # nothing is asked while it is kept
+        self.assertEqual(json.loads(update.state_path().read_text(encoding='utf-8'))['latest'], '1.0.1')   # the game's notice stays quiet
+        self.assertEqual(update.check(root, now=10 ** 6)['status'], 'kept')         # also once the six hours are over
+        listed = update.list_releases(root)
+        self.assertTrue(listed['kept'])
+        self.assertEqual(self.pick(listed, '1.0.1')['installed'], True)
+        self.assertEqual(self.pick(listed, '1.0.2')['shaders'], '')                # the history carries no identity here
+
+        new = update.install_version(self.pick(listed, '1.0.2'), root)               # back to the newest from the page
+        self.assertEqual((new / 'VERSION').read_text().strip(), '1.0.2')
+        self.assertEqual(update.kept_version(), '')
+        self.assertEqual(json.loads(settings.read_text(encoding='utf-8')), {'game': 'D:/game', 'dest': 'D:/Rekarina'})
+        self.swap(root)
+        self.assertEqual((root / 'VERSION').read_text().strip(), '1.0.2')
+        self.assertEqual(update.check(root, force=True, now=3)['status'], 'current')
+
+    @unittest.skipUnless(os.name == 'nt', 'the launcher updates itself on Windows only')
+    def test_check_lets_a_kept_version_go(self):
+        self.site()
+        root = self.root('1.0.1')
+        update.set_kept_version('1.0.1')
+        self.assertEqual(update.check(root, now=1)['status'], 'kept')
+        info = update.check(root, force=True, now=2)                                 # Check for updates
+        self.assertEqual((info['status'], info['version'], info['available']), ('available', '1.0.2', True))
+        self.assertEqual(update.kept_version(), '')
+        self.assertEqual(update.check(root, now=3)['status'], 'available')
+        update.set_kept_version('1.0.0')                                             # another version runs than the kept one
+        self.assertEqual(update.check(root, now=4)['status'], 'available')
+        self.assertEqual(update.kept_version(), '')
+
+    @unittest.skipUnless(os.name == 'nt', 'the launcher updates itself on Windows only')
+    def test_earlier_needs_our_signature(self):
+        self.site(seed=b'x' * 32)                                                    # signed by a key the launcher does not hold
+        root = self.root('1.0.2')
+        with self.assertRaises(update.UpdateError) as e:
+            update.install_version(self.pick(update.list_releases(root), '1.0.1'), root)
+        self.assertEqual(e.exception.id, 'update.bad_signature')
+        self.assertNotIn(f'/dl/1.0.1/{update.asset_name("1.0.1")}', self.server.hits)
+        self.assertEqual((update.staged_version(root), update.kept_version()), ('', ''))
+
+    @unittest.skipUnless(os.name == 'nt', 'the launcher updates itself on Windows only')
+    def test_listed_archive_of_another_version(self):
+        self.site()
+        self.server.routes['/dl/1.0.1/' + update.asset_name('1.0.1')] = (200, {}, self.archives['1.0.0'])
+        sums = f'{hashlib.sha256(self.archives["1.0.0"]).hexdigest()}  {update.asset_name("1.0.1")}\n'.encode()
+        self.server.routes['/dl/1.0.1/SHA256SUMS'] = (200, {}, sums)                 # signed, but the archive holds 1.0.0
+        self.server.routes['/dl/1.0.1/SHA256SUMS.sig'] = (200, {}, ed25519.sign(self.SEED, sums).hex().encode())
+        root = self.root('1.0.2')
+        entry = self.pick(update.list_releases(root), '1.0.1')
+        entry['asset']['size'] = len(self.archives['1.0.0'])
+        with self.assertRaises(update.UpdateError) as e:
+            update.install_version(entry, root)
+        self.assertEqual(e.exception.id, 'update.bad_archive')
+        self.assertEqual((update.staged_version(root), update.kept_version()), ('', ''))
 
 
 class GpuTest(unittest.TestCase):

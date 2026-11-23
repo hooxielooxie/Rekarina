@@ -40,6 +40,7 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
+import zipfile
 from pathlib import Path
 
 SITE = Path(__file__).resolve().parent
@@ -237,7 +238,17 @@ def history_entry(dist, version, names, sums, record, day):
             continue   # the signature is beside SHA256SUMS on the host; the page links what a player downloads
         files.append({'name': name, 'size': (dist / name).stat().st_size,
                       'sha256': sums.get(name) or sha256(dist / name)})
-    return {'version': version, 'date': day.isoformat(), 'notes': str(record.get('body') or ''), 'files': files}
+    entry = {'version': version, 'date': day.isoformat(), 'notes': str(record.get('body') or ''), 'files': files}
+    # The translator identity the setup archive brings (bin/rekarina_xlate.id): the launcher's Versions page
+    # (installer/update.py list_releases) tells by it whether going to this version prepares the shaders again.
+    try:
+        with zipfile.ZipFile(dist / f'Rekarina-Setup-{version}-windows.zip') as z:
+            member = next((n for n in z.namelist() if n.endswith('/bin/rekarina_xlate.id') or n == 'bin/rekarina_xlate.id'), None)
+            if member:
+                entry['xlate_id'] = z.read(member).decode('utf-8').strip()
+    except (OSError, zipfile.BadZipFile, UnicodeDecodeError):
+        pass
+    return entry
 
 
 def add_release(history, entry):

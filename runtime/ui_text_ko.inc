@@ -431,6 +431,12 @@
                                  "자동은 게임을 시작할 때 다른 프로그램이 남겨 둔 비디오 메모리에 따라 선택합니다.",
     [UI_MENU_TEX_QUALITY_AUTO] = "자동", [UI_MENU_TEX_QUALITY_FULL] = "전체", [UI_MENU_TEX_QUALITY_HALF] = "절반",
     [UI_MENU_TEX_QUALITY_QUARTER] = "1/4",
+    [UI_MENU_SUN_SHADOW] = "그림자 해상도",
+    [UI_MENU_SUN_SHADOW_DESC] = "나무, 덤불, 풀에 쓰이는 태양 그림자 맵의 크기입니다. 클수록 그림자가 더 세밀하고 카메라가 움직일 "
+                                "때도 덜 흔들리며, 비디오 메모리를 조금 더 씁니다. 3072에서는 주인공 가까이의 그림자가 월드에 "
+                                "고정됩니다. 자동은 그래픽 카드의 비디오 메모리로 고릅니다: 8 GB 미만은 게임 기본, 8 또는 10 GB는 "
+                                "2200, 12 GB 이상은 3072.",
+    [UI_MENU_SUN_SHADOW_AUTO] = "자동", [UI_MENU_SUN_SHADOW_GAME] = "게임 (1600)",
     [UI_MENU_ASTC] = "ASTC 텍스처 디코딩", [UI_MENU_ASTC_DESC] = "압축된 ASTC 텍스처를 디코딩하는 위치입니다.",
     [UI_MENU_ASTC_AUTO] = "자동", [UI_MENU_ASTC_GPU] = "GPU 셰이더", [UI_MENU_ASTC_NATIVE] = "네이티브",
     [UI_MENU_ASTC_CPU] = "CPU",

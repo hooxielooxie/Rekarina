@@ -617,6 +617,9 @@ class RekarinaApp(App):
         self.save_own, self.save_backups = None, []                 # the game folder's save; what imports replaced
         self.save_note, self.save_busy = None, False                # (colour, text) under the list; a copy is running
         self.save_asked = None           # the source whose import waits for Replace to be pressed
+        self.forced_versions = None      # the self test's stand-in for update.list_releases()
+        self.versions, self.version_at, self.version_first = None, 0, 0   # the Versions page: the list, chosen row, top
+        self.versions_busy = False       # the list is being asked for
         self.un_plan, self.un_error = None, None   # the Uninstall page: what uninstall.ps1 -List said; why it could not
         self.un_asked = False            # "Delete everything" was pressed: its second confirmation is shown
         self.forced_uninstall = None     # the self test's stand-in for the plan
@@ -719,6 +722,7 @@ class RekarinaApp(App):
         self.build_run_stage()
         self.build_mods_stage()
         self.build_saves_stage()
+        self.build_versions_stage()
         self.build_uninstall_stage()
         self.build_stage_log()
         for key, step in (('<Down>', 1), ('<Right>', 1), ('<Up>', -1), ('<Left>', -1)):
@@ -741,8 +745,8 @@ class RekarinaApp(App):
         if not hasattr(self, 'stage'):   # gui.py's own first screen, before the stage is there
             return super().show(name)
         changed, self.screen = name != self.screen, name
-        drawn = name in ('home', 'run', 'mods', 'saves', 'uninstall')
-        for tag in ('scr:home', 'scr:run', 'scr:mods', 'scr:saves', 'scr:uninstall'):
+        drawn = name in ('home', 'run', 'mods', 'saves', 'versions', 'uninstall')
+        for tag in ('scr:home', 'scr:run', 'scr:mods', 'scr:saves', 'scr:versions', 'scr:uninstall'):
             self.stage.itemconfigure(tag, state='normal' if tag == 'scr:' + name else 'hidden')
         if changed:
             self.cursor_keys = False
@@ -755,6 +759,8 @@ class RekarinaApp(App):
                 self.refresh_mods()
             elif name == 'saves':
                 self.refresh_saves()
+            elif name == 'versions':
+                self.refresh_versions()
             elif name == 'uninstall':
                 self.refresh_uninstall()
             else:
@@ -815,7 +821,7 @@ class RekarinaApp(App):
             self.go_home()
         elif self.screen == 'finish':
             self.leave_finish()
-        elif self.screen in ('mods', 'saves', 'uninstall'):
+        elif self.screen in ('mods', 'saves', 'versions', 'uninstall'):
             self.go_home()
 
     # ---- the cursor ------------------------------------------------------------------------------------------------
@@ -835,7 +841,7 @@ class RekarinaApp(App):
 
     def place_cursor(self):
         p = self.cursor_on
-        if p is None or not p.shown or not p.enabled or (self.screen in ('run', 'mods', 'saves') and not self.cursor_keys):
+        if p is None or not p.shown or not p.enabled or (self.screen in ('run', 'mods', 'saves', 'versions') and not self.cursor_keys):
             self.stage.itemconfigure(self.cursor_item, state='hidden')
             return
         key = (p.width, p.height)
@@ -879,6 +885,8 @@ class RekarinaApp(App):
             self.toggle_mod()
         elif self.screen == 'saves':   # the chosen save comes in
             self.import_chosen_save()
+        elif self.screen == 'versions':   # the chosen release is installed
+            self.install_chosen_version()
         return 'break'
 
     def arrow(self, step, rows):
@@ -887,6 +895,8 @@ class RekarinaApp(App):
             return self.step_mod(step)
         if self.screen == 'saves' and rows:
             return self.step_save(step)
+        if self.screen == 'versions' and rows:
+            return self.step_version(step)
         return self.move_cursor(step)
 
     # ---- the log ---------------------------------------------------------------------------------------------------
@@ -1047,6 +1057,7 @@ class RekarinaApp(App):
         self.update_restart = make('go40', 'ui.oot_update_restart', self.restart_for_update)
         self.update_page = make('plate40', 'ui.oot_update_page', self.open_release_page)
         self.update_check = make('plate40', 'ui.oot_update_check', lambda: self.check_updates(force=True))
+        self.update_versions = make('plate40', 'ui.oot_versions', self.open_versions)   # the Versions page
         self.update_shown, self.comp_shown, self.notes_lines = [self.update_check], False, []
         self.notes_head = line(INK, 'RekHead', ('home:notes',))
         self.bind_text(self.notes_head, 'text', 'ui.oot_update_notes')
@@ -1094,7 +1105,7 @@ class RekarinaApp(App):
         rule(self.home_rules[1])
         below(self.update_label.item, 12)
         px = x
-        for p in (self.update_now, self.update_restart, self.update_page, self.update_check):
+        for p in (self.update_now, self.update_restart, self.update_page, self.update_check, self.update_versions):
             p.show(p in self.update_shown)
             if p in self.update_shown:
                 p.fit()
@@ -1951,6 +1962,190 @@ class RekarinaApp(App):
         self.refresh_saves()
         return 'break'
 
+    # ---- versions -------------------------------------------------------------------------------------------------
+    # The Versions page (Earlier versions... on the home screen, beside Check for updates): a row per release of the
+    # project (update.list_releases: the site's releases.json, else GitHub's list), the one this folder runs marked; its
+    # date and size in the dark cell. Up and Down move the cursor over the list; Enter, a double click or Install
+    # installs the chosen release as an update is installed (update.install_version: the same download, signature check
+    # and staging), and an earlier one is kept: no update is offered while the folder runs it, until Check for updates.
+    # The note under a row says whether the shaders are prepared again (another translator than this folder's).
+
+    def build_versions_stage(self):
+        c, tags = self.stage, ('scr:versions',)
+        title = StageText(c, c.create_text(34, 78, anchor='nw', fill=CREAM, font='RekTitle', tags=tags))
+        self.bind_text(title, 'text', 'ui.versions_title')
+        self.versions_empty = c.create_text(34, MODS_TOP + 6, anchor='nw', fill=SOFT, font='RekBody', width=STAGE_W - 68,
+                                            tags=tags)
+        self.version_rows = []
+        for i in range(SAVES_ROWS):
+            y, row_tags = MODS_TOP + i * STEP_PITCH, tags + (f'versions:row{i}',)
+            row = c.create_image(34, y, image=self.art['row'], anchor='nw', tags=row_tags)
+            mark = c.create_text(34 + 28, y + 23, fill=DONE_TEXT, font='RekMark', tags=row_tags)
+            shade = c.create_text(34 + 55, y + 24, anchor='w', fill=PLATE_SHADE, font='RekBody', tags=row_tags)
+            name = c.create_text(34 + 54, y + 23, anchor='w', fill=CREAM, font='RekBody', tags=row_tags)
+            note = c.create_text(0, y + 24, anchor='w', fill=DIM, font='RekSmall', tags=row_tags)
+            value = c.create_text(34 + 722 + 164, y + 23, fill=CREAM, font='RekText', tags=row_tags)
+            self.version_rows.append((row, mark, shade, name, note, value))
+            c.tag_bind(f'versions:row{i}', '<Button-1>', lambda _e, i=i: self.click_version(i, False))
+            c.tag_bind(f'versions:row{i}', '<Double-Button-1>', lambda _e, i=i: self.click_version(i, True))
+            c.tag_bind(f'versions:row{i}', '<Enter>', lambda _e: c.configure(cursor='hand2'))
+            c.tag_bind(f'versions:row{i}', '<Leave>', lambda _e: c.configure(cursor=''))
+        self.versions_cursor = c.create_image(0, 0, image=self.art['cursor-cell'], anchor='nw', state='disabled',
+                                              tags=tags)
+        self.versions_total = c.create_image(34, 0, image=self.art['total'], anchor='nw', tags=tags)
+        self.versions_now = c.create_text(0, 0, anchor='w', fill=CREAM, font='RekBody', tags=tags)
+        self.versions_line = c.create_text(34, 0, anchor='nw', fill=SOFT, font='RekSmall', width=STAGE_W - 68, tags=tags)
+        self.versions_install = Plate(self, 'go40', 120, self.install_chosen_version, 'RekStrong', tags)
+        self.versions_notes = Plate(self, 'plate40', 120, self.open_version_page, 'RekStrong', tags)
+        self.bind_text(self.versions_notes, 'text', 'ui.versions_notes')
+        self.versions_back = Plate(self, 'plate40', 120, self.go_home, 'RekStrong', tags)
+        self.bind_text(self.versions_back, 'text', 'ui.back')
+        c.bind('<MouseWheel>', lambda e: self.screen == 'versions' and self.step_version(-1 if e.delta > 0 else 1),
+               add='+')
+        c.itemconfigure('scr:versions', state='hidden')
+
+    def open_versions(self):
+        """The page at once, the list as soon as the releases are known (asked in the background, as the update is)."""
+        self.version_at, self.version_first = 0, 0
+        if self.forced_versions is not None:
+            self.versions = self.forced_versions
+            found = self.versions.get('releases') or []
+            self.version_at = next((i for i, r in enumerate(found) if not r['installed']), 0)
+        else:
+            self.versions, self.versions_busy = None, True
+            root = self.layout.root
+            self.background(lambda: update.list_releases(root), self.got_versions)
+        self.show('versions')
+
+    def got_versions(self, value):
+        self.versions_busy = False
+        self.versions = value if isinstance(value, dict) else {'status': 'unknown', 'reason': str(value), 'releases': []}
+        found = self.versions.get('releases') or []
+        self.version_at = next((i for i, r in enumerate(found) if not r['installed']), 0)   # the newest other one
+        self.refresh_versions()
+
+    def version_size(self, r):
+        size = (r.get('asset') or {}).get('size') or 0
+        return f'{size / 1e6:.0f} MB' if size else ''
+
+    def refresh_versions(self):
+        """The page from the list. Only while it is shown: showing a screen shows all its items."""
+        if getattr(self, 'screen', None) != 'versions':
+            return
+        c, info = self.stage, self.versions
+        found = (info or {}).get('releases') or []
+        at = self.version_at = max(0, min(self.version_at, len(found) - 1))
+        self.version_first = max(0, min(self.version_first, len(found) - SAVES_ROWS, at), at - SAVES_ROWS + 1)
+        if info is None:
+            empty = self.cat('ui.versions_loading')
+        elif not found:
+            empty = self.cat('ui.versions_unknown', reason=info.get('reason') or '')
+        else:
+            empty = ''
+        c.itemconfigure(self.versions_empty, text=empty, state='normal' if empty else 'hidden')
+        newest = found[0]['version'] if found else ''
+        for i, (row, mark, shade, name, note, value) in enumerate(self.version_rows):
+            r = found[self.version_first + i] if self.version_first + i < len(found) else None
+            c.itemconfigure(f'versions:row{i}', state='normal' if r else 'hidden')
+            if not r:
+                continue
+            label = self.cat('ui.versions_row', version=r['version'])
+            if r['installed']:
+                said = self.cat('ui.versions_installed')
+            elif r['shaders'] == 'other':
+                said = self.cat('ui.versions_shaders_other')
+            elif r['shaders'] == 'same':
+                said = self.cat('ui.versions_shaders_same')
+            else:
+                said = self.cat('ui.versions_shaders_unknown')
+            if r['version'] == newest and not r['installed']:
+                said = self.cat('ui.versions_newest') + '  ·  ' + said
+            c.itemconfigure(mark, text='◆' if r['installed'] else '◇', fill=DONE_TEXT if r['installed'] else DIM)
+            c.itemconfigure(name, text=label)
+            c.itemconfigure(shade, text=label)
+            c.itemconfigure(note, text=self.clip(said, 'RekSmall', 722 - 54 - 32 - self.fonts['RekBody'].measure(label)))
+            c.coords(note, 34 + 54 + self.fonts['RekBody'].measure(label) + 16, MODS_TOP + i * STEP_PITCH + 24)
+            cell = '  ·  '.join(x for x in (r.get('date') or '', self.version_size(r)) if x)
+            c.itemconfigure(value, text=cell)
+        c.itemconfigure(self.versions_cursor, state='disabled' if found else 'hidden')
+        c.coords(self.versions_cursor, 34 + 722 - CURSOR_MARGIN,
+                 MODS_TOP + (at - self.version_first) * STEP_PITCH - CURSOR_MARGIN)
+        y = MODS_TOP + max(2, min(len(found), SAVES_ROWS)) * STEP_PITCH + 6
+        current = (info or {}).get('current') or net.local_version(self.layout.root)
+        c.coords(self.versions_total, 34, y)
+        c.itemconfigure(self.versions_now, text=self.cat('ui.versions_band', version=current))
+        c.coords(self.versions_now, 34 + 18, y + 22)
+        line = self.cat('ui.versions_note')
+        if info and info.get('kept'):
+            line = self.cat('ui.versions_kept', version=current) + '\n' + line
+        c.itemconfigure(self.versions_line, text=line)
+        c.coords(self.versions_line, 34, y + 44 + 12)
+        chosen = found[at] if found else None
+        self.versions_install.configure(text=self.cat('ui.versions_install', version=chosen['version']) if chosen
+                                        else self.cat('ui.versions_install', version=''))
+        can = bool(chosen and not chosen['installed'] and chosen.get('asset') and chosen.get('can_apply')
+                   and not self.job and not self.process)
+        self.versions_install.state(['!disabled' if can else 'disabled'])
+        self.versions_notes.state(['!disabled' if chosen and (chosen.get('page') or '').startswith('https://')
+                                   else 'disabled'])
+        x, yb = 34, STAGE_H - 58
+        for p in (self.versions_install, self.versions_notes):
+            p.fit(pad=22, least=64)
+            p.place(x, yb)
+            x += p.width + 10
+        self.versions_back.fit(pad=22, least=64)
+        self.versions_back.place(STAGE_W - 34 - self.versions_back.width, yb)
+        self.place_cursor()
+
+    def step_version(self, step):
+        self.cursor_keys = False
+        self.set_cursor(None)
+        found = (self.versions or {}).get('releases') or []
+        if found:
+            self.version_at = max(0, min(len(found) - 1, self.version_at + step))
+            self.refresh_versions()
+        return 'break'
+
+    def click_version(self, row, install):
+        found = (self.versions or {}).get('releases') or []
+        if self.version_first + row < len(found):
+            self.stage.focus_set()
+            self.cursor_keys = False
+            self.set_cursor(None)
+            self.version_at = self.version_first + row
+            if install:
+                self.install_chosen_version()
+            else:
+                self.refresh_versions()
+
+    def open_version_page(self):
+        found = (self.versions or {}).get('releases') or []
+        page = found[self.version_at].get('page') or '' if found else ''
+        if page.startswith('https://'):
+            webbrowser.open(page)
+
+    def install_chosen_version(self):
+        """The chosen release as an update: downloaded, checked, staged; then the launcher's restart swaps it in."""
+        found = (self.versions or {}).get('releases') or []
+        if not found or self.job or self.process or self.forced_versions is not None:
+            return 'break'
+        chosen = found[self.version_at]
+        if chosen['installed'] or not chosen.get('asset') or not chosen.get('can_apply'):
+            return 'break'
+        entry, root = {**chosen, 'newest': chosen['version'] == found[0]['version']}, self.layout.root
+
+        def work(emit, cancelled):
+            def report(step, state, done, total):
+                if state == 'progress':
+                    emit({'type': 'progress', 'step': step, 'phase': 'download' if step == 'update_download' else 'unpack',
+                          'done': done, 'total': total, 'unit': 'bytes'})
+                else:
+                    emit({'type': 'step', 'step': step, 'state': state})
+            return update.install_version(entry, root, report, cancelled)
+
+        self.begin_job('update', update.STEPS, ('ui.oot_installing_version', {'version': chosen['version']}), work)
+        return 'break'
+
     # ---- the Uninstall page -----------------------------------------------------------------------------------------
     # What uninstall.ps1 would remove (installer/uninstall.py plan), with the space each takes, and a clear choice: Keep
     # my saves (the cursor's, the default: everything of ours but the game folder's profile\, which a new install into
@@ -2125,6 +2320,8 @@ class RekarinaApp(App):
                                 version=info['version'])
                 shown = page
             notes = notes_text(info.get('notes') or '') or self.cat('ui.oot_update_no_notes')
+        elif info and info['status'] == 'kept':   # an earlier version from the Versions page
+            text = self.cat('ui.oot_update_kept', version=version)
         elif info and info['status'] == 'current':
             text = self.cat('ui.oot_update_current', version=version)
         else:
@@ -2136,7 +2333,8 @@ class RekarinaApp(App):
         available = bool(info and info['available']) and not staged
         self.stage.itemconfigure(self.band_note, text=self.cat('ui.oot_update_available', version=info['version'])
                                  if available else '')
-        self.update_shown = shown + [self.update_check]
+        self.update_shown = shown + [self.update_check] + ([self.update_versions] if update.can_apply(root) or self.forced_versions
+                                                          is not None else [])
         self.update_check.state(['disabled' if self.checking else '!disabled'])
         self.notes_lines = notes.split('\n') if notes else []
         self.layout_home()
@@ -2862,7 +3060,7 @@ SAMPLE_NOTES = ('Rekarina 1.0.1\n\n- Shorter loading between areas.\n- The water
                 'The update keeps your saves, settings and shader caches. After it the setup rebuilds the game from the '
                 'dump you already have; that takes a few minutes.')
 SCREENS = ('form', 'form-textures-help', 'form-space', 'home', 'home-update', 'home-shaders-running', 'home-shaders-waiting', 'home-shaders-done',
-           'home-dump-missing', 'home-dump-online', 'home-exe-launcher', 'home-start-failed', 'mods', 'mods-empty', 'saves', 'saves-ask', 'saves-empty',
+           'home-dump-missing', 'home-dump-online', 'home-exe-launcher', 'home-start-failed', 'mods', 'mods-empty', 'saves', 'saves-ask', 'saves-empty', 'versions',
            'uninstall', 'uninstall-ask', 'update', 'run', 'components', 'ok', 'failed')
 
 
@@ -2900,6 +3098,17 @@ def sample_saves():
              make(saves.EMULATOR, 'Ryujinx', 'C:/Users/Player/AppData/Roaming/Ryujinx/bis/user/save/0000000000000007/0',
                   2, 1793800000)]
     return found, make(saves.OWN, '', 'C:/Games/Rekarina/profile/save/7ac0f61a', 1, 1794700000)
+
+
+def sample_versions():
+    """update.list_releases() for the pictures: the folder runs 1.2.10, two earlier releases with another translator."""
+    def release(version, date, installed, shaders):
+        return {'version': version, 'date': date, 'notes': '', 'page': f'https://rekarina.dev/releases/{version}/',
+                'asset': {'name': update.asset_name(version), 'url': '', 'size': 561_000_000, 'digest': ''},
+                'sums_url': '', 'sig_url': '', 'installed': installed, 'shaders': shaders, 'can_apply': True}
+    return {'status': 'listed', 'reason': '', 'current': '1.2.10', 'kept': False,
+            'releases': [release('1.2.10', '2026-11-22', True, 'same'), release('1.2.9', '2026-11-21', False, 'other'),
+                         release('1.2.8', '2026-11-21', False, 'other'), release('1.2.7', '2026-11-20', False, '')]}
 
 
 def sample_update(version, available):
@@ -2968,10 +3177,12 @@ def selftest(layout, shots=None):
             app.show('home')
             shot(f'oot-home-{lang}')
             app.update_info, app.forced_missing = sample_update('1.0.1', True), ['dlssg']
+            app.forced_versions = sample_versions()   # the Versions plate, which a release folder shows (a checkout does not)
             app.refresh_home()
             app.home_play.state(['!disabled'])
             app.home_text.configure(text=app.cat('ui.oot_home_text', dest=app.vars['dest'].get()))
             shot(f'oot-home-update-{lang}')
+            app.forced_versions = None
             for name, view in (('running', {'status': app.cat('ui.oot_bg_ready'), 'fraction': 0.38, 'button': 'ui.oot_shaders_pause',
                                             'note': app.cat('ui.oot_shaders_note'),
                                             'detail': app.cat('ui.oot_bg_libraries', done='18 240', total='56 402', minutes=22)}),
@@ -3015,6 +3226,11 @@ def selftest(layout, shots=None):
             app.save_asked, app.save_note = None, None
             app.refresh_saves()
             shot(f'oot-saves-empty-{lang}')
+            app.forced_versions = sample_versions()
+            app.open_versions()
+            app.step_version(1)   # the cursor on 1.2.8, as the page's picture for the owner had it
+            shot(f'oot-versions-{lang}')
+            app.forced_versions = None
             app.forced_uninstall = sample_uninstall()
             app.open_uninstall()
             shot(f'oot-uninstall-{lang}')

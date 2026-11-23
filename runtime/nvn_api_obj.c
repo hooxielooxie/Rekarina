@@ -328,6 +328,68 @@ static void tex_release(tex_t *o) {
     gfx_backend()->texture_release(o);
 }
 
+#ifdef GAME_OOT
+// DEBUG-HEAPUSE: REKARINA_HEAP_USE_LOG=1: the game's texture heap (DynamicTextureAllocatorMem, the pool of the shipped
+// size plus widescreen.c's growth) and the sun's cascades (a depth array of three layers, 1600 texels and more), every
+// 600 frames: the textures made in the heap in that window (count, the lowest start and the highest end, the most
+// bytes made in one frame) and the sun arrays made (where, at which sizes, how many distinct places); and each sun
+// array made in a pool of another size, with that pool's size. For the room the heap needs at the larger Shadow
+// resolution sizes (oot_sunfit.c).
+static void heap_use_note(const tex_t *o) {
+    static int on = -1;
+    if (on < 0) on = cfg_env("REKARINA_HEAP_USE_LOG") != NULL;
+    if (!on || !o->pool) return;
+    uint64_t heap = (wide_heap_base_kib() + res_heap_extra_kib()) << 10;
+    const nvn_texdesc *d = &o->d;
+    int sun = d->target == NVN_TEXTURE_TARGET_2D_ARRAY && d->depth == 3 && d->width == d->height && d->width >= 1600 &&
+              d->format >= 0x32 && d->format <= 0x36;
+    if (o->pool->size != heap && !sun) return;
+    static PlatMutex hl = PLAT_MUTEX_INIT;
+    static uint64_t from, lo = ~0ull, hi, n, fr, fr_bytes, fr_max, sun_n, sun_off[8], sun_lo = ~0ull, sun_hi;
+    static uint32_t sun_w[4], nw, noff, other_logs;
+    uint64_t frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), off = (uint64_t)o->off, end = off + o->L.size;
+    plat_mutex_lock(&hl);
+    if (frame >= from + 600) {
+        if (n) {
+            char ws[64] = "";
+            for (uint32_t i = 0, k = 0; i < nw; i++) k += (uint32_t)snprintf(ws + k, sizeof ws - k, "%s%u", i ? "/" : "", sun_w[i]);
+            rt_log("heapuse: frames %llu-%llu: %llu textures made in the texture heap (%.1f MiB; shipped part %.1f), from "
+                   "+%.1f to +%.1f MiB, at most %.1f MiB made in one frame; sun arrays made %llu (%s), at %u places from +%.1f "
+                   "to +%.1f MiB", (unsigned long long)from, (unsigned long long)frame, (unsigned long long)n, heap / 1048576.0,
+                   (wide_heap_base_kib() << 10) / 1048576.0, lo / 1048576.0, hi / 1048576.0, fr_max / 1048576.0,
+                   (unsigned long long)sun_n, nw ? ws : "none", noff, sun_n ? sun_lo / 1048576.0 : 0.0,
+                   sun_n ? sun_hi / 1048576.0 : 0.0);
+        }
+        from = frame, lo = ~0ull, hi = n = fr_max = sun_n = sun_hi = 0, sun_lo = ~0ull, nw = noff = 0;
+    }
+    if (o->pool->size != heap) {   // a sun array outside the texture heap
+        if (other_logs++ < 20)
+            rt_log("heapuse: frame %llu: the sun's cascades %ux%ux%u (%.1f MiB) in a pool of %.1f MiB at +%.1f MiB",
+                   (unsigned long long)frame, d->width, d->height, d->depth, o->L.size / 1048576.0, o->pool->size / 1048576.0,
+                   off / 1048576.0);
+        plat_mutex_unlock(&hl);
+        return;
+    }
+    if (frame != fr) fr = frame, fr_bytes = 0;
+    fr_bytes += o->L.size;
+    if (fr_bytes > fr_max) fr_max = fr_bytes;
+    n++;
+    if (off < lo) lo = off;
+    if (end > hi) hi = end;
+    if (sun) {
+        sun_n++;
+        if (off < sun_lo) sun_lo = off;
+        if (end > sun_hi) sun_hi = end;
+        uint32_t i = 0;
+        while (i < nw && sun_w[i] != d->width) i++;
+        if (i == nw && nw < 4) sun_w[nw++] = d->width;
+        for (i = 0; i < noff && i < 8 && sun_off[i] != off; i++) {}
+        if (i == noff && noff < 8) sun_off[noff++] = off;
+    }
+    plat_mutex_unlock(&hl);
+}
+#endif
+
 // NVNboolean nvnTextureInitialize(NVNtexture *t, const NVNtextureBuilder *b)
 NVN_API(nvnTextureInitialize) {
     tex_t *o = arg_p(c, 0);
@@ -355,6 +417,9 @@ NVN_API(nvnTextureInitialize) {
     }
     o->serial = nvn_new_serial();
     live_put(o);
+#ifdef GAME_OOT
+    heap_use_note(o);   // DEBUG-HEAPUSE
+#endif
     if (gfx_backend()->texture_new) gfx_backend()->texture_new(o);
     NVN_LOG("Texture %p %ux%ux%u lv%u fmt=%#x tgt=%d flags=%#x size=%#llx", (void *)o, o->d.width, o->d.height,
             o->d.depth, o->d.levels, o->d.format, o->d.target, o->d.flags, (unsigned long long)o->L.size);

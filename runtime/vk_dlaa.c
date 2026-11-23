@@ -395,6 +395,9 @@ static struct {
     VkImage last_color;          // the target DLAA ran on last frame: another one means a new history
     NgxParam *params;
     int failed, reset;
+    int paused, pause_load, fails;   // dl_pause: the game's own scaling until the next try; failures since one worked
+    uint64_t pause_until_ns;
+    NgxResult feat_res;          // NGX's answer to the last feature creation (feature_make)
     int early_full;              // the pause screens' full-size feature was made
     uint64_t evals, frames_missed;
     // jitter (vk_dlaa_viewport)
@@ -529,11 +532,44 @@ int vk_dlaa_fg_inputs(VkFfxImage *depth, VkFfxImage *mv, float *jx, float *jy, i
 const VkTexImage *vk_dlaa_swap_img;
 VkImageView vk_dlaa_swap_view;
 
-static int dl_active(void) { return N.available && !D.failed && D.on; }
+static int dl_active(void) { return N.available && !D.failed && D.on && !D.paused; }
 
 static void dl_fail(const char *what, NgxResult r) {
     rt_log("dlaa: %s failed (%08x): DLAA off for this run", what, (unsigned)r);
     D.failed = 1;
+}
+
+// A DLSS feature (or its work images, or FSR 3.1's context) that could not be made: a 4 GB RTX 3050 was refused it in
+// about half of its runs, at the first scene or later at another output size (2026-11-22/23), and dl_fail then left the
+// game's own scaling of its 960x540 scene for the rest of the run, the "grainy" picture, also from the middle of a
+// session on. NGX's answer is logged (13 in the low bits is FAIL_OutOfGPUMemory); the frames take the game's own path
+// (dl_active is 0) until the next try, DL_TRIES of them after 1, 2, 4, 8 and 16 s and then every 30 s, or sooner after
+// the next loading screen. Before a try the texture cache gives memory back (vk_mem_give_back). DLSS's first frames
+// after a pause are not jittered (D.hold), so a try that fails again shows no shake. REKARINA_DLSS_RETRY=0: dl_fail.
+#define DL_TRIES 12
+static void dl_pause(const char *what, NgxResult r) {
+    D.fails++;
+    if (D.fails > DL_TRIES || !rt_knob("DLSS_RETRY", "1")) {
+        dl_fail(what, r);
+        return;
+    }
+    int s = D.fails <= 5 ? 1 << (D.fails - 1) : 30;
+    D.paused = 1, D.pause_load = 0;
+    D.pause_until_ns = plat_now_ns() + (uint64_t)s * 1000000000ull;
+    int oom = ((unsigned)r & 0xFFF00000u) == 0xBAD00000u && ((unsigned)r & 0xFFFFF) == 13;
+    vk_mem_give_back(oom ? "DLSS (NGX: out of GPU memory)" : "DLSS", 256ull << 20);
+    rt_log("dlaa: %s failed (%08x%s): the game's own scaling until it is tried again in %d s or after the next loading "
+           "screen (try %d of %d)", what, (unsigned)r, oom ? ", out of GPU memory" : "", s, D.fails + 1, DL_TRIES + 1);
+}
+
+static void dl_resume_check(void) {   // vk_dlaa_frame, while paused
+    int no_scene = perf_scene_frames_ago() >= 30;   // a loading screen (vk_texture.c)
+    if (no_scene) D.pause_load = 1;
+    if (plat_now_ns() < D.pause_until_ns && !(D.pause_load && !no_scene)) return;
+    D.paused = 0;
+    rt_log("dlaa: DLSS is tried again (%s)", D.pause_load && !no_scene ? "a loading screen ended" : "its pause is over");
+    D.reset = 1, D.cam_prev_ok = 0, D.jit_ok = D.jit_used = D.armed = D.done = D.gbuf = D.ended = D.up = 0;
+    D.hold = 4;   // the try's frames unjittered
 }
 
 static int image2d(uint32_t w, uint32_t h, VkFormat f, VkImageUsageFlags usage, VkImage *img, VmaAllocation *mem,
@@ -762,7 +798,7 @@ static int mv_init(void) {
                                       .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                                                 .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"},
                                       .layout = D.mv_layout};
-    VkResult r = vkCreateComputePipelines(c->device, VK_NULL_HANDLE, 1, &ci, NULL, &D.mv_pipe);
+    VkResult r = vk_create_compute(c->device, VK_NULL_HANDLE, &ci, &D.mv_pipe);
     vkDestroyShaderModule(c->device, m, NULL);
     if (r != VK_SUCCESS) goto fail;
     return D.mv_ok = 1;
@@ -1060,7 +1096,7 @@ static int mask_init(void) {
                                       .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                                                 .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"},
                                       .layout = R.layout};
-    VkResult r = vkCreateComputePipelines(c->device, VK_NULL_HANDLE, 1, &ci, NULL, &R.pipe);
+    VkResult r = vk_create_compute(c->device, VK_NULL_HANDLE, &ci, &R.pipe);
     vkDestroyShaderModule(c->device, m, NULL);
     if (r != VK_SUCCESS) goto fail;
     return R.ok = 1;
@@ -1714,16 +1750,26 @@ static int feature_make(VkCommandBuffer cb, NgxParam *p, struct Size *e, uint32_
     p_setu(p, "DLSS.Hint.Render.Preset.Balanced", (unsigned)pk);
     p_setu(p, "DLSS.Hint.Render.Preset.Performance", (unsigned)pm);
     p_setu(p, "DLSS.Hint.Render.Preset.UltraPerformance", (unsigned)pl);
+    // DEBUG-DLSSREFUSE: REKARINA_DLSS_CREATE_REFUSE=<n>: the first n creations are answered as NGX's FAIL_OutOfGPUMemory
+    // without asking NGX, to see dl_pause's path on any RTX card
+    static int refuse = -1;
+    if (refuse < 0) { const char *v = cfg_get("REKARINA_DLSS_CREATE_REFUSE"); refuse = v ? atoi(v) : 0; }
+    if (refuse > 0) {
+        refuse--;
+        D.feat_res = (NgxResult)0xBAD0000Du;
+        return 0;
+    }
     NgxResult r = N.create(cb, NGX_FEATURE_SUPERSAMPLING, p, &e->feat);
+    D.feat_res = r;
     if (!NGX_OK(r) || !e->feat) return 0;
     D.reset = 1;
     int q = perf_quality(w, ow), pr = q == 0 ? pm : q == 3 ? pl : pk;
     rt_log("dlaa: DLSS feature created at %ux%u -> %ux%u, quality value %d, preset %c (scene format %d, depth format "
-           "%d)", w, h, ow, oh, q, 'A' + pr - 1, (int)cf, (int)zf);
+           "%d)%s", w, h, ow, oh, q, 'A' + pr - 1, (int)cf, (int)zf, D.fails ? " after a failed try" : "");
     return 1;
 }
 
-static void evaluate(VkExec *ex, const VkExecTarget *dst) {
+static int evaluate(VkExec *ex, const VkExecTarget *dst) {   // 0: nothing written (failed, or paused: dl_pause)
     const VkExecTarget *t = &D.color, *z = &D.depth;
     if (!dst) dst = t;
     uint32_t w = t->width, h = t->height, ow = dst->width, oh = dst->height;
@@ -1738,14 +1784,14 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
         D.last = NULL, D.preset_dirty = 0;
     }
     struct Size *e = size_for(cb, w, h, ow, oh);
-    if (!e) return dl_fail("work image creation", 0);
+    if (!e) return dl_pause("work image creation", 0), 0;
     if (e != D.last) {   // another size's history is from another moment
         D.reset = 1, D.why[0]++, e->chars_ok = 0;
         rt_log("dlaa: the scene is %ux%u now (output %ux%u, %llu frames so far)", w, h, ow, oh, (unsigned long long)D.evals);
     }
     int spatial = fsr1();
-    if (spatial && dst == t) return;   // FSR 1 at the picture's own size: nothing to scale, the scene stays as drawn
-    if (!fsr3() && !spatial && !D.params && !NGX_OK(N.alloc_params(&D.params))) return dl_fail("parameter allocation", 0);
+    if (spatial && dst == t) return 0;   // FSR 1 at the picture's own size: nothing to scale, the scene stays as drawn
+    if (!fsr3() && !spatial && !D.params && !NGX_OK(N.alloc_params(&D.params))) return dl_pause("parameter allocation", 0), 0;
     NgxParam *p = D.params;
     VkImageView zv = vk_exec_target_view(z->img, z->format, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT, z->level,
                                          z->base_layer, 1, 0);
@@ -1770,13 +1816,13 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
     if (timed) times_mark(cb, T_DL0);
     uint64_t c0 = timed ? kern_now_ns() : 0;
     if (spatial) {   // FSR 1 (vk_fsr.c vk_fsr_scene): through the recorder like the replay's own commands
-        if (!vk_fsr_scene(cb, cv, w, h, e->out_view, ow, oh)) return dl_fail("FSR 1", 0);
+        if (!vk_fsr_scene(cb, cv, w, h, e->out_view, ow, oh)) return dl_fail("FSR 1", 0), 0;
         goto evaluated;
     }
     rec_drain();   // NGX records into the command buffer itself: the recorder thread must have made every call so far
     if (timed) T.cpu_drain += kern_now_ns() - c0;
     if (fsr3()) {   // FSR 3.1 (vk_ffx.cpp) in DLSS's place: the same images, then the same blit below
-        if (t->level || t->base_layer || z->level || z->base_layer) return dl_fail("FSR 3.1 on a target that is not level 0, layer 0", 0);
+        if (t->level || t->base_layer || z->level || z->base_layer) return dl_fail("FSR 3.1 on a target that is not level 0, layer 0", 0), 0;
         if (D.last_color != t->image) D.reset = 1, D.why[2]++, D.last_color = t->image;
         uint64_t now = plat_now_ns();
         double dt = D.last_eval_ns ? (now - D.last_eval_ns) / 1e6 : 0;
@@ -1784,13 +1830,13 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
         VkFfxImage fc = {t->image, t->format, w, h, 0}, fz = {z->image, z->format, w, h, 0},
                    fm = {e->mv, VK_FORMAT_R16G16_SFLOAT, w, h, 1}, fo = {e->out, VK_FORMAT_R16G16B16A16_SFLOAT, ow, oh, 1};
         if (!vk_ffx_upscale(cb, &fc, &fz, &fm, &fo, jx, jy, D.reset, dt > 0 && dt < 100 ? (float)dt : 16.67f, 0))
-            return dl_fail("FSR 3.1", 0);
+            return dl_pause("FSR 3.1", 0), 0;
         static int told;
         if (!told++) rt_log("dlaa: FSR 3.1 at %ux%u -> %ux%u (scene format %d, depth format %d)", w, h, ow, oh,
                             (int)t->format, (int)z->format);
         goto evaluated;
     }
-    if (!e->feat && !feature_make(cb, p, e, w, h, ow, oh, t->format, z->format)) return dl_fail("DLSS feature creation", 0);
+    if (!e->feat && !feature_make(cb, p, e, w, h, ow, oh, t->format, z->format)) return dl_pause("DLSS feature creation", D.feat_res), 0;
     if (!D.early_full && w < ow && !fsr3() && !spatial) {
         // The game's pause screens draw the scene at the picture's full size (2560x1440 under a 1707x960 scene): that
         // feature is made now, in the scene's first frame behind the loading screen, not when the inventory first opens.
@@ -1837,7 +1883,7 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
     c0 = timed ? kern_now_ns() : 0;
     NgxResult r = N.evaluate(cb, e->feat, p, NULL);
     if (timed) T.cpu_ngx += kern_now_ns() - c0;
-    if (!NGX_OK(r)) return dl_fail("DLSS evaluation", r);
+    if (!NGX_OK(r)) return dl_pause("DLSS evaluation", r), 0;
 evaluated:
     if (timed) times_mark(cb, T_DL1);   // through the recorder, after NGX's own commands
     D.fg_reset |= D.reset;
@@ -1932,6 +1978,8 @@ evaluated:
                (unsigned long long)D.mv_frames, (unsigned long long)D.masked, (unsigned long long)D.mv_none,
                (unsigned long long)D.holds, (unsigned long long)D.why[0], (unsigned long long)D.why[1],
                (unsigned long long)D.why[2], (unsigned long long)R.made, (unsigned long long)R.missed);
+    D.fails = 0;   // the next failure has its tries anew (dl_pause)
+    return 1;
 }
 
 // The HUD-less picture (vk_dlaa_fg_hudless): the game's picture before its HUD (hudless_at_pass; DLSS's output where
@@ -2178,8 +2226,10 @@ int vk_dlaa_dispatch(VkExec *ex, const GfxShader *cs) {
         rt_log("PATHLOG   DLSS at the scaling dispatch: storage %llx %ux%u vkfmt %d, light %llx %ux%u", (unsigned long long)out->addr,
                out->width, out->height, (int)out->format, D.color.img ? (unsigned long long)D.color.img->addr : 0ull, D.color.width,
                D.color.height);
-    D.hl_later = 1, evaluate(ex, &dst), D.hl_later = 0;
-    return 1;
+    D.hl_later = 1;
+    int wrote = evaluate(ex, &dst);
+    D.hl_later = 0;
+    return wrote;   // nothing written (dl_pause): the game's own dispatch scales this frame
 }
 
 static void vk_dlaa_pass_(VkExec *ex) {
@@ -2388,10 +2438,15 @@ void vk_dlaa_frame(void) {
         // either way the next DLAA frame starts a new history from an unjittered frame
         D.reset = 1, D.cam_prev_ok = 0, D.jit_ok = D.jit_used = D.armed = D.done = D.gbuf = D.ended = D.up = 0;
         D.hold = 0;
+        D.paused = 0, D.fails = 0;   // switched on again: tried at once (dl_pause)
         return;
     }
     if (D.hl_wait) D.hl_missed++, D.hl_wait = 0;   // no pass of the HUD or the window copy came: no HUD-less picture
     D.hl_pic = NULL, D.hl_pic_image = VK_NULL_HANDLE, D.hl_pic_addr = 0;
+    if (D.paused && D.on && !D.failed) {   // a failed creation's pause (dl_pause)
+        dl_resume_check();
+        return;
+    }
     if (!dl_active()) return;
     if (!D.done) D.frames_missed++;
     if (D.jit_used && !D.done) D.hold = 60, D.holds++;   // jittered but not resolved: that frame shook

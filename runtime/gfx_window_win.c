@@ -258,9 +258,14 @@ static void refresh_rate_update(HWND h, int force) {
     hdr_mode_note(mon);
 }
 
+// Before the window exists (widescreen.c reads the shape for a fullscreen "window" picture at start): the primary
+// monitor, where a new window opens. That size was unknown before, and such a start drew the game's 16:9 (a player's
+// 2622x1206 screen, 2026-11-22).
 int gfx_window_monitor_size(int *w, int *h) {
     MONITORINFO mi = {sizeof mi};
-    if (!g_hwnd || !GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY), &mi)) return 0;
+    HMONITOR mon = g_hwnd ? MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY)
+                          : MonitorFromPoint((POINT){0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    if (!mon || !GetMonitorInfoW(mon, &mi)) return 0;
     *w = mi.rcMonitor.right - mi.rcMonitor.left;
     *h = mi.rcMonitor.bottom - mi.rcMonitor.top;
     return 1;

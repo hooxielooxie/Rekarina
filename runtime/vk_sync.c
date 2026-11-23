@@ -345,6 +345,7 @@ static uint32_t awb_wait_info(VkSemaphoreSubmitInfo *w) {
 }
 
 // After the submission of value fence: its write-back, if one was recorded.
+static VkResult queue_submit(VkQueue q, uint32_t n, const VkSubmitInfo2 *si, VkFence f, uint64_t value, int locked);
 static void awb_submit(VkCtx *c, uint64_t fence) {
     if (!awb_cb || awb_cb_fence != fence) return;
     vkEndCommandBuffer(awb_cb);
@@ -356,7 +357,7 @@ static void awb_submit(VkCtx *c, uint64_t fence) {
     VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = 1, .pWaitSemaphoreInfos = &w,
                         .commandBufferInfoCount = 1, .pCommandBufferInfos = &ci, .signalSemaphoreInfoCount = 1,
                         .pSignalSemaphoreInfos = &s};
-    VkResult r = vkQueueSubmit2(c->awb_queue, 1, &si, VK_NULL_HANDLE);
+    VkResult r = queue_submit(c->awb_queue, 1, &si, VK_NULL_HANDLE, 0, 0);
     if (r != VK_SUCCESS) {
         vk_device_fault_report(r);
         rt_fatal("vk: vkQueueSubmit2 of the write-back of value %llu failed (%d)", (unsigned long long)fence, (int)r);
@@ -613,7 +614,7 @@ void vk_sync_ac_submit(VkCommandBuffer cb, uint64_t gp) {
     VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = 1, .pWaitSemaphoreInfos = &w,
                         .commandBufferInfoCount = 1, .pCommandBufferInfos = &ci, .signalSemaphoreInfoCount = 1,
                         .pSignalSemaphoreInfos = &sg};
-    VkResult r = vkQueueSubmit2(c->awb_queue, 1, &si, VK_NULL_HANDLE);
+    VkResult r = queue_submit(c->awb_queue, 1, &si, VK_NULL_HANDLE, 0, 0);
     if (r != VK_SUCCESS) {
         vk_device_fault_report(r);
         rt_fatal("vk: vkQueueSubmit2 of a compute rest (value %llu) failed (%d)", (unsigned long long)(cp_val + 1), (int)r);
@@ -787,6 +788,50 @@ typedef struct {
 static volatile int32_t part_ended[256];
 static uint32_t part_seq;
 
+// A submit the driver refused for want of memory (VK_ERROR_OUT_OF_DEVICE_MEMORY / OUT_OF_HOST_MEMORY) leaves its command
+// buffers, fence and semaphores as they were (the specification's rule for a failed submit), so the same submit is made
+// again once the GPU has done the work the driver had before it (half a second at most) and memory went back
+// (vk_mem_give_back): three tries in all, as Longshot makes them (refs/longshot-now gpu/vk/submit_retry.h). The game
+// ended on the first refusal before. locked: called with the queue lock held, which is let go while it waits.
+// REKARINA_SUBMIT_RETRY=0: one try, as before. REKARINA_SUBMIT_REFUSE=<n> (debug): the first try of every n-th submit is
+// taken as refused, to see the path on any PC.
+static volatile uint64_t drv_value;   // the newest timeline value the driver has taken a submit of
+static VkResult queue_submit(VkQueue q, uint32_t n, const VkSubmitInfo2 *si, VkFence f, uint64_t value, int locked) {
+    static int on = -1, every;
+    static volatile int64_t count, refused, taken;
+    if (on < 0) {
+        on = rt_knob("SUBMIT_RETRY", "1");
+        const char *e = cfg_get("REKARINA_SUBMIT_REFUSE");
+        every = e && atoi(e) > 0 ? atoi(e) : 0;
+    }
+    VkResult r = every && !(plat_inc64(&count) % every) ? VK_ERROR_OUT_OF_DEVICE_MEMORY : vkQueueSubmit2(q, n, si, f);
+    for (int tried = 1; tried < 3 && on && (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY); tried++) {
+        // the work before it: the submissions the driver has whole (a part's own submission ends after it, and what
+        // the submitter has not handed over yet comes after it in the queue)
+        uint64_t t0 = plat_now_ns(), before = vk_sync_fence_issued(), drv = __atomic_load_n(&drv_value, __ATOMIC_ACQUIRE);
+        if (value && before >= value) before = value - 1;
+        if (!value && before > drv) before = drv;
+        VkResult first = r;
+        if (locked) vk_queue_unlock();
+        int ok = before ? vk_sync_fence_wait(before, 500000000ull) : 1;
+        vk_mem_give_back("a queue submission", 0);
+        if (locked) vk_queue_lock();
+        r = vkQueueSubmit2(q, n, si, f);
+        int64_t k = plat_inc64(&refused);
+        if (r == VK_SUCCESS) plat_inc64(&taken);
+        if (k <= 16 || !(k & 255))
+            rt_log("vk: the submit of value %llu was refused (%d): %s after %.1f ms of waiting for the GPU's earlier work "
+                   "(%s; %lld refused so far, %lld of them taken on a later try)", (unsigned long long)value, (int)first,
+                   r == VK_SUCCESS ? "taken" : "refused again", (plat_now_ns() - t0) / 1e6, ok ? "done" : "not done in time",
+                   (long long)k, (long long)taken);
+    }
+    if (r == VK_SUCCESS && value) {
+        uint64_t o = __atomic_load_n(&drv_value, __ATOMIC_RELAXED);
+        while (value > o && !__atomic_compare_exchange_n(&drv_value, &o, value, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+    }
+    return r;
+}
+
 static void wait_ended(volatile int32_t *ended) {
     static int spins;
     if (!spins) spins = (int)plat_spin_count(4000);   // as long on any processor (platform.h)
@@ -814,7 +859,7 @@ static void sq_main(void *arg) {
         wait_ended(j->ended);
         vk_queue_lock();
         vk_drv_urgent(1);   // queue work first in the driver (gfx_present.c "driver turns")
-        VkResult r = vkQueueSubmit2(c->gfx_queue, j->n, j->si, j->vkfence);
+        VkResult r = queue_submit(c->gfx_queue, j->n, j->si, j->vkfence, j->fence, 1);
         vk_drv_urgent(-1);
         vk_queue_unlock();
         if (r != VK_SUCCESS) {
@@ -858,7 +903,7 @@ static VkResult submit_batches(VkCtx *c, uint32_t n, const VkSubmitInfo2 *si, ui
         wait_ended(ended);
         vk_queue_lock();
         vk_drv_urgent(1);
-        VkResult r = vkQueueSubmit2(c->gfx_queue, n, si, VK_NULL_HANDLE);
+        VkResult r = queue_submit(c->gfx_queue, n, si, VK_NULL_HANDLE, fence, 1);
         vk_drv_urgent(-1);
         vk_queue_unlock();
         return r;

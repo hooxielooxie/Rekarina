@@ -356,7 +356,10 @@ static int name_has(const char *s, const char *sub) {
 }
 
 // First discrete GPU with Vulkan 1.3, the required extensions and a graphics+present queue; REKARINA_GPU_INDEX (index) or
-// REKARINA_GPU_NAME (case-insensitive part of the name) overrides.
+// REKARINA_GPU_NAME (case-insensitive part of the name) overrides. The menu's Graphics card row writes both: the index
+// counts in the enumeration's order, which a driver update or a card plugged in can change, so where the index's card
+// does not have the name, the first card that has it is taken, and where no card has it, the best device (the card is
+// gone). Two cards of one name keep the index.
 static int pick_device(void) {
     uint32_t n = 0;
     vk_dlssg_enumerate(g_vk.instance, &n, NULL);
@@ -366,6 +369,21 @@ static int pick_device(void) {
     const char *e = cfg_get("REKARINA_GPU_INDEX");   // no fixed default: the best device when unset
     int want = e && *e ? atoi(e) : -1;
     const char *name = cfg_get("REKARINA_GPU_NAME");
+    if (want >= 0 && name && *name) {
+        VkPhysicalDeviceProperties p;
+        if (want < (int)n) vkGetPhysicalDeviceProperties(pd[want], &p);
+        if (want >= (int)n || !name_has(p.deviceName, name)) {
+            int moved = -1;
+            for (uint32_t i = 0; i < n && moved < 0; i++) {
+                vkGetPhysicalDeviceProperties(pd[i], &p);
+                if (name_has(p.deviceName, name)) moved = (int)i;
+            }
+            if (moved >= 0) rt_log("vk: REKARINA_GPU_INDEX=%d is not the card named %s, gpu %d is: that one", want, name, moved);
+            else rt_log("vk: no gpu has the name REKARINA_GPU_NAME=%s (REKARINA_GPU_INDEX=%d): the best device instead", name, want);
+            want = moved;
+            if (moved < 0) name = NULL;
+        }
+    }
     int best = -1, best_score = -1;
 again:
     for (uint32_t i = 0; i < n; i++) {
@@ -623,20 +641,34 @@ static int create_device(void) {
         }
     }
 #endif
-    // FSR 4 (vk_ffx.cpp): AMD's upscaler library runs FSR 4's network with cooperative matrices of 8-bit floats, and its
-    // shaders need VK_KHR_cooperative_matrix and VK_EXT_shader_float8 enabled on the device with their features; the
-    // library offers FSR 4 by the card, not by what the application enabled. On AMD cards that have both;
-    // REKARINA_FSR4_EXTS=0 leaves them out, and FSR 3.1 then runs in FSR 4's place (vk_ffx.cpp fsr_version).
-    int fsr4_exts = 0;
+    // FSR 4 (vk_ffx.cpp): AMD's upscaler library runs FSR 4's network in shaders that need device features the
+    // application enables, and it offers FSR 4 by the card, not by what was enabled. FSR 4.1 brings a model per card
+    // class (Longshot's gpu/vk/fsr4_models.h names its providers: FP8, INT8, INT8 Navi 2, Lite): the FP8 one, for the RX
+    // 9000 cards, takes cooperative matrices of 8-bit floats (VK_KHR_cooperative_matrix with VK_EXT_shader_float8); the
+    // INT8 ones, for RDNA 3 / 3.5 and RDNA 2, 8-bit integers (the 16-bit float, 8-bit integer and integer dot product
+    // features are core and enabled with the rest of the chain). Until 1.2.11 both extensions were demanded, which only
+    // RX 9000 cards have, so a Radeon 8060S that the library offers FSR 4 to ran FSR 3.1. Now on AMD cards each of the
+    // two is enabled where the driver has it. The RX 6000 cards (RDNA 2) have no cooperative matrices at all, and FSR
+    // 4.1's model for them works on 8-bit integer dot products: since 2.0 FSR 4 may run on an AMD card with 16-bit floats,
+    // 8-bit integers and either cooperative matrices or integer dot products (fsr4_ready), and the library decides
+    // whether it offers FSR 4 to the card at all (where it lists no FSR 4, as on an RDNA 2 laptop chip's older driver, it
+    // runs FSR 3.1 by itself). FSR 3.1 runs where the library refuses FSR 4's context or dispatch (vk_ffx.cpp).
+    // REKARINA_FSR4_EXTS=0 leaves the extensions and the gate out, and FSR 3.1 then runs in FSR 4's place
+    // (vk_ffx.cpp fsr_version).
+    int fsr4_exts = 0, fsr4_f8 = 0, fsr4_cm = 0;
 #ifdef VK_EXT_SHADER_FLOAT8_EXTENSION_NAME
-    if (g_vk.props.vendorID == 0x1002 && rt_knob("FSR4_EXTS", "1") &&
-        has_ext(ep, ne, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) && has_ext(ep, ne, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME) &&
-        n_ext + 2 <= sizeof ext / sizeof *ext) {
-        ext[n_ext++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
-        ext[n_ext++] = VK_EXT_SHADER_FLOAT8_EXTENSION_NAME;
-        CHAIN(cmk, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR);
-        CHAIN(f8, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT);
+    if (g_vk.props.vendorID == 0x1002 && rt_knob("FSR4_EXTS", "1") && n_ext + 2 <= sizeof ext / sizeof *ext) {
         fsr4_exts = 1;
+        if (has_ext(ep, ne, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) {
+            ext[n_ext++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
+            CHAIN(cmk, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR);
+            fsr4_cm = 1;
+            if (has_ext(ep, ne, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME)) {
+                ext[n_ext++] = VK_EXT_SHADER_FLOAT8_EXTENSION_NAME;
+                CHAIN(f8, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT);
+                fsr4_f8 = 1;
+            }
+        }
     }
 #endif
     // DEBUG-PIPESTATS: REKARINA_PIPESTATS=1: the driver's statistics of each pipeline (vk_pipeline.c pipestats_log)
@@ -670,12 +702,21 @@ static int create_device(void) {
     if (g_vk.has_present_timing && !(c->pt.presentTiming && c->pid2.presentId2)) g_vk.has_present_timing = 0;
 #ifdef VK_EXT_SHADER_FLOAT8_EXTENSION_NAME
     if (fsr4_exts) {
-        g_vk.fsr4_ready = c->cmk.cooperativeMatrix && c->f8.shaderFloat8 && c->f8.shaderFloat8CooperativeMatrix &&
-                          c->f12.shaderFloat16 && c->f12.shaderInt8;
-        rt_log("vk: FSR 4's extensions on (VK_KHR_cooperative_matrix: cooperativeMatrix %d; VK_EXT_shader_float8: "
-               "shaderFloat8 %d, shaderFloat8CooperativeMatrix %d; shaderFloat16 %d, shaderInt8 %d): FSR 4 %s",
-               (int)c->cmk.cooperativeMatrix, (int)c->f8.shaderFloat8, (int)c->f8.shaderFloat8CooperativeMatrix,
-               (int)c->f12.shaderFloat16, (int)c->f12.shaderInt8, g_vk.fsr4_ready ? "can run" : "cannot run here");
+        // (the robust form of the matrix loads is the library's to ask for, as Longshot leaves it: off)
+        if (fsr4_cm) c->cmk.cooperativeMatrixRobustBufferAccess = VK_FALSE;
+        int fp8 = fsr4_f8 && c->f8.shaderFloat8 && c->f8.shaderFloat8CooperativeMatrix;
+        int cm = fsr4_cm && c->cmk.cooperativeMatrix, idot = c->f13.shaderIntegerDotProduct;
+        g_vk.fsr4_ready = c->f12.shaderFloat16 && c->f12.shaderInt8 && (cm || idot);
+        rt_log("vk: FSR 4 on this AMD card (VK_KHR_cooperative_matrix: %s; VK_EXT_shader_float8: %s; shaderFloat16 %d, "
+               "shaderInt8 %d, shaderIntegerDotProduct %d): FSR 4 %s",
+               !fsr4_cm ? "not on this driver" : cm ? "cooperativeMatrix" : "without its feature",
+               !fsr4_f8 ? "not on this driver" : fp8 ? "shaderFloat8 and shaderFloat8CooperativeMatrix" : "without its features",
+               (int)c->f12.shaderFloat16, (int)c->f12.shaderInt8, (int)idot,
+               !g_vk.fsr4_ready ? "cannot run here"
+               : fp8            ? "can run (8-bit float matrices: the FP8 model where the library takes it)"
+               : cm             ? "can run (8-bit integer models, as the library chooses)"
+                                : "can run where the library lists it (its 8-bit integer model for cards without cooperative "
+                                  "matrices); FSR 3.1 where it refuses");
     }
 #endif
     if (cfg_get("REKARINA_PRESENT_TIMING"))
@@ -843,7 +884,29 @@ static int create_device(void) {
     // 9,274), and 721-843 against 928-1,155 in another pair, with no more frames over 25 ms (2026-11-17).
     const char *bm = cfg_get("REKARINA_VMA_BLOCK_MB");
     int block_mb = bm && atoi(bm) >= 16 ? atoi(bm) : 16;
+    // DEBUG-HEAPLIMIT: REKARINA_VMA_HEAP_MB=<heap 0>[,<heap 1>...] (MiB, 0 = no limit): the allocator refuses what would
+    // take a heap past that (VK_ERROR_OUT_OF_DEVICE_MEMORY), as the 4 GB cards' drivers did, so the paths that answer a
+    // refused allocation (vk_memory.c "A refused allocation") run on a large card. With REKARINA_VRAM_BUDGET_MB the
+    // budget the game sees fits it. Memory the game allocates without the allocator (host imports) is not counted.
+    static VkDeviceSize heap_limit[VK_MAX_MEMORY_HEAPS];
+    int heap_limited = 0;
+    {
+        const char *e = cfg_get("REKARINA_VMA_HEAP_MB");
+        for (uint32_t h = 0; e && *e && h < g_vk.mem_props.memoryHeapCount && h < VK_MAX_MEMORY_HEAPS; h++) {
+            long mb = strtol(e, (char **)&e, 10);
+            heap_limit[h] = mb > 0 ? (VkDeviceSize)mb << 20 : VK_WHOLE_SIZE;
+            heap_limited |= mb > 0;
+            if (*e == ',') e++;
+            else e = NULL;
+        }
+        for (uint32_t h = 0; heap_limited && h < g_vk.mem_props.memoryHeapCount && h < VK_MAX_MEMORY_HEAPS; h++) {
+            if (!heap_limit[h]) heap_limit[h] = VK_WHOLE_SIZE;
+            if (heap_limit[h] != VK_WHOLE_SIZE)
+                rt_log("vk: DEBUG-HEAPLIMIT heap %u: the allocator refuses past %llu MiB", h, (unsigned long long)(heap_limit[h] >> 20));
+        }
+    }
     VmaAllocatorCreateInfo ai = {.physicalDevice = g_vk.phys, .device = g_vk.device, .instance = g_vk.instance,
+                                 .pHeapSizeLimit = heap_limited ? heap_limit : NULL,
                                  .vulkanApiVersion = VK_API_VERSION_1_3,
                                  .preferredLargeHeapBlockSize = (VkDeviceSize)block_mb << 20,
                                  .flags = (g_vk.has_buffer_device_address ? VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT : 0) |
@@ -1056,4 +1119,56 @@ int probe_vkdevice(void) {
     vk_shutdown();
     printf("probe-vkdevice: %s (validation errors %ld)\n", g_errors_total ? "FAILED" : "passed", g_errors_total);
     return g_errors_total ? 1 : 0;
+}
+
+// ---- pipelines the driver's compiler refuses
+// AMD's Windows compiler refuses some of the game's programs (ReLink, 2026-11-18: VK_ERROR_UNKNOWN for the Market's
+// dogs on an RX 6600, whose draws were then left out) and Intel's A-series driver refuses optimised builds of some
+// compute pipelines (Longshot, 2026-11-21: its ASTC decoder was never made and every texture was decoded on the CPU).
+// Both drivers build those without their optimizer. So a creation that fails with anything but running out of memory
+// or a lost device is asked once more with VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT; the first 20 are logged.
+// DEBUG-PIPEREFUSE: REKARINA_PIPE_REFUSE=<n> takes every n-th first try as refused without asking the driver, to run
+// that path where no driver refuses.
+static int pipe_refuse_n = -1;
+static volatile int32_t pipe_tries, pipe_retries;
+
+static int pipe_refused_for_test(void) {
+    if (pipe_refuse_n < 0) {
+        const char *e = cfg_env("REKARINA_PIPE_REFUSE");
+        pipe_refuse_n = e && *e ? atoi(e) : 0;
+    }
+    return pipe_refuse_n > 0 && plat_inc32(&pipe_tries) % pipe_refuse_n == 0;
+}
+
+static int pipe_retry_wanted(VkResult r, VkPipelineCreateFlags f) {
+    return r < 0 && r != VK_ERROR_OUT_OF_HOST_MEMORY && r != VK_ERROR_OUT_OF_DEVICE_MEMORY && r != VK_ERROR_DEVICE_LOST &&
+           !(f & VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT);
+}
+
+static void pipe_retry_log(const char *what, VkResult first, VkResult second) {
+    if (plat_inc32(&pipe_retries) <= 20)
+        rt_log("vk: a %s pipeline failed (%d) with the driver's optimizer: %s", what, (int)first,
+               second == VK_SUCCESS ? "made without it" : "not made without it either");
+}
+
+VkResult vk_create_graphics(VkDevice d, VkPipelineCache cache, const VkGraphicsPipelineCreateInfo *ci, VkPipeline *p) {
+    VkResult r = pipe_refused_for_test() ? VK_ERROR_UNKNOWN : vkCreateGraphicsPipelines(d, cache, 1, ci, NULL, p);
+    if (!pipe_retry_wanted(r, ci->flags)) return r;
+    VkGraphicsPipelineCreateInfo again = *ci;
+    again.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+    *p = VK_NULL_HANDLE;
+    VkResult r2 = vkCreateGraphicsPipelines(d, cache, 1, &again, NULL, p);
+    pipe_retry_log((ci->flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) ? "library" : "graphics", r, r2);
+    return r2;
+}
+
+VkResult vk_create_compute(VkDevice d, VkPipelineCache cache, const VkComputePipelineCreateInfo *ci, VkPipeline *p) {
+    VkResult r = pipe_refused_for_test() ? VK_ERROR_UNKNOWN : vkCreateComputePipelines(d, cache, 1, ci, NULL, p);
+    if (!pipe_retry_wanted(r, ci->flags)) return r;
+    VkComputePipelineCreateInfo again = *ci;
+    again.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+    *p = VK_NULL_HANDLE;
+    VkResult r2 = vkCreateComputePipelines(d, cache, 1, &again, NULL, p);
+    pipe_retry_log("compute", r, r2);
+    return r2;
 }

@@ -292,6 +292,7 @@ static CbRes *cb_res(VkExec *ex) {
     return cur;
 }
 
+static void spares_wait(VkExec *ex, const char *what);
 static uint8_t *scratch(VkExec *ex, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
     CbRes *r = cb_res(ex);
     size = (size + 255) & ~255ull;
@@ -330,6 +331,26 @@ static uint8_t *scratch(VkExec *ex, uint64_t size, VkBuffer *buf, VkDeviceSize *
                                       .requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT};
         VmaAllocationInfo info;
         VkResult res = vmaCreateBuffer(vk_ctx()->vma, &bi, &ai, &c->buf, &c->alloc, &info);
+        // refused: memory given back and one more try, then the GPU's earlier work waited for so that its chunks come
+        // back as spares (spares_wait); the game ends only when neither gives one
+        if (vk_mem_refused(res) && vk_mem_give_back("a transient buffer", n))
+            res = vmaCreateBuffer(vk_ctx()->vma, &bi, &ai, &c->buf, &c->alloc, &info);
+        if (vk_mem_refused(res)) {
+            spares_wait(ex, "a transient buffer");
+            if (n == CHUNK_BYTES) {
+                plat_mutex_lock(&spare_lock);
+                if (nspare_chunk) *c = spare_chunk[--nspare_chunk], reused = 1;
+                plat_mutex_unlock(&spare_lock);
+            }
+            if (reused) {
+                r->nchunks++;
+                *buf = c->buf;
+                *off = 0;
+                c->used = size;
+                return c->map;
+            }
+            res = vmaCreateBuffer(vk_ctx()->vma, &bi, &ai, &c->buf, &c->alloc, &info);
+        }
         if (res != VK_SUCCESS) rt_fatal("vk: transient buffer of %llu bytes failed (%d)", (unsigned long long)n, (int)res);
         c->map = info.pMappedData, c->size = n, c->used = 0;
         r->nchunks++;
@@ -895,7 +916,8 @@ VkImageView vk_exec_target_view(const VkTexImage *img, VkFormat format, VkImageV
         vk_drv_urgent(1);
         VkResult vr = vkCreateImageView(vk_ctx()->device, &ci, NULL, &view);
         vk_drv_urgent(-1);
-        if (vr != VK_SUCCESS) rt_fatal("vk: render target view (format %d) could not be created", (int)format);
+        if (vk_mem_refused(vr) && (vk_mem_give_back("a render target view", 0), 1)) vr = vkCreateImageView(vk_ctx()->device, &ci, NULL, &view);
+        if (vr != VK_SUCCESS) rt_fatal("vk: render target view (format %d) could not be created (%d)", (int)format, (int)vr);
         __atomic_fetch_add(&n_views_replay, 1, __ATOMIC_RELAXED);
         vk_live_check_born((uint64_t)(uintptr_t)view);   // DEBUG-LIVECHECK
         if (img->gone) {
@@ -1842,7 +1864,7 @@ static GmemSnap *gmem_snapshot_build(uint64_t gen);
 // some 200 frames after a scene appears, and each made the next draw rebuild the table (0.5 ms): 1-2 ms of every
 // such frame. A pool created after the submit call cannot be named by commands recorded before it, and one that goes
 // keeps its buffer until the submission's fence. REKARINA_GMEM_PIN=0: rebuilt at every pool change, as before.
-static struct { uint64_t fence, mgen; int on, unpin; } GP = {.on = -1};
+static struct { uint64_t fence, mgen, refused; int on, unpin; } GP = {.on = -1};   // refused: no new table in that submission
 void vk_exec_gmem_unpin(void) { GP.unpin = 1; }
 
 static GmemSnap *gmem_snapshot(VkExec *ex) {
@@ -1854,7 +1876,8 @@ static GmemSnap *gmem_snapshot(VkExec *ex) {
                                    "0"
 #endif
                                    );
-    if (GM.cur && (GM.cur->gen == gen || (GP.on && GP.fence == ex->fence && GP.mgen == mg && !GP.unpin))) {
+    if (GM.cur && (GM.cur->gen == gen || (GP.on && GP.fence == ex->fence && GP.mgen == mg && !GP.unpin) ||
+                   (GP.refused && GP.refused == ex->fence))) {
         if (GP.fence != ex->fence) GP.fence = ex->fence, GP.mgen = mg, GP.unpin = 0;   // the submission's first use
         return GM.cur;
     }
@@ -1868,6 +1891,13 @@ static GmemSnap *gmem_snapshot(VkExec *ex) {
         n++, ns += dt;
         if (dt > mx) mx = dt;
         if (n % 64 == 0) rt_log("GMEMTIME %llu rebuilds, %.3f ms each, %.3f ms at most", (unsigned long long)n, ns / 1e6 / (double)n, mx / 1e6);
+        // no memory for a new table: the one before stays, pinned for this submission (GP), so the next draws of it
+        // do not ask again; a pool created since is not in it (its global memory reads find no entry for that frame)
+        if (!s && GM.cur) {
+            GP.refused = ex->fence;
+            return GM.cur;
+        }
+        if (!s) rt_fatal("vk: the global memory pool table could not be allocated, and there is none before it");
         return s;
     }
 }
@@ -1945,8 +1975,35 @@ static GmemSnap *gmem_snapshot_build(uint64_t gen) {
     if (!gb) {
         if (!(gb = calloc(1, sizeof *gb))) rt_fatal("vk: out of memory (global memory pool table)");
         gb->cap = s->tbytes + 256ull * GMEM_L2_WORDS * 4;
-        if (!(gb->buf = gmem_buffer(gb->cap, &gb->alloc, &gb->map, &where)))
-            rt_fatal("vk: the global memory pool table (%llu bytes) could not be allocated", (unsigned long long)gb->cap);
+        if (!(gb->buf = gmem_buffer(gb->cap, &gb->alloc, &gb->map, &where))) {
+            // refused: the kept buffers too small for this table go first (the GPU is done with them: gmem_unref), as
+            // memory of the same kind, then what vk_mem_give_back frees
+            GmemBuf *kept;
+            plat_mutex_lock(&gmem_free_lock);
+            kept = gmem_free, gmem_free = NULL, gmem_nfree = 0;
+            plat_mutex_unlock(&gmem_free_lock);
+            int dropped = 0;
+            for (GmemBuf *k = kept, *next; k; k = next, dropped++) {
+                next = k->next;
+                vmaDestroyBuffer(vk_ctx()->vma, k->buf, k->alloc);
+                free(k->nz), free(k);
+            }
+            if (dropped || vk_mem_give_back("the global memory pool table", gb->cap))
+                gb->buf = gmem_buffer(gb->cap, &gb->alloc, &gb->map, &where);
+            if (!gb->buf && dropped && vk_mem_give_back("the global memory pool table", gb->cap))
+                gb->buf = gmem_buffer(gb->cap, &gb->alloc, &gb->map, &where);
+        }
+        if (!gb->buf) {
+            // refused: the table before stays bound (gmem_snapshot) and the next submission builds again. A 4 GB RTX
+            // 3050 ended here on "the global memory pool table (4657152 bytes) could not be allocated" (2026-11-22).
+            static volatile int32_t said;
+            if (plat_inc32(&said) <= 16)
+                rt_log("vk: the global memory pool table (%llu bytes) could not be allocated: the table before stays for this "
+                       "submission", (unsigned long long)gb->cap);
+            for (uint32_t i = 0; i < nnz; i++) l1[nz[i]] = 0;
+            free(gb), free(pt), free(raw), free(s);
+            return NULL;
+        }
         memset(gb->map + (size_t)GMEM_L1_BASE * 4, 0, (size_t)GMEM_L1_WORDS * 4);   // every chunk word: none
     }
     uint32_t *m = (uint32_t *)gb->map;
@@ -2900,10 +2957,28 @@ static void tex_info(VkExec *ex, const GfxShaderRes *r, uint64_t h, int storage,
     if (v) out->imageView = v, out->imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 }
 
+// A refused allocation in the recording (a descriptor pool or set, a transient chunk) after vk_mem_give_back and a new
+// try: the GPU's earlier submissions are waited for, half a second at most, so that their completions (cb_done) put
+// their descriptor pools and chunks back on the spare lists, which hold memory the driver gave already. Only after a
+// refusal, which ended the game before (a 4 GB RTX 3050: "descriptor set allocation failed (-2)", 2026-11-22).
+static void spares_wait(VkExec *ex, const char *what) {
+    uint64_t v = vk_sync_fence_issued(), t0 = plat_now_ns();
+    if (ex->fence && v >= ex->fence) v = ex->fence - 1;
+    int ok = v ? vk_sync_fence_wait(v, 500000000ull) : 1;
+    static volatile int32_t said;
+    if (plat_inc32(&said) <= 16)
+        rt_log("vk: %s refused twice: waited %.1f ms for the GPU's earlier work to give its pools back (%s)", what,
+               (plat_now_ns() - t0) / 1e6, ok ? "done" : "not done in time");
+}
+
 static VkDescriptorSet alloc_set(VkExec *ex, VkDescriptorSetLayout layout) {
     CbRes *r = cb_res(ex);
     VkCtx *c = vk_ctx();
-    for (int attempt = 0; attempt < 2; attempt++) {
+    int refused = 0;
+    // 0: the open pool; then a new or spare pool. A pool or set the driver refuses for want of memory: memory given
+    // back and a spare or new pool (attempt 1 to 2), then the GPU's earlier work waited for so that its pools come back
+    // as spares (attempt 3); the game ends only when even those are refused.
+    for (int attempt = 0; attempt < 4; attempt++) {
         if (r->npools) {
             VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
                                               .descriptorPool = r->pools[r->npools - 1], .descriptorSetCount = 1,
@@ -2911,8 +2986,12 @@ static VkDescriptorSet alloc_set(VkExec *ex, VkDescriptorSetLayout layout) {
             VkDescriptorSet set;
             VkResult res = vkAllocateDescriptorSets(c->device, &ai, &set);
             if (res == VK_SUCCESS) return set;
-            if (res != VK_ERROR_OUT_OF_POOL_MEMORY && res != VK_ERROR_FRAGMENTED_POOL) rt_fatal("vk: descriptor set allocation failed (%d)", (int)res);
+            if (vk_mem_refused(res)) refused++;
+            else if (res != VK_ERROR_OUT_OF_POOL_MEMORY && res != VK_ERROR_FRAGMENTED_POOL) rt_fatal("vk: descriptor set allocation failed (%d)", (int)res);
+            if (vk_mem_refused(res) && attempt == 3) rt_fatal("vk: descriptor set allocation failed (%d)", (int)res);
         }
+        if (refused == 1 && attempt < 3) vk_mem_give_back("a descriptor set", 1 << 20);
+        if (refused && attempt == 2) spares_wait(ex, "a descriptor set");
         static const VkDescriptorPoolSize sizes[] = {
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4096}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2048},
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4096}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1024},
@@ -2925,10 +3004,15 @@ static VkDescriptorSet alloc_set(VkExec *ex, VkDescriptorSetLayout layout) {
         plat_mutex_lock(&spare_lock);
         if (nspare_pool) pool = spare_pool[--nspare_pool];
         plat_mutex_unlock(&spare_lock);
-        if (!pool && vkCreateDescriptorPool(c->device, &pi, NULL, &pool) != VK_SUCCESS) rt_fatal("vk: descriptor pool failed");
+        VkResult pr = pool ? VK_SUCCESS : vkCreateDescriptorPool(c->device, &pi, NULL, &pool);
+        if (pr != VK_SUCCESS) {
+            if (!vk_mem_refused(pr) || attempt == 3) rt_fatal("vk: descriptor pool failed (%d)", (int)pr);
+            refused++;   // the next round gives memory back or waits for spares
+            continue;
+        }
         r->pools[r->npools++] = pool;
     }
-    rt_fatal("vk: descriptor set allocation failed twice");
+    rt_fatal("vk: descriptor set allocation failed four times");
     return VK_NULL_HANDLE;
 }
 
@@ -5259,33 +5343,40 @@ static void op_draw_idx_ind(VkExec *ex, const p_draw_idx_ind *d) {
 // vertex and fragment stages only. The geometry stage runs as Vulkan's own (MacNativeGames and seedds/nxnative run it as
 // compute because Metal has none); task and mesh shaders run through VK_EXT_mesh_shader. Shaders are translated
 // synchronously and pipelines built on the draw's thread, so these draws are never skipped for a missing pipeline.
-// REKARINA_FOLIAGE_SHADOW_CULL=<layer>[f] (0 to 3, default 1; 3 turns it off): the foliage's mesh draws into the sun's
-// shadow cascades from this array layer on drop one side of their cards ("f": the front faces, else the back faces).
-// The game draws them double-sided, and stacks of alpha-tested cards seen from the sun reach about 1,000 million
-// fragments in one draw of the far cascade, where half the cards still cover the same texels. Cull mode is dynamic
-// state, so this needs no other pipeline.
+// REKARINA_FOLIAGE_SHADOW_CULL=<layer>[f] (0 to 3; 3 turns it off): the foliage's mesh draws into the sun's shadow
+// cascades from this array layer on drop one side of their cards ("f": the front faces, else the back faces). The game
+// draws them double-sided, and stacks of alpha-tested cards seen from the sun reach about 1,000 million fragments in one
+// draw of the far cascade. The cascades hold nothing but foliage (buildings, terrain and trunks are in the static map),
+// and a card is one plane: the cards whose culled side faces the sun cast no shadow at all, so from cascade 1 (about
+// 10 m) on every tree's and bush's shadow lost about half its cards, lighter and full of holes (players: shorter shadow
+// distance than other ports). Off by default on NVIDIA, where it bought no measurable frame time (vk_exec_draw.c
+// foliage_shadow_default); layer 1 elsewhere. Cull mode is dynamic state, so this needs no other pipeline.
+static int foliage_shadow_default(int other) { return vk_ctx()->props.vendorID == 0x10de ? 3 : other; }
 static void foliage_shadow_cull(const VkExec *ex, VkPipeState *s) {
     static int from = -1, face;
     if (from < 0) {
         const char *e = cfg_get("REKARINA_FOLIAGE_SHADOW_CULL");
-        from = e && *e ? atoi(e) : 1;
+        from = e && *e ? atoi(e) : foliage_shadow_default(1);
         face = e && strchr(e, 'f') ? NVN_FACE_FRONT : NVN_FACE_BACK;
     }
     if (!ex->color[0].image && ex->depth.image && (int)ex->depth.base_layer >= from && s->poly.cull == NVN_FACE_NONE)
         s->poly.cull = (unsigned)face;
 }
 
-// REKARINA_FOLIAGE_SHADOW_VRS (0 to 3, default 2; 3 turns it off): the foliage's mesh draws in the shadow cascades from this
-// array layer on shade one fragment per 2x2 pixels. A leaf's alpha test then runs a quarter as often, and the far
-// cascades' texels are metres across the forest floor, where the coarser cut-out does not show. A mesh pipeline has
-// the rate as dynamic state, so every mesh draw sets it.
+// REKARINA_FOLIAGE_SHADOW_VRS (0 to 3; 3 turns it off): the foliage's mesh draws in the shadow cascades from this array
+// layer on shade one fragment per 2x2 pixels. A leaf's alpha test then runs a quarter as often, and its cut-out is
+// decided per 2x2 block of texels: blocky leaf shadows from cascade 2 (about 32 m) on, and since the game fits its
+// cascades to the view every frame, the blocks land elsewhere on the leaves in each frame while the camera moves, and
+// on every sway of a leaf: the far trees' shadows flickered more (measured: docs/oot-notes.md, "Foliage shadows").
+// Off by default on NVIDIA (foliage_shadow_default), layer 2 elsewhere. A mesh pipeline has the rate as dynamic state,
+// so every mesh draw sets it.
 static void mesh_shading_rate(VkExec *ex) {
     static PFN_vkCmdSetFragmentShadingRateKHR fn;
     static int looked, from;
     if (!looked) {
         looked = 1;
         const char *e = cfg_get("REKARINA_FOLIAGE_SHADOW_VRS");
-        from = e && *e ? atoi(e) : 2;
+        from = e && *e ? atoi(e) : foliage_shadow_default(2);
         if (vk_ctx()->has_vrs)
             fn = (PFN_vkCmdSetFragmentShadingRateKHR)vkGetDeviceProcAddr(vk_ctx()->device, "vkCmdSetFragmentShadingRateKHR");
     }
@@ -5310,6 +5401,18 @@ static int mesh_task_cond(void) {
         const char *e = cfg_get("REKARINA_MESH_TASK_COND");
         on = e && *e && strcmp(e, "auto") ? atoi(e) != 0 : !vk_caps.amd_prop;
         if (!on) rt_log("vk_exec: draws through task shaders are drawn outside the game's render conditions (REKARINA_MESH_TASK_COND)");
+    }
+    return on;
+}
+
+// DEBUG-MESHCOND: REKARINA_MESH_COND=0 (a test, off by default): every mesh draw, not only those through a task shader,
+// is drawn outside the game's GPU render condition, for the lost devices on AMD's Windows driver in the scene's draw
+// stretch (the breadcrumb of the first such loss was a direct mesh draw under a condition, 2026-11-14).
+static int mesh_cond(void) {
+    static int on = -1;
+    if (on < 0) {
+        on = rt_knob("MESH_COND", "1");
+        if (!on) rt_log("vk_exec: every mesh draw is drawn outside the game's render conditions (REKARINA_MESH_COND=0)");
     }
     return on;
 }
@@ -5890,8 +5993,13 @@ static void op_draw_mesh(VkExec *ex, const p_draw_mesh *d, const p_draw_mesh_ind
     if (!big_ok) return;
     if (!vk_par_worker) vk_exec_frame.draws++;   // a diagnostic count: not written by every chunk's thread
     dt_stamp(ex, 0);   // DEBUG-DRAWTIME
-    int cond = !task_draw || mesh_task_cond();
-    if (cond) GPU_COND_BEGIN(ex);
+    int cond = (!task_draw || mesh_task_cond()) && mesh_cond();
+    if (cond) {
+        extern _Thread_local int vk_cond_mesh;   // DEBUG-CONDZERO (vk_exec_xfer.c)
+        vk_cond_mesh = 1;
+        GPU_COND_BEGIN(ex);
+        vk_cond_mesh = 0;
+    }
     mesh_shading_rate(ex);
     if (di) vk_pipeline_draw_mesh_indirect(ex->cb, ib, io);
     else vk_pipeline_draw_mesh(ex->cb, d->count);

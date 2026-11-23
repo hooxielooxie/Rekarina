@@ -10,10 +10,10 @@ extern "C" {
 #endif
 
 // Writes <game folder>/reports/rekarina-report-<date>-<time>.zip: system.txt (OS, CPU, RAM, GPU and driver, the device
-// profile, the build and game versions, the settings in effect, the shader cache's state), the logs of the last five
-// runs (each its last 16 MiB), rekarina.ini, the setup's record, the mods folder's names, and README.txt saying what is
-// inside. No save data and no game files; the user's name and home folder in any path are replaced. path (n bytes)
-// receives the zip's path. 1 on success.
+// profile, the build and game versions, the hero's latest place in OoT, the settings in effect, the shader cache's
+// state), the logs of the last five runs (each its last 16 MiB), rekarina.ini, the setup's record, the mods folder's
+// names, and README.txt saying what is inside. No save data and no game files; the user's name and home folder in any
+// path are replaced. path (n bytes) receives the zip's path. 1 on success.
 int report_make(char *path, size_t n);
 // The folder the reports go into (<game folder>/reports, made if missing). 0 on failure.
 int report_folder(char *out, size_t n);

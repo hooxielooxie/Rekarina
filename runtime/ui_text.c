@@ -145,7 +145,7 @@ static const char *const text_en[UI_TEXT_COUNT] = {
                                   "away. Spreads the shadow map over more ground: raise Shadow resolution with it. "
                                   "Takes effect at the next start.",
     [UI_MENU_GAME_ASPECT] = "Picture shape",
-    [UI_MENU_GAME_ASPECT_DESC] = "The shape the game draws: 16:9, the window's, 21:9 or 32:9. The camera sees more at the sides; the HUD, menus and movies stay 16:9 in the middle. After a restart.",
+    [UI_MENU_GAME_ASPECT_DESC] = "The shape the game draws: 16:9, the window's, 16:10, 21:9 or 32:9. Wider: the camera sees more at the sides and the HUD, menus and movies stay 16:9 in the middle. 16:10: the camera sees more above and below and they stay 16:9 across the whole width. After a restart.",
     [UI_MENU_GAME_RES] = "Picture height",
     [UI_MENU_GAME_RES_DESC] = "The height of the picture the game draws. After a restart.",
     [UI_MENU_GAME_RES_NATIVE] = "Window",
@@ -347,14 +347,27 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_WALK_SCALE] = "Walk scale",
     [UI_MENU_WALK_SCALE_DESC] = "The tilt the keyboard's sticks get while the walk key is held. Half is a walk, the "
                                 "full tilt a run.",
-    [UI_MENU_STICK_DASH] = "Dash on the left stick's press",
+    [UI_MENU_STICK_DASH] = "Dash (sprint) on the left stick's press",
     [UI_MENU_STICK_DASH_DESC] = "The game dashes while its A button is held; a press of A does the action at hand. On: "
                                 "a press of the left stick while it is tilted dashes until the stick comes back to the "
-                                "middle, and the dash key does the same on the keyboard while held. The game's button "
-                                "works as before, also during such a dash.",
+                                "middle or is pressed again, and the dash key does the same on the keyboard while held. "
+                                "The game's button works as before, also during such a dash.",
     [UI_MENU_DASH_KEY] = "Dash key",
     [UI_MENU_DASH_KEY_DESC] = "Held while a direction is held, the hero dashes. Works while dash on the left stick's "
                               "press is on.",
+    [UI_MENU_TEXT_SPEED] = "Text speed",
+    [UI_MENU_TEXT_SPEED_DESC] = "How fast the letters of the dialogue, signs and the companion's lines appear: the game's "
+                                "own pace, twice or four times as fast, or each page at once. Faster dialogue leaves out "
+                                "the pauses between phrases as well.",
+    [UI_MENU_TEXT_SPEED_NORMAL] = "Normal",
+    [UI_MENU_TEXT_SPEED_INSTANT] = "Instant",
+    [UI_MENU_STICK_SENS_DESC_OOT] = "Multiplies the game's own right-stick camera speed, at each of the game's camera "
+                                    "speed settings. The mouse keeps its own setting.",
+    [UI_MENU_VOICE_LANG] = "Voice language",
+    [UI_MENU_VOICE_LANG_DESC] = "Automatic: the voices of the game's own Voice language option, which is the text's "
+                                "language until it is changed in the game's options. A language here speaks in it "
+                                "whatever the text language is. Takes effect after a restart.",
+    [UI_MENU_VOICE_LANG_AUTO] = "Automatic (the game's option)",
     [UI_MENU_STICK_SENS] = "Stick camera speed",
     [UI_MENU_STICK_SENS_DESC] = "Multiplies the game's own right-stick camera speed, top speed included, at each of the "
                                 "game's five camera sensitivities. The mouse keeps its own setting.",
@@ -487,6 +500,12 @@ static const char *const text_en[UI_TEXT_COUNT] = {
                                  "Automatic picks by the video memory other programs leave free when the game starts.",
     [UI_MENU_TEX_QUALITY_AUTO] = "Automatic", [UI_MENU_TEX_QUALITY_FULL] = "Full", [UI_MENU_TEX_QUALITY_HALF] = "Half",
     [UI_MENU_TEX_QUALITY_QUARTER] = "Quarter",
+    [UI_MENU_SUN_SHADOW] = "Shadow resolution",
+    [UI_MENU_SUN_SHADOW_DESC] = "The size of the sun's shadow map for trees, bushes and grass: larger draws their shadows finer and "
+                                "calmer while the camera moves, for a little video memory. At 3072 the shadows nearest the hero "
+                                "also stay in place in the world. Automatic picks by the card's video memory: the game's own "
+                                "under 8 GB, 2200 with 8 or 10 GB, 3072 from 12 GB.",
+    [UI_MENU_SUN_SHADOW_AUTO] = "Automatic", [UI_MENU_SUN_SHADOW_GAME] = "Game (1600)",
     [UI_MENU_ASTC] = "ASTC texture decoding", [UI_MENU_ASTC_DESC] = "Where compressed ASTC textures are decoded.",
     [UI_MENU_ASTC_AUTO] = "Automatic", [UI_MENU_ASTC_GPU] = "GPU shader", [UI_MENU_ASTC_NATIVE] = "Native",
     [UI_MENU_ASTC_CPU] = "CPU",
@@ -534,6 +553,9 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_COPY_INFO] = "Copy system info",
     [UI_MENU_COPY_INFO_DESC] = "Copies GPU, driver, CPU, RAM and changed settings to the clipboard.",
     [UI_MENU_COPY_INFO_DONE] = "Copied", [UI_MENU_ACTION_FAILED] = "did not work",
+    [UI_MENU_LOG_PLACE] = "Log where I am",
+    [UI_MENU_LOG_PLACE_DESC] = "Writes the map and your position into the log and copies them, so a bug report can say where it happened.",
+    [UI_MENU_LOG_PLACE_DONE] = "Logged and copied",
     [UI_MENU_RESET] = "Reset all settings to defaults", [UI_MENU_RESET_DESC] = "Applies to every tab.",
     [UI_MENU_RESET_CONFIRM] = "Reset every setting to its default?", [UI_MENU_RESET_YES] = "Reset",
     [UI_MENU_RESET_NO] = "Cancel",
@@ -749,7 +771,7 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
                                   "Карта теней растягивается на большую площадь, поэтому вместе с этим поднимайте "
                                   "разрешение теней. Действует после перезапуска.",
     [UI_MENU_GAME_ASPECT] = "Форма картинки",
-    [UI_MENU_GAME_ASPECT_DESC] = "Какой формы картинку рисует игра: 16:9, по окну, 21:9 или 32:9. Камера видит шире, а интерфейс, меню и ролики остаются в центре 16:9. После перезапуска.",
+    [UI_MENU_GAME_ASPECT_DESC] = "Какой формы картинку рисует игра: 16:9, по окну, 16:10, 21:9 или 32:9. Шире: камера видит больше по бокам, а интерфейс, меню и ролики остаются в центре 16:9. 16:10: камера видит больше сверху и снизу, а они остаются 16:9 во всю ширину. После перезапуска.",
     [UI_MENU_GAME_RES] = "Высота картинки",
     [UI_MENU_GAME_RES_DESC] = "Высота картинки, которую рисует игра. После перезапуска.",
     [UI_MENU_GAME_RES_NATIVE] = "По окну",
@@ -950,11 +972,25 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
     [UI_MENU_STICK_DASH] = "Рывок нажатием левого стика",
     [UI_MENU_STICK_DASH_DESC] = "В игре рывок идёт, пока удерживается кнопка A, а нажатие A — действие рядом "
                                 "(поговорить, открыть). Вкл.: нажатие левого стика при наклоне даёт рывок, пока стик "
-                                "не вернётся в центр; клавиша рывка делает то же на клавиатуре, пока удерживается. "
+                                "не вернётся в центр или не будет нажат снова; клавиша рывка делает то же на "
+                                "клавиатуре, пока удерживается. "
                                 "Кнопка игры работает как раньше, и во время такого рывка тоже.",
     [UI_MENU_DASH_KEY] = "Клавиша рывка",
     [UI_MENU_DASH_KEY_DESC] = "Удерживайте вместе с направлением: персонаж делает рывок. Работает, когда включён "
                               "рывок нажатием левого стика.",
+    [UI_MENU_TEXT_SPEED] = "Скорость текста",
+    [UI_MENU_TEXT_SPEED_DESC] = "Как быстро появляются буквы диалогов, табличек и реплик спутницы: в темпе игры, вдвое "
+                                "или вчетверо быстрее или сразу всей страницей. «Быстрые диалоги» вдобавок убирают паузы "
+                                "между фразами.",
+    [UI_MENU_TEXT_SPEED_NORMAL] = "Обычная",
+    [UI_MENU_TEXT_SPEED_INSTANT] = "Мгновенно",
+    [UI_MENU_STICK_SENS_DESC_OOT] = "Умножает скорость поворота камеры правым стиком при любой настройке скорости камеры "
+                                    "в игре. У мыши своя настройка.",
+    [UI_MENU_VOICE_LANG] = "Язык озвучки",
+    [UI_MENU_VOICE_LANG_DESC] = "Автоматически: голоса по настройке «Язык озвучки» самой игры, а она равна языку текста, "
+                                "пока её не изменят в настройках игры. Выбранный здесь язык звучит при любом языке "
+                                "текста. Действует после перезапуска.",
+    [UI_MENU_VOICE_LANG_AUTO] = "Автоматически (настройка игры)",
     [UI_MENU_STICK_SENS] = "Скорость камеры (стик)",
     [UI_MENU_STICK_SENS_DESC] = "Умножает скорость поворота камеры правым стиком, включая наибольшую, при каждой из пяти "
                                 "чувствительностей камеры в игре. На мышь не влияет.",
@@ -1091,6 +1127,12 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
                                  "видеопамяти меньше. «Автоматически» выбирает по видеопамяти, свободной от других программ при запуске игры.",
     [UI_MENU_TEX_QUALITY_AUTO] = "Автоматически", [UI_MENU_TEX_QUALITY_FULL] = "Полное", [UI_MENU_TEX_QUALITY_HALF] = "Половина",
     [UI_MENU_TEX_QUALITY_QUARTER] = "Четверть",
+    [UI_MENU_SUN_SHADOW] = "Разрешение теней",
+    [UI_MENU_SUN_SHADOW_DESC] = "Размер карты теней от солнца для деревьев, кустов и травы: чем больше, тем тоньше их тени и тем "
+                                "спокойнее они, пока камера движется, ценой небольшой доли видеопамяти. При 3072 ближайшие к "
+                                "герою тени к тому же стоят на месте в мире. «Автоматически» выбирает по видеопамяти карты: "
+                                "размер игры при меньше чем 8 ГБ, 2200 при 8 или 10 ГБ, 3072 от 12 ГБ.",
+    [UI_MENU_SUN_SHADOW_AUTO] = "Автоматически", [UI_MENU_SUN_SHADOW_GAME] = "Игра (1600)",
     [UI_MENU_ASTC] = "Распаковка текстур ASTC", [UI_MENU_ASTC_DESC] = "Где распаковываются сжатые текстуры ASTC.",
     [UI_MENU_ASTC_AUTO] = "Автоматически", [UI_MENU_ASTC_GPU] = "Шейдер GPU", [UI_MENU_ASTC_NATIVE] = "Аппаратно",
     [UI_MENU_ASTC_CPU] = "Процессор",
@@ -1140,6 +1182,9 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
     [UI_MENU_COPY_INFO] = "Копировать сведения о системе",
     [UI_MENU_COPY_INFO_DESC] = "Копирует в буфер обмена видеокарту, драйвер, процессор, память и изменённые настройки.",
     [UI_MENU_COPY_INFO_DONE] = "Скопировано", [UI_MENU_ACTION_FAILED] = "не получилось",
+    [UI_MENU_LOG_PLACE] = "Записать, где я",
+    [UI_MENU_LOG_PLACE_DESC] = "Пишет в журнал карту и ваше место на ней и копирует их, чтобы в отчёте об ошибке было видно, где она случилась.",
+    [UI_MENU_LOG_PLACE_DONE] = "Записано и скопировано",
     [UI_MENU_RESET] = "Сбросить все настройки", [UI_MENU_RESET_DESC] = "Действует на все вкладки.",
     [UI_MENU_RESET_CONFIRM] = "Сбросить все настройки к значениям по умолчанию?", [UI_MENU_RESET_YES] = "Сбросить",
     [UI_MENU_RESET_NO] = "Отмена",
@@ -1498,7 +1543,7 @@ static const char *const text_pt_br[UI_TEXT_COUNT] = {
     [UI_MENU_HINT_TAB] = "Seção", [UI_MENU_HINT_CHANGE] = "Alterar", [UI_MENU_HINT_DEFAULT] = "Padrão",
     [UI_MENU_HINT_BACK] = "Voltar",
     [UI_MENU_GAME_ASPECT] = "Formato da imagem",
-    [UI_MENU_GAME_ASPECT_DESC] = "O formato que o jogo desenha: 16:9, o da janela, 21:9 ou 32:9. A câmera vê mais nas laterais; o HUD, os menus e os vídeos ficam em 16:9 no centro. Após reiniciar.",
+    [UI_MENU_GAME_ASPECT_DESC] = "O formato que o jogo desenha: 16:9, o da janela, 16:10, 21:9 ou 32:9. Mais largo: a câmera vê mais nas laterais e o HUD, os menus e os vídeos ficam em 16:9 no centro. 16:10: a câmera vê mais em cima e embaixo e eles ficam em 16:9 em toda a largura. Após reiniciar.",
     [UI_MENU_GAME_RES] = "Altura da imagem",
     [UI_MENU_GAME_RES_DESC] = "A altura da imagem que o jogo desenha. Após reiniciar.",
     [UI_MENU_GAME_RES_NATIVE] = "Janela",
@@ -1557,6 +1602,12 @@ static const char *const text_pt_br[UI_TEXT_COUNT] = {
                                  "Automático escolhe pela memória de vídeo que os outros programas deixam livre quando o jogo inicia.",
     [UI_MENU_TEX_QUALITY_AUTO] = "Automático", [UI_MENU_TEX_QUALITY_FULL] = "Completa", [UI_MENU_TEX_QUALITY_HALF] = "Metade",
     [UI_MENU_TEX_QUALITY_QUARTER] = "Um quarto",
+    [UI_MENU_SUN_SHADOW] = "Resolução das sombras",
+    [UI_MENU_SUN_SHADOW_DESC] = "O tamanho do mapa de sombras do sol para árvores, arbustos e grama: maior deixa as sombras mais "
+                                "finas e mais calmas enquanto a câmera se move, por um pouco de memória de vídeo. Em 3072 as "
+                                "sombras mais próximas do herói também ficam paradas no mundo. Automático escolhe pela memória "
+                                "de vídeo da placa: o tamanho do jogo abaixo de 8 GB, 2200 com 8 ou 10 GB, 3072 a partir de 12 GB.",
+    [UI_MENU_SUN_SHADOW_AUTO] = "Automático", [UI_MENU_SUN_SHADOW_GAME] = "Jogo (1600)",
     [UI_MENU_ASTC] = "Decodificação de texturas ASTC",
     [UI_MENU_ASTC_DESC] = "Onde as texturas comprimidas em ASTC são decodificadas.",
     [UI_MENU_ASTC_AUTO] = "Automático", [UI_MENU_ASTC_GPU] = "Shader da GPU", [UI_MENU_ASTC_NATIVE] = "Nativo",
@@ -1734,11 +1785,25 @@ static const char *const text_pt_br[UI_TEXT_COUNT] = {
     [UI_MENU_STICK_DASH] = "Disparada ao apertar o analógico esquerdo",
     [UI_MENU_STICK_DASH_DESC] = "O jogo dispara enquanto o botão A é segurado; um toque em A faz a ação do momento "
                                 "(falar, abrir). Ligado: apertar o analógico esquerdo inclinado dispara até ele voltar "
-                                "ao centro, e a tecla de disparada faz o mesmo no teclado enquanto segurada. O botão "
+                                "ao centro ou ser apertado de novo, e a tecla de disparada faz o mesmo no teclado "
+                                "enquanto segurada. O botão "
                                 "do jogo funciona como antes, também durante essa disparada.",
     [UI_MENU_DASH_KEY] = "Tecla de disparada",
     [UI_MENU_DASH_KEY_DESC] = "Segurada junto com uma direção, o herói dispara. Funciona com a disparada ao apertar o "
                               "analógico esquerdo ligada.",
+    [UI_MENU_TEXT_SPEED] = "Velocidade do texto",
+    [UI_MENU_TEXT_SPEED_DESC] = "A rapidez com que aparecem as letras dos diálogos, placas e falas da companheira: o "
+                                "ritmo do jogo, duas ou quatro vezes mais rápido, ou cada página de uma vez. Diálogos "
+                                "mais rápidos também removem as pausas entre as frases.",
+    [UI_MENU_TEXT_SPEED_NORMAL] = "Normal",
+    [UI_MENU_TEXT_SPEED_INSTANT] = "Instantâneo",
+    [UI_MENU_STICK_SENS_DESC_OOT] = "Multiplica a velocidade da câmera no analógico direito, em cada ajuste de velocidade "
+                                    "de câmera do jogo. O mouse mantém o seu próprio ajuste.",
+    [UI_MENU_VOICE_LANG] = "Idioma das vozes",
+    [UI_MENU_VOICE_LANG_DESC] = "Automático: as vozes da opção Idioma das vozes do próprio jogo, que é o idioma do texto "
+                                "até ser mudada nas opções do jogo. Um idioma aqui fala nele qualquer que seja o idioma "
+                                "do texto. Vale após reiniciar.",
+    [UI_MENU_VOICE_LANG_AUTO] = "Automático (opção do jogo)",
     [UI_MENU_OV_SCALE_DOWN] = "bilinear (o FSR só amplia)",
     [UI_MENU_HDR_HUE] = "Correção de matiz dos realces",
     [UI_MENU_HDR_HUE_DESC] = "Cores fortes como fogo e faíscas vão para o branco como na imagem SDR do próprio jogo e "
@@ -2287,6 +2352,11 @@ static const char *const text_zh_hans[UI_TEXT_COUNT] = {
                                  "“自动”根据游戏启动时其他程序留下的可用显存来选择。",
     [UI_MENU_TEX_QUALITY_AUTO] = "自动", [UI_MENU_TEX_QUALITY_FULL] = "完整", [UI_MENU_TEX_QUALITY_HALF] = "一半",
     [UI_MENU_TEX_QUALITY_QUARTER] = "四分之一",
+    [UI_MENU_SUN_SHADOW] = "阴影分辨率",
+    [UI_MENU_SUN_SHADOW_DESC] = "树木、灌木和草所用的太阳阴影贴图尺寸：越大阴影越细腻，镜头移动时越稳定，只多占一点显存。"
+                                "3072 时主角附近的阴影还会固定在世界中。“自动”按显卡的显存选择：8 GB 以下为游戏原尺寸，"
+                                "8 或 10 GB 为 2200，12 GB 及以上为 3072。",
+    [UI_MENU_SUN_SHADOW_AUTO] = "自动", [UI_MENU_SUN_SHADOW_GAME] = "游戏 (1600)",
     [UI_MENU_ASTC] = "ASTC 纹理解码",
     [UI_MENU_ASTC_DESC] = "压缩的 ASTC 纹理在哪里解码。",
     [UI_MENU_ASTC_AUTO] = "自动",
@@ -2466,9 +2536,19 @@ static const char *const text_zh_hans[UI_TEXT_COUNT] = {
     [UI_MENU_WALK_SCALE_DESC] = "按住步行键时键盘摇杆的推动幅度。一半为走路，推满为奔跑。",
     [UI_MENU_STICK_DASH] = "按下左摇杆冲刺",
     [UI_MENU_STICK_DASH_DESC] = "游戏中按住 A 键为冲刺，单按 A 为当前动作（交谈、打开等）。开启后：推动左摇杆时按下它即冲刺，"
-                                "直到摇杆回到中间；键盘上按住冲刺键效果相同。游戏原本的按键照常使用，冲刺途中也一样。",
+                                "直到摇杆回到中间或再次按下；键盘上按住冲刺键效果相同。游戏原本的按键照常使用，冲刺途中也一样。",
     [UI_MENU_DASH_KEY] = "冲刺键",
     [UI_MENU_DASH_KEY_DESC] = "与方向一同按住时，主角冲刺。需开启“按下左摇杆冲刺”。",
+    [UI_MENU_TEXT_SPEED] = "文字速度",
+    [UI_MENU_TEXT_SPEED_DESC] = "对话、告示牌和同伴台词的文字出现速度：游戏原本的节奏、两倍或四倍速，或整页立即显示。"
+                                "“更快的对话”还会去掉句子之间的停顿。",
+    [UI_MENU_TEXT_SPEED_NORMAL] = "正常",
+    [UI_MENU_TEXT_SPEED_INSTANT] = "立即",
+    [UI_MENU_STICK_SENS_DESC_OOT] = "在游戏的每档视角速度设置下，倍增右摇杆的视角转动速度。鼠标使用自己的设置。",
+    [UI_MENU_VOICE_LANG] = "语音语言",
+    [UI_MENU_VOICE_LANG_DESC] = "自动：使用游戏自身“语音语言”选项的语音，在游戏选项中更改之前它与文字语言相同。在此选择的"
+                                "语言无论文字语言如何都会使用。重启后生效。",
+    [UI_MENU_VOICE_LANG_AUTO] = "自动（游戏的选项）",
     [UI_MENU_OV_SCALE_DOWN] = "双线性（FSR 只能放大）",
     [UI_MENU_HDR_HUE] = "高光色调校正",
     [UI_MENU_HDR_HUE_DESC] = "火焰、火花等明亮色彩像游戏自身的 SDR 画面一样趋向白色，与它们发出的光一致；0 保持完全饱和。",

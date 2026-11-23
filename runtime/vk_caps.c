@@ -54,12 +54,18 @@ void vk_caps_driver(VkPhysicalDevice p) {
 // driver boots with GPL from a cold cache and fast-links without a failure, while with GPL off every new pipeline is
 // built whole on the draw's path (frames of 0.5-1.2 s on an RX 6600, issue #381). Savage Wind Recomp turns GPL off on
 // RDNA 4 under RADV for a GPU hang at the title screen.
+// That branch (AMD's Windows driver with its own shader compiler: RX 5000 / 6000 and RDNA 2 integrated GPUs) then
+// crashed inside amdvlk64.dll while linking a pipeline from stage libraries in play, as new effects came up (two RX 6600
+// players on 1.2.9: +0x21c4c42, +0x21ee870, +0x2eac8b4, with NonUniform on and off). One of them crashed every time
+// the first dungeon's larvae dropped; with REKARINA_GPL=0 she went through the dungeon and its boss. So GPL is off by
+// default on that branch, at the cost of those first-use frames; REKARINA_GPL=1 turns it on there.
 int vk_caps_gpl(const VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT *f,
                 const VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT *p) {
     gpl_lib = f->graphicsPipelineLibrary;
     gpl_fast = p->graphicsPipelineLibraryFastLinking;
     const char *e = cfg_get("REKARINA_GPL");
-    vk_caps.gpl = gpl_lib && gpl_fast && !(e && !strcmp(e, "0"));
+    int want = e && *e ? strcmp(e, "0") != 0 : !vk_caps.amd_sc;
+    vk_caps.gpl = gpl_lib && gpl_fast && want;
     return vk_caps.gpl;
 }
 
@@ -160,7 +166,9 @@ void vk_caps_init(VkCtx *c) {
            depth_ok(p, VK_FORMAT_D24_UNORM_S8_UINT), depth_ok(p, VK_FORMAT_X8_D24_UNORM_PACK32), depth_ok(p, VK_FORMAT_D32_SFLOAT),
            depth_ok(p, VK_FORMAT_D32_SFLOAT_S8_UINT));
     rt_log("vk caps: gpl %s fast-link %s (graphicsPipelineLibrary %u%s)", vk_caps.gpl ? "yes" : "no",
-           gpl_fast ? "yes" : "no", (unsigned)gpl_lib, !gpl_lib || !gpl_fast || vk_caps.gpl ? "" : ", off by REKARINA_GPL=0");
+           gpl_fast ? "yes" : "no", (unsigned)gpl_lib, !gpl_lib || !gpl_fast || vk_caps.gpl ? ""
+           : cfg_get("REKARINA_GPL") && *cfg_get("REKARINA_GPL") ? ", off by REKARINA_GPL=0"
+                                                                   : ", off on this AMD driver branch (REKARINA_GPL=1 turns it on)");
     rt_log("vk caps: fallbacks: float64 %s, storage buffers %s %u, subgroup pin %u on stages %#x, translator subgroup vs/fs/cs %u/%u/%u",
            vk_caps.float64 ? "native" : "softfloat64", vk_caps.sbuf_align ? "rounded down to" : "exact, alignment",
            (unsigned)l->minStorageBufferOffsetAlignment, want, (unsigned)vk_caps.sg_pin_stages, told[0], told[1], told[2]);

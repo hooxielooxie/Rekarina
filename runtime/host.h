@@ -232,6 +232,9 @@ int mem_frozen(uint64_t a);                                // the 2 MiB region o
 void mem_thaw(uint64_t a, uint64_t n);                     // makes the frozen regions over [a, a+n) writable again;
                                                            // before a kernel write (file read) into guest memory
 void mem_freeze_stats(uint64_t *frozen, uint64_t *freezes, uint64_t *fault_thaws, uint64_t *other_thaws);
+void mem_heap_need(uint64_t a, uint64_t n);                // commits the heap's reserved regions over [a, a+n): before
+                                                           // the kernel reads a guest buffer (a file write from it)
+void mem_heap_commit(uint64_t *committed, uint64_t *size); // the heap's committed bytes and its size
 // GPU result watch (REKARINA_RESULT_WATCH=1, a diagnostic for running frames ahead of the GPU): the guest pages that hold a
 // result the GPU produces (counter reports, events) are made inaccessible when the replay records the command and
 // accessible again when the completion thread writes the value; the first access before that is logged with the
@@ -414,7 +417,11 @@ void res_sizes(unsigned out[2], unsigned scene[2]);      // the output and scene
 int res_is_16x9(unsigned w, unsigned h);                   // within 1% of 16:9 (the test res_init and romfs.c share)
 int res_wants_wide_overlay(const unsigned out[2]);         // not 16:9 on a game version with the camera aspect patch
 void res_wanted(unsigned out[2]);                          // the output size REKARINA_OUTPUT_RES asks for
+double wide_fov_factor(void);                              // widescreen.c: the vertical angle's factor of a narrower picture
 void res_fov_live(void);                                   // REKARINA_FOV to the camera (set fov); on a settings change
+void oot_options_live(void);                               // OoT: text speed, stick camera speed (oot_options.c)
+void rt_exit_guard(const char *why);                       // an exit path began: the process ends within the grace (main.c)
+float oot_camera_speed(void);                              // OoT: the stick camera speed in effect, 1 while camspeed is off
 // ---- code patches (patches.c) and the frame step (frame_rate.c)
 void rt_patches_init(void);                                // after ldr_load: switches from the environment, the patch
                                                            // page committed; logs the sets

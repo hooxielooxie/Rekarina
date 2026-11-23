@@ -133,7 +133,7 @@ void vk_crumbs_report(void) {
 // records changed pipeline state also notes the shaders of a pass's first draw. A full barrier already precedes every
 // pass and dispatch (vk_exec.c vk_exec_pass_begin, vk_exec_draw.c op_dispatch), so the end-of-pipe write adds no wait.
 static VkPassMark ring[VK_PASS_MARKS];
-static uint32_t seq;                        // marks made; only the replay thread writes it
+static uint32_t seq;                        // marks made; the replay thread and chunk threads take ids atomically
 
 // REKARINA_PASS_CRUMBS: unset, buffer marks where VK_AMD_buffer_marker exists; 1, also NVIDIA checkpoints; 0, neither.
 // After a run whose graphics device was lost (report.c report_last_run_lost_device: logs/rekarina.1.log at this start),
@@ -305,11 +305,12 @@ void vk_pass_mark_cmd(VkCommandBuffer cb, uint32_t id, int end) {
 
 VkPassMark *vk_pass_mark_begin(VkCommandBuffer cb, int kind, uint64_t fence) {
     if (!vk_pass_marks_on || !cb) return NULL;
-    uint32_t id = ++seq;
-    if (!id) id = ++seq;   // 0 means no mark
-    pt_mark(id);
+    uint32_t id = __atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED);
+    if (!id) id = __atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED);   // 0 means no mark
+    if (kind != VK_MARK_CHUNK) pt_mark(id);   // the pass timing's state belongs to the replay thread
     VkPassMark *m = &ring[id & (VK_PASS_MARKS - 1)];
     m->id = id, m->kind = (uint8_t)kind, m->fence = fence, m->draws = UINT32_MAX;
+    m->chunk = m->nchunks = 0, m->mesh_draws = m->cond_draws = m->stretch_draws = 0;
     rec_pass_mark(cb, id, 0);
     return m;
 }
@@ -360,7 +361,7 @@ static void describe_mark(uint32_t id, char *o, size_t size) {
         snprintf(o, size, "no record (a later mark took its slot)");
         return;
     }
-    if (m->kind >= VK_MARK_PROLOGUE) {
+    if (m->kind >= VK_MARK_PROLOGUE && m->kind <= VK_MARK_WBCOPY) {
         static const char *const k[] = {"mirror prologue", "write-back and merges", "merge dispatches", "write-back copies"};
         snprintf(o, size, "%s of submission %llu", k[m->kind - VK_MARK_PROLOGUE], (unsigned long long)m->fence);
         return;
@@ -370,22 +371,35 @@ static void describe_mark(uint32_t id, char *o, size_t size) {
                  (unsigned long long)m->fence, m->w, m->h, m->d, m->w ? "" : " (indirect)", shader_id(m->first[0]));
         return;
     }
-    size_t n = (size_t)snprintf(o, size, "pass %u of submission %llu: %ux%u, %u layer%s, colour formats", m->step,
-                                (unsigned long long)m->fence, m->w, m->h, m->d, m->d == 1 ? "" : "s");
+    size_t n;
+    if (m->kind == VK_MARK_CHUNK)
+        n = (size_t)snprintf(o, size, "chunk %u of up to %u of the draw stretch after pass %u of submission %llu: %ux%u, %u layer%s, colour formats",
+                             m->chunk + 1u, m->nchunks, m->step, (unsigned long long)m->fence, m->w, m->h, m->d, m->d == 1 ? "" : "s");
+    else
+        n = (size_t)snprintf(o, size, "pass %u of submission %llu: %ux%u, %u layer%s, colour formats", m->step,
+                             (unsigned long long)m->fence, m->w, m->h, m->d, m->d == 1 ? "" : "s");
     for (int i = 0; i < m->ncolor && i < 8 && n < size; i++)
         n += (size_t)snprintf(o + n, size - n, "%s%d", i ? "," : " ", (int)m->color[i]);
     if (!m->ncolor && n < size) n += (size_t)snprintf(o + n, size - n, " none");
     if (n < size) n += (size_t)snprintf(o + n, size - n, ", depth format %d", (int)m->depth);
     if (n >= size) return;
     if (m->draws == UINT32_MAX)
-        snprintf(o + n, size - n, ", still recording; first draw vs %016llx fs %016llx", shader_id(m->first[0]),
-                 shader_id(m->first[1]));
+        n += (size_t)snprintf(o + n, size - n, ", still recording; first draw vs %016llx fs %016llx", shader_id(m->first[0]),
+                              shader_id(m->first[1]));
     else if (!m->draws)
-        snprintf(o + n, size - n, ", no draws");
+        n += (size_t)snprintf(o + n, size - n, ", no draws");
     else
-        snprintf(o + n, size - n, ", %u draws; first vs %016llx fs %016llx, last vs %016llx fs %016llx", m->draws,
-                 shader_id(m->first[0]), shader_id(m->first[1]), shader_id(m->last[0]), shader_id(m->last[1]));
+        n += (size_t)snprintf(o + n, size - n, ", %u draws; first vs %016llx fs %016llx, last vs %016llx fs %016llx", m->draws,
+                              shader_id(m->first[0]), shader_id(m->first[1]), shader_id(m->last[0]), shader_id(m->last[1]));
+    if (n >= size) return;
+    if (m->kind == VK_MARK_CHUNK && m->draws != UINT32_MAX)
+        snprintf(o + n, size - n, " (%u through mesh shaders, %u under a GPU render condition)", m->mesh_draws, m->cond_draws);
+    else if (m->kind == VK_MARK_PASS && m->nchunks)
+        snprintf(o + n, size - n, "; a draw stretch of %u draws in up to %u chunks follows it (the chunks have marks of their own)",
+                 m->stretch_draws, m->nchunks);
 }
+
+void vk_pass_mark_text(uint32_t id, char *o, size_t size) { describe_mark(id, o, size); }
 
 VkMarkImage vk_pass_mark_image(const void *tex_image) {
     const VkTexImage *t = tex_image;
@@ -409,7 +423,7 @@ static size_t mark_image_text(const VkMarkImage *i, char *o, size_t size) {
 void vk_pass_mark_detail(uint32_t id, char *o, size_t size) {
     const VkPassMark *m = vk_pass_mark_record(id);
     o[0] = 0;
-    if (!m || m->kind != VK_MARK_PASS || !(m->tgt.flags & VK_MARK_IMG_SET)) return;
+    if (!m || (m->kind != VK_MARK_PASS && m->kind != VK_MARK_CHUNK) || !(m->tgt.flags & VK_MARK_IMG_SET)) return;
     uint32_t vk_texture_image_serial_now(void);
     size_t n = (size_t)snprintf(o, size, "vk:   mark %u renders into ", (unsigned)id);
     if (n < size) n += mark_image_text(&m->tgt, o + n, size - n);

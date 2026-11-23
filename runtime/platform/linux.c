@@ -513,6 +513,7 @@ uint64_t plat_counter_hz(void) { return 1000000000u; }
 // inherit it from the thread that creates them.
 void plat_timer_1ms(void) { prctl(PR_SET_TIMERSLACK, 1000ul, 0, 0, 0); }
 int plat_power_full(void) { return 0; }
+int plat_ws_floor(uint64_t mb, unsigned long *err) { (void)mb, *err = 0; return 0; }   // Linux has no such control
 
 // clock_nanosleep wakes within the timer slack (50 us by default) of its deadline; the last PLAT_SPIN_NS are spent
 // yielding so the deadline is met closely, as on Windows.
@@ -1307,6 +1308,9 @@ void plat_mem_fault_hook(int (*fn)(uint64_t addr)) {
     fault_install();
 }
 
+// Linux charges no commit for a read-write mapping until its pages are touched: the guest heap is committed up front.
+int plat_mem_commit_hook(int (*fn)(uint64_t addr)) { (void)fn; return 0; }
+
 void plat_crash_hook(void (*fn)(const PlatCrash *c)) {
     crash_fn = fn;
     fault_install();
@@ -1685,6 +1689,12 @@ void plat_exit(int code) {
 #ifdef REKARINA_PGO_GEN
     __llvm_profile_dump();
 #endif
+    fflush(stdout);
+    fflush(stderr);
+    _exit(code);
+}
+
+void plat_terminate(int code) {
     fflush(stdout);
     fflush(stderr);
     _exit(code);

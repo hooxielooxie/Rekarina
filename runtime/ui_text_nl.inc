@@ -445,6 +445,12 @@
                                  "Automatisch kiest op basis van het videogeheugen dat andere programma's vrijlaten als het spel start.",
     [UI_MENU_TEX_QUALITY_AUTO] = "Automatisch", [UI_MENU_TEX_QUALITY_FULL] = "Volledig", [UI_MENU_TEX_QUALITY_HALF] = "Half",
     [UI_MENU_TEX_QUALITY_QUARTER] = "Kwart",
+    [UI_MENU_SUN_SHADOW] = "Schaduwresolutie",
+    [UI_MENU_SUN_SHADOW_DESC] = "De grootte van de shadow map van de zon voor bomen, struiken en gras: groter tekent hun schaduwen "
+                                "fijner en rustiger terwijl de camera beweegt, voor wat videogeheugen. Bij 3072 blijven de schaduwen "
+                                "het dichtst bij de held ook vast in de wereld staan. Automatisch kiest op het videogeheugen van de "
+                                "kaart: de grootte van het spel onder 8 GB, 2200 bij 8 of 10 GB, 3072 vanaf 12 GB.",
+    [UI_MENU_SUN_SHADOW_AUTO] = "Automatisch", [UI_MENU_SUN_SHADOW_GAME] = "Spel (1600)",
     [UI_MENU_ASTC] = "ASTC-texturen decoderen", [UI_MENU_ASTC_DESC] = "Waar gecomprimeerde ASTC-texturen worden gedecodeerd.",
     [UI_MENU_ASTC_AUTO] = "Automatisch", [UI_MENU_ASTC_GPU] = "GPU-shader", [UI_MENU_ASTC_NATIVE] = "Native",
     [UI_MENU_ASTC_CPU] = "CPU",

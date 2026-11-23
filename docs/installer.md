@@ -457,6 +457,26 @@ down). The source is never changed.
 
 `python -m unittest installer.saves_test` runs it on made-up folders.
 
+### The Versions page: an earlier release
+
+The home screen's update plate opens **Versions** (`gui_oot.py` `build_versions_stage`): every published release,
+the newest first, with its date and notes, the one this folder runs marked. Installing one, an earlier release
+included, is the launcher's own update with that release's files (`update.install_version`, which calls
+`update.install`): the archive is downloaded and checked against the release's SHA256SUMS signed with one of the
+project's keys, exactly as an update is, `stage()` takes only an archive that holds the version asked for, and the
+launcher exe swaps it in at the next start. The list is the site's history (`releases.json` beside `latest.json`,
+`website/publish_release.py`: each version's files under `dl.rekarina.dev/releases/<version>/`), else GitHub's list
+of releases (`update.ask_releases`). A history record that names its translator identity (`xlate_id`, the setup
+archive's `bin/rekarina_xlate.id`, recorded from 2.0 on) lets the page say whether going there prepares the shaders
+again; for the records before it the page says that it does not know.
+
+An earlier release stays: `launcher.json` keeps `"kept_version"`, and while the folder runs that version `update.check`
+asks nothing, offers no update and writes the folder's own version as update.json's `"latest"`, so the game's "a
+newer version is out" notice stays quiet. **Check for updates** (`check(force=True)`), installing the newest from the
+page, or another version running in the folder lets it go. A release from before this page does not know the flag and
+offers updates again by itself. `python -m unittest installer.launcher_test.VersionsTest` installs 1.0.1 over 1.0.2
+from a local copy of the site and goes back to the newest.
+
 The setup folder for other machines is made by `tools/make_rekarina_release.py --from <an unpacked TotK-Setup release>
 --out <folder>`: that release's bundled Python 3.14 and llvm-mingw, this tree's runtime sources, tools, lifter and
 installer, the translator, the dependencies' headers and libraries, the execution profile and

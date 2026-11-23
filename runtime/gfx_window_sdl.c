@@ -131,9 +131,12 @@ static void refresh_rate_update(void) {
     gfx_window_set_refresh(hz);
 }
 
+// Before the window exists (widescreen.c at start): the primary display, where a new window opens, once SDL's video
+// is up; 0 before that.
 int gfx_window_monitor_size(int *w, int *h) {
-    if (!g_win) return 0;
-    const SDL_DisplayMode *m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(g_win));
+    SDL_DisplayID d = g_win ? SDL_GetDisplayForWindow(g_win) : SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetPrimaryDisplay() : 0;
+    if (!d) return 0;
+    const SDL_DisplayMode *m = SDL_GetCurrentDisplayMode(d);
     if (!m) return 0;
     *w = (int)(m->w * m->pixel_density + 0.5f);
     *h = (int)(m->h * m->pixel_density + 0.5f);

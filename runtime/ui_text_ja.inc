@@ -425,6 +425,12 @@
                                  "「自動」は、ゲームの起動時にほかのプログラムが残している空きビデオメモリに応じて選びます。",
     [UI_MENU_TEX_QUALITY_AUTO] = "自動", [UI_MENU_TEX_QUALITY_FULL] = "フル", [UI_MENU_TEX_QUALITY_HALF] = "1/2",
     [UI_MENU_TEX_QUALITY_QUARTER] = "1/4",
+    [UI_MENU_SUN_SHADOW] = "影の解像度",
+    [UI_MENU_SUN_SHADOW_DESC] = "木・茂み・草に使う太陽のシャドウマップのサイズです。大きいほど影が細かくなり、カメラが動くときも"
+                                "落ち着きます（ビデオメモリを少し使います）。3072 では主人公の近くの影がワールドに固定されます。"
+                                "「自動」はグラフィックカードのビデオメモリで選びます：8 GB 未満はゲーム標準、8 GB か 10 GB は "
+                                "2200、12 GB 以上は 3072。",
+    [UI_MENU_SUN_SHADOW_AUTO] = "自動", [UI_MENU_SUN_SHADOW_GAME] = "ゲーム標準 (1600)",
     [UI_MENU_ASTC] = "ASTCテクスチャのデコード", [UI_MENU_ASTC_DESC] = "圧縮されたASTCテクスチャをどこでデコードするかを選びます。",
     [UI_MENU_ASTC_AUTO] = "自動", [UI_MENU_ASTC_GPU] = "GPUシェーダー", [UI_MENU_ASTC_NATIVE] = "ネイティブ",
     [UI_MENU_ASTC_CPU] = "CPU",

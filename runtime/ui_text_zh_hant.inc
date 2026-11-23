@@ -423,6 +423,11 @@
                                  "「自動」依遊戲啟動時其他程式留下的可用顯示記憶體來選擇。",
     [UI_MENU_TEX_QUALITY_AUTO] = "自動", [UI_MENU_TEX_QUALITY_FULL] = "完整", [UI_MENU_TEX_QUALITY_HALF] = "一半",
     [UI_MENU_TEX_QUALITY_QUARTER] = "四分之一",
+    [UI_MENU_SUN_SHADOW] = "陰影解析度",
+    [UI_MENU_SUN_SHADOW_DESC] = "樹木、灌木和草所用的太陽陰影貼圖尺寸：越大陰影越細緻，鏡頭移動時越穩定，只多佔一點顯示記憶體。"
+                                "3072 時主角附近的陰影還會固定在世界中。「自動」依顯示卡的顯示記憶體選擇：8 GB 以下為遊戲原尺寸，"
+                                "8 或 10 GB 為 2200，12 GB 以上為 3072。",
+    [UI_MENU_SUN_SHADOW_AUTO] = "自動", [UI_MENU_SUN_SHADOW_GAME] = "遊戲 (1600)",
     [UI_MENU_ASTC] = "ASTC 材質解碼", [UI_MENU_ASTC_DESC] = "壓縮的 ASTC 材質在何處解碼。",
     [UI_MENU_ASTC_AUTO] = "自動", [UI_MENU_ASTC_GPU] = "GPU 著色器", [UI_MENU_ASTC_NATIVE] = "原生",
     [UI_MENU_ASTC_CPU] = "CPU",

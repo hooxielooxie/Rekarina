@@ -205,7 +205,11 @@ static int one_desc(const nvn_texdesc *dd, const uint8_t *storage, uint64_t ssiz
             total += (raw + 15) & ~15ull;
             bc_total += vk_astc_bc_bytes(w, h, sl);
         }
-    uint8_t *stg = vk_staging(total, &j->sb, &j->sa);
+    uint8_t *stg = vk_staging_or_null(total, &j->sb, &j->sa);
+    if (!stg) {   // refused (vk_staging_or_null): this texture is left for the game to make in play
+        free(ar);
+        return S.skipped++, 0;
+    }
     for (k = 0; k < n; k++) {
         uint32_t w = ar[k].w, rb = (w + (uint32_t)bw - 1) / (uint32_t)bw * (uint32_t)bpb;
         if (nvn_deswizzle(&d, ar[k].level, ar[k].layer, storage, stg + ar[k].src, rb)) {
@@ -214,7 +218,12 @@ static int one_desc(const nvn_texdesc *dd, const uint8_t *storage, uint64_t ssiz
             return S.skipped++, 0;
         }
     }
-    j->rmap = vk_staging(bc_total, &j->rb, &j->ra);
+    j->rmap = vk_staging_or_null(bc_total, &j->rb, &j->ra);
+    if (!j->rmap) {
+        free(ar);
+        vmaDestroyBuffer(vk_ctx()->vma, j->sb, j->sa);
+        return S.skipped++, 0;
+    }
     j->rsize = bc_total;
     VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = is3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,
                             .format = f.vk, .extent = {w0, h0, dep}, .mipLevels = levels, .arrayLayers = layers,

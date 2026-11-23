@@ -42,7 +42,7 @@ typedef struct VkCtx {
         has_map_placed,                     // VK_EXT_map_memory_placed with memoryMapPlaced and memoryUnmapReserve (Linux: driver-backed guest memory)
         has_atomic_float,                   // VK_EXT_shader_atomic_float with shaderBufferFloat32AtomicAdd
         has_present_timing,                 // DEBUG-PRESENTTIMING: VK_EXT_present_timing + VK_KHR_present_id2 (REKARINA_PRESENT_TIMING=1)
-        fsr4_ready,                         // VK_KHR_cooperative_matrix + VK_EXT_shader_float8 on: FSR 4 can run (vk_ffx.cpp)
+        fsr4_ready,                         // an AMD card with what FSR 4 needs (vk_device.c): the library decides (vk_ffx.cpp)
         has_fse;                            // VK_EXT_full_screen_exclusive: swap chains say full-screen exclusive is disallowed
 #ifdef GAME_NS2
     int has_mesh_shader;                    // VK_EXT_mesh_shader with task and mesh shaders (NVN2 mesh draws)
@@ -121,7 +121,11 @@ void vk_crumbs_report(void);         // logs the two codes and what they name
 // vkGetQueueCheckpointData(2)NV after the loss. REKARINA_PASS_CRUMBS: unset, AMD buffer marks only; 1, also NVIDIA
 // checkpoints (the extension is enabled at device creation); 0, none.
 #define VK_PASS_MARKS 4096   // power of two
-enum { VK_MARK_PASS = 1, VK_MARK_DISPATCH, VK_MARK_PROLOGUE, VK_MARK_WRITEBACK, VK_MARK_MERGE, VK_MARK_WBCOPY };   // the last two: mirror copies in and out
+// VK_MARK_CHUNK: one chunk of a draw stretch (vk_exec.c par_run), recorded by a chunk thread into its own command
+// buffer. The stretch's pass mark itself shows no draws: the pass is begun and ended before the chunks (par_try), and
+// its draws are in the chunks that follow it in the part.
+enum { VK_MARK_PASS = 1, VK_MARK_DISPATCH, VK_MARK_PROLOGUE, VK_MARK_WRITEBACK, VK_MARK_MERGE, VK_MARK_WBCOPY,   // these two: mirror copies in and out
+       VK_MARK_CHUNK };
 // An image as a pass mark keeps it: a copy taken while the pass is recorded, since the record it came from may be gone
 // by the time a loss is reported.
 enum { VK_MARK_IMG_SET = 1, VK_MARK_IMG_BOUND = 2, VK_MARK_IMG_MIRRORED = 4, VK_MARK_IMG_GPU_OWNED = 8, VK_MARK_IMG_STORAGE = 16 };
@@ -147,14 +151,20 @@ typedef struct {
     VkMarkImage tgt;                    // the first colour target, else the depth target (flags 0: none)
     VkMarkImage tex[3];                 // the first draw's first fragment textures at bound slots (flags 0: none)
     int32_t count;                      // the first draw's elements; 0 until a draw is prepared
+    // A chunk: its place in the stretch (step is the stretch's pass), and of its draws those through mesh shaders and
+    // those the walk put under a GPU render condition. A pass that a stretch follows: nchunks and stretch_draws.
+    uint16_t chunk, nchunks;
+    uint32_t mesh_draws, cond_draws, stretch_draws;
 } VkPassMark;
 // Pass marks wanted and possible (REKARINA_PASS_CRUMBS and the extensions): set by vk_crumbs_init.
 extern int vk_pass_marks_on;
 // vk_device.c create_device, before vkCreateDevice: 1 when REKARINA_PASS_CRUMBS asks for NVIDIA checkpoints.
 int vk_pass_marks_want_nv(void);
 // The next mark: records its start into cb (through the recorder thread when it owns cb) and returns its ring record,
-// id, kind and fence set, for the caller to fill. NULL when pass marks are off. Replay thread only.
+// id, kind and fence set, for the caller to fill. NULL when pass marks are off. The replay thread, and a chunk thread
+// for VK_MARK_CHUNK (ids are taken atomically; a record is written only by the thread that took its id).
 VkPassMark *vk_pass_mark_begin(VkCommandBuffer cb, int kind, uint64_t fence);
+void vk_pass_mark_text(uint32_t id, char *o, size_t size);   // the report's description of mark id (DEBUG-CHUNKLOG too)
 void vk_pass_mark_end(VkCommandBuffer cb, const VkPassMark *m);   // records the end of mark m into cb
 // The recorder thread's side of both (vk_rec.c): the marker and checkpoint commands themselves.
 void vk_pass_mark_cmd(VkCommandBuffer cb, uint32_t id, int end);
@@ -328,6 +338,10 @@ uint32_t vk_usnap_update_serial(void);    // vk_usnap.c: snapshot drops by inlin
 void vk_usnap_view_limit(uint32_t useq);  // this chunk thread counts only those up to useq (UINT32_MAX: all)
 void vk_usnap_drop_update(uint64_t addr, uint64_t n);
 void vk_tpool_slot_registered(int id);   // vk_texpool.c: vk_texture_register changed the slot (texture lock held)
+// vk_device.c: one graphics or compute pipeline, asked again without the driver's optimizer where the driver refuses
+// it (VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT); the result as vkCreate*Pipelines gives it.
+VkResult vk_create_graphics(VkDevice d, VkPipelineCache cache, const VkGraphicsPipelineCreateInfo *ci, VkPipeline *p);
+VkResult vk_create_compute(VkDevice d, VkPipelineCache cache, const VkComputePipelineCreateInfo *ci, VkPipeline *p);
 int vk_pipeline_compute_pending(void);   // vk_pipeline.c: this thread's last vk_pipeline_compute is still being built
 int vk_pipeline_stages_pending(void);    // vk_pipeline.c: this thread's last vk_pipeline_stages is still being built
 void vk_usnap_end(uint64_t fence);
@@ -431,6 +445,8 @@ void vk_vma_name(VmaAllocation a, const char *fmt, ...);   // DEBUG-VMANAME: a n
 // VRAM headroom (vk_headroom.c): the VMA callbacks that see new device memory, and the thread that allocates the next
 // block of each memory type in use ahead of the render thread.
 const VmaDeviceMemoryCallbacks *vk_headroom_callbacks(void);
+// Device memory VMA made and freed so far for a memory type: count and bytes of each (vk_headroom.c).
+void vk_mem_churn(uint32_t type, int64_t *made, int64_t *made_bytes, int64_t *freed, int64_t *freed_bytes);
 void vk_headroom_start(void);
 void vk_headroom_stop(void);   // before vmaDestroyAllocator
 void vk_mem_late_apply(uint64_t before);   // late sums of the submissions before that value, into guest memory
@@ -460,11 +476,14 @@ int vk_mem_resolve(uint64_t addr, uint64_t size, VkMemSpan *out);   // 1 when al
 uint64_t vk_mem_gen(void);
 // Page write generations over guest memory (mem_written_pages plus vk_guest_written). Returns 1 when a page of the
 // range was written after generation `since`, 0 when not, -1 when the range is not write-watched (treat as written);
-// *now is the generation to pass next time.
-int vk_mem_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now);
+// *now is the generation to pass next time. Generations are 64 bits and do not wrap: at tens of thousands a second a
+// 32-bit count passed 2^32 after 15 to 66 hours of play, and from then on a page stamped after the wrap read as older
+// than a texture's last check, so its writes were missed (REKARINA_GEN_SEED=<n> starts the count at n, a test switch).
+typedef uint64_t VkMemGen;
+int vk_mem_changed(uint64_t addr, uint64_t size, VkMemGen since, VkMemGen *now);
 // The same answer from per-epoch write-watch snapshots of 2 MiB regions: no system call once the regions were queried in
 // this epoch (a guest submission). For checks that may see writes made during the epoch one epoch late.
-int vk_mem_changed_snap(uint64_t addr, uint64_t size, uint32_t since, uint32_t epoch, uint32_t *now);
+int vk_mem_changed_snap(uint64_t addr, uint64_t size, VkMemGen since, uint32_t epoch, VkMemGen *now);
 void vk_mem_snap_stats(uint64_t *checks, uint64_t *calls, uint64_t *untracked);   // since the last call
 
 // Upload batch: one command buffer on gfx_queue that texture uploads and texel copies record into. begin/end bracket
@@ -478,6 +497,18 @@ int vk_fix_zero(void);
 VkCommandBuffer vk_upload_begin(void);
 void vk_upload_end(void);
 void *vk_staging(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc);
+// The same for work that has another way (a texture cache file read or written, bytes staged ahead of their use):
+// NULL when the driver refuses the buffer, after the quick retries only. vk_staging ends the game there.
+void *vk_staging_try(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc);
+// The same for work that can wait (a texture's upload, a texel copy): NULL when the driver refuses the buffer after
+// vk_mem_give_back, with no wait; the caller leaves it for the texture's next use.
+// REKARINA_STAGING_REFUSE=<MiB>|<KiB>k (debug) refuses requests of that size or more of both kinds.
+void *vk_staging_or_null(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc);
+int64_t vk_staging_starved(void);   // vk_staging_or_null requests left without a buffer so far
+// A refused allocation (vk_memory.c "A refused allocation"): what the GPU no longer needs goes back to the driver now,
+// the texture cache frees more over the next frames (vk_texture_refused). 1: memory went back, a retry may get it.
+int vk_mem_give_back(const char *site, uint64_t bytes);
+int vk_mem_refused(VkResult r);   // VK_ERROR_OUT_OF_DEVICE_MEMORY or VK_ERROR_OUT_OF_HOST_MEMORY
 void vk_defer_call(void (*fn)(void *), void *arg);   // vk_memory.c: fn(arg) once the GPU is past what is recorded now
 uint64_t vk_upload_flush(int wait);
 // Deferred destruction: freed once the upload batches recorded so far and the timeline value last noted have completed.
@@ -835,6 +866,9 @@ uint64_t vk_mem_vma_free(void);   // vk_memory.c: free room inside the allocator
 // bulk free (blocks emptied = memory back to the driver; the rest is holes)
 void vk_mem_vma_blocks(uint64_t *blocks, uint64_t *block_bytes, uint64_t *alloc_bytes);
 uint64_t vk_mem_vram_cap(void);   // DEBUG-VRAMCAP (vk_memory.c)
+// vk_memory.c: the card's own video memory in GiB for the settings that follow it (oot_sunfit.c); 0 on an integrated GPU
+// or where the size is not known, -1 before the device exists
+double vk_mem_card_gib(void);
 uint32_t vk_pipeline_compute_trim(void);   // vk_pipeline.c: drops the prebuilt compute pipelines nothing dispatched
 // vk_exec_draw.c for vk_texpool.c: a sampled view of a registered texture for a resource type (GfxShaderRes.type),
 // VK_NULL_HANDLE when the image cannot serve it (texture lock held); the replay's stand-in views and sampler.
@@ -858,6 +892,9 @@ void vk_pipeline_prewarm(void);
 // A normal exit while the entry step builds: its journal is cleared, so the next start does not take the builds in
 // flight for a driver crash (vk_pipeline.c, "the entry step"; prep_report).
 void vk_pipeline_prewarm_quit(void);
+// After the entry step of a game run (boot.c): on NVIDIA the pipeline cache object goes, its copy of pipeline-cache.bin
+// with it; play builds through the driver's own cache (vk_pipeline.c cache_drop_main).
+void vk_pipeline_cache_drop(void);
 VkPipeline vk_pipeline_compute(const GfxShader *cs, const VkPipeInfo **info);
 #ifdef GAME_NS2
 // NVN2 (GAME_NS2): a pipeline with stages the library path does not know, built whole on the calling thread and cached.

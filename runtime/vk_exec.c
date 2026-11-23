@@ -81,6 +81,8 @@ typedef struct {
     uint32_t crumb;                      // DEBUG-PARCRUMB: stretch serial * 16 + chunk; 0: no crumbs
     uint64_t asof;                       // vk_texture_asof_mark when the stretch was handed out: its lookups' limit
     uint32_t updn, useq;                 // inline uniform updates noted and snapshot drops by them at the handout
+    uint32_t pass_step;                  // pass marks: the step of the stretch's pass in its submission
+    uint16_t chunk, nchunks;             // pass marks: this chunk's place in the stretch, the chunks asked for
 } ParJob;
 static struct {
     int threads;                         // -1: not read; 0: off
@@ -91,7 +93,12 @@ static struct {
     volatile int32_t jstate[PAR_JOBS];   // 0 free or being made, 1 to be recorded, 2 taken, 3 recorded
     volatile int32_t njobs;              // chunks handed out since the last join
     volatile int32_t ndone;              // and how many of them are recorded
-    volatile int32_t active;             // chunks may be out: the chunk threads stay awake
+    volatile int32_t active;             // chunks may be out (until the join)
+    volatile int32_t handing;            // a stretch is being handed out: from its wake-up to its walk's end
+    int idle_active;                     // REKARINA_PAR_IDLE=active: idle chunk threads spin while active (up to 1.2.10)
+    int join_spin;                       // pauses the join spins on a chunk before it sleeps (REKARINA_PAR_JOIN_SPIN)
+    volatile int32_t joiner_asleep;      // the replay thread waits on join_ev for a chunk
+    PlatEvent join_ev;
     volatile int32_t asleep[PAR_CHUNKS]; // per chunk thread: it waits on its event
     PlatEvent ev[PAR_CHUNKS];            // one per chunk thread: woken side by side, not one after another through one lock
     // The walk has done every op before this one: the chunk it is in replays no further. Written at each draw, read by a
@@ -556,8 +563,10 @@ static VkImageView view_of(VkExec *ex, const VkExecTarget *t) {
                                       .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT};
     if (t->blocks) ci.pNext = &use;   // not the BC image's sampling and transfer usages
     VkImageView view;
-    if (vkCreateImageView(vk_ctx()->device, &ci, NULL, &view) != VK_SUCCESS)
-        rt_fatal("vk: render target view (format %d, %ux%u) could not be created", (int)t->format, t->width, t->height);
+    VkResult vr = vkCreateImageView(vk_ctx()->device, &ci, NULL, &view);
+    if (vk_mem_refused(vr) && (vk_mem_give_back("a render target view", 0), 1)) vr = vkCreateImageView(vk_ctx()->device, &ci, NULL, &view);
+    if (vr != VK_SUCCESS)
+        rt_fatal("vk: render target view (format %d, %ux%u) could not be created (%d)", (int)t->format, t->width, t->height, (int)vr);
     if (ex->nviews == ex->cap_views) {
         ex->cap_views = ex->cap_views ? ex->cap_views * 2 : 16;
         ex->views = realloc(ex->views, sizeof(ViewEnt) * (size_t)ex->cap_views);
@@ -881,6 +890,7 @@ void vk_exec_pass_begin(VkExec *ex) {
     vk_exec_frame.passes++;
     ex->recorded++;
     ex->in_pass = 1;
+    ex->pass_rec0 = ex->recorded;
 }
 
 void vk_exec_pass_end(VkExec *ex) {
@@ -1030,6 +1040,42 @@ static int whole_target(const VkExec *ex, const VkExecTarget *t) {
     return s->x <= 0 && s->y <= 0 && (int64_t)s->x + s->w >= t->width && (int64_t)s->y + s->h >= t->height;
 }
 
+// REKARINA_DEPTH_CLEAR=image|layers|pass (a test for the Radeon cascades; image, the default, as before): how a clear of
+// a whole depth target outside a pass is made. image: vkCmdClearDepthStencilImage on the target's level and layers;
+// layers: in a pass with vkCmdClearAttachments where the target is part of a layered image (one cascade of the sun's
+// array of three), the transfer clear elsewhere; pass: every depth clear in a pass, as Longshot makes them
+// (gpu/vk/vk_draw.cpp clear_depth_stencil). BatzZie's frame dumps (RX 7900 XTX, 1.2.9) read layer 2 of the sun's
+// cascade array, and in one of three layer 1 too, back as 0.0 after their passes: neither the clear's 1.0 nor a draw.
+// Each layer's clear there is the transfer clear of that one layer of a D16 array in the general layout, a path the
+// Longshot project's clears never take.
+static int depth_clear_in_pass(const VkExecTarget *t) {
+    static int mode = -1;   // 0 image, 1 layers, 2 pass
+    if (mode < 0) {
+        const char *e = cfg_env("REKARINA_DEPTH_CLEAR");
+        mode = e && !strcmp(e, "pass") ? 2 : e && !strcmp(e, "layers") ? 1 : 0;
+        if (mode)
+            rt_log("vk: depth clears %s are made in a pass (REKARINA_DEPTH_CLEAR=%s)",
+                   mode == 2 ? "of every target" : "of a part of a layered target", e);
+    }
+    return mode == 2 || (mode == 1 && t->img && (t->base_layer || t->layers < t->img->layers));
+}
+
+// DEBUG-CLEARLOG: REKARINA_CLEAR_LOG=<from>-<to>: each depth clear of those frames: the target's storage and image (its
+// serial: a new one is a new image), its size, which of the image's layers, how the clear is made and how many draws
+// of the open pass came before it.
+static void clear_log(const VkExec *ex, const VkExecTarget *t, float d, const char *how) {
+    static int on = -1;
+    static unsigned long long lo, hi;
+    if (on < 0) { const char *e = cfg_env("REKARINA_CLEAR_LOG"); on = e && sscanf(e, "%llu-%llu", &lo, &hi) == 2; }
+    unsigned long long f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    if (!on || f < lo || f > hi) return;
+    rt_log("CLEARLOG frame %llu depth %#llx image %p serial %u %ux%u format %d level %u layers %u+%u of %u: %s, %d draws of "
+           "the open pass before it, value %g, scissor %d", f, t->img ? (unsigned long long)t->img->addr : 0ull,
+           (void *)t->image, t->img ? t->img->serial : 0u, t->width, t->height, (int)t->format, t->level, t->base_layer,
+           t->layers, t->img ? t->img->layers : 0u, how, ex->in_pass ? (int)(ex->recorded - ex->pass_rec0) : -1, d,
+           ex->has_scissor);
+}
+
 static void clear_attachment(VkExec *ex, const VkClearAttachment *a) {
     vk_exec_pass_begin(ex);
     VkClearRect cr = {vk_exec_scissor(ex), 0, ex->pass_layers};
@@ -1043,6 +1089,22 @@ static void clear_attachment(VkExec *ex, const VkClearAttachment *a) {
 #endif
     ex->recorded++;
     ex->fb_dirty |= a->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT ? 1u << a->colorAttachment : 0x100u;
+}
+
+// DEBUG-CLEARSPLIT: REKARINA_CLEAR_AFTER_DRAWS=pass (a test for the Radeon flicker, off by default): a clear that
+// follows draws in the open pass ends the pass and waits for everything before it with a full barrier first. Inside one
+// pass the GPU orders attachment writes only with each other, not with the texture reads of the draws before; Longshot
+// does this (a band below or above a moving line for a frame, a dark shadow band among them; BatzZie, 2026-11-22).
+static void clear_after_draws(VkExec *ex) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = cfg_env("REKARINA_CLEAR_AFTER_DRAWS");
+        on = e && !strcmp(e, "pass");
+        if (on) rt_log("vk: a clear after draws in a pass ends the pass behind a full barrier (REKARINA_CLEAR_AFTER_DRAWS=pass)");
+    }
+    if (!on || !ex->in_pass || ex->recorded <= ex->pass_rec0) return;
+    vk_exec_pass_end(ex);
+    vk_exec_barrier(ex);
 }
 
 static void clear_color(VkExec *ex, const p_clear_color *c) {
@@ -1060,6 +1122,7 @@ static void clear_color(VkExec *ex, const p_clear_color *c) {
     }
     if (ex->render_disabled) return;
     resolve_rt(ex);
+    clear_after_draws(ex);
     int i = c->index;
     if (i < 0 || i >= (int)ex->pass_ncolor || !ex->color[i].image) {
         warn_once(W_CLEAR_TARGET, "colour clear of target %d, which is not bound or not renderable: skipped", i);
@@ -1100,6 +1163,7 @@ static void clear_ds(VkExec *ex, const p_clear_ds *c) {
     }
     if (ex->render_disabled) return;
     resolve_rt(ex);
+    clear_after_draws(ex);
     const VkExecTarget *t = &ex->depth;
     if (!t->image) return;
     VkImageAspectFlags asp = 0;
@@ -1112,7 +1176,10 @@ static void clear_ds(VkExec *ex, const p_clear_ds *c) {
     if (!asp) return;
     float d = c->depth < 0.0f ? 0.0f : c->depth > 1.0f ? 1.0f : c->depth;
     VkClearDepthStencilValue v = {d, (uint32_t)c->stencil & 0xff};
-    if (whole_target(ex, t)) {
+    int whole = whole_target(ex, t);
+    if (whole && depth_clear_in_pass(t)) whole = 0;
+    clear_log(ex, t, d, whole ? "transfer clear" : ex->in_pass ? "in the open pass" : "in a pass");   // DEBUG-CLEARLOG
+    if (whole) {
         vk_exec_barrier(ex);
         VkImageSubresourceRange r = {asp, t->level, 1, t->base_layer, t->layers};
         vkCmdClearDepthStencilImage(ex->cb, t->image, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &r);
@@ -1403,6 +1470,23 @@ void vk_exec_par_restart(VkExec *ex) {
     ex->fb_dirty = 0;
 }
 
+// DEBUG-CHUNKLOG: REKARINA_CHUNK_LOG=<frame>[:<frames>] (with pass marks on, REKARINA_PASS_CRUMBS=1): for 2 frames from
+// <frame>, each draw stretch's pass mark and each of its chunks' marks as a device loss report would name them.
+static int chunk_log_on(void) {
+    static int on = -1;
+    static uint64_t from, n = 2;
+    if (on < 0) {
+        const char *e = cfg_env("REKARINA_CHUNK_LOG");
+        char *end = NULL;
+        from = e && *e ? strtoull(e, &end, 0) : 0;
+        if (end && *end == ':') n = strtoull(end + 1, NULL, 0);
+        on = e && *e;
+    }
+    if (!on) return 0;
+    uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    return f >= from && f < from + n;
+}
+
 // Records one chunk into its command buffer; any thread.
 static void par_run(ParJob *j) {
     VkExec *ex = &PX;
@@ -1425,9 +1509,23 @@ static void par_run(ParJob *j) {
     par_ri = &j->ri;
     if (j->crumb) vk_crumb(ex->cb, VK_CRUMB_CHUNK, j->crumb);   // DEBUG-PARCRUMB
     par_fragment_barrier(ex->cb);
+    // A chunk has a pass mark of its own, behind the barrier (the chunks before it have done their fragment work when
+    // the GPU writes its start): the stretch's own pass mark has no draws, and a loss in a stretch named that empty pass.
+    VkPassMark *cm = vk_pass_mark_begin(ex->cb, VK_MARK_CHUNK, ex->fence);
+    if (cm) {
+        cm->step = j->pass_step, cm->chunk = j->chunk, cm->nchunks = j->nchunks;
+        cm->w = ex->pass_w, cm->h = ex->pass_h, cm->d = ex->pass_layers;
+        cm->ncolor = (uint8_t)(ex->pass_ncolor < 8 ? ex->pass_ncolor : 8);
+        for (int i = 0; i < cm->ncolor; i++) cm->color[i] = ex->pass_color[i];
+        cm->depth = ex->pass_depth ? ex->pass_depth : ex->pass_stencil;
+        cm->first[0] = cm->first[1] = cm->last[0] = cm->last[1] = NULL;
+        cm->tgt = vk_pass_mark_image(ex->color[0].image ? ex->color[0].img : ex->depth.image ? ex->depth.img : NULL);
+        for (int i = 0; i < 3; i++) cm->tex[i].flags = 0;
+        cm->count = 0;
+    }
     vkCmdBeginRendering(ex->cb, &j->ri);
     ex->recorded += 2;
-    uint32_t di = 0, ci = 0;
+    uint32_t di = 0, ci = 0, nmesh = 0, ncond = 0;
     uintptr_t lim = 0;
     for (const op_hdr *h = j->from;; h = nvn_op_next(h)) {
         // The chunk follows the walk, which may still be inside it: it gives each op's slot or decision and says where
@@ -1445,6 +1543,12 @@ static void par_run(ParJob *j) {
         if (par_is_draw(op)) {
             vk_exec_oq_worker_slot(j->slot[di++]);
             vk_exec_op_draw(ex, op, a);
+            if (cm) {
+#ifdef GAME_NS2
+                nmesh += op == OP_DRAW_MESH, ncond += ex->gpu_cond != 0;
+#endif
+                if (di == 1) vk_exec_draw_shaders(&cm->first[0], &cm->first[1]);
+            }
         } else if (op == OP_RENDER_COND || op == OP_RENDER_ENABLE) {
             const ParCond *c = &j->cond[ci++];
             ex->render_disabled = c->disabled, ex->has_render_cond = c->has_cond, ex->render_cond = c->rc, ex->dbg_zero = c->dbg_zero;
@@ -1461,12 +1565,31 @@ static void par_run(ParJob *j) {
 done:
     vk_exec_oq_worker_close(ex);
     vkCmdEndRendering(ex->cb);
+    if (cm) {
+        vk_exec_draw_shaders(&cm->last[0], &cm->last[1]);
+        cm->mesh_draws = nmesh, cm->cond_draws = ncond;
+        cm->draws = di;
+        vk_pass_mark_end(ex->cb, cm);
+        if (chunk_log_on()) {   // DEBUG-CHUNKLOG
+            char t[640];
+            vk_pass_mark_text(cm->id, t, sizeof t);
+            rt_log("CHUNKLOG frame %llu mark %u: %s", (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED),
+                   cm->id, t);
+        }
+    }
     if (j->crumb) vk_crumb(ex->cb, VK_CRUMB_CHUNK_END, j->crumb);   // DEBUG-PARCRUMB
     vkEndCommandBuffer(ex->cb);
     vk_exec_oq_worker(0);
     vk_texture_asof(was_asof);
     vk_exec_draw_upd_limit(UINT32_MAX), vk_usnap_view_limit(UINT32_MAX);
     vk_par_worker = was_worker, par_fence = was_fence;
+}
+
+static int par_job_open(void) {   // a chunk handed out that no thread has taken yet
+    int n = __atomic_load_n(&PAR.njobs, __ATOMIC_SEQ_CST);
+    for (int i = 0; i < n; i++)
+        if (__atomic_load_n(&PAR.jstate[i], __ATOMIC_ACQUIRE) == 1) return 1;
+    return 0;
 }
 
 static int par_take_run(void) {
@@ -1477,8 +1600,9 @@ static int par_take_run(void) {
             !__atomic_compare_exchange_n(&PAR.jstate[i], &one, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
             continue;
         par_run(&PAR.job[i]);
-        __atomic_store_n(&PAR.jstate[i], 3, __ATOMIC_RELEASE);
+        __atomic_store_n(&PAR.jstate[i], 3, __ATOMIC_SEQ_CST);
         __atomic_fetch_add(&PAR.ndone, 1, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&PAR.joiner_asleep, __ATOMIC_SEQ_CST)) plat_event_set(&PAR.join_ev);   // vk_exec_par_join
         return 1;
     }
     return 0;
@@ -1493,13 +1617,21 @@ static void par_thread(void *arg) {
         int i = __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED);
         if (i < 16) prof_par_tid[i] = plat_thread_id();
     }
+    // What keeps an idle chunk thread spinning: a stretch being handed out, whose chunks come within microseconds of
+    // each other. Between stretches it sleeps after PAR.spin pauses, and the next stretch wakes it (par_try); a chunk
+    // nobody took is recorded by the replay thread at the join, so a late wake costs time, never a chunk. Up to 1.2.11 it
+    // spun for as long as chunks were out anywhere before the join (PAR.active), most of a frame's replay: on a
+    // processor with fewer logical processors than the game's six core threads, the replay thread and the chunk threads,
+    // those spins held processors the others were waiting for. With the join's sleep (vk_exec_par_join), four cores and
+    // eight threads in the Market: 4.46 against 4.71 cores of the game's processor time at the same frame rate
+    // (2026-11-22). REKARINA_PAR_IDLE=active: as before.
+    volatile int32_t *hot = PAR.idle_active ? &PAR.active : &PAR.handing;
     for (int idle = 0;;) {
         if (par_take_run()) { idle = 0; continue; }
-        // chunks are out or a stretch is being walked: the next comes within tens of microseconds; the thread sleeps
-        // only after a while without one
-        if (__atomic_load_n(&PAR.active, __ATOMIC_ACQUIRE) || idle < PAR.spin) { idle++; _mm_pause(); continue; }
+        if (__atomic_load_n(hot, __ATOMIC_ACQUIRE) || idle < PAR.spin) { idle++; _mm_pause(); continue; }
         __atomic_store_n(&PAR.asleep[me], 1, __ATOMIC_SEQ_CST);
-        if (!__atomic_load_n(&PAR.active, __ATOMIC_SEQ_CST)) plat_event_wait_ns(&PAR.ev[me], 100000000);
+        // the store above, then this load; par_try stores handing, then loads asleep: one of the two sees the other
+        if (!__atomic_load_n(hot, __ATOMIC_SEQ_CST) && !par_job_open()) plat_event_wait_ns(&PAR.ev[me], 100000000);
         __atomic_store_n(&PAR.asleep[me], 0, __ATOMIC_SEQ_CST);
         idle = 0;
     }
@@ -1537,6 +1669,14 @@ static int par_on(void) {
     PAR.spin = (int)plat_spin_count(sp && *sp ? (uint32_t)atoi(sp) : 3000);   // as long on any processor (platform.h)
     const char *pe = cfg_get("REKARINA_PAR_PER");
     PAR.per = pe && atoi(pe) > 0 ? atoi(pe) : 64;
+    const char *pi = cfg_get("REKARINA_PAR_IDLE");   // DEBUG-PARIDLE: "active" spins as up to 1.2.10 (par_thread)
+    PAR.idle_active = pi && !strcmp(pi, "active");
+    // DEBUG-PARJOIN: REKARINA_PAR_JOIN_SPIN=<pauses> (reference pauses of 12.3 ns, platform.h plat_spin_count); 0 spins
+    // without end as up to 1.2.11. About a millisecond by default (vk_exec_par_join).
+    const char *js = cfg_get("REKARINA_PAR_JOIN_SPIN");
+    int jsn = js && *js ? atoi(js) : 80000;
+    PAR.join_spin = jsn > 0 ? (int)plat_spin_count((uint32_t)jsn) : 0;
+    plat_event_init(&PAR.join_ev, 0, 0);
     int started = 1;
     for (int i = 1; i < n; i++)
         if (plat_thread_spawn(par_thread, (void *)(intptr_t)(i - 1), "vk replay chunk", 0)) started++;
@@ -1572,8 +1712,21 @@ void vk_exec_par_join(void) {
     while (par_take_run()) {}
     uint64_t s1 = s0 ? sec_clock() : 0;
     int n = PAR.njobs;
-    for (int i = 0; i < n; i++)
-        while (__atomic_load_n(&PAR.jstate[i], __ATOMIC_ACQUIRE) != 3) _mm_pause();
+    // A chunk is recorded within a millisecond or so; one still out after PAR.join_spin pauses waits itself, mostly for a
+    // pipeline the driver is building (a draw of a one-shot pass that may not be skipped). The replay thread then sleeps
+    // until a chunk is done instead of holding a processor: with four cores and eight threads, the Market's arrival had
+    // the replay spinning 15.5 s in one frame and 7.4 s in another (1.2.8, 2026-11-22) while the stage libraries those
+    // chunks waited for took 2.4-2.7 s each to build, the spins (and the idle chunk threads', par_thread) holding
+    // processors the driver's compile needed. The stall is the compile's own: with pipelines built in play and a cold
+    // driver cache the sleep left the stalls' sum within the runs' noise and the game took 0.25-0.45 cores less of the
+    // processor. 2 ms at most per sleep, then it looks again.
+    for (int i = 0, spun = 0; i < n; i++)
+        while (__atomic_load_n(&PAR.jstate[i], __ATOMIC_ACQUIRE) != 3) {
+            if (!PAR.join_spin || spun < PAR.join_spin) { spun++; _mm_pause(); continue; }
+            __atomic_store_n(&PAR.joiner_asleep, 1, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&PAR.jstate[i], __ATOMIC_SEQ_CST) != 3) plat_event_wait_ns(&PAR.join_ev, 2000000);
+            __atomic_store_n(&PAR.joiner_asleep, 0, __ATOMIC_SEQ_CST);
+        }
     if (s0) sec_add(SEC_PAR_RUN, s1 - s0), sec_add(SEC_PAR_SPIN, sec_clock() - s1);
     void vk_exec_draw_tchk_drain(void);
     vk_exec_draw_tchk_drain();   // the chunks' storage checks, before the part and its uploads go
@@ -1658,7 +1811,18 @@ static const op_hdr *par_try(VkExec *ex, const op_hdr *h) {
     if (want > PAR.chunks) want = PAR.chunks;
     if (want < 1) want = 1;
     uint32_t share = (nd + (uint32_t)want - 1) / (uint32_t)want;
+    uint32_t pstep = 0, pmark = 0;       // pass marks: the chunks name the pass they follow, which names the stretch
+    if (ex->mark) {
+        pstep = ex->mark->step, pmark = ex->mark->id;
+        ex->mark->nchunks = (uint16_t)want, ex->mark->stretch_draws = nd;
+    }
     vk_exec_pass_end(ex);                // the pass so far, whole in the command buffer it began in
+    if (pmark && chunk_log_on()) {       // DEBUG-CHUNKLOG
+        char t[640];
+        vk_pass_mark_text(pmark, t, sizeof t);
+        rt_log("CHUNKLOG frame %llu mark %u: %s", (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED),
+               pmark, t);
+    }
     // room for the chunks: in the part's chain, the job table and the walk's lists; else the part goes first
     if (PAR.njobs + want > PAR_JOBS || PAR.nslots + nd > PAR.cap_slots || PAR.nconds + nc > PAR.cap_conds ||
         vk_sync_chain_pending() + want + 1 > 44) {
@@ -1675,11 +1839,12 @@ static const op_hdr *par_try(VkExec *ex, const op_hdr *h) {
         }
         if (!PAR.slots || !PAR.conds) rt_fatal("vk: out of memory (draw stretch)");
     }
-    if (!PAR.active) {
-        __atomic_store_n(&PAR.active, 1, __ATOMIC_SEQ_CST);
-        for (int i = 0; i + 1 < PAR.threads; i++)   // awake by the time the first chunk is out
+    int first = !PAR.active;
+    if (first) __atomic_store_n(&PAR.active, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&PAR.handing, 1, __ATOMIC_SEQ_CST);   // before the loads of asleep (par_thread)
+    if (first || !PAR.idle_active)   // awake by the time the first chunk is out: they sleep between stretches
+        for (int i = 0; i + 1 < PAR.threads; i++)
             if (__atomic_load_n(&PAR.asleep[i], __ATOMIC_SEQ_CST)) plat_event_set(&PAR.ev[i]);
-    }
     vk_exec_draw_par_prepare(ex);
     VkCommandBuffer cbs[PAR_CHUNKS];
     VkCommandBuffer next = vk_sync_chain(want, cbs);
@@ -1710,6 +1875,7 @@ static const op_hdr *par_try(VkExec *ex, const op_hdr *h) {
         j->st = *ex, j->from = (first_op), j->to = NULL, j->cb = cbs[k];                                                    \
         j->crumb = crumb0 ? crumb0 | (uint32_t)(k & 15) : 0;                                                                \
         j->asof = asof_mark, j->updn = upd_mark, j->useq = useq_mark;                                                       \
+        j->pass_step = pstep, j->chunk = (uint16_t)k, j->nchunks = (uint16_t)want;                                          \
         j->slot = PAR.slots + PAR.nslots, j->cond = PAR.conds + PAR.nconds;                                                 \
         memcpy(j->ca, PAR.ca, sizeof j->ca), j->da = PAR.da, j->sa = PAR.sa, j->ri = PAR.ri;                                \
         j->ri.pColorAttachments = j->ca;                                                                                    \
@@ -1771,6 +1937,7 @@ static const op_hdr *par_try(VkExec *ex, const op_hdr *h) {
     pass_end_virtual = 0;
     vk_exec_oq_scan(0);
     PAR.walking = 0;
+    __atomic_store_n(&PAR.handing, 0, __ATOMIC_RELEASE);   // the stretch's chunks are all out
     ex->recorded += (int)nd;             // the part is not empty
     uint64_t t1 = plat_now_ns();
     PAR.stretches++, PAR.chunks_n += (uint64_t)k, PAR.draws += nd, PAR.walk_ns += t1 - t0;

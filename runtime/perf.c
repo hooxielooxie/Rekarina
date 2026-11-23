@@ -569,18 +569,24 @@ static void ar_report(uint64_t now, int settled, double settled_ms, uint32_t end
     for (int j = 0; j < 3 && top[j] >= 0; j++)
         o += snprintf(secs + o, sizeof secs - (size_t)o, "%s%s %.0f ms", j ? ", " : "", sec_names[top[j]], sec_ticks_ms((uint64_t)ar.sec[top[j]]));
     double span = (now - ar.t0) / 1e6;
+    double cm_proc, cm_used, cm_limit;   // what holds memory after each arrival: the process's commit and the system's
+    uint64_t hc, hs;
+    plat_commit_info(&cm_proc, &cm_used, &cm_limit);
+    mem_heap_commit(&hc, &hs);
     rt_log("arrival: map %s from frame %llu: %s %.2f s (settled at %.1f ms a frame, %.0f fps), %.0f ms over it in %u frames, "
            "%u frames over 25 ms (%u in the whole %.1f s watched); in those %.1f s: waits pipeline %.0f ms, shader %.0f, "
            "texture %.0f (decode %.0f), gpu %.0f; replay %.0f ms, top sections: %s; images made %lld, textures uploaded %lld "
            "(%.0f MiB), pool slots resolved %lld / on the stand-in %lld, pipelines built %lld, draws that waited for a pipeline "
-           "%lld, evicted %lld, dropped %lld",
+           "%lld, evicted %lld, dropped %lld; commit: this process %.0f MB (the heap %.0f of %.0f MiB), the system %.0f of "
+           "%.0f MB",
            prep_map_now(), (unsigned long long)ar.f0, settled ? "ramp-up" : why, (end_t - ar.t0) / 1e9, settled_ms,
            settled_ms > 0 ? 1000.0 / settled_ms : 0.0, excess, end_i, over, ar.over25, span / 1e3, span / 1e3,
            ar.w[PERF_PIPE] / 1e6, ar.w[PERF_XLATE] / 1e6, ar.w[PERF_TEX] / 1e6, ar.w[PERF_ASTC] / 1e6,
            (ar.w[PERF_FENCE] + ar.w[PERF_DRAIN]) / 1e6, ar.rep / 1e6, o ? secs : "none", (long long)ar.c[PERF_CNT_TEX_NEW],
            (long long)(ar.c[PERF_CNT_TEX_UP] + ar.c[PERF_CNT_TEX_REUP]), ar.l[LF_UP_BYTES] / 1048576.0,
            (long long)ar.l[LF_POOL_RES], (long long)ar.l[LF_POOL_STANDIN], (long long)ar.c[PERF_CNT_PIPE_BUILT],
-           (long long)(ar.c[PERF_CNT_PIPE_WAIT] + ar.c[PERF_CNT_ONESHOT_WAIT]), (long long)ar.l[LF_EVICT], (long long)ar.l[LF_DROP]);
+           (long long)(ar.c[PERF_CNT_PIPE_WAIT] + ar.c[PERF_CNT_ONESHOT_WAIT]), (long long)ar.l[LF_EVICT], (long long)ar.l[LF_DROP],
+           cm_proc, hc / 1048576.0, hs / 1048576.0, cm_used, cm_limit);
     ar.on = 0;
 }
 

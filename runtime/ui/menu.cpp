@@ -65,6 +65,9 @@ extern const int rt_game_version;
 extern "C" const char *rt_game_version_text(void);
 extern const char rt_port_version[];
 void cheats_frame(uint64_t frame);   // cheats.c
+#ifdef GAME_OOT
+int oot_place_log_now(char *out, size_t n);   // oot_warp.c: the hero's latest place into the log
+#endif
 bool tab_cheats(float scale);        // ui/cheats_tab.cpp; true: restart into the rebuild
 const char *vk_dlssg_off_why(void);  // vk_dlssg.c: why DLSS Frame Generation asked at start is not running
 const char *vk_fg_off_why(void);     // vk_fg.cpp: the same for AMD FSR frame generation
@@ -142,7 +145,55 @@ static void push(Ev e) {
 extern "C" void menu_event_key(int key, int down) { push({EV_KEY, key, down, 0, 0}); }
 extern "C" void menu_event_mouse_pos(float x, float y) { push({EV_POS, 0, 0, x, y}); }
 extern "C" void menu_event_pointer(float x, float y, int sw, int sh) { push({EV_POS, sw, sh, x, y}); }
-extern "C" void menu_event_mouse_button(int button, int down) { push({EV_BUTTON, button, down, 0, 0}); }
+
+// ---- a press that is not meant for the menu
+// The menu stays open while the player is in another window, and the click that brings the window back lands on
+// whatever row is under the pointer: players' logs had it take the next value of the picture height in the second the
+// window gained the focus, and a click on the window left open in the background the next value of the Graphics card
+// (the next start ran on the laptop's integrated GPU). A mouse button pressed while the window does not have the focus,
+// the press that activated the window (the adapter's menu_event_activating_press) and one within FOCUS_GRACE_NS after the
+// focus came back are not passed to the menu, nor their releases. The pointer's moves and the wheel still are.
+enum : uint64_t { FOCUS_GRACE_NS = 500000000ull, ACTIVATING_NS = 1000000000ull };
+static std::atomic<int> g_focus_away;           // the focus was lost and has not come back
+static std::atomic<uint64_t> g_focus_back_ns;   // plat_now_ns when it last came back; 0 not since the start
+static std::atomic<uint64_t> g_activating_ns;   // plat_now_ns of an activating press not yet passed; 0 none
+static unsigned g_swallowed;                    // window thread: buttons whose press was not passed
+
+extern "C" void menu_window_focus(int in) {
+    if (in) g_focus_back_ns.store(plat_now_ns());
+    g_focus_away.store(!in);
+}
+
+extern "C" void menu_event_activating_press(void) {
+    if (menu_is_open()) g_activating_ns.store(plat_now_ns());
+}
+
+extern "C" void menu_event_mouse_button(int button, int down) {
+    unsigned bit = 1u << (button & 7);
+    if (!down) {
+        if (g_swallowed & bit) {   // the release of a press that was not passed
+            g_swallowed &= ~bit;
+            return;
+        }
+        push({EV_BUTTON, button, down, 0, 0});
+        return;
+    }
+    if (!menu_is_open()) return;
+    uint64_t now = plat_now_ns(), back = g_focus_back_ns.load(), act = g_activating_ns.exchange(0);
+    char why[96] = "";
+    if (g_focus_away.load()) snprintf(why, sizeof why, "the window does not have the focus");
+    else if (act && now - act < ACTIVATING_NS) snprintf(why, sizeof why, "it brought the window to the front");
+    else if (back && now - back < FOCUS_GRACE_NS)
+        snprintf(why, sizeof why, "it came %.0f ms after the window gained the focus", (now - back) / 1e6);
+    if (why[0]) {
+        g_swallowed |= bit;
+        static int said;
+        if (said < 12) said++, rt_log("menu: a press of mouse button %d is not passed to the menu: %s", button, why);
+        return;
+    }
+    g_swallowed &= ~bit;
+    push({EV_BUTTON, button, down, 0, 0});
+}
 extern "C" void menu_event_wheel(float dx, float dy) { push({EV_WHEEL, 0, 0, dx, dy}); }
 extern "C" void menu_event_focus(int focused) { push({EV_FOCUS, focused, 0, 0, 0}); }
 
@@ -694,6 +745,7 @@ static void test_parse(void) {
 //   log <text>                      a line in the log
 // Windows only, through the window procedure as the system sends them (the real input path):
 //   winclick <fx> <fy>              a left click at that fraction of the client area
+//   winrow [fx]                     the same on the row the cursor is on, at fx of its width (default 0.8, the value)
 //   winpos <x> <y>                  the window's top-left corner there (negative: off the first monitor)
 //   winsize <w> <h>                 the client area that size
 //   winkey F11                      a key pressed (F11: borderless over the monitor and back)
@@ -788,6 +840,15 @@ static void script_frame(uint64_t frame, const MenuTarget *t, const char **shot)
         } else if (!strcmp(s.op, "winclick")) {   // winclick <fx> <fy>: a real click through the window procedure, at
             float fx = 0, fy = 0;                 // that fraction of the client area (the pointer's own path)
             if (sscanf(s.arg, "%f %f", &fx, &fy) == 2 && menu_window_post_click(fx, fy)) g_script_real = 6;
+        } else if (!strcmp(s.op, "winrow")) {   // winrow [fx]: winclick on the row the cursor is on, at fx of its width
+            float fx = 0.8f;
+            ImVec2 a, b;
+            sscanf(s.arg, "%f", &fx);
+            if (opt_focused_row(&a, &b) && t->width && t->height &&
+                menu_window_post_click((a.x + (b.x - a.x) * fx) / (float)t->width, (a.y + b.y) * 0.5f / (float)t->height))
+                g_script_real = 6;
+            else
+                rt_log("menu: script: winrow: no row under the cursor");
         } else if (!strcmp(s.op, "winpos") || !strcmp(s.op, "winsize")) {   // winpos <x> <y>: the window's top-left
             int a = 0, b = 0;                                                  // corner; winsize <w> <h>: its client area
             if (sscanf(s.arg, "%d %d", &a, &b) == 2) menu_window_command(s.op[3] == 'p' ? 1 : 2, a, b);
@@ -990,6 +1051,26 @@ static void row_render_scale(void) {
     opt_choice_list("REKARINA_SHADOW_RES", UI_MENU_SHADOW_RES, vals, names, N, UI_MENU_SHADOW_RES_DESC);
 }
 
+#ifdef GAME_OOT
+extern "C" uint32_t oot_sun_shadow_size(void);   // oot_sunfit.c: the map's size in effect, 0 while not known
+// Shadow resolution: the sun cascades' map (oot_sunfit.c, set sunfit), taken at the game's next frame. Automatic says
+// the size it took for this card ("in use: 2200"), as the layout rows say theirs.
+static void row_sun_shadow(void) {
+    static const char *const vals[] = {"auto", "game", "2200", "3072"};
+    const char *names[] = {menu_text(UI_MENU_SUN_SHADOW_AUTO), menu_text(UI_MENU_SUN_SHADOW_GAME), "2200", "3072"};
+    static char note[64];
+    uint32_t n = oot_sun_shadow_size();
+    bool automatic = n && !strcmp(cfg_value("REKARINA_SUN_SHADOW"), "auto");
+    if (automatic) {
+        char size[16];
+        snprintf(size, sizeof size, "%u", (unsigned)n);
+        snprintf(note, sizeof note, menu_text(UI_MENU_PAD_LAYOUT_IN_USE), size);
+    }
+    opt_choice_list("REKARINA_SUN_SHADOW", UI_MENU_SUN_SHADOW, vals, names, 4, UI_MENU_SUN_SHADOW_DESC, -1,
+                    automatic ? note : nullptr);
+}
+#endif
+
 [[maybe_unused]] static void row_shadow_scale(void) {
     static const char *const vals[] = {"1", "2", "3", "4"};
     static const char *const names[] = {"960 (1x)", "1920 (2x)", "2880 (3x)", "3840 (4x)"};
@@ -1002,6 +1083,16 @@ static void row_render_scale(void) {
     opt_choice_list("REKARINA_SHADOW_RANGE", UI_MENU_SHADOW_RANGE, vals, names, 4, UI_MENU_SHADOW_RANGE_DESC);
 }
 
+// The Graphics card. The row writes the card's name (REKARINA_GPU_NAME) beside its index: the index counts in the
+// enumeration's order, which a driver update or another card plugged in can change, and pick_device (vk_device.c) then
+// takes the card of that name where the index names another. The row shows the card the next start takes: the name's
+// where the two disagree, Automatic where neither is there.
+static bool gpu_name_is(const char *dev, const char *name) {   // as vk_device.c name_has: a part of the name, any case
+    for (size_t n = strlen(name); *dev; dev++)
+        if (!strncasecmp(dev, name, n)) return true;
+    return false;
+}
+
 static void row_gpu(void) {
     const char *vals[MAX_GPUS + 1], *names[MAX_GPUS + 1];
     char idx[MAX_GPUS][4];
@@ -1012,7 +1103,26 @@ static void row_gpu(void) {
         vals[i + 1] = idx[i];
         names[i + 1] = g_gpu_names[i];
     }
-    opt_choice_list("REKARINA_GPU_INDEX", UI_MENU_GPU, vals, names, g_gpu_n + 1, UI_MENU_GPU_DESC);
+    const char *ix = cfg_get("REKARINA_GPU_INDEX"), *name = cfg_get("REKARINA_GPU_NAME");
+    int want = ix && *ix ? atoi(ix) : -1;
+    if (name && *name && (want < 0 || want >= g_gpu_n || !gpu_name_is(g_gpu_names[want], name))) {
+        int moved = -1;   // the name alone (set by hand) or the card moved: the first card of that name
+        for (int i = 0; i < g_gpu_n && moved < 0; i++)
+            if (gpu_name_is(g_gpu_names[i], name)) moved = i;
+        want = moved;
+    }
+    int cur = want >= 0 && want < g_gpu_n ? want + 1 : 0;
+    if (opt_choice_list("REKARINA_GPU_INDEX", UI_MENU_GPU, vals, names, g_gpu_n + 1, UI_MENU_GPU_DESC, cur)) {
+        const char *now = cfg_get("REKARINA_GPU_INDEX");
+        int i = now && *now ? atoi(now) : -1;
+        if (i >= 0 && i < g_gpu_n) {
+            cfg_set("REKARINA_GPU_NAME", g_gpu_names[i]);
+        } else {
+            const char *k = "REKARINA_GPU_NAME";
+            cfg_reset(&k, 1);
+        }
+        opt_save_soon();
+    }
 }
 
 // The game language: one entry per Mals language file the running game build ships (ui_text_game_langs), each under
@@ -1248,6 +1358,7 @@ static void tab_screen(float scale) {
                                         UI_MENU_TEX_QUALITY_QUARTER};
         opt_choice("REKARINA_TEX_QUALITY", UI_MENU_TEX_QUALITY, texq, 4, UI_MENU_TEX_QUALITY_DESC);
     }
+    if (rt_patch_set("sunfit") >= 0) row_sun_shadow();
 #else
     row_output_res();
     row_render_scale();
@@ -1259,9 +1370,9 @@ static void tab_screen(float scale) {
     static const UiTextId aspect[] = {UI_MENU_ASPECT_FIT, UI_MENU_ASPECT_STRETCH};
     opt_choice("REKARINA_ASPECT", UI_MENU_ASPECT, aspect, 2, UI_MENU_ASPECT_DESC);
     if (wide_available()) {   // the generated C has the widescreen patch sets (widescreen.c)
-        static const char *const shape[] = {"16:9", "window", "21:9", "32:9"};
-        const char *shape_names[] = {"16:9", menu_text(UI_MENU_GAME_RES_NATIVE), "21:9", "32:9"};
-        opt_choice_list("REKARINA_GAME_ASPECT", UI_MENU_GAME_ASPECT, shape, shape_names, 4, UI_MENU_GAME_ASPECT_DESC);
+        static const char *const shape[] = {"16:9", "window", "16:10", "21:9", "32:9"};
+        const char *shape_names[] = {"16:9", menu_text(UI_MENU_GAME_RES_NATIVE), "16:10", "21:9", "32:9"};
+        opt_choice_list("REKARINA_GAME_ASPECT", UI_MENU_GAME_ASPECT, shape, shape_names, 5, UI_MENU_GAME_ASPECT_DESC);
         static const char *const pic_res[] = {"720", "900", "1080", "1440", "1800", "2160", "2880", "window"};
         const char *pic_res_names[] = {"720p", "900p", "1080p", "1440p", "1800p", "2160p (4K)", "2880p (5K)",
                                        menu_text(UI_MENU_GAME_RES_NATIVE)};
@@ -1314,6 +1425,22 @@ static void tab_game(float scale) {
     row_game_lang();
 #ifdef GAME_OOT
     opt_toggle("REKARINA_FAST_TEXT", UI_MENU_FAST_TEXT, UI_MENU_FAST_TEXT_DESC);
+    if (rt_patch_set("textspeed") >= 0) {   // the letters' pace, live (oot_options.c): where the generated C has the set
+        static const char *const vals[] = {"normal", "2", "4", "instant"};
+        const char *names[] = {menu_text(UI_MENU_TEXT_SPEED_NORMAL), "2\xc3\x97", "4\xc3\x97", menu_text(UI_MENU_TEXT_SPEED_INSTANT)};
+        opt_choice_list("REKARINA_TEXT_SPEED", UI_MENU_TEXT_SPEED, vals, names, 4, UI_MENU_TEXT_SPEED_DESC);
+    }
+    {   // the voice files' language whatever the text's (voice_lang.c, read at start); Automatic: the game's own option
+        static const char *const vals[] = {"game", "en", "ja", "de", "fr", "it", "es", "es-419", "pt-BR", "fr-CA"};
+        static const UiTextId ids[] = {UI_MENU_VOICE_LANG_AUTO, UI_MENU_LANGNAME_EN,     UI_MENU_LANGNAME_JA,
+                                       UI_MENU_LANGNAME_DE,     UI_MENU_LANGNAME_FR,     UI_MENU_LANGNAME_IT,
+                                       UI_MENU_LANGNAME_ES,     UI_MENU_LANGNAME_ES_419, UI_MENU_LANGNAME_PT_BR,
+                                       UI_MENU_LANGNAME_FR_CA};
+        enum { N = sizeof vals / sizeof *vals };
+        const char *names[N];
+        for (int i = 0; i < N; i++) names[i] = menu_text(ids[i]);
+        opt_choice_list("REKARINA_VOICE_LANG", UI_MENU_VOICE_LANG, vals, names, N, UI_MENU_VOICE_LANG_DESC);
+    }
 #endif
     static const UiTextId mode[] = {UI_MENU_MODE_DOCKED, UI_MENU_MODE_HANDHELD};
     opt_choice("REKARINA_OPERATION_MODE", UI_MENU_OPERATION_MODE, mode, 2, UI_MENU_OPERATION_MODE_DESC);
@@ -1569,6 +1696,10 @@ static void tab_controls(float scale) {
                pad ? stick_note[1] : nullptr, "REKARINA_STICK_DEADZONE");
 #ifndef GAME_OOT   // multiplies TotK's camera pack (camera_speed.c, romfs.c camera_overlay); a Switch 2 game has no such file
     opt_slider("REKARINA_STICK_SENS", UI_MENU_STICK_SENS, 0.1f, 3, UI_MENU_STICK_SENS_DESC, 0.05f, "%.2f");
+#else   // multiplies the stick camera's turn speeds through the patch set camspeed, live (oot_options.c)
+    if (rt_patch_set("camspeed") >= 0)
+        opt_slider("REKARINA_STICK_SENS", UI_MENU_STICK_SENS, 0.1f, 3, UI_MENU_STICK_SENS_DESC_OOT, 0.05f, "%.2f", nullptr,
+                   nullptr, true);   // a multiplier: logarithmic, the default 1 near the middle
 #endif
     binds_rows(scale);
     opt_end();
@@ -1757,6 +1888,16 @@ static void tab_advanced(float scale) {
         static char text[16384];
         action_done(copy_note, sysinfo_text(text, sizeof text) > 0 && plat_clipboard_set(text));
     }
+#ifdef GAME_OOT
+    {   // the hero's place (oot_warp.c) into the log and the clipboard: "<map>@x,y,z,yaw", what a test run's warp takes
+        static ActionNote place_note;
+        if (opt_button("##log_place", UI_MENU_LOG_PLACE, UI_MENU_LOG_PLACE_DESC,
+                       action_value(place_note, UI_MENU_LOG_PLACE_DONE))) {
+            char place[256];
+            action_done(place_note, oot_place_log_now(place, sizeof place) && plat_clipboard_set(place));
+        }
+    }
+#endif
     row_report();
     bool ask = opt_button("##reset", UI_MENU_RESET, UI_MENU_RESET_DESC);
     opt_end();
@@ -2060,7 +2201,7 @@ static void layout_menu(const MenuTarget *t, float scale) {
     bg->AddRect(pa, pb, IM_COL32(70, 52, 31, 255), 0, 0, 1.0f);
 
     // ---- the tabs, in a window of their own over the band (mouse only; L / R and Q / E switch them)
-    int step = g_modal || binds_modal()                                                                  ? 0
+    int step = g_modal || binds_modal() || opt_pick_open()                                               ? 0
              : ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false) || ImGui::IsKeyPressed(ImGuiKey_E, false) ? 1
              : ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false) || ImGui::IsKeyPressed(ImGuiKey_Q, false) ? -1
                                                                                                          : 0;
@@ -2205,7 +2346,7 @@ static void layout_menu(const MenuTarget *t, float scale) {
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (btn_h - fs) * 0.5f);
         ImGui::TextColored(ImVec4(1.0f, 0.62f, 0.45f, 1), "%s", menu_text(UI_MENU_SAVE_FAILED));
     }
-    bool was_modal = g_modal || binds_modal();
+    bool was_modal = g_modal || binds_modal() || opt_pick_open();
     if (g_tab != TAB_ADVANCED && g_tab != TAB_CONTROLS) g_modal = false;
     if (!was_modal && (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)))
         set_open(0);

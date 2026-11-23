@@ -142,8 +142,19 @@ static int game_bool_set(uint32_t hash, int value) {
     return 0;
 }
 
+static uint64_t day_object;   // the clock the update last ran on, for oot_day_seconds
+
+// The game's time of day in seconds since midnight, from the clock the update last ran on (oot_warp.c names it in
+// the hero's place); -1 before the first update.
+int oot_day_seconds(void) {
+    uint64_t at = __atomic_load_n(&day_object, __ATOMIC_RELAXED);
+    uint32_t t = 0;
+    return at && plat_mem_read(at + 0x28, &t, 4) ? (int)(t % 86400) : -1;
+}
+
 static void day_clock(Cpu *c) {
     first_run(&day.seen, "the day's clock keeps the fraction of its seconds (set daytime)");
+    __atomic_store_n(&day_object, c->x[19], __ATOMIC_RELAXED);
     if (day.hold == -2) {
         const char *e = cfg_get("REKARINA_DAYTIME");
         int h = -1, m = 0;

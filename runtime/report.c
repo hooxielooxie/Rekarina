@@ -20,6 +20,9 @@
 #define LOG_TAIL (16u << 20)   // the last bytes of a log that go in
 #define MAX_MEMBERS 32
 
+// The hero's latest place, "<map>@x,y,z,yaw (...)" (oot_warp.c); 0 none (another game, the title screen).
+__attribute__((weak)) int oot_place_text(char *out, size_t n) { (void)out, (void)n; return 0; }
+
 // ---- the user's name and home folder, replaced in every member
 typedef struct { char from[512]; const char *to; } Scrub;
 static Scrub scrubs[8];
@@ -278,6 +281,12 @@ int report_make(char *path, size_t n) {
 #ifdef _WIN32
     if (plat_is_wine()) add(&t, "Runs under Wine / Proton\n");
 #endif
+    {   // where the hero was last (oot_warp.c): a line a test run takes as its place
+        char place[256];
+        if (oot_place_text(place, sizeof place))
+            add(&t, "The hero's place: %s\n  (for a test run: REKARINA_WARP_AT=<seconds>:<the part before the space>)\n",
+                place);
+    }
     if (sysinfo_text(info, 16384) > 0) add(&t, "%s", info);   // OS, CPU, RAM, GPU of this run, settings in effect
     if (!vk_ctx()) add_vulkan_devices(&t);
     add(&t, "Shader and texture caches beside the game:\n");
@@ -317,8 +326,8 @@ int report_make(char *path, size_t n) {
     zip_add_file(&z, "memory-test.txt", p, 0);
     zip_add_text(&z, "README.txt",
                  RT_PORT_NAME " problem report. Made on this computer and sent nowhere: attach it to your report.\n"
-                 "system.txt   the computer (OS, CPU, memory, graphics card and driver), the build, the settings in "
-                 "effect and the state of the shader caches\n"
+                 "system.txt   the computer (OS, CPU, memory, graphics card and driver), the build, where in the game "
+                 "the hero was, the settings in effect and the state of the shader caches\n"
                  "logs/        the logs of the last five runs (the newest is " RT_FILE_STEM ".log; a crash or a lost "
                  "graphics device is written at its end)\n"
                  RT_INI_FILE "  your settings file\n"

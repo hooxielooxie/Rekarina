@@ -123,6 +123,9 @@ uint64_t plat_now_ns(void);               // monotonic, high resolution, arbitra
 uint64_t plat_counter(void);              // the OS's raw monotonic counter (QPC on Windows), plat_counter_hz per second
 uint64_t plat_counter_hz(void);
 int plat_power_full(void);                // opts out of power throttling; 0 when the OS has no such control
+// A soft minimum for the process's working set of mb MiB (Windows: trimmed below it only when memory is critically
+// short); 1 when set, 0 when refused or the OS has no such control (*err: the system's error code, 0 if none).
+int plat_ws_floor(uint64_t mb, unsigned long *err);
 void plat_timer_1ms(void);                // asks the OS for timed waits accurate to 1 ms or better (call before threads)
 // t * num / den for a fixed num / den without a 128-bit division per call (__udivti3 took 5% of the game's running
 // samples through plat_now_ns and rt_ticks): t * q + (t * f >> 64) with q = num / den and f = (num % den) * 2^64 / den.
@@ -268,6 +271,11 @@ void plat_mem_fault_hook(int (*fn)(uint64_t addr));
 // and the faulting instruction's offset in the executable (~0 outside it); 1 retries the access. Registered last,
 // so it runs before the write hook above and the crash handler.
 void plat_mem_access_hook(int (*fn)(uint64_t addr, int kind, uint64_t rva));
+// A read or write that faulted at addr goes to fn (a page left reserved to be committed at its first use); fn returns 1
+// when it committed the page and the access should run again. Registered after the write hook, so it runs before that
+// one and the crash handler; an access hook registered later runs first and passes a reserved page on. 1 when the
+// platform installed it, 0 when it has no such hook (the caller then commits up front). One hook per process.
+int plat_mem_commit_hook(int (*fn)(uint64_t addr));
 // Starts this program again with the same arguments and ends this process with the new one's exit code (Windows), or
 // replaces this process with it (Linux). Environment changes made before the call are passed on.
 _Noreturn void plat_reexec(void);
@@ -301,6 +309,9 @@ void plat_aligned_free(void *p);
 
 // ---- process
 _Noreturn void plat_exit(int code);       // ends the process at once: other threads stop, no atexit handlers run
+// ends the process from any thread without the libraries' own ends (DLL detach): what plat_exit runs may wait on a
+// thread that never comes back (TerminateProcess on Windows, _exit on Linux)
+_Noreturn void plat_terminate(int code);
 int plat_setenv(const char *name, const char *value);    // value NULL removes it; 1 on success
 uint32_t plat_process_id(void);
 // CPU time of the process since it started (user and kernel), and wall time since it started, in ns; 0 when unknown.

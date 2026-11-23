@@ -458,6 +458,36 @@ int plat_power_full(void) {
     return SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &st, sizeof st) ? 1 : 0;
 }
 
+// The working set's minimum is Windows' default, a few hundred KiB, so when the PC runs short of memory the largest
+// process, the game, is trimmed first and furthest: every touch of a trimmed page then faults it back in from the
+// page file, and the threads the game's frame waits on stall (Longshot, 2026-11-21: 35-150 ms frames with the renderer
+// idle, the working set at 1.1 GB of 20 GB private). A soft minimum (QUOTA_LIMITS_HARDWS_MIN_DISABLE) makes Windows
+// trim other processes and the game's pages above it first, and still lets it go below when memory is critically
+// short. Raising it needs SeIncreaseWorkingSetPrivilege, which every account holds disabled: it is enabled for the call.
+int plat_ws_floor(uint64_t mb, unsigned long *err) {
+    *err = 0;
+    if (!mb) return 0;
+    HANDLE tok;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) {
+        TOKEN_PRIVILEGES tp = {.PrivilegeCount = 1};
+        if (LookupPrivilegeValueW(NULL, L"SeIncreaseWorkingSetPrivilege", &tp.Privileges[0].Luid)) {
+            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            AdjustTokenPrivileges(tok, FALSE, &tp, 0, NULL, NULL);
+        }
+        CloseHandle(tok);
+    }
+    SIZE_T lo = 0, hi = 0;
+    DWORD flags = 0;
+    if (!GetProcessWorkingSetSizeEx(GetCurrentProcess(), &lo, &hi, &flags)) hi = 0;
+    SIZE_T want = (SIZE_T)mb << 20;
+    if (hi < want + ((SIZE_T)64 << 20)) hi = want + ((SIZE_T)64 << 20);   // the maximum stays soft, above the minimum
+    if (SetProcessWorkingSetSizeEx(GetCurrentProcess(), want, hi,
+                                   QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE))
+        return 1;
+    *err = GetLastError();
+    return 0;
+}
+
 static PlatScale qpc_ns;   // set before main, so no thread reads it half written
 
 __attribute__((constructor)) static void qpc_ns_init(void) { qpc_ns = plat_scale(1000000000u, qpc_freq()); }
@@ -887,6 +917,21 @@ void plat_mem_fault_hook(int (*fn)(uint64_t addr)) {
     AddVectoredExceptionHandler(1, fault_veh);
 }
 
+static int (*commit_hook)(uint64_t addr);
+
+// A read or write access violation goes to the hook (platform.h plat_mem_commit_hook says where it stands in the order).
+static LONG CALLBACK commit_veh(EXCEPTION_POINTERS *ep) {
+    const EXCEPTION_RECORD *er = ep->ExceptionRecord;
+    if (er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || er->NumberParameters < 2 || er->ExceptionInformation[0] > 1)
+        return EXCEPTION_CONTINUE_SEARCH;
+    return commit_hook((uint64_t)er->ExceptionInformation[1]) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+}
+
+int plat_mem_commit_hook(int (*fn)(uint64_t addr)) {
+    commit_hook = fn;
+    return AddVectoredExceptionHandler(1, commit_veh) != NULL;
+}
+
 static int (*access_hook)(uint64_t addr, int kind, uint64_t rva);
 static uintptr_t exe_lo, exe_hi;
 
@@ -1114,6 +1159,13 @@ void plat_exit(int code) {
     fflush(stdout);
     fflush(stderr);
     ExitProcess((UINT)code);
+}
+
+void plat_terminate(int code) {
+    fflush(stdout);
+    fflush(stderr);
+    TerminateProcess(GetCurrentProcess(), (UINT)code);
+    ExitProcess((UINT)code);   // (not reached: TerminateProcess of the own process does not return)
 }
 
 // _putenv_s, not SetEnvironmentVariableA: getenv reads the C runtime's copy of the environment, which only the CRT's

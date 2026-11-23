@@ -89,6 +89,12 @@ site res_fixed main 806420 52a7f009 @page:x9 b940f129   # mov w9, #0x3f800000 ->
 # tolerance, as floats; +144 the UI's full-screen orthographic projection, +160..+175 and +208..+223 the screens that keep
 # it, +176 the UI's horizontal squeeze in four lanes, +192 the movie's margin. The matrix-update, UI and movie sites:
 # Copyright (c) 2026 Ivan0xFF (MIT; see THIRD_PARTY_NOTICES.md).
+# A picture narrower than 16:9 (16:10, 4:3; 2.0) keeps the HUD and the movies 16:9 across its whole width and squeezes
+# them vertically instead: +224 the UI's vertical squeeze in four lanes, which the wide_hud site multiplies the
+# projection's second row by under the same mask as the first (ldr q20, [x17, #0xe0]; fmul v20.4s, v4.4s, v20.4s;
+# bit v4.16b, v20.16b, v17.16b: v20 is not read before the code after the site writes it), and +196 the movie's
+# vertical margin, which the wide_movie site applies to the viewport's top and bottom (+0xc and +0x14 of the rect
+# main+0x9cc020 fills: x0, y0, x1, y1 at +8..+0x14) as it does to its sides. Wider pictures write 1.0 and 0 there.
 set wide_out    REKARINA_PATCH_WIDE_OUT    0
 set wide_scene  REKARINA_PATCH_WIDE_SCENE  0
 set wide_aspect REKARINA_PATCH_WIDE_ASPECT 0
@@ -105,8 +111,8 @@ site wide_aspect main 3485cc0 2d558400 2d558400 @page:x9 2d4e0d22 bd407924 7ea2d
 site wide_aspect main 4f1e8 2d558ea0 2d558ea0 @page:x9 2d4e1524 bd407922 7ea4d464 7e24e444 2ea41ca3 bd00b2a3   # inlined matrix update: ldp s0, s3, [x21, #0xac]
 site wide_aspect main 23b9a8 2d558c00 2d558c00 @page:x9 2d4e1524 bd407922 7ea4d464 7e24e444 2ea41ca3 bd00b003   # inlined matrix update: ldp s0, s3, [x0, #0xac]
 site wide_aspect main 33b82c 2d558440 2d558440 @page:x9 2d4e1123 bd407922 7ea3d423 7e23e443 2ea31c81 bd00b041   # inlined matrix update: ldp s0, s1, [x2, #0xac]
-site wide_hud main 774368 ad401041 ad401041 @page:x16 fd404a10 6e040431 6e0c2491 0ea0fa31 2eb08e31 2eb1ae31 0e040631 9e660231 d106e010 8a110210 8a310011 aa110210 fd400210 @page:x17 3dc02a32 3dc03633 4e080610 6ef28e12 6ef38e13 4eb31e52 6e124253 0eb31e52 0e721e31 4e040631 3dc02e33 6e33dc33 6eb11e61   # 2D canvas: ldp q1, q4, [x2]
-site wide_movie main 3b5c758 a941a269 d100a3b0 bd400a10 bd401211 1e303a32 @page:x17 bd40c233 1e330a52 1e322a10 1e323a31 bd000a10 bd001211 a941a269   # movie layer viewport: ldp x9, x8, [x19, #0x18]
+site wide_hud main 774368 ad401041 ad401041 @page:x16 fd404a10 6e040431 6e0c2491 0ea0fa31 2eb08e31 2eb1ae31 0e040631 9e660231 d106e010 8a110210 8a310011 aa110210 fd400210 @page:x17 3dc02a32 3dc03633 4e080610 6ef28e12 6ef38e13 4eb31e52 6e124253 0eb31e52 0e721e31 4e040631 3dc02e33 6e33dc33 6eb11e61 3dc03a34 6e34dc94 6eb11e84   # 2D canvas: ldp q1, q4, [x2]
+site wide_movie main 3b5c758 a941a269 d100a3b0 bd400a10 bd401211 1e303a32 @page:x17 bd40c233 1e330a52 1e322a10 1e323a31 bd000a10 bd001211 bd400e10 bd401611 1e303a32 bd40c633 1e330a52 1e322a10 1e323a31 bd000e10 bd001611 a941a269   # movie layer viewport: ldp x9, x8, [x19, #0x18]
 
 # The game's zstd decoder (BSD zstd, statically linked into main) through the host's libzstd (runtime/ov_zstd.c), as
 # the set of the same name does for TotK: the three calls of ZSTD_decompressMultiFrame (main+0xeb380:
@@ -398,6 +404,51 @@ set promptglyphs REKARINA_PROMPT_GLYPHS 0
 # of its quads, and asks this draw to build the text's quads again.
 site promptglyphs main e4e100 f9407409 f9407409 95014b0c   # ldr x9, [x0, #0xe8] -> the same; bl page+0xd30
 
+set textspeed REKARINA_TEXT_SPEED_PATCH 0
+
+# Text speed (runtime/oot_options.c text_speed, REKARINA_TEXT_SPEED, the Game tab's Text speed row; the set is switched
+# on while the row is not the game's own speed). main+0xafe140 steps the letters of a text pane that shows its text
+# letter by letter (dialogue, the companion's lines, signs; x0, then x19, the pane's letter animation), its time in s0.
+# Past the early returns and the hidden and no-text checks, the letters' block (main+0xafe1b4) moves the letters'
+# clock (+0x60 += the message's rate +0x4c times the time) and counts a pause down by the time (+0x58). The site keeps
+# its load and calls the patch page after it (+0xd40), where the host multiplies s0 by the speed: two or four times as
+# fast, or a page at once (a pause ends in one frame). The auto-advance timer, before the site, keeps the game's time.
+# The function saved x30 in its prologue. Which function steps the letters is from the Longshot project's notes
+# (nx2/oot_patches.py, GPL-3.0, read for what the game does).
+site textspeed main afe1b4 7940de69 7940de69 950e8ae3   # ldrh w9, [x19, #0x6e] -> the same; bl page+0xd40
+
+set camspeed REKARINA_CAMERA_SPEED_PATCH 0
+
+# The right stick's camera speed (runtime/oot_options.c camera_speed, REKARINA_STICK_SENS, the Controls tab's Stick
+# camera speed row; the set is switched on while the row is not 1). The player camera's update turns the camera each
+# frame by the stick times a speed that four functions return in s0, each read from the game's own camera speed option
+# (options +0x254) in a table: main+0x623f10 and main+0x623b60, and main+0x2e821f0 and main+0x2e82220 on the path taken
+# while the stick's actor has its flag at +0x218. None calls another, and each loads its speed once right before its
+# epilogue restores x30 (all four saved it in their prologue): each site keeps that load and calls the patch page after
+# it (+0xd50), where the host multiplies s0 by the row's factor (main+0x2e82220 multiplies the load by s8 after the
+# site, the same product). The mouse camera does not go through them. Which functions return the speeds is from the
+# Longshot project's notes (nx2/oot_patches.py, GPL-3.0, read for what the game does).
+site camspeed main 624060 bd400000 bd400000 9521f33c    # ldr s0, [x0] -> the same; bl page+0xd50
+site camspeed main 623c40 bd400000 bd400000 9521f444    # (every path of main+0x623b60 reaches it)
+site camspeed main 2e8220c bd400000 bd400000 94807ad1
+site camspeed main 2e82258 bd400000 bd400000 94807abe
+
+set voiceopt REKARINA_VOICE_OPTION_FOLLOW 1
+
+# The game's own Voice language option kept after a restart (runtime/oot_options.c voice_option). The voice resource's
+# update (main+0xa7ca30) chooses the voice files' language at its first update, the text language's default, and after
+# that only when GameDataMgr ([[main+0x4c7e180]]) lists the option OptionData.VoiceLanguage (hash 0xa2dcdc9d) among the
+# values written since its last pass: it asks main+0xa7d1c0 (x0 the manager, w1 the hash, the answer in bit 0 of w0) at
+# main+0xa7ca98 and, on a yes, reads the option and applies it (main+0xa7cd30). The saved options are read later and
+# put into the options without being listed, so a voice language chosen in an earlier session stood in the option
+# while the voices stayed the text language's (players' reports, 2026-11-22: Korean text, Japanese voices chosen,
+# English heard after a restart). The site calls the patch page (+0xdb0) instead, where the host calls the game's
+# function and also answers yes at its first question and when the option's value is not the one it had at the
+# update before (so the saved choice is applied whether it was read before or after the first update). Off
+# (REKARINA_VOICE_OPTION_FOLLOW=0): the game's answer alone. The cause is from the Longshot project's notes
+# (host/oot_voice.c, GPL-3.0, read for what the game does).
+site voiceopt main a7ca98 940001ca 951090c6   # bl main+0xa7d1c0 -> bl page+0xdb0
+
 set dash REKARINA_DASH_PATCH 1
 
 # The dash on an input of its own (runtime/input.c dash_apply, the host halves in runtime/oot_dash.c). The hero dashes
@@ -428,3 +479,21 @@ set fov REKARINA_FOV_PATCH 0
 # factor (dead here: the next instruction writes s8). 100 % switches the set off. Which load to scale in this game is
 # from the ReLink project's notes (nx2/oot_fov.py, GPL-3.0, read for what the game does).
 site fov main 4c52f8 bd413e60 f81f0fea @page:x10 bd413e60 bd403d48 1e280800 f84107ea   # ldr s0, [x19, #0x13c] (camera update)
+
+set sunfit REKARINA_SUNFIT_PATCH 1
+
+# The sun's shadow (runtime/oot_sunfit.c, the Screen tab's Shadow resolution row). The sun's shadow object (vtable
+# main+0x4b8a0a8) picks its cascades' map size every frame from a table by quality level (1000/1400/1600,
+# 1600/2000/2200, 3072; the game runs level 1 and takes 1600), rounds it up to a multiple of 8 into w23 and stores it at
+# +0xe0 (main+0x4729f0, the object in x19). Each frame main+0x713120 fits each of the three cascades to the view (the
+# cascade in x19): the light basis, after the call at main+0x713188 (rows at cascade +0x158: two sideways axes that
+# follow the camera, and the sun's direction), then the tightest box around the cascade's slice of the view in that
+# basis (main+0x713be0, the cascade in x20; its two modes meet at main+0x713efc with the bounds in s5/s4 (x) and s2/s3
+# (y), before the projection is made from them; it also runs from main+0x712b9c while playing). Each site keeps its
+# instruction and calls the patch page after it (+0xd80 the size, +0xd90 the basis, +0xda0 the box); the host raises
+# w23, or writes the basis rows in the cascade or s2-s5, and only when the row or the test switches ask for it. All
+# three functions saved x30 in their prologue. Where the fit is and what it does was worked out by the Longshot project
+# (host/oot_shadow_fit.c and nx2/oot_shadow.py, GPL-3.0, read for what the game does).
+site sunfit main 4729f0 121d7117 121d7117 9528b8e4   # and w23, w8, #0xfffffff8 -> the same; bl page+0xd80
+site sunfit main 71318c 1e204120 1e204120 951e3701   # fmov s0, s9 -> the same; bl page+0xd90
+site sunfit main 713efc 2d401aa7 2d401aa7 951e33a9   # ldp s7, s6, [x21] -> the same; bl page+0xda0

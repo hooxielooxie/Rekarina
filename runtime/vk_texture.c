@@ -49,15 +49,16 @@ typedef struct Tex {
     uint32_t draw_round;          // draw_round when a draw's binding last named it (drawn), or when it was made
     uint64_t draw_frame;          // gfx_counters.frames then
     uint8_t ever_drawn;           // a draw's binding named it at least once: what uses it shows in bindings (evictable)
+    uint8_t hot;                  // a draw brought it back soon after an eviction (hot_made): short sweeps leave it
     VmaAllocation bound_to;       // the pool memory it is bound into
-    uint32_t wgen;                // page generation of the last upload check
+    VkMemGen wgen;                // page generation of the last upload check
     uint32_t checked;             // submit_epoch of the last check from a draw binding
     int uploaded, released;
     uint32_t n_up;                // uploads of this entry (vk_texture_debug)
     int last_ch;                  // last vk_mem_changed result of make_fresh: 1 written, 0 clean, -1 not tracked
     struct Tex *next_at;          // other entries at the same storage address
     uint8_t gpu_dirty;            // mirrored, and the GPU wrote the image after the last write-back to the storage
-    uint32_t gpu_gen;             // page generation when the GPU write that set gpu_dirty was recorded
+    VkMemGen gpu_gen;             // page generation when the GPU write that set gpu_dirty was recorded
     uint64_t gpu_seq;             // order of that GPU write among all of them (gpu_writes)
     uint64_t gpu_fence;           // fence of the submission that made that write (0: not recorded in one)
     uint64_t rb_hold;             // readback: its write-back waits until gfx_counters.frames reaches this
@@ -322,7 +323,7 @@ static void up_range_gone(void);
 static void up_queue(int id, uint32_t serial);
 // the texture stream (above upload)
 static void ts_ask(const tex_t *t);
-static int ts_take_hash(const tex_t *t, uint64_t *cprint, uint64_t *chash, uint32_t *now);
+static int ts_take_hash(const tex_t *t, uint64_t *cprint, uint64_t *chash, VkMemGen *now);
 static void ts_range_gone(uint64_t lo, uint64_t size);
 static void ts_tick(uint64_t frame, int log);
 static void ts_forget(const tex_t *t);
@@ -330,7 +331,7 @@ static void ts_resident(const tex_t *t);
 // BC1 for opaque ASTC textures (below the texture cache): entry_of's choice for the image create_tex makes next, the
 // storage hash it took for that (adopt_released takes it), and whether an entry's image is BC1.
 static _Thread_local int bc1_next;
-static _Thread_local struct { uint64_t addr, size, cprint, chash; uint32_t gen; int valid; } bc1_pre;
+static _Thread_local struct { uint64_t addr, size, cprint, chash; VkMemGen gen; int valid; } bc1_pre;
 static int bc1_choose(const tex_t *t);
 static int is_bc1(const struct Tex *e);
 static void bc1_redo(struct Tex *e, const char *why);
@@ -1468,6 +1469,10 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
                                       .flags = own_memory ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0};
         uint64_t sec1 = sec_begin();
         VkResult r = vmaCreateImage(c->vma, &ci, &ai, &img, &e->alloc, NULL);
+        // refused: what the GPU no longer needs goes back and the image is asked for once more; refused again, the
+        // texture has no image (its bindings show the stand-in) and the next lookup asks anew, while the texture cache
+        // frees memory over the next frames (vk_mem_give_back)
+        if (vk_mem_refused(r) && vk_mem_give_back("an image", L.size)) r = vmaCreateImage(c->vma, &ci, &ai, &img, &e->alloc, NULL);
         ic_end(ICS_VMA, SEC_IC_VMA_T + sec_mk, sec1);
         if (r == VK_SUCCESS) vk_live_check_born((uint64_t)(uintptr_t)img);   // DEBUG-LIVECHECK
         if (r != VK_SUCCESS) {
@@ -1986,7 +1991,7 @@ static int adopt_released(Tex *e, const tex_t *t) {
     if (on < 0) { const char *v = cfg_env("REKARINA_TEX_ADOPT"); on = !v || *v != '0'; }
     e->has_chash = 0;
     if (!on || !e->pub.mirrored || e->pub.gpu_owned || !e->alloc || e->bound_to || !t->mem || t->L.size < 4096) return 0;
-    uint32_t gen;
+    VkMemGen gen;
     uint64_t pre_cp = 0, pre_ch = 0;
     int pre = up_worker && up_pre.valid && up_pre.addr == (uintptr_t)t->mem && up_pre.size == t->L.size;
     if (pre) pre_cp = up_pre.cprint, pre_ch = up_pre.chash;
@@ -2169,7 +2174,7 @@ static int follow_check(Tex *r, const TexKey *k, uint64_t size, int may_destroy)
     if (!follow_ok(r, size) || nvn_hm_get(&by_key, k)) return 0;
     for (Tex *p = nvn_hm_get(&by_addr, &k->addr); p; p = p->next_at)
         if (!p->released || !may_destroy) return 0;   // a live texture at the new address: an alias, the normal path decides
-    uint32_t gen;
+    VkMemGen gen;
     vk_mem_changed(k->addr, size, 0, &gen);
     if (content_print((const uint8_t *)(uintptr_t)k->addr, size) != r->cprint) return 0;
     for (Tex *p = nvn_hm_get(&by_addr, &k->addr), *nx; p; p = nx) {   // released ones of another descriptor go, as in entry_of
@@ -2298,7 +2303,8 @@ static int pressure_grace(void) {
     return g;
 }
 static int vram_pressure = -1, drop_age = -1;
-static uint64_t n_pressure_drops, n_age_drops;
+static uint64_t n_pressure_drops, n_age_drops;   // since the last perf line (REKARINA_TRACE=perf sets them back to 0)
+static uint64_t n_drops_all;                      // every drop of the run: the loss report's seconds (vh_note)
 
 static int comes_back_intact(const Tex *e) { return e->pub.mirrored && !e->pub.gpu_owned && !e->gpu_dirty; }
 
@@ -2677,13 +2683,70 @@ static uint64_t n_evict_all, n_evict_all_bytes;   // so far
 static uint64_t n_cold_back;                      // evicted textures a draw brought back so far
 static int evict_logs;
 
+// ---- what came back soon after its eviction stays until it is long cold
+// On a card whose budget the game's buffers, render targets and pipelines leave too little of (a 4 GB RTX 3050 at
+// 1080p with Quarter textures and frame generation: 4.2 GiB in use of a 3.3 GiB budget), the sweeps evict without end
+// and what they take is mostly what the camera turned away from: a player's log had 15,375 textures evicted and 7,777 of
+// them brought back by a draw. Each comes back as a new image and a new upload, for no lasting room. So the eviction's
+// time is noted per texture (evict_at, ms), and a texture a draw brings back within HOT_BACK_MS of its eviction is
+// marked (hot_keys): the short-cold and over-the-budget sweeps (modes 1 and 3) leave it until it is long cold (COLD_LONG,
+// as a map the player left), and behind a loading screen (mode 2) it goes as any other.
+// The short-cold age itself follows what comes back, as most of what came back did so on its first eviction, which a
+// mark cannot spare: per HOT_WINDOW short-cold evictions, when short-cold evictions that came back within HOT_BACK_MS
+// came to more than HOT_UP percent of them the age doubles, up to COLD_LONG; under HOT_DOWN it halves, down to
+// COLD_SHORT (a map left behind a loading screen and met again does not count). On the 4 GB emulation tour the age went
+// 600 -> 1200 -> 2400 presents in the first minutes and back at times. REKARINA_TEX_HOT=0: neither, as before.
+#define HOT_BACK_MS 60000
+#define HOT_WINDOW 256
+#define HOT_UP 40     // percent
+#define HOT_DOWN 15
+static nvn_hmap evict_at = {.klen = sizeof(TexKey)};   // key -> its eviction (hot_evicted)
+static nvn_hmap hot_keys = {.klen = sizeof(TexKey)};   // key -> 1: came back soon after an eviction
+static uint64_t n_hot_marked, n_hot_left;             // marks so far; candidates the short sweeps left for them so far
+static uint32_t short_age = COLD_SHORT;               // the short-cold age in force (presents and scene rounds)
+static uint32_t sa_evicted, sa_back;                  // this window: short-cold evictions, short-cold ones back soon
+static int hot_on(void) {
+    static int on = -1;
+    if (on < 0) on = rt_knob("TEX_HOT", "1") != 0;
+    return on;
+}
+static void short_age_note(uint32_t evicted) {        // evict_cold, mode 1
+    if (!hot_on() || (sa_evicted += evicted) < HOT_WINDOW) return;
+    uint32_t pct = sa_back * 100 / sa_evicted, was = short_age;
+    if (pct > HOT_UP && short_age < COLD_LONG) short_age = short_age * 2 < COLD_LONG ? short_age * 2 : COLD_LONG;
+    else if (pct < HOT_DOWN && short_age > COLD_SHORT) short_age = short_age / 2 > COLD_SHORT ? short_age / 2 : COLD_SHORT;
+    static int said;
+    if (short_age != was && said++ < 24)
+        rt_log("vk: %u textures evicted short-cold came back within %d s while %u more were evicted: the short-cold age %u "
+               "-> %u presents", sa_back, HOT_BACK_MS / 1000, sa_evicted, was, short_age);
+    sa_evicted = sa_back = 0;
+}
+// The value: the eviction's ms << 2, 2 when a short-cold sweep took it (what the age counts), 1 always (not NULL).
+static void hot_evicted(const TexKey *k, int mode) {   // evict_cold, tex_lock held
+    if (!hot_on()) return;
+    if (evict_at.n > 131072) nvn_hm_clear(&evict_at, NULL);   // mostly keys the game finalized since: start over
+    nvn_hm_put(&evict_at, k, (void *)(uintptr_t)((plat_now_ns() / 1000000ull) << 2 | (mode == 1 ? 2 : 0) | 1));
+}
+// A new entry for k: 1 when k is marked, or comes back now within HOT_BACK_MS of its eviction (then marked).
+static int hot_made(const TexKey *k) {   // entry_of, tex_lock held
+    if (!hot_on() || (!evict_at.n && !hot_keys.n)) return 0;
+    uintptr_t v = evict_at.n ? (uintptr_t)nvn_hm_del(&evict_at, k) : 0;
+    if (v && plat_now_ns() / 1000000ull - (uint64_t)(v >> 2) < HOT_BACK_MS) {
+        if (hot_keys.n > 131072) nvn_hm_clear(&hot_keys, NULL);
+        if (!nvn_hm_put(&hot_keys, k, (void *)(uintptr_t)1)) n_hot_marked++;
+        if (v & 2) sa_back++;   // a short-cold eviction that came back soon (a map left and met again does not count)
+        return 1;
+    }
+    return hot_keys.n && nvn_hm_get(&hot_keys, k) != NULL;
+}
+
 // mode: 0 long cold, 1 short cold, 2 anything no draw named for COLD_LOAD presents (no scene is on screen), 3 over the
 // budget: anything no draw named for COLD_OVER presents (over_budget_on).
 static uint64_t evict_until_ns;   // no eviction batch before then (REKARINA_EVICT_HOLD_MS, at the end of evict_cold)
 // Returns the bytes of the textures it evicted (0: none, or not yet: the wait above).
 static uint64_t evict_cold(uint64_t want, uint64_t used, uint64_t budget, int mode) {   // tex_lock held
     if (vk_sync_fence_done() < evict_wait || plat_now_ns() < evict_until_ns) return 0;
-    uint32_t min_age = mode == 3 ? COLD_OVER : mode ? COLD_SHORT : COLD_LONG;
+    uint32_t min_age = mode == 3 ? COLD_OVER : mode ? (hot_on() ? short_age : COLD_SHORT) : COLD_LONG;
     Tex *v[EVICT_STEP];
     int nv = 0;
     uint64_t now = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
@@ -2691,6 +2754,10 @@ static uint64_t evict_cold(uint64_t want, uint64_t used, uint64_t budget, int mo
         Tex *e = by_key.vals[i];
         if (!e || e->released || !e->bytes || !comes_back_intact(e) || !evictable(e)) continue;
         if (mode == 2 ? now - e->draw_frame < COLD_LOAD : !cold(e, now, min_age)) continue;
+        if (e->hot && (mode == 1 || mode == 3) && !cold(e, now, COLD_LONG)) {   // came back soon once: not for this
+            n_hot_left++;
+            continue;
+        }
         uint64_t age = now - e->draw_frame;   // presents: the round clock stands still behind a loading screen
         int at = nv;
         while (at > 0 && now - v[at - 1]->draw_frame < age) at--;
@@ -2705,9 +2772,11 @@ static uint64_t evict_cold(uint64_t want, uint64_t used, uint64_t budget, int mo
     for (; n < nv && freed < want; n++) {
         freed += v[n]->bytes;
         cold_put(&v[n]->key, v[n]->ever_drawn || fmt_astc(&v[n]->f) ? COLD_KEY : COLD_TAB);
+        hot_evicted(&v[n]->key, mode);
         destroy_tex(v[n]);
     }
     if (!n) return 0;
+    if (mode == 1) short_age_note((uint32_t)n);
     n_evict += (uint64_t)n, n_evict_bytes += freed;
     n_evict_all += (uint64_t)n, n_evict_all_bytes += freed;
     lf_count(LF_EVICT, n), lf_count(LF_EVICT_BYTES, (int64_t)freed);
@@ -2724,10 +2793,12 @@ static uint64_t evict_cold(uint64_t want, uint64_t used, uint64_t budget, int mo
     if (evict_logs < 4 || !(++evict_logs & ((rt_trace & RT_TRACE_PERF) ? 31 : 255))) {
         if (evict_logs < 4) evict_logs++;
         rt_log("vk: video memory %.0f of %.0f MiB in use: %llu textures no draw used lately evicted so far (%.2f GiB), "
-               "the longest unused first%s; one comes back when a draw uses it (%llu did, %u wait)", used / 1048576.0,
+               "the longest unused first%s; one comes back when a draw uses it (%llu did, %u wait; %llu came back within "
+               "%d s and stay until long cold, left by the sweeps %llu times; short-cold age %u)", used / 1048576.0,
                budget / 1048576.0, (unsigned long long)n_evict_all, n_evict_all_bytes / 1073741824.0,
                mode == 2 ? " (behind a loading screen)" : mode == 3 ? " (over the budget)" : mode ? " (room is short)" : "",
-               (unsigned long long)n_cold_back, n_cold);
+               (unsigned long long)n_cold_back, n_cold, (unsigned long long)n_hot_marked, HOT_BACK_MS / 1000,
+               (unsigned long long)n_hot_left, short_age);
     }
     return freed;
 }
@@ -2869,7 +2940,7 @@ static void vh_note(uint64_t used, uint64_t budget) {   // tex_lock held
     uint64_t now = plat_now_ns();
     if (now - vh_last_ns < 1000000000ull) return;
     vh_last_ns = now;
-    uint64_t dr = n_pressure_drops + n_age_drops, holes = vk_mem_vma_free();
+    uint64_t dr = n_drops_all, holes = vk_mem_vma_free();
     uint32_t i = vh_n % VH_N;
     vh[i].ns = now, vh[i].used_mb = (uint32_t)(used >> 20), vh[i].budget_mb = (uint32_t)(budget >> 20);
     vh[i].holes_mb = (uint32_t)(holes >> 20), vh[i].parked_mb = (uint32_t)(parked_bytes >> 20);
@@ -2901,6 +2972,29 @@ void vk_texture_vram_history_report(void) {
             o = 0;
         }
     }
+}
+
+// vk_mem_give_back (any thread): the driver refused an allocation. The next REFUSE_SWEEPS pressure sweeps (about 20
+// frames) act as at a full budget, whatever the budget reads: the image cache keeps nothing, released entries go (the
+// young ones and those still read excepted, as ever), and the textures no draw named for COLD_SHORT presents are
+// evicted until the refused bytes and the reserve are free. The same while the driver's use is past 97 % of the
+// budget: Longshot's arbiter (refs/longshot-now docs/dev/reference/architecture.md, "The arbiter") asks its pools at
+// 90 % and 97 %; ours keep their own lines below 90 % (REKARINA_TEX_VRAM_PRESSURE, REKARINA_TEX_EVICT, the image
+// cache's PARK_FULL), and a card past 97 % is one allocation from a refusal. REKARINA_REFUSE_SWEEPS=0: neither.
+#define REFUSE_SWEEPS 16
+static volatile int32_t refuse_sweeps;
+static volatile uint64_t refuse_bytes;
+static uint64_t n_refuse_sweeps;
+static int refuse_on(void) {
+    static int on = -1;
+    if (on < 0) on = rt_knob("REFUSE_SWEEPS", "1") != 0;
+    return on;
+}
+void vk_texture_refused(uint64_t bytes) {
+    if (!refuse_on()) return;
+    __atomic_store_n(&refuse_sweeps, REFUSE_SWEEPS, __ATOMIC_RELAXED);
+    uint64_t b = __atomic_add_fetch(&refuse_bytes, bytes, __ATOMIC_RELAXED);
+    if (b > (1ull << 30)) __atomic_store_n(&refuse_bytes, 1ull << 30, __ATOMIC_RELAXED);
 }
 
 static void sweep_pressure_(int no_scene);
@@ -2945,8 +3039,24 @@ static void sweep_pressure_(int no_scene) {   // tex_lock held
     if (!vk_mem_vram(&used, &budget, &exact)) return;
     vh_note(used, budget);
     park_pressure(used, budget);
+    // a refusal lately, or the driver's use past 97 % of the budget (vk_texture_refused)
+    int32_t rs = __atomic_load_n(&refuse_sweeps, __ATOMIC_RELAXED);
+    if (rs > 0) __atomic_store_n(&refuse_sweeps, rs - 1, __ATOMIC_RELAXED);
+    uint64_t refused = rs > 0 ? __atomic_exchange_n(&refuse_bytes, 0, __ATOMIC_RELAXED) : 0;
+    int full = rs > 0 || (exact && used > budget / 100 * 97 && refuse_on());
+    if (full) {
+        uint64_t parked0 = parked_bytes;
+        n_refuse_sweeps++;
+        park_trim(1ull << 62);   // the image cache keeps nothing (the images kept for moved textures go by age)
+        static int said;
+        if (rs == REFUSE_SWEEPS && (said < 16 || !(n_refuse_sweeps & 1023)) && ++said)
+            rt_log("vk: an allocation was refused (%.1f MiB): the texture cache gives memory back as at a full budget for "
+                   "%d sweeps (video memory %.0f of %.0f MiB; the image cache gave %.0f MiB, %u released entries kept, %u "
+                   "evicted textures wait)", refused / 1048576.0, REFUSE_SWEEPS, used / 1048576.0, budget / 1048576.0,
+                   (parked0 - parked_bytes) / 1048576.0, (unsigned)nreleased, n_cold);
+    }
     uint64_t freed = 0;
-    if (vram_pressure && rel_head && used > budget / 100 * (uint64_t)vram_pressure) {
+    if (vram_pressure && rel_head && (used > budget / 100 * (uint64_t)vram_pressure || full)) {
         uint64_t now0 = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
         static int keep_used = -1;   // REKARINA_PRESSURE_KEEP_USED=0: drop them too, as before (a test switch)
         if (keep_used < 0) keep_used = rt_knob("PRESSURE_KEEP_USED", "1") != 0;
@@ -2962,7 +3072,7 @@ static void sweep_pressure_(int no_scene) {   // tex_lock held
             if (follow_away(e, 0)) continue;   // REKARINA_TEX_FOLLOW: its bytes moved; kept at their new address
             freed += e->bytes;
             destroy_tex(e);
-            dropped++, n_pressure_drops++, lf_count(LF_DROP, 1);
+            dropped++, n_pressure_drops++, n_drops_all++, lf_count(LF_DROP, 1);
         }
         if (drop_age && dropped < PRESSURE_STEP) {
             // Then anything released long enough ago, oldest first (the list is in release order).
@@ -2973,7 +3083,7 @@ static void sweep_pressure_(int no_scene) {   // tex_lock held
                 if (follow_away(e, 0)) continue;   // REKARINA_TEX_FOLLOW
                 freed += e->bytes;
                 destroy_tex(e);
-                dropped++, n_age_drops++, lf_count(LF_DROP, 1);
+                dropped++, n_age_drops++, n_drops_all++, lf_count(LF_DROP, 1);
             }
         }
     }
@@ -2996,13 +3106,14 @@ static void sweep_pressure_(int no_scene) {   // tex_lock held
             __atomic_compare_exchange_n(&room_ask, &ask0, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
         }
         ask = ask > freed ? ask - freed : 0;
-        if (room + freed < reserve || ask) {
+        if (room + freed < reserve || ask || full) {
             int over = exact && used > budget && over_budget_on();
-            int mode = no_scene ? 2 : over ? 3 : ask || room < reserve / 3 || used > budget ? 1 : 0;
+            int mode = no_scene ? 2 : over ? 3 : ask || full || room < reserve / 3 || used > budget ? 1 : 0;
             if (over && !n_over_sweeps++)
                 rt_log("vk: video memory over the budget (%.0f of %.0f MiB in use): textures no draw named for %d presents "
                        "are evicted (REKARINA_TEX_OVER)", used / 1048576.0, budget / 1048576.0, COLD_OVER);
             uint64_t want = room + freed < reserve ? reserve - room - freed + (64ull << 20) : 0;
+            if (full && want < refused + (64ull << 20)) want = refused + (64ull << 20);
             uint64_t got = evict_cold(want > ask ? want : ask, used, budget, mode);
             if (ask && got) {   // what is still missing (unless the pool asked anew meanwhile); its next try says it anew
                 uint64_t left = ask > got ? ask - got : 0;
@@ -3161,6 +3272,8 @@ typedef struct {
     int keep;
 } TexCacheJob;
 static volatile int64_t tc_loaded, tc_saved, tc_load_bytes, tc_failed;
+static volatile int64_t tc_refused;     // files not read or not written because their staging buffer was refused
+static volatile int64_t tc_parted;      // files read in more than one part (tex_cache_load)
 static volatile int64_t tc_disk = -1;   // bytes in the folder: -1 until the start's count is done, then kept by the writes
 static int64_t tc_limit;
 
@@ -3405,42 +3518,91 @@ static int fill_leave(const TexKey *k, const Tex *e, VkImage image, int was_uplo
 uint64_t vk_texture_content_hash(const void *p, uint64_t n) { return content_hash((const uint8_t *)p, n); }
 const char *vk_texture_cache_dir(void) { return tex_cache_dir(); }
 
+// The file is read in parts of at most UPLOAD_PART bytes (whole regions, which are one per level and layer, back to back
+// in the file; a region larger than a part is a part alone), each into a staging buffer of its own that the staging
+// pool's blocks can hold, and every part is copied in the same upload batch. Read whole, the BC3 form of one of the
+// field's 90-layer terrain arrays asked for 214 MiB in one buffer, which a system at its commit limit refused (two
+// players' FATAL on the way out to the field); a part the pool's blocks hold takes no new memory from the system.
+// REKARINA_TC_PARTS=0: the file in one buffer, as before.
+#define TC_PARTS_MAX 64
+typedef struct { VkBuffer b; VmaAllocation a; uint8_t *p; uint32_t k0, k1; uint64_t base, len; } TcPart;
+static int tc_parts(const VkBufferImageCopy *rg, uint32_t n, uint64_t total, TcPart *pt) {   // 0: more than TC_PARTS_MAX
+    static int on = -1;
+    if (on < 0) on = rt_knob("TC_PARTS", "1");
+    int part = on;
+    for (uint32_t k = 1; k < n; k++) part &= rg[k].bufferOffset > rg[k - 1].bufferOffset;   // file order: else one part
+    int np = 0;
+    for (uint32_t k0 = 0, k1; k0 < n; k0 = k1) {
+        uint64_t base = k0 ? rg[k0].bufferOffset : 0;   // the file from its first byte
+        for (k1 = k0 + 1; k1 < n && (!part || (k1 + 1 < n ? rg[k1 + 1].bufferOffset : total) - base <= UPLOAD_PART);) k1++;
+        if (np == TC_PARTS_MAX) return 0;
+        pt[np++] = (TcPart){.k0 = k0, .k1 = k1, .base = base, .len = (k1 < n ? rg[k1].bufferOffset : total) - base};
+    }
+    return np;
+}
+// The parts' copies: the regions of a part with their offsets in its own buffer.
+static void tc_parts_copy(VkCommandBuffer cb, VkImage image, const VkBufferImageCopy *rg, const TcPart *pt, int np) {
+    VkBufferImageCopy r[64];
+    for (int i = 0; i < np; i++)
+        for (uint32_t k = pt[i].k0; k < pt[i].k1;) {
+            uint32_t m = 0;
+            for (; k < pt[i].k1 && m < 64; k++, m++) r[m] = rg[k], r[m].bufferOffset -= pt[i].base;
+            vkCmdCopyBufferToImage(cb, pt[i].b, image, VK_IMAGE_LAYOUT_GENERAL, m, r);
+        }
+}
+static int tc_read_parts(FILE *f, TcPart *pt, int np, uint64_t total) {   // 1: every part read and the file had no more
+    uint64_t got = 0;
+    for (int i = 0; i < np; i++) got += fread(pt[i].p, 1, (size_t)pt[i].len, f);
+    return got == total && fgetc(f) == EOF;
+}
+
 static int tex_cache_load(Tex *e, const char *path, const VkBufferImageCopy *rg, uint32_t n, uint64_t total, int *skip) {
-    VkBuffer sb = VK_NULL_HANDLE;
+    TcPart pt[TC_PARTS_MAX];
+    int np = tc_parts(rg, n, total, pt);
+    if (!np) return 0;   // (a part is at least one region: never for the game's textures)
     VkCommandBuffer cb;
     int ok = 0;
     if (up_worker) {
         int was = e->uploaded;
         TexKey key = e->key;
         VkImage image = e->pub.image;
-        VmaAllocation sa = NULL;
         fill_enter();
         FILE *f = fopen(path, "rb");
-        if (f) {
-            uint8_t *stg = vk_staging(total, &sb, &sa);
-            ok = fread(stg, 1, (size_t)total, f) == total && fgetc(f) == EOF;
-            fclose(f);
-        }
+        int got = 0;   // parts with staging memory; fewer than np: refused, the texture is decoded instead, the file stays
+        while (f && got < np && (pt[got].p = vk_staging_try(pt[got].len, &pt[got].b, &pt[got].a))) got++;
+        if (got == np) ok = tc_read_parts(f, pt, np, total);
+        if (f) fclose(f);
         int alive = fill_leave(&key, e, image, was);
-        if (f && !alive) vmaDestroyBuffer(vk_ctx()->vma, sb, sa);
         if (!alive) *skip = 1;
-        if (!f || !alive) return 0;
+        if (f && got < np) plat_inc64(&tc_refused);
+        if (got < np || !alive) {
+            for (int i = 0; i < got; i++) vmaDestroyBuffer(vk_ctx()->vma, pt[i].b, pt[i].a);   // nothing recorded from them
+            return 0;
+        }
         cb = vk_upload_begin();
-        owned_staging_later(sb, sa);   // after the batch that copies from it is open: the deferral is stamped with it
+        for (int i = 0; i < np; i++) owned_staging_later(pt[i].b, pt[i].a);   // the batch that copies is open: stamped with it
     } else {
         FILE *f = fopen(path, "rb");
         if (!f) return 0;
         cb = vk_upload_begin();
-        uint8_t *stg = vk_staging(total, &sb, NULL);
-        ok = fread(stg, 1, (size_t)total, f) == total && fgetc(f) == EOF;
+        int got = 0;   // the open batch owns each part's buffer, also those of a refused read
+        while (got < np && (pt[got].p = vk_staging_try(pt[got].len, &pt[got].b, NULL))) got++;
+        if (got < np) {   // refused: the texture is decoded instead, the file stays
+            fclose(f);
+            vk_upload_end();
+            plat_inc64(&tc_refused);
+            return 0;
+        }
+        ok = tc_read_parts(f, pt, np, total);
         fclose(f);
     }
     if (ok) {
         barrier(cb, ALL_RW, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        vkCmdCopyBufferToImage(cb, sb, e->pub.image, VK_IMAGE_LAYOUT_GENERAL, n, rg);
+        tc_parts_copy(cb, e->pub.image, rg, pt, np);
         barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL_RW);
         plat_inc64(&tc_loaded);
         plat_add64(&tc_load_bytes, (int64_t)total);
+        if (np > 1) plat_inc64(&tc_parted);
     } else {
         remove(path);   // another size than this texture's blocks: not ours, or cut short
         plat_inc64(&tc_failed);
@@ -3484,7 +3646,7 @@ typedef struct {
     uint8_t hashed;            // TS_READY: cprint and chash are the storage's as of page generation gen
     uint8_t staged;            // TS_READY: buf holds the bytes upload stages (no cache file was read), nreg regions
     uint32_t nreg;
-    uint32_t gen;
+    VkMemGen gen;
     uint8_t *edge;             // TS_READY: the storage's bytes in its first and last page as hashed (all of it when no
                                // page lies wholly inside), 0x2000 bytes: ts_valid
     uint64_t seq, ask_ns, ask_frame, cprint, chash;
@@ -3614,12 +3776,12 @@ static uint8_t *ts_edge_take(uint64_t addr, uint64_t size) {
 // they were hashed. Page writes alone threw away a third of the field's results (2026-11-16): the game loads the next
 // texture beside one, into the same page. *now: the generation of a vk_mem_changed over all of the storage (its write
 // bits reset, as before a read).
-static int ts_valid(const TsJob *j, uint32_t *now) {
+static int ts_valid(const TsJob *j, VkMemGen *now) {
     uint64_t addr = j->addr, size = j->size, lo = (addr + 0xfff) & ~0xfffull, hi = (addr + size) & ~0xfffull;
     vk_mem_changed(addr, size, j->gen, now);
     if (!j->edge) return 0;
     if (hi <= lo) return size <= 0x2000 && !memcmp(j->edge, (const void *)(uintptr_t)addr, size);
-    uint32_t x;
+    VkMemGen x;
     if (vk_mem_changed(lo, hi - lo, j->gen, &x) != 0) return 0;
     return !memcmp(j->edge, (const void *)(uintptr_t)addr, lo - addr) &&
            !memcmp(j->edge + 0x1000, (const void *)(uintptr_t)hi, addr + size - hi);
@@ -3695,7 +3857,7 @@ static int bc1_choose(const tex_t *t) {
     TexVkFormat f;
     if (!tex_vk_format(t->d.format, &f) || !f.astc_bc || !f.astc_bw) return 0;
     uint64_t cp = 0, ch = 0, src;
-    uint32_t gen = 0;
+    VkMemGen gen = 0;
     // "moved storage" (adopt_released): bytes the game copied here from a texture whose entry or image is still kept
     // take that one's hash and image, with no hash of their own; the same format keeps the image adoptable
     if (moved_from((uintptr_t)t->mem, t->L.size, &src)) {
@@ -3788,7 +3950,15 @@ static int ts_stage(const tex_t *t, VkBuffer *buf, VmaAllocation *alloc, uint64_
     else TSS.capped++;
     plat_mutex_unlock(&ts_lock);
     if (!room) return 0;
-    uint8_t *stg = vk_staging(total, buf, alloc);
+    uint8_t *stg = vk_staging_try(total, buf, alloc);
+    if (!stg) {   // refused: the replay stages it in parts at the first use, as without the stream
+        *buf = VK_NULL_HANDLE, *alloc = NULL;
+        plat_mutex_lock(&ts_lock);
+        ts_held -= total;
+        TSS.capped++;
+        plat_mutex_unlock(&ts_lock);
+        return 0;
+    }
     VkMemSpan m;
     int ok = 1;
     uint64_t off = 0;
@@ -4039,7 +4209,7 @@ static void ts_main(void *arg) {
         plat_mutex_unlock(&ts_lock);
         if (more) plat_event_set(&ts_ev);   // another worker takes the next one
         uint64_t addr = (uintptr_t)t.mem, size = t.L.size, cprint = 0, chash = 0, bytes = 0;
-        uint32_t gen = 0;
+        VkMemGen gen = 0;
         uint8_t *edge = NULL;
         int hashed = 0, file = 0, staged = 0;   // file: 1 read, -1 none of that name and size, -2 over the staging cap
         uint32_t nreg = 0;
@@ -4082,8 +4252,15 @@ static void ts_main(void *arg) {
                 else ts_held += bytes;   // reserved before the read
                 plat_mutex_unlock(&ts_lock);
             }
+            uint8_t *stg = file > 0 ? vk_staging_try(bytes, &buf, &alloc) : NULL;
+            if (file > 0 && !stg) {   // refused: as over the stream's cap, the replay decides at the first use
+                buf = VK_NULL_HANDLE, alloc = NULL, file = -2;
+                plat_inc64(&tc_refused);
+                plat_mutex_lock(&ts_lock);
+                ts_held -= bytes;
+                plat_mutex_unlock(&ts_lock);
+            }
             if (file > 0) {
-                uint8_t *stg = vk_staging(bytes, &buf, &alloc);
                 PlatFile *f = plat_file_open(path);
                 uint64_t off = 0;
                 while (f && off < bytes) {
@@ -4250,7 +4427,7 @@ out:
 // storage (ts_valid; *now: the generation to read the storage as of, its write bits reset). Waits for a job a worker
 // is running; a job still queued is taken back. 0: no hash (the caller hashes, as before). The job stays for another
 // descriptor of the same storage and for upload's bytes.
-static int ts_take_hash(const tex_t *t, uint64_t *cprint, uint64_t *chash, uint32_t *now) {
+static int ts_take_hash(const tex_t *t, uint64_t *cprint, uint64_t *chash, VkMemGen *now) {
     if (__atomic_load_n(&ts_started, __ATOMIC_ACQUIRE) <= 0 || !t->mem) return 0;
     int r = 0;
     plat_mutex_lock(&ts_lock);
@@ -4350,7 +4527,7 @@ static int ts_take_staged(const tex_t *t, uint64_t total, uint32_t n, VkBuffer *
         }
     }
     if (j && j->state == TS_READY && j->staged) {
-        uint32_t now;
+        VkMemGen now;
         if (j->bytes != total || j->nreg != n || memcmp(&j->t.d, &t->d, sizeof t->d)) {
             TSS.mismatch++;
         } else if (!ts_valid(j, &now)) {
@@ -4528,12 +4705,12 @@ static void upload(Tex *e) {
     // the texture cache: BC3 images the GPU would decode and encode, by the hash of their storage
     TexCacheJob *tcj = NULL;
     uint64_t tc_hash = 0;
-    int tc_done = 0, w = up_worker, was = e->uploaded, skip = 0;
+    int tc_done = 0, w = up_worker, was = e->uploaded, skip = 0, starved = 0;
     if (agpu && e->f.astc_bc && !acheck && (!e->uploaded || bc1) && t->L.size >= 4096 &&
         tex_cache_dir()) {
         // the entry's own hash where it was just taken (adopt_released): the same function over the same bytes
         uint64_t scp, sch;
-        uint32_t snow;
+        VkMemGen snow;
         if (e->has_chash) tc_hash = e->chash;
         else if (!w && ts_take_hash(t, &scp, &sch, &snow)) tc_hash = sch;   // the texture stream's
         else {
@@ -4576,7 +4753,12 @@ static void upload(Tex *e) {
         if (!tc_done && !w && !bc1 && on_disk >= 0 && on_disk + (int64_t)bc_total <= tc_limit && (tcj = calloc(1, sizeof *tcj))) {
             snprintf(tcj->path, sizeof tcj->path, "%s", path);
             tcj->size = bc_total;
-            tcj->map = vk_staging(bc_total, &tcj->buf, &tcj->alloc);
+            tcj->map = vk_staging_try(bc_total, &tcj->buf, &tcj->alloc);
+            if (!tcj->map) {   // refused: the texture is decoded without its file being written
+                free(tcj);
+                tcj = NULL;
+                plat_inc64(&tc_refused);
+            }
         }
     }
     if (bc1 && !tc_done) {   // no decode into a BC1 image: made again (bc1_redo), BC3 now that its key failed
@@ -4636,7 +4818,13 @@ static void upload(Tex *e) {
         if (k0) parts++;
         VmaAllocation sa = NULL;
         VkCommandBuffer cb = w ? VK_NULL_HANDLE : vk_upload_begin();
-        uint8_t *stg = vk_staging(size, &sb, w ? &sa : NULL);
+        uint8_t *stg = vk_staging_or_null(size, &sb, w ? &sa : NULL);
+        if (!stg) {   // refused after memory went back: the texture keeps what it had and is uploaded at its next use
+            if (cb) vk_upload_end();
+            if (w) skip = 1;
+            else starved = 1;
+            break;
+        }
         if (acheck) rmap = vk_staging(decoded, &rbuf, &ralloc);
         if (w) fill_enter();   // the copy out of the game's memory, with the texture lock released
         for (k = k0; k < k1; k++) {
@@ -4706,8 +4894,9 @@ static void upload(Tex *e) {
         vk_defer_call(tex_cache_write, tcj);
     }
     if (tc_hash && !((tc_loaded + tc_saved) & 255) && tc_loaded + tc_saved)
-        rt_log("vk: texture cache: %lld textures filled from it (%.2f GiB), %lld written to it, %lld failed",
-               (long long)tc_loaded, tc_load_bytes / 1073741824.0, (long long)tc_saved, (long long)tc_failed);
+        rt_log("vk: texture cache: %lld textures filled from it (%.2f GiB, %lld read in parts), %lld written to it, %lld "
+               "failed, %lld left for want of staging memory", (long long)tc_loaded, tc_load_bytes / 1073741824.0,
+               (long long)tc_parted, (long long)tc_saved, (long long)tc_failed, (long long)tc_refused);
     if (parts > 1)
         log_limited(&n_split, "texture %#llx fmt %#x %ux%u, %u levels, %u layers: %.1f MiB staged in %d parts",
                     (unsigned long long)e->pub.addr, d->format, d->width, d->height, levels, layers, total / 1048576.0,
@@ -4724,6 +4913,10 @@ static void upload(Tex *e) {
     free(ar);
     free(rg);
     if (skip) return;   // the worker: left to the replay thread, the entry is as it was
+    if (starved) {      // no staging memory (vk_staging_or_null): the whole texture is uploaded at its next use
+        e->uploaded = 0;
+        return;
+    }
     uint64_t dt = kern_now_ns() - u0;
     if (e->uploaded) {
         if (!bc1) e->has_chash = 0;   // the image no longer holds the bytes that were hashed (adopt_released); a BC1 one
@@ -4766,7 +4959,7 @@ static volatile int32_t n_kept;
 // slots used in turn, and the CPU reads them a frame later. One slot's rect target shares its page with data the CPU
 // writes every frame: without the copy its renders were never written back, the game read a zero rect every other
 // frame and the target's name label blinked. REKARINA_WB_EXACT=0 restores the page-only decision.
-static int storage_rewritten(const Tex *e, uint32_t since, uint32_t *now) {
+static int storage_rewritten(const Tex *e, VkMemGen since, VkMemGen *now) {
     uint64_t lo = (e->pub.addr + 0xfff) & ~0xfffull, hi = (e->pub.addr + e->t.L.size) & ~0xfffull;
     if (hi <= lo) lo = e->pub.addr, hi = e->pub.addr + e->t.L.size;
     int ch = vk_mem_changed(lo, hi - lo, since, now);
@@ -4800,11 +4993,11 @@ static void edge_keep(Tex *e) {   // before the upload reads the storage
     memcpy(e->edge + 0x1000, (const void *)(uintptr_t)hi, tail);
 }
 // 1: the write the page check reported (since the generation `since`) left e's own bytes as they were uploaded.
-static int edge_only(const Tex *e, uint32_t since, int snap) {
+static int edge_only(const Tex *e, VkMemGen since, int snap) {
     uint64_t lo, hi;
     edge_span(e, &lo, &hi);
     if (!tex_edge || !e->edge || hi <= lo + 0x2000) return 0;
-    uint32_t now;
+    VkMemGen now;
     int in = snap ? vk_mem_changed_snap(lo, hi - lo, since, submit_epoch, &now) : vk_mem_changed(lo, hi - lo, since, &now);
     if (in) return 0;   // written inside, or not tracked
     uint64_t head = lo - e->pub.addr, tail = e->pub.addr + e->t.L.size - hi;
@@ -4822,7 +5015,7 @@ static void make_fresh(Tex *e) {
         upload(e);
         return;
     }
-    uint32_t now, since = e->wgen;
+    VkMemGen now, since = e->wgen;
     int ch = vk_mem_changed(e->pub.addr, size, e->wgen, &now);
     e->wgen = now;
     if (ch == 1 && edge_only(e, since, 0)) ch = 0;
@@ -4835,7 +5028,7 @@ static void make_fresh(Tex *e) {
 // after it, during this replay) keeps its write-watch bit and is caught by the next submission's snapshot.
 static void make_fresh_snap(Tex *e) {
     if (!e->pub.mirrored || e->pub.gpu_owned) return;
-    uint32_t now, since = e->wgen;
+    VkMemGen now, since = e->wgen;
     n_checks++;
     int ch = vk_mem_changed_snap(e->pub.addr, e->t.L.size, e->uploaded ? e->wgen : 0, submit_epoch, &now);
     e->wgen = now;
@@ -4872,7 +5065,7 @@ static int alias_compatible(const Tex *e, const Tex *src) {
 static int alias_has_gpu_content(const Tex *src) {
     if (!src->pub.gpu_owned) return 0;
     if (!src->pub.mirrored) return 1;
-    uint32_t now;
+    VkMemGen now;
     return src->gpu_dirty && !storage_rewritten(src, src->gpu_gen, &now);
 }
 
@@ -5114,6 +5307,7 @@ static Tex *entry_of(const tex_t *t) {
         perf_count(PERF_CNT_TEX_NEW);
         __atomic_fetch_add(&n_made_total, 1, __ATOMIC_RELAXED);
         if (cold_val(cold_del(&k))) n_cold_back++;
+        e->hot = (uint8_t)hot_made(&k);   // came back soon after an eviction once: the short sweeps leave it
         // released entries of another descriptor at this address are replaced by the new one; a live one holding
         // GPU-written content is the alias source, preferring the one that differs only in swizzle (same_but_swizzle)
         int alias = 0;
@@ -5185,7 +5379,7 @@ static Tex *entry_of(const tex_t *t) {
 void vk_texture_debug(const VkTexImage *img, uint32_t *uploads, int *last_change, int *pages_written) {
     lock();
     const Tex *e = (const Tex *)img;   // pub is the first member
-    uint32_t now;
+    VkMemGen now;
     *uploads = e->n_up;
     *last_change = e->last_ch;
     *pages_written = e->pub.mirrored && e->uploaded ? vk_mem_changed(e->pub.addr, e->t.L.size, e->wgen, &now) : 0;
@@ -6667,7 +6861,8 @@ static int texels_read_record(Tex *e, const Region *g, const NVNcopyRegion *r, T
     t->w = w;
     t->ib = e->f.expand_rgb ? (size_t)g->bpb / 3 * 4 : 0;
     t->slice = t->ib ? (size_t)w * h * t->ib : g->wb * g->hb;
-    t->stg = vk_staging(t->slice * (size_t)g->nz, &t->sb, &t->sa);
+    t->stg = vk_staging_or_null(t->slice * (size_t)g->nz, &t->sb, &t->sa);
+    if (!t->stg) return 0;   // refused (vk_staging_or_null): zeros returned, as for a region that cannot be read
     VkBufferImageCopy *rg = calloc((size_t)g->nz, sizeof *rg);
     if (!rg) rt_fatal("vk: out of memory for a texture read");
     for (int z = 0; z < g->nz; z++)
@@ -7014,7 +7209,7 @@ void vk_texture_write_back(uint64_t addr, uint64_t size) {
     if (!hit) rt_fatal("vk: out of memory for a texture write-back");
     int n = owned_dirty(addr, size, hit), k = 0;   // owned[] cannot change while tex_lock is held
     for (int i = 0; i < n; i++) {
-        uint32_t now;
+        VkMemGen now;
         if (rb_held(hit[i])) {   // a readback the console's GPU has not delivered yet: the CPU reads the old bytes
             __atomic_store_n(&small_pending, 1, __ATOMIC_RELEASE);
             continue;
@@ -7091,7 +7286,7 @@ void vk_texture_write_back_small(uint64_t fence) {
     if (later) __atomic_store_n(&small_pending, 1, __ATOMIC_RELEASE);
     int k = 0;
     for (int i = 0; i < n; i++) {
-        uint32_t now;
+        VkMemGen now;
         if (storage_rewritten(hit[i], hit[i]->gpu_gen, &now) == 1) hit[i]->gpu_dirty = 0;
         else hit[k++] = hit[i];
     }

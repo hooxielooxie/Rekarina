@@ -50,7 +50,7 @@ static VkPipeline make_pipeline(VkCtx *c, const uint32_t *code, size_t size) {
                                                 .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"},
                                       .layout = F.layout};
     VkPipeline p = VK_NULL_HANDLE;
-    if (vkCreateComputePipelines(c->device, VK_NULL_HANDLE, 1, &ci, NULL, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
+    if (vk_create_compute(c->device, VK_NULL_HANDLE, &ci, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
     vkDestroyShaderModule(c->device, m, NULL);
     return p;
 }
@@ -275,7 +275,7 @@ static VkPipeline scene_pipeline(VkCtx *c, const uint32_t *code, size_t size) {
                                                 .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"},
                                       .layout = S.layout};
     VkPipeline p = VK_NULL_HANDLE;
-    if (vkCreateComputePipelines(c->device, VK_NULL_HANDLE, 1, &ci, NULL, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
+    if (vk_create_compute(c->device, VK_NULL_HANDLE, &ci, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
     vkDestroyShaderModule(c->device, m, NULL);
     return p;
 }

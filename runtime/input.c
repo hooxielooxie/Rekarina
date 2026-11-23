@@ -127,7 +127,8 @@ static const SDL_GamepadButton pad_sdl[PAD_COUNT] = {
 // latest map change a warp asked for (REKARINA_WARP_AT, oot_warp.c): the first frame that draws a scene after the
 // loading screen that followed the warp, so a test route starts at the same place and moment of its map whatever the
 // title and the load took (a route timed from the start ran a different path in each arm of a pair).
-// at, hold: ticks, or microseconds of the world clock when timed.
+// at, hold: ticks, or microseconds of the world clock when timed. stick: 1 the left stick, 2 the right, 3 the mouse,
+// 4 a SHOTS line (x pictures, one every y presents).
 typedef struct { uint64_t at, hold; int bit, stick, timed, rel; int32_t x, y; int logged; char text[48]; } ScriptEv;
 static const struct { const char *name; int bit; } script_buttons[] = {
     {"A", B_A}, {"B", B_B}, {"X", B_X}, {"Y", B_Y}, {"LCLICK", B_STICK_L}, {"RCLICK", B_STICK_R}, {"L", B_L}, {"R", B_R},
@@ -167,6 +168,11 @@ static void script_load(void) {
             if (e.stick == 3) e.hold = 1;   // a displacement, never a held speed
             if (n >= 3 && c > 0) e.hold = (uint64_t)(c * unit + 0.5);
             snprintf(e.text, sizeof e.text, "%s %d %d", name, e.x, e.y);
+        } else if (!strcmp(name, "SHOTS")) {   // DEBUG-SCRIPTSHOTS: SHOTS <count> [<step>]: pictures from the next present
+            int n = sscanf(line + off, "%ld %ld", &a, &b);   // (boot.c boot_shots_window), anchored to the script's moment
+            if (n < 1 || a <= 0) { rt_log("input: script line %d: SHOTS needs a count", ln); continue; }
+            e.stick = 4; e.x = (int32_t)a; e.y = n >= 2 && b > 0 ? (int32_t)b : 1; e.hold = 1;
+            snprintf(e.text, sizeof e.text, "SHOTS %d every %d", e.x, e.y);
         } else {
             for (size_t i = 0; i < sizeof script_buttons / sizeof *script_buttons; i++)
                 if (!strcmp(name, script_buttons[i].name)) e.bit = script_buttons[i].bit;
@@ -188,7 +194,11 @@ static void script_load(void) {
 
 // The arrival after the latest warp, for the "+" lines: 0 none yet; ticks + 1 of its first scene frame.
 __attribute__((weak)) int oot_warps_made(void) { return 0; }
+// What a warp holds on the pad after the script's input: the stick that turns the hero, the button that puts the
+// camera behind him (oot_warp.c).
+__attribute__((weak)) void oot_warp_input(uint64_t *b, int32_t sl[2], int32_t sr[2]) { (void)b, (void)sl, (void)sr; }
 int perf_scene_frames_ago(void);   // perf.c (a weak 0), vk_texture.c
+void boot_shots_window(uint64_t first, uint64_t count, uint64_t step);   // boot.c (a script's SHOTS line)
 static uint64_t rel_base;
 static int rel_warps, rel_state;   // the warps seen; 1 a warp was made, 2 its loading screen is up
 
@@ -216,13 +226,14 @@ static void script_apply(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
         if (!e->rel && (e->timed ? w < 0 : script_mixed && w >= 0)) continue;
         uint64_t now = e->timed ? (uint64_t)w : e->rel ? tick + 1 - rel_base : tick;
         if (now < e->at || (now >= e->at + e->hold && (e->logged || !e->timed))) continue;
-        if (e->stick == 3 && e->logged) continue;
+        if (e->stick >= 3 && e->logged) continue;
         if (!e->logged) {
             e->logged = 1;
             if (e->timed) rt_log("input: script frame %llu at %.1f ms: %s", (unsigned long long)fr, w / 1000.0, e->text);
             else rt_log("input: script frame %llu tick %llu: %s", (unsigned long long)fr, (unsigned long long)tick, e->text);
         }
-        if (e->stick == 3) {
+        if (e->stick == 4) boot_shots_window(fr + 1, (uint64_t)e->x, (uint64_t)e->y);
+        else if (e->stick == 3) {
             int64_t x = (int64_t)script_mouse[0] + e->x, y = (int64_t)script_mouse[1] + e->y;
             script_mouse[0] = (int32_t)(x < INT32_MIN ? INT32_MIN : x > INT32_MAX ? INT32_MAX : x);
             script_mouse[1] = (int32_t)(y < INT32_MIN ? INT32_MIN : y > INT32_MAX ? INT32_MAX : y);
@@ -455,9 +466,10 @@ static void walk_get(void) {
 // OoT dashes while its A button is held as the hero moves, and a press of A does the action at hand (the pause menu's
 // controller guide names A "Actions" and "Dash (Hold)"; E on the keyboard), a roll while the hero runs. With the
 // option on, a press of the gamepad's left stick while the stick is tilted, or the dash key held while a stick is
-// tilted, wants a dash: L3 latches until the stick comes back near the middle, the key dashes while held. The press of
-// the stick that starts a dash does not reach the game as its own button. A script's LCLICK counts as the stick's press
-// and its DASH as the key (input scripts drive no physical button).
+// tilted, wants a dash: L3 latches until the stick comes back near the middle or the stick is pressed again (a toggle,
+// as the players' L3 sprint mods for other ports have it), the key dashes while held. A press of the stick that starts
+// or ends a dash does not reach the game as its own button. A script's LCLICK counts as the stick's press and its DASH
+// as the key (input scripts drive no physical button).
 // With the patch set dash (recomp/patches-oot-v111.txt, on unless REKARINA_DASH_PATCH=0) no button is held for it:
 // input_dash_wanted says so, and runtime/oot_dash.c puts the game's dash input into the hero's flags at the game's own
 // dash tests. Holding A had made every such dash begin with the roll of A's press (players' reports, 2026-11-21).
@@ -506,19 +518,27 @@ static void dash_get(void) {
 // hold of DASH_BUTTON in *b. l3: the gamepad's left stick pressed (or a script's LCLICK); key: the dash key (or a
 // script's DASH) held; sl: the left stick as the game gets it.
 static void dash_apply(uint64_t *b, const int32_t sl[2], int l3, int key) {
-    static int latched, l3_was, real_was, holding, told, wanted_was;
+    static int latched, l3_was, l3_ours, real_was, holding, told, wanted_was, stopped;
     static uint64_t since, gap_until;
     if (!dash_opt) {
-        latched = holding = wanted_was = 0;
+        latched = holding = wanted_was = l3_ours = 0;
         __atomic_store_n(&dash_wanted, 0, __ATOMIC_RELAXED);
         return;
     }
     uint64_t now = plat_now_ns();
     int32_t m = abs(sl[0]) > abs(sl[1]) ? abs(sl[0]) : abs(sl[1]);
-    if (l3 && !l3_was && m >= DASH_TILT_ON) latched = 1;   // a press while tilted: a dash until the stick comes back
+    if (l3 && !l3_was) {
+        if (latched) latched = 0, l3_ours = 1, stopped = 1;   // a second press: the dash ends, the hero runs on
+        else if (m >= DASH_TILT_ON) latched = 1, l3_ours = 1;  // a press while tilted: a dash until the stick comes back
+    }
     l3_was = l3;
+    if (!l3) l3_ours = 0;
     if (m < DASH_TILT_OFF) latched = 0;
-    if (latched && l3) *b &= ~(1ull << B_STICK_L);   // the press that dashes is not the game's stick press
+    if (l3_ours) *b &= ~(1ull << B_STICK_L);   // a press that starts or ends a dash is not the game's stick press
+    if (stopped) {
+        stopped = 0;
+        if (told++ < 8) rt_log("input: dash: a second press of the left stick ended it");
+    }
     int want = latched || (key && m >= DASH_TILT_OFF);
     if (dash_by_patch()) {
         // the settings menu holds the game's input back (input_menu): so does the dash
@@ -1025,10 +1045,13 @@ static int pad_guide(void) {
     return g;
 }
 
+static int16_t raw_axes[SDL_GAMEPAD_AXIS_COUNT];   // under lock: the read gamepad's axes as SDL gave them (stick_trace)
+
 static int pad_read(uint64_t *b, int32_t sl[2], int32_t sr[2], int *l3) {
     uint8_t pd[PAD_COUNT] = {0};
     int16_t ax[SDL_GAMEPAD_AXIS_COUNT];
     if (!pad_physical(pd, ax)) return 0;
+    memcpy(raw_axes, ax, sizeof raw_axes);
     *b |= input_map_pad_buttons(pd, pad_layout_get());
     *l3 = pd[PAD_LSTICK] != 0;   // the stick's own press, whatever it is bound to (dash_apply)
     stick(ax, SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, stick_dead_get(0), sl);
@@ -1148,9 +1171,51 @@ static void screenshot_key(void) {
     was = down;
 }
 
+// DEBUG-STICKTRACE: REKARINA_STICK_TRACE=1 says where a move of the hero's stick comes from, for a player whose hero
+// moves while only the right stick is held (a DualShock 4, 2026-11-21; not seen here with scripted sticks, with or
+// without the direction bits). A line when the left stick the game reads leaves its rest while the gamepad's own left
+// stick is at rest (then the keyboard and mouse, an input script or the warp moved it: another program that types keys
+// for the controller shows here), and when the gamepad's own left stick leaves its rest while its right stick is held
+// past half way (the controller itself reports the left stick moving: its driver or the stick). Each line has SDL's
+// raw axes. At most 64 lines. pad_l, pad_r: the gamepad's sticks after the dead zone; keys_l: the left stick after the
+// keyboard; sl, sr: what the game reads. Under lock.
+enum { TRACE_MOVE = 1000 };
+static void stick_trace(const int32_t pad_l[2], const int32_t pad_r[2], const int32_t keys_l[2], const int32_t sl[2],
+                        const int32_t sr[2]) {
+    static int on = -1, told, moved_was, pad_was;
+    if (on < 0) {
+        const char *e = cfg_env("REKARINA_STICK_TRACE");
+        on = e && *e == '1';
+        if (on) rt_log("input: stick trace on (REKARINA_STICK_TRACE=1): where a move of the hero's stick comes from");
+    }
+    if (!on) return;
+    int moved = abs(sl[0]) > TRACE_MOVE || abs(sl[1]) > TRACE_MOVE;
+    int pad_moved = abs(pad_l[0]) > TRACE_MOVE || abs(pad_l[1]) > TRACE_MOVE;
+    int keys = abs(keys_l[0]) > TRACE_MOVE || abs(keys_l[1]) > TRACE_MOVE;
+    int right_held = abs(pad_r[0]) > STICK_DIR || abs(pad_r[1]) > STICK_DIR;
+    const int16_t *a = raw_axes;
+    if (moved && !moved_was && !pad_moved && told < 64) {
+        told++;
+        rt_log("input: stick trace: the hero's stick left its rest (%d,%d) by %s; the gamepad's left stick at rest, its "
+               "right stick %d,%d; raw axes %d %d %d %d, triggers %d %d", sl[0], sl[1],
+               keys ? "the keyboard and mouse" : "an input script or the warp", sr[0], sr[1],
+               a[SDL_GAMEPAD_AXIS_LEFTX], a[SDL_GAMEPAD_AXIS_LEFTY], a[SDL_GAMEPAD_AXIS_RIGHTX],
+               a[SDL_GAMEPAD_AXIS_RIGHTY], a[SDL_GAMEPAD_AXIS_LEFT_TRIGGER], a[SDL_GAMEPAD_AXIS_RIGHT_TRIGGER]);
+    }
+    if (pad_moved && !pad_was && right_held && told < 64) {
+        told++;
+        rt_log("input: stick trace: the gamepad's own left stick left its rest (%d,%d) while its right stick is held "
+               "(%d,%d); raw axes %d %d %d %d, triggers %d %d", pad_l[0], pad_l[1], pad_r[0], pad_r[1],
+               a[SDL_GAMEPAD_AXIS_LEFTX], a[SDL_GAMEPAD_AXIS_LEFTY], a[SDL_GAMEPAD_AXIS_RIGHTX],
+               a[SDL_GAMEPAD_AXIS_RIGHTY], a[SDL_GAMEPAD_AXIS_LEFT_TRIGGER], a[SDL_GAMEPAD_AXIS_RIGHT_TRIGGER]);
+    }
+    moved_was = moved, pad_was = pad_moved;
+}
+
 static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
     uint64_t b = 0;
     int32_t sl[2] = {0, 0}, sr[2] = {0, 0};
+    int32_t pad_l[2] = {0, 0}, pad_r[2] = {0, 0}, keys_l[2] = {0, 0};   // stick_trace
     plat_mutex_lock(&lock);
     if (!state) start();
     int l3 = 0, dash_down = 0;
@@ -1158,6 +1223,7 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
     if (state > 0) {
         binds_refresh();
         int pad_on = state == 1 && pad_read(&b, sl, sr, &l3);
+        pad_l[0] = sl[0], pad_l[1] = sl[1], pad_r[0] = sr[0], pad_r[1] = sr[1];
         int pad_used = b || abs(sl[0]) > PAD_USED || abs(sl[1]) > PAD_USED || abs(sr[0]) > PAD_USED ||
                        abs(sr[1]) > PAD_USED, kbm_used = 0;
         uint64_t now_ns = plat_now_ns();
@@ -1205,6 +1271,7 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
             if (travel - travel_seen >= MOUSE_USED) kbm_used = 1;
             travel_seen = travel;
         }
+        keys_l[0] = sl[0], keys_l[1] = sl[1];
         // A press or a full-way stick on the pad wins over keys held in the same poll: the player picked it up
         if (pad_used) __atomic_store_n(&g_kbm_last, 0, __ATOMIC_RELAXED);
         else if (kbm_used) __atomic_store_n(&g_kbm_last, 1, __ATOMIC_RELAXED);
@@ -1213,11 +1280,13 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
     }
     uint64_t before_script = b;
     script_apply(&b, sl, sr);
+    oot_warp_input(&b, sl, sr);
     rec_apply(b, sl, sr);
     l3 |= (int)((b & ~before_script) >> B_STICK_L & 1);   // a script's LCLICK is the stick's press
     dash_down |= (int)(b >> SCRIPT_DASH_BIT & 1);
     b &= ~(1ull << SCRIPT_DASH_BIT);
     dash_apply(&b, sl, l3, dash_down);
+    stick_trace(pad_l, pad_r, keys_l, sl, sr);
     // Minus and Plus held together (gamepad or keys) open or close the menu and never reach the game
     static int combo_held;
     int32_t st[4] = {sl[0], sl[1], sr[0], sr[1]};
@@ -1233,8 +1302,20 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
     plat_mutex_unlock(&lock);
     if (toggle) menu_toggle();
     if (overlay) menu_perf_cycle();
-    stick_bits(&b, sl[0], sl[1], B_SL_LEFT);
-    stick_bits(&b, sr[0], sr[1], B_SR_LEFT);
+    // DEBUG-STICKBITS: REKARINA_STICK_BITS=0 leaves the sticks' direction bits (16-23) out of the buttons word (a test:
+    // the Longshot project leaves them out for this game, which works the sticks' directions out of the axes itself,
+    // host/nn_hid.c; a player's right stick held left moved the hero here, not there). With scripted sticks the hero
+    // stays put under a held right stick with the bits and without them alike (2026-11-23), so they stay by default.
+    static int sbits = -1;
+    if (sbits < 0) {
+        const char *e = cfg_env("REKARINA_STICK_BITS");
+        sbits = !(e && *e == '0');
+        if (!sbits) rt_log("input: the sticks' direction bits are left out of the game's buttons (REKARINA_STICK_BITS=0)");
+    }
+    if (sbits) {
+        stick_bits(&b, sl[0], sl[1], B_SL_LEFT);
+        stick_bits(&b, sr[0], sr[1], B_SR_LEFT);
+    }
     *buttons = b; *lx = sl[0]; *ly = sl[1]; *rx = sr[0]; *ry = sr[1];
 }
 

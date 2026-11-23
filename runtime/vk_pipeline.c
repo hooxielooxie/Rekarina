@@ -55,6 +55,9 @@
 #include "platform/platform.h"
 #include "tex.h"
 
+VkResult vk_create_graphics(VkDevice d, VkPipelineCache cache, const VkGraphicsPipelineCreateInfo *ci, VkPipeline *p);   // vk_device.c
+VkResult vk_create_compute(VkDevice d, VkPipelineCache cache, const VkComputePipelineCreateInfo *ci, VkPipeline *p);
+
 #define LOG_ONCE(...) do { static volatile int32_t once_; if (!plat_xchg32(&once_, 1)) rt_log(__VA_ARGS__); } while (0)
 
 enum { SPV_OP_ENTRY_POINT = 15, SPV_OP_TYPE_INT = 21, SPV_OP_TYPE_FLOAT = 22, SPV_OP_TYPE_VECTOR = 23,
@@ -224,6 +227,17 @@ static void cache_load(VkCtx *c) {
             plat_file_write(mark, "1\n", 2);
         }
     }
+    // DEBUG-PCNONE: REKARINA_PIPELINE_CACHE_LOAD=none builds without a pipeline cache object at all: an empty cache the
+    // driver is handed fills with every pipeline built as the loaded one does (its commit), so only no object shows
+    // what the driver's own disk cache alone gives and what the object holds.
+    const char *pcl = cfg_get("REKARINA_PIPELINE_CACHE_LOAD");
+    if (pcl && !strcmp(pcl, "none")) {
+        plat_view_close(v, 0);
+        P.cache = VK_NULL_HANDLE, P.cache_bytes = 0;
+        rt_log("vk_pipeline: no pipeline cache object: pipelines are built from the driver's own cache "
+               "(REKARINA_PIPELINE_CACHE_LOAD=none)");
+        return;
+    }
     VkPipelineCacheCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = size,
                                     .pInitialData = size ? data : NULL};
     P.cache_bytes = size;
@@ -238,6 +252,8 @@ static void cache_load(VkCtx *c) {
                (double)plat_now_ns() / 1e6 - t0);
 }
 
+static VkPipelineCache cache_take(void);   // a build through P.cache (vk_pipeline_cache_drop)
+static void cache_give(void);
 static void keys_open(void);
 static void prebuild_start(void);
 static void mk_open(void);      // mesh and geometry pipeline keys (at the mesh pipelines below)
@@ -1682,7 +1698,8 @@ static VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Lay
     if (k->fbl & 2) pi.flags |= VK_PIPELINE_CREATE_DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
     if (pipestats_on()) pi.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;   // DEBUG-PIPESTATS
     uint64_t p0 = perf_begin();
-    VkResult r = vkCreateGraphicsPipelines(P.device, P.cache, 1, &pi, NULL, &pipe);
+    VkResult r = vk_create_graphics(P.device, cache_take(), &pi, &pipe);
+    cache_give();
     perf_end(PERF_PIPE, p0);   // counts on the render thread only, so background builds stay out of it
     if (r == VK_SUCCESS && pipestats_on()) {
         const GfxShader *ps[2] = {s->vs, s->fs};
@@ -1763,7 +1780,17 @@ static VkPipelineLayout half_layout(Layout *l, int h) {
 // limited size (AMD's evicted a prepared build folder's libraries), so there the file still holds the libraries.
 // REKARINA_WARM_APP_CACHE=1 keeps them in it on NVIDIA too.
 static _Thread_local int build_no_app_cache;
-static VkPipelineCache build_cache(void) { return build_no_app_cache ? VK_NULL_HANDLE : P.cache; }
+// A build through P.cache holds cache_rw shared; vk_pipeline_cache_drop takes it exclusively to let the object go.
+static PlatMutex cache_rw = PLAT_MUTEX_INIT;
+static VkPipelineCache cache_take(void) {
+    plat_mutex_lock_shared(&cache_rw);
+    return P.cache;
+}
+static void cache_give(void) { plat_mutex_unlock_shared(&cache_rw); }
+static VkPipelineCache build_cache(void) { return build_no_app_cache ? VK_NULL_HANDLE : cache_take(); }
+static void build_cache_give(void) {
+    if (!build_no_app_cache) cache_give();
+}
 
 // Builds one library from the pipeline's state; key is the library's key (PrKey: fin holds the added outputs).
 static VkPipeline lib_create(int kind, const VkPipeState *s, const GKey *k, VkPipelineLayout lay, const void *key) {
@@ -1902,7 +1929,8 @@ static VkPipeline lib_create(int kind, const VkPipeState *s, const GKey *k, VkPi
         ri.depthAttachmentFormat = (VkFormat)k->depth, ri.stencilAttachmentFormat = (VkFormat)k->stencil;
         pi.pColorBlendState = &cb, pi.pMultisampleState = &ms;
     }
-    if (vkCreateGraphicsPipelines(P.device, build_cache(), 1, &pi, NULL, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
+    if (vk_create_graphics(P.device, build_cache(), &pi, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
+    build_cache_give();
 out:
     if (m) vkDestroyShaderModule(P.device, m, NULL);
     for (int i = 0; i < 2; i++)
@@ -2107,7 +2135,7 @@ static VkPipeline gpl_link(const VkPipeState *s, const GKey *k, const Layout *lc
                                            .layout = l->layout};
         if (build) plat_mutex_unlock(&P.lock);
         uint64_t t1 = qpc();
-        if (vkCreateGraphicsPipelines(P.device, VK_NULL_HANDLE, 1, &pi, NULL, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
+        if (vk_create_graphics(P.device, VK_NULL_HANDLE, &pi, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
         double ms = ms_since(t1);   // the link alone: library builds are counted apart
         if (build) plat_mutex_lock(&P.lock);
         P.g.link_ms += ms;
@@ -2816,7 +2844,8 @@ static VkPipeline compute_create_v(const GfxShader *cs, const Layout *l, int pas
     }
     VkPipeline pipe = VK_NULL_HANDLE;
     if (pipestats_on()) ci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;   // DEBUG-PIPESTATS
-    if (vkCreateComputePipelines(P.device, build_cache(), 1, &ci, NULL, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
+    if (vk_create_compute(P.device, build_cache(), &ci, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
+    build_cache_give();
     { const GfxShader *ps[1] = {cs}; VkShaderStageFlags pst[1] = {VK_SHADER_STAGE_COMPUTE_BIT}; pipestats_log(pipe, ps, pst, 1); }
     vkDestroyShaderModule(P.device, m, NULL);
     // (the module's words are read above for the subgroup pin and the local size: freed only now, after them)
@@ -3026,7 +3055,8 @@ static VkPipeline stages_create(const VkPipeState *s, const GfxShader *const sh[
                                        .pDynamicState = &dy, .layout = l->layout};
     uint64_t p0 = perf_begin();
     if (pipestats_on()) pi.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;   // DEBUG-PIPESTATS
-    VkResult r = vkCreateGraphicsPipelines(P.device, P.cache, 1, &pi, NULL, &pipe);
+    VkResult r = vk_create_graphics(P.device, cache_take(), &pi, &pipe);
+    cache_give();
     perf_end(PERF_PIPE, p0);
     if (r == VK_SUCCESS && pipestats_on()) {
         VkShaderStageFlags pst[3];
@@ -3387,7 +3417,7 @@ static Pipe *mesh_fast(Pipe *p, const VkPipeState *t, const GfxShader *const sh[
     VkGraphicsPipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &li,
                                        .layout = l->layout};
     double t1 = now_ms();
-    if (vkCreateGraphicsPipelines(P.device, VK_NULL_HANDLE, 1, &pi, NULL, &f) != VK_SUCCESS) f = VK_NULL_HANDLE;
+    if (vk_create_graphics(P.device, VK_NULL_HANDLE, &pi, &f) != VK_SUCCESS) f = VK_NULL_HANDLE;
     double ms = now_ms() - t1;
     Pipe *a = f ? pipe_new(p->key, p->key_size, p->hash, f, l, &B, VK_PIPELINE_BIND_POINT_GRAPHICS, 0) : NULL;
     if (!a) {
@@ -5611,6 +5641,47 @@ void vk_pipeline_stats(VkPipeStats *s) {
 }
 
 static PlatMutex save_lock = PLAT_MUTEX_INIT;   // one cache save at a time; shutdown takes it to destroy the cache
+
+// The pipeline cache object after the entry step, on NVIDIA: the driver holds a copy of pipeline-cache.bin in it for
+// the whole run (its commit: about the file's size, 0.4 to 0.6 GB of a 431 MiB file here, 0.6 to 0.9 GB in players'
+// folders), and everything the entry step built from it is built by then. Play's builds go to the driver's own disk
+// cache, kept per executable name, which the setup's preparation fills and from which a stage library comes in about
+// a millisecond (build_cache). The file, saved once more first, stays for the next start, which builds the entry step
+// from it when the driver's cache is cold (2.2 s on 16 threads against 152 s without the file, RTX 5070). Not on other
+// vendors (AMD's disk cache is smaller than what the file holds there), not while the setup prepares, not when no file
+// was loaded (the game writes it then, as before), and not with REKARINA_PIPELINE_CACHE_KEEP=1. A thread takes
+// cache_rw exclusively only when no build holds it (a waiting exclusive lock would hold back the builds of play), then
+// the object goes.
+static void cache_drop_main(void *arg) {
+    (void)arg;
+    vk_pipeline_save();   // what the entry step added to the object goes into the file first (nothing new: not written)
+    for (int i = 0; i < 12000; i++, plat_sleep_ms(50)) {   // ten minutes at most
+        if (!plat_mutex_trylock(&cache_rw)) continue;
+        plat_mutex_lock(&save_lock);
+        VkPipelineCache c = P.cache;
+        uint64_t bytes = __atomic_load_n(&P.cache_bytes, __ATOMIC_RELAXED);
+        P.cache = VK_NULL_HANDLE;
+        plat_mutex_unlock(&save_lock);
+        plat_mutex_unlock(&cache_rw);
+        if (c) {
+            vkDestroyPipelineCache(P.device, c, NULL);
+            rt_log("vk_pipeline: the pipeline cache object (%.0f MiB loaded) let go after the entry step: play builds "
+                   "through the driver's own cache, %s stays as it was (REKARINA_PIPELINE_CACHE_KEEP=1 keeps the "
+                   "object)", bytes / 1048576.0, P.cache_path);
+        }
+        return;
+    }
+}
+
+void vk_pipeline_cache_drop(void) {
+    VkCtx *c = vk_ctx();
+    // a file that was missing, empty or refused stays the game's to write, at the autosaves and at the exit as before
+    if (!P.ready || !P.cache || !c || c->props.vendorID != 0x10de || P.cache_fresh || warm_libraries || !P.cache_bytes)
+        return;
+    const char *keep = cfg_get("REKARINA_PIPELINE_CACHE_KEEP");
+    if (keep && *keep == '1') return;
+    if (!plat_thread_spawn(cache_drop_main, NULL, "pipeline cache drop", 0)) cache_drop_main(NULL);
+}
 
 void vk_pipeline_save(void) {
     if (P.ready) keys_flush(), mk_flush();

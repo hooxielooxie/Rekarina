@@ -443,6 +443,13 @@
                                  "Automático elige según la memoria de vídeo que dejan libre otros programas al iniciar el juego.",
     [UI_MENU_TEX_QUALITY_AUTO] = "Automático", [UI_MENU_TEX_QUALITY_FULL] = "Completa", [UI_MENU_TEX_QUALITY_HALF] = "Mitad",
     [UI_MENU_TEX_QUALITY_QUARTER] = "Cuarto",
+    [UI_MENU_SUN_SHADOW] = "Resolución de sombras",
+    [UI_MENU_SUN_SHADOW_DESC] = "El tamaño del mapa de sombras del sol para árboles, arbustos y hierba: mayor dibuja sus sombras más "
+                                "finas y estables mientras la cámara se mueve, a cambio de algo de memoria de vídeo. A 3072 las "
+                                "sombras más cercanas al héroe además se quedan fijas en el mundo. Automático elige según la "
+                                "memoria de vídeo de la tarjeta: el tamaño del juego por debajo de 8 GB, 2200 con 8 o 10 GB, "
+                                "3072 desde 12 GB.",
+    [UI_MENU_SUN_SHADOW_AUTO] = "Automático", [UI_MENU_SUN_SHADOW_GAME] = "Juego (1600)",
     [UI_MENU_ASTC] = "Decodificación de texturas ASTC", [UI_MENU_ASTC_DESC] = "Dónde se decodifican las texturas comprimidas ASTC.",
     [UI_MENU_ASTC_AUTO] = "Automático", [UI_MENU_ASTC_GPU] = "Shader de GPU", [UI_MENU_ASTC_NATIVE] = "Nativo",
     [UI_MENU_ASTC_CPU] = "CPU",

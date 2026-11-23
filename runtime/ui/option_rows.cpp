@@ -42,6 +42,9 @@ static float g_bottom;                   // opt_reserve_bottom: kept free under 
 static bool g_disable_next;              // opt_disable_next: the next row is greyed out with g_disable_note
 static const char *g_disable_note;
 static const char *g_default_next;       // opt_default_next: the next choice row's default value, NULL the table's
+// The row that had the cursor in the last frame and the one that has it in this frame (ImGui ids, 0 none): a press on
+// the bar of a slider read at start drags it only on the row that had the cursor before the press (row_text).
+static ImGuiID g_cursor_prev, g_cursor_now;
 
 // The description pane: this frame's hovered and selected rows, the page's first row, and the last one shown.
 struct Desc { char text[UI_DESC_BYTES]; char label[160]; char key[64]; };
@@ -83,6 +86,8 @@ void opt_default_next(const char *value) { g_default_next = value; }
 
 void opt_begin(const char *id, float scale) {
     g_scale = scale;
+    g_cursor_prev = g_cursor_now;
+    g_cursor_now = 0;
     g_take_first = g_focus_req;
     g_focus_req = false;
     if (g_take_first) ImGui::NavMoveRequestCancel();   // this frame's move goes to the first row instead
@@ -160,10 +165,18 @@ static ImGuiID g_drag_id;
 // The bar of the slider row the cursor is on, for the menu's test script (opt_focused_bar); valid from its draw on.
 static ImVec2 g_bar[2];
 static bool g_bar_valid;
+static bool g_drag_ok;   // the press that made the active item may drag its bar (row_text)
+static ImVec2 g_row_at[2];   // the row the cursor is on, as last drawn (opt_focused_row)
 
 bool opt_focused_bar(ImVec2 *a, ImVec2 *b) {
     if (!g_bar_valid) return false;
     *a = g_bar[0], *b = g_bar[1];
+    return true;
+}
+
+bool opt_focused_row(ImVec2 *a, ImVec2 *b) {
+    if (!g_cursor_now && !g_cursor_prev) return false;
+    *a = g_row_at[0], *b = g_row_at[1];
     return true;
 }
 
@@ -210,6 +223,7 @@ static int row_text(const char *key, const char *label, const char *desc, const 
         }
     }
     bool hov = ImGui::IsItemHovered(), foc = ImGui::IsItemFocused() && ImGui::GetCurrentContext()->NavCursorVisible;
+    if (foc) g_cursor_now = ImGui::GetItemID(), g_row_at[0] = ImGui::GetItemRectMin(), g_row_at[1] = ImGui::GetItemRectMax();
     int step = clicked && !off ? 2 : 0;
     g_held = false;
     if (foc && !off) {
@@ -292,7 +306,10 @@ static int row_text(const char *key, const char *label, const char *desc, const 
             if (foc) g_bar[0] = ia, g_bar[1] = ib, g_bar_valid = true;
             ImGuiIO &io = ImGui::GetIO();
             ImGuiID id = ImGui::GetItemID();
-            if (!off && ImGui::IsItemActive() && io.MouseDown[0]) {
+            // a setting read at start: the press that selects the row does not move it, a press on the row that had the
+            // cursor already does (opt_pick: a stray click must not change such a setting)
+            if (ImGui::IsItemActivated()) g_drag_ok = !(m && !m->live) || g_cursor_prev == id;
+            if (!off && ImGui::IsItemActive() && io.MouseDown[0] && g_drag_ok) {
                 ImVec2 at = io.MouseClickedPos[0];
                 if (g_drag_id == id || (at.x >= va.x && at.x <= vb.x && at.y >= va.y && at.y <= vb.y)) {
                     g_drag_id = id;
@@ -410,6 +427,94 @@ int opt_save_tick(int force) {
     return 0;
 }
 
+// ---- the pick list of a setting read at start
+// A click or A on the row of a setting that applies at the next start (cfg.c RESTART: the Graphics card, the picture
+// height, the upscaler, ...) does not change it: it shows the setting's values over the menu in the frame of the menu's
+// confirmations, the value in effect in amber (the chosen value's colour) and with the cursor; a click or A on a value
+// takes it, Cancel, B or Esc keep the setting. Left and right on the row step it as on every row. Before, a click took
+// the next value at once, and stray clicks did: the click that brought the window back moved the picture height, and a
+// click meant for the game moved the Graphics card from Automatic to the first card, a laptop's integrated GPU, where
+// the next starts ran (players' logs, 2026-11-22 and 11-23). A slider of such a setting takes a press on its bar only on
+// the row that had the cursor before (row_text), and A does not step it.
+static char g_pick_key[64];      // the row whose list is open or asked for; "" none
+static bool g_pick_ask;          // asked this frame: opened at the row's own ID level when it is drawn
+static int g_pick_frame = -10;   // ImGui frame the list was last drawn in
+
+static bool is_restart(const CfgMeta *m) { return m && !m->live; }
+
+static void pick_ask(const char *key) {
+    snprintf(g_pick_key, sizeof g_pick_key, "%s", key);
+    g_pick_ask = true;
+}
+
+bool opt_pick_open(void) { return ImGui::GetFrameCount() - g_pick_frame <= 1; }
+
+// key's list while it is open: the index picked this frame, else -1. cur: the value in effect, -1 none.
+static int pick_list(const char *key, const char *label, const char *const *names, int n, int cur) {
+    if (!g_pick_key[0] || strcmp(g_pick_key, key)) return -1;
+    ImGui::PushID(key);
+    if (g_pick_ask) {
+        g_pick_ask = false;
+        ImGui::OpenPopup("##pick");
+        rt_log("menu: the values of %s shown to pick from (%d, the one in effect %s)", key, n, cur >= 0 ? names[cur] : "none");
+    }
+    int picked = -1;
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("##pick", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize)) {
+        g_pick_frame = ImGui::GetFrameCount();
+        ImGui::TextUnformatted(label);
+        ImGui::TextDisabled("%s", menu_text(UI_MENU_AFTER_RESTART));
+        ImGui::Spacing();
+        const ImGuiStyle &st = ImGui::GetStyle();
+        const char *no = menu_text(UI_MENU_RESET_NO);
+        float bw = ImGui::CalcTextSize(no).x;
+        for (int i = 0; i < n; i++) bw = fmaxf(bw, ImGui::CalcTextSize(names[i]).x);
+        bw += st.FramePadding.x * 4;
+        // a column as tall as 60 % of the screen holds, then the next one beside it (the game languages are many)
+        float line = ImGui::GetFrameHeight() + st.ItemSpacing.y;
+        int rows = (int)(ImGui::GetMainViewport()->Size.y * 0.6f / line);
+        rows = rows < 1 ? 1 : rows;
+        int cols = (n + rows - 1) / rows;
+        rows = (n + cols - 1) / cols;
+        const ImVec4 amber(0.85f, 0.58f, 0.12f, 1), amber_hot(0.93f, 0.66f, 0.18f, 1);
+        for (int r = 0; r < rows; r++)
+            for (int c = 0; c < cols; c++) {
+                int i = c * rows + r;   // down each column
+                if (i >= n) continue;
+                if (c) ImGui::SameLine();
+                ImGui::PushID(i);
+                if (i == cur) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, amber);
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, amber_hot);
+                }
+                if (ImGui::Button(names[i], ImVec2(bw, 0))) picked = i;
+                if (i == cur) {
+                    ImGui::PopStyleColor(2);
+                    if (ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
+                }
+                ImGui::PopID();
+            }
+        ImGui::Spacing();
+        bool close = ImGui::Button(no, ImVec2(bw, 0));
+        if (cur < 0 && ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))
+            close = true;
+        if (picked >= 0 || close) {
+            ImGui::CloseCurrentPopup();
+            rt_log("menu: %s: %s", key, picked < 0 ? "the list closed, the setting kept"
+                                       : picked == cur ? "the value in effect picked again"
+                                                       : names[picked]);
+            g_pick_key[0] = 0;
+            opt_focus_key(key);   // back on the row the list came from
+        }
+        ImGui::EndPopup();
+    } else if (!g_pick_ask) {
+        g_pick_key[0] = 0;   // closed from outside (the menu closed and opened again)
+    }
+    ImGui::PopID();
+    return picked;
+}
+
 // ---- rows
 
 bool opt_toggle(const char *key, UiTextId label, UiTextId desc, bool inverted) {
@@ -417,7 +522,14 @@ bool opt_toggle(const char *key, UiTextId label, UiTextId desc, bool inverted) {
     bool set = cfg_bool(key) != 0, def = m && strcmp(m->def, "0") != 0;
     bool on = set != inverted;   // what the row shows
     RowView v = {menu_text(on ? UI_MENU_ON : UI_MENU_OFF), set == def, false, NULL, on ? ROW_SWITCH_ON : ROW_SWITCH_OFF, true};
-    if (!row(key, label, desc, v)) return false;   // any step flips it
+    int s = row(key, label, desc, v);   // any step flips it
+    if (is_restart(m)) {
+        if (s == 2) pick_ask(key), s = 0;
+        const char *names[2] = {menu_text(UI_MENU_ON), menu_text(UI_MENU_OFF)};
+        int p = pick_list(key, menu_text(label), names, 2, on ? 0 : 1);
+        if (p >= 0 && (p == 0) != on) s = 1;
+    }
+    if (!s) return false;
     apply(key, set ? "0" : "1");
     return true;
 }
@@ -478,6 +590,15 @@ bool opt_choice_list(const char *key, UiTextId label, const char *const *values,
         if (!strcmp(values[i], def_value)) def = i;
     RowView v = {cur >= 0 ? names[cur] : now, cur == def, true, note, ROW_STEP, m != NULL};
     int step = row(key, label, desc, v);
+    if (is_restart(m) && n > 0) {   // a click or A shows the values to pick from (opt_pick above)
+        if (step == 2) pick_ask(key), step = 0;
+        int p = pick_list(key, menu_text(label), names, n, cur);
+        if (p >= 0) {
+            if (p == cur) return false;
+            apply(key, values[p]);
+            return true;
+        }
+    }
     if (!step || n <= 0) return false;
     int nv;
     if (cur < 0) {   // a value not in the list (set by hand, as fps_limit = 75): the next listed number that way
@@ -557,6 +678,7 @@ bool opt_slider(const char *key, UiTextId label, float lo, float hi, UiTextId de
     rv.fill = (float)slider_fill(v, lo, hi, log_lo, log_scale);
     rv.def_fill = hi > lo && def >= lo && def <= hi ? (float)slider_fill(def, lo, hi, log_lo, log_scale) : -1;
     int s = row(key, label, desc, rv);
+    if (s == 2 && is_restart(cfg_meta(key))) s = 0;   // read at start: A does not step it (opt_pick above)
     double n;
     if (g_drag >= 0) {   // the mouse on the bar: the value under it, on the step grid
         n = round(slider_value(g_drag, lo, hi, log_lo, log_scale) / step) * step;
