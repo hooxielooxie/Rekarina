@@ -5147,3 +5147,17 @@ walk). The whole picture, where most toggles are other things than the shadows: 
 the hero walking onto the drawbridge and past a tree: no trail of the hero's shadow or of anything else, the legs'
 shadows on the stones as sharp as without it. Its frame rate is still to come (no frame rate could be read while
 another program used the GPU), so the filter stays off by default until then.
+
+## 2026-11-23: texture quality for the large arrays (a decision, the shots first)
+
+Texture quality Half and Quarter take plain 2D textures only (vk_texture.c texq_shape1: a smaller descriptor whose
+storage is the tail of the full one, which an array's layer-by-layer layout is not), so the field's two large arrays
+(1365 x 1365 x 90, BC3 sRGB, 11 levels; 526 MiB together on a 4 GB card, lane O5's census) stay whole at Quarter.
+Applied to them, Half would keep about a quarter of that (about 395 MiB given back) and Quarter about a sixteenth
+(about 490 MiB). How the picture would change: REKARINA_ARRAY_LOD=1 / 2 (a test switch, vk_exec_draw.c
+sampled_view_setup) makes the sampled views of 2D arrays of 16 layers and more, 1024 texels and more, begin one or two
+levels later, which is what Half or Quarter would draw (the memory stays the same). At the field's drawbridge and in the
+village, 1080p base mode, the same frames of three runs: the ground in the distance and near the bridge looks the same
+at a glance; the runs differ by the hero's idle and the wind (6.2 / 4.8 of 255 mean difference to the full run for
+Half / Quarter, with 7.7 / 6.1 % of the pixels over 16). Giving them a smaller copy is a change of its own (each layer's
+levels read from the full layout into a smaller image); it is the owner's decision.
