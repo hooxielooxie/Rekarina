@@ -101,18 +101,21 @@ class Sandbox(unittest.TestCase):
         self.dir = Path(self.tmp.name)
         self.server = Server(self.ranges)
         self.saved = {k: os.environ.get(k) for k in ('APPDATA', 'XDG_CONFIG_HOME', 'REKARINA_UPDATE_API', 'REKARINA_REPO',
-                                                     'REKARINA_UPDATE_FEED', 'NO_PROXY')}
-        self.keys, self.feed = update.SIGNING_KEYS, update.FEED
+                                                     'REKARINA_UPDATE_FEED', 'NO_PROXY', 'REKARINA_UPDATE_CHANNEL',
+                                                     'REKARINA_UPDATE_TEST_FEED', 'REKARINA_UPDATE_TEST_DOWNLOADS')}
+        self.keys, self.feed, self.test_feed = update.SIGNING_KEYS, update.FEED, update.TEST_FEED
         update.FEED = ''                        # no test asks the real site: a feed is named per test
+        update.TEST_FEED = self.server.url + '/releases/test.json'   # nor its test list: 404 here unless a test serves one
         update.SIGNING_KEYS = ()                # and none needs the project's private key: SignedTest sets its own
         os.environ.update(APPDATA=str(self.dir / 'appdata'), XDG_CONFIG_HOME=str(self.dir / 'appdata'),
                           REKARINA_UPDATE_API=self.server.url, NO_PROXY='127.0.0.1,localhost')
-        os.environ.pop('REKARINA_REPO', None)
-        os.environ.pop('REKARINA_UPDATE_FEED', None)
+        for k in ('REKARINA_REPO', 'REKARINA_UPDATE_FEED', 'REKARINA_UPDATE_CHANNEL', 'REKARINA_UPDATE_TEST_FEED',
+                  'REKARINA_UPDATE_TEST_DOWNLOADS'):
+            os.environ.pop(k, None)
         self.latest = f'/repos/{update.REPO}/releases/latest'
 
     def tearDown(self):
-        update.SIGNING_KEYS, update.FEED = self.keys, self.feed
+        update.SIGNING_KEYS, update.FEED, update.TEST_FEED = self.keys, self.feed, self.test_feed
         self.server.close()
         for k, v in self.saved.items():
             if v is None:
@@ -156,6 +159,21 @@ class VersionTest(unittest.TestCase):
         self.assertFalse(update.newer('', '1.0.0'))
         self.assertFalse(update.newer('garbage', '0.1'))
         self.assertTrue(update.newer('1.0.0', '0.3.10-dev'))
+
+    def test_test_builds(self):
+        """A test build comes before the release it leads to and after the releases before it."""
+        self.assertTrue(update.newer('2.0.0', '2.0.0-rc.3'))     # the release is news to a player on its test build
+        self.assertFalse(update.newer('2.0.0-rc.3', '2.0.0'))
+        self.assertTrue(update.newer('2.0.0-rc.2', '2.0.0-rc.1'))
+        self.assertTrue(update.newer('2.0.0-rc.10', '2.0.0-rc.9'))   # numbers, not text
+        self.assertTrue(update.newer('2.0.0-rc.1', '1.2.10'))
+        self.assertFalse(update.newer('1.2.10', '2.0.0-rc.1'))
+        self.assertFalse(update.newer('2.0.0+abc', '2.0.0'))      # build metadata is not a new release
+        self.assertNotEqual(update.version_key('2.0.0-rc.1'), update.version_key('2.0.0'))
+        self.assertEqual(update.version_key('v2.0'), update.version_key('2.0.0'))
+        self.assertTrue(update.is_test_version('2.0.0-rc.1'))
+        self.assertFalse(update.is_test_version('2.0.0'))
+        self.assertFalse(update.is_test_version('nightly'))
 
 
 class CheckTest(Sandbox):
@@ -564,7 +582,7 @@ class StageTest(Sandbox):
         self.assertGreater(len(archive), 0)
 
 
-class VersionsTest(Sandbox):
+class SiteSandbox(Sandbox):
     """The Versions page's list and install (update.list_releases, install_version), from a local copy of the site:
     releases.json in the shape website/publish_release.py writes, the files under <downloads>/<version>/, each
     release's SHA256SUMS signed with SignedTest's key."""
@@ -617,6 +635,8 @@ class VersionsTest(Sandbox):
     def pick(self, listed, version):
         return next(r for r in listed['releases'] if r['version'] == version)
 
+
+class VersionsTest(SiteSandbox):
     def test_list_from_the_site(self):
         self.site(xlate={'1.0.0': 'id-1.0.0', '1.0.2': 'id-1.0.2'})
         root = self.root('1.0.2')
@@ -729,6 +749,104 @@ class VersionsTest(Sandbox):
             update.install_version(entry, root)
         self.assertEqual(e.exception.id, 'update.bad_archive')
         self.assertEqual((update.staged_version(root), update.kept_version()), ('', ''))
+
+
+class ChannelTest(SiteSandbox):
+    """The test channel (update.channel, set_channel): test.json in the shape publish_release.py --channel test writes,
+    the files under <test downloads>/<version>/, signed like a release."""
+
+    def setUp(self):
+        super().setUp()
+        os.environ['REKARINA_UPDATE_TEST_DOWNLOADS'] = self.server.url + '/test'
+
+    def serve_tests(self, versions=('2.0.0-rc.1', '2.0.0-rc.2')):
+        records = []
+        for v in versions:
+            archive = self.archives.setdefault(v, release_zip(v, extra={'bin/rekarina_xlate.id': f'id-{v}\n'}))
+            name = update.asset_name(v)
+            sums = f'{hashlib.sha256(archive).hexdigest()}  {name}\n'.encode()
+            for path, body in ((name, archive), ('SHA256SUMS', sums),
+                               ('SHA256SUMS.sig', ed25519.sign(self.SEED, sums).hex().encode() + b'\n')):
+                self.server.routes[f'/test/{v}/{path}'] = (200, {}, body)
+            records.insert(0, {'version': v, 'date': '2026-11-24', 'notes': f'Test build {v}',
+                               'files': [{'name': name, 'size': len(archive), 'sha256': hashlib.sha256(archive).hexdigest()},
+                                         {'name': 'SHA256SUMS', 'size': len(sums), 'sha256': hashlib.sha256(sums).hexdigest()}]})
+        self.server.routes['/releases/test.json'] = (200, {'Content-Type': 'application/json'},
+                                                     json.dumps({'releases': records}).encode())
+
+    def test_stable_never_sees_test_builds(self):
+        self.site()
+        self.serve_tests()
+        root = self.root('1.0.2')
+        self.assertEqual(update.channel(), 'stable')
+        self.assertEqual(update.check(root, now=1)['status'], 'current')
+        listed = update.list_releases(root)
+        self.assertEqual([r['version'] for r in listed['releases']], ['1.0.2', '1.0.1', '1.0.0'])
+        self.assertNotIn('/releases/test.json', self.server.hits)                  # not even asked
+
+    def test_test_channel_offers_the_newest_test_build(self):
+        self.site()
+        self.serve_tests()
+        root = self.root('1.0.2')
+        self.assertEqual(update.check(root, now=1)['status'], 'current')           # the stable answer is cached
+        self.assertTrue(update.set_channel('test'))
+        self.assertEqual(update.channel(), 'test')
+        info = update.check(root, now=2)                                             # asked again at once, not in six hours
+        self.assertEqual((info['status'], info['version']), ('available', '2.0.0-rc.2'))
+        self.assertEqual(info['asset']['url'], f'{self.server.url}/test/2.0.0-rc.2/{update.asset_name("2.0.0-rc.2")}')
+        self.assertEqual(info['sig_url'], f'{self.server.url}/test/2.0.0-rc.2/SHA256SUMS.sig')
+        self.assertEqual(json.loads(update.state_path().read_text(encoding='utf-8'))['latest'], '2.0.0-rc.2')   # the game's notice
+        listed = update.list_releases(root)
+        self.assertEqual(listed['channel'], 'test')
+        self.assertEqual([(r['version'], r['test'], r['newest']) for r in listed['releases']],
+                         [('2.0.0-rc.2', True, True), ('2.0.0-rc.1', True, False), ('1.0.2', False, False),
+                          ('1.0.1', False, False), ('1.0.0', False, False)])
+        self.assertTrue(update.set_channel('stable'))                                # off again: only releases
+        self.assertEqual(update.check(root, now=3)['status'], 'current')
+        self.assertEqual(len(update.list_releases(root)['releases']), 3)
+        with self.assertRaises(ValueError):
+            update.set_channel('nightly')
+
+    def test_release_after_its_test_builds(self):
+        self.site(versions=('1.0.2', '2.0.0'))
+        self.serve_tests()
+        update.set_channel('test')
+        info = update.check(self.root('2.0.0-rc.2'), now=1)                          # a tester gets the release
+        self.assertEqual((info['status'], info['version']), ('available', '2.0.0'))
+        listed = update.list_releases(self.root('2.0.0-rc.2'))
+        self.assertEqual([r['version'] for r in listed['releases']], ['2.0.0', '2.0.0-rc.2', '2.0.0-rc.1', '1.0.2'])
+        self.assertEqual([r['installed'] for r in listed['releases']], [False, True, False, False])
+
+    def test_test_list_missing_empty_or_broken(self):
+        self.site()
+        update.set_channel('test')
+        root = self.root('1.0.2')
+        self.assertEqual(update.check(root, now=1)['status'], 'current')           # 404: no test build ever published
+        self.server.routes['/releases/test.json'] = (200, {}, b'{"releases": []}')  # every one pulled
+        self.assertEqual(update.check(root, force=True, now=2)['status'], 'current')
+        self.assertEqual(len(update.list_releases(root)['releases']), 3)
+        self.server.routes['/releases/test.json'] = (200, {}, b'<html>')
+        listed = update.list_releases(root)                                          # the releases still show
+        self.assertEqual((len(listed['releases']), listed['test_reason']), (3, 'bad_reply'))
+        self.assertEqual(update.check(root, force=True, now=3)['status'], 'current')
+
+    def test_github_pre_release_is_not_a_release(self):
+        records = [release_record(v, release_zip(v), base=self.server.url) for v in ('1.0.1', '2.0.0-rc.1')]
+        records[1]['prerelease'] = True
+        self.server.routes[f'/repos/{update.REPO}/releases?per_page=50'] = (200, {}, json.dumps(records).encode())
+        os.environ['REKARINA_UPDATE_FEED'] = 'http://127.0.0.1:9/latest.json'
+        self.assertEqual([r['version'] for r in update.list_releases(self.root('1.0.1'))['releases']], ['1.0.1'])
+
+    @unittest.skipUnless(os.name == 'nt', 'the launcher updates itself on Windows only')
+    def test_install_a_test_build(self):
+        self.site()
+        self.serve_tests()
+        update.set_channel('test')
+        root = self.root('1.0.2')
+        new = update.install_version(self.pick(update.list_releases(root), '2.0.0-rc.2'), root)
+        self.assertEqual((new / 'VERSION').read_text().strip(), '2.0.0-rc.2')
+        self.assertIn('/test/2.0.0-rc.2/SHA256SUMS.sig', self.server.hits)          # checked as a release is
+        self.assertEqual(update.kept_version(), '')                                  # the newest on the channel: not kept
 
 
 class GpuTest(unittest.TestCase):

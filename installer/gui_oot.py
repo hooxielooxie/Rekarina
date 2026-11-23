@@ -1998,6 +1998,8 @@ class RekarinaApp(App):
         self.versions_install = Plate(self, 'go40', 120, self.install_chosen_version, 'RekStrong', tags)
         self.versions_notes = Plate(self, 'plate40', 120, self.open_version_page, 'RekStrong', tags)
         self.bind_text(self.versions_notes, 'text', 'ui.versions_notes')
+        # the test channel's switch (update.set_channel): its label says whether test builds are on
+        self.versions_channel = Plate(self, 'plate40', 120, self.toggle_test_builds, 'RekStrong', tags)
         self.versions_back = Plate(self, 'plate40', 120, self.go_home, 'RekStrong', tags)
         self.bind_text(self.versions_back, 'text', 'ui.back')
         c.bind('<MouseWheel>', lambda e: self.screen == 'versions' and self.step_version(-1 if e.delta > 0 else 1),
@@ -2060,6 +2062,8 @@ class RekarinaApp(App):
                 said = self.cat('ui.versions_shaders_unknown')
             if r['version'] == newest and not r['installed']:
                 said = self.cat('ui.versions_newest') + '  ·  ' + said
+            if r.get('test'):
+                said = self.cat('ui.versions_test_row') + '  ·  ' + said
             c.itemconfigure(mark, text='◆' if r['installed'] else '◇', fill=DONE_TEXT if r['installed'] else DIM)
             c.itemconfigure(name, text=label)
             c.itemconfigure(shade, text=label)
@@ -2075,7 +2079,8 @@ class RekarinaApp(App):
         c.coords(self.versions_total, 34, y)
         c.itemconfigure(self.versions_now, text=self.cat('ui.versions_band', version=current))
         c.coords(self.versions_now, 34 + 18, y + 22)
-        line = self.cat('ui.versions_note')
+        testing = update.channel() == 'test'
+        line = self.cat('ui.versions_test_note') if testing else self.cat('ui.versions_note')
         if info and info.get('kept'):
             line = self.cat('ui.versions_kept', version=current) + '\n' + line
         c.itemconfigure(self.versions_line, text=line)
@@ -2088,8 +2093,10 @@ class RekarinaApp(App):
         self.versions_install.state(['!disabled' if can else 'disabled'])
         self.versions_notes.state(['!disabled' if chosen and (chosen.get('page') or '').startswith('https://')
                                    else 'disabled'])
+        self.versions_channel.configure(text=self.cat('ui.versions_test_on' if testing else 'ui.versions_test_off'))
+        self.versions_channel.state(['!disabled' if not self.job and not self.process else 'disabled'])
         x, yb = 34, STAGE_H - 58
-        for p in (self.versions_install, self.versions_notes):
+        for p in (self.versions_install, self.versions_notes, self.versions_channel):
             p.fit(pad=22, least=64)
             p.place(x, yb)
             x += p.width + 10
@@ -2117,6 +2124,18 @@ class RekarinaApp(App):
                 self.install_chosen_version()
             else:
                 self.refresh_versions()
+
+    def toggle_test_builds(self):
+        """Test builds on or off (update.set_channel): the list is asked for again with or without them, and the update
+        check asks the chosen channel at once."""
+        if self.job or self.process:
+            return
+        update.set_channel('stable' if update.channel() == 'test' else 'test')
+        if self.forced_versions is None:
+            self.open_versions()
+        else:
+            self.refresh_versions()
+        self.check_updates(force=True)
 
     def open_version_page(self):
         found = (self.versions or {}).get('releases') or []
@@ -3100,15 +3119,19 @@ def sample_saves():
     return found, make(saves.OWN, '', 'C:/Games/Rekarina/profile/save/7ac0f61a', 1, 1794700000)
 
 
-def sample_versions():
-    """update.list_releases() for the pictures: the folder runs 1.2.10, two earlier releases with another translator."""
-    def release(version, date, installed, shaders):
+def sample_versions(test=False):
+    """update.list_releases() for the pictures: the folder runs 1.2.10, two earlier releases with another translator;
+    test: on the test channel, with two test builds above them."""
+    def release(version, date, installed, shaders, is_test=False):
         return {'version': version, 'date': date, 'notes': '', 'page': f'https://rekarina.dev/releases/{version}/',
                 'asset': {'name': update.asset_name(version), 'url': '', 'size': 561_000_000, 'digest': ''},
-                'sums_url': '', 'sig_url': '', 'installed': installed, 'shaders': shaders, 'can_apply': True}
-    return {'status': 'listed', 'reason': '', 'current': '1.2.10', 'kept': False,
-            'releases': [release('1.2.10', '2026-11-22', True, 'same'), release('1.2.9', '2026-11-21', False, 'other'),
-                         release('1.2.8', '2026-11-21', False, 'other'), release('1.2.7', '2026-11-20', False, '')]}
+                'sums_url': '', 'sig_url': '', 'installed': installed, 'shaders': shaders, 'can_apply': True,
+                'test': is_test}
+    tests = [release('2.0.0-rc.2', '2026-11-25', False, 'other', True),
+             release('2.0.0-rc.1', '2026-11-24', False, 'other', True)] if test else []
+    return {'status': 'listed', 'reason': '', 'current': '1.2.10', 'kept': False, 'channel': 'test' if test else 'stable',
+            'releases': tests + [release('1.2.10', '2026-11-22', True, 'same'), release('1.2.9', '2026-11-21', False, 'other'),
+                                 release('1.2.8', '2026-11-21', False, 'other'), release('1.2.7', '2026-11-20', False, '')]}
 
 
 def sample_update(version, available):
@@ -3230,6 +3253,15 @@ def selftest(layout, shots=None):
             app.open_versions()
             app.step_version(1)   # the cursor on 1.2.8, as the page's picture for the owner had it
             shot(f'oot-versions-{lang}')
+            saved_channel = os.environ.get('REKARINA_UPDATE_CHANNEL')
+            os.environ['REKARINA_UPDATE_CHANNEL'] = 'test'   # the switch on, the test builds listed
+            app.forced_versions = sample_versions(test=True)
+            app.open_versions()
+            shot(f'oot-versions-test-{lang}')
+            if saved_channel is None:
+                os.environ.pop('REKARINA_UPDATE_CHANNEL', None)
+            else:
+                os.environ['REKARINA_UPDATE_CHANNEL'] = saved_channel
             app.forced_versions = None
             app.forced_uninstall = sample_uninstall()
             app.open_uninstall()

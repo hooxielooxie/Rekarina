@@ -477,6 +477,14 @@ page, or another version running in the folder lets it go. A release from before
 offers updates again by itself. `python -m unittest installer.launcher_test.VersionsTest` installs 1.0.1 over 1.0.2
 from a local copy of the site and goes back to the newest.
 
+The page's **Test builds** plate turns the test channel on and off (`update.set_channel`, `"channel"` in
+`launcher.json`; `REKARINA_UPDATE_CHANNEL` overrides it). On, the test builds of the site's `test.json` are listed
+with the releases, marked as test builds, the newest of both is offered as the update, and the note under the list
+says what a test build is; the switch drops the last update answer so the next check asks the chosen channel at once.
+Off, the list and the update are the releases' only; a test build already installed stays until another version is
+installed. docs/distribution.md, "Test builds", has the publishing side; `installer.launcher_test.ChannelTest` covers
+the channel with a local copy of the site.
+
 The setup folder for other machines is made by `tools/make_rekarina_release.py --from <an unpacked TotK-Setup release>
 --out <folder>`: that release's bundled Python 3.14 and llvm-mingw, this tree's runtime sources, tools, lifter and
 installer, the translator, the dependencies' headers and libraries, the execution profile and

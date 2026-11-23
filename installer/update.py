@@ -36,6 +36,15 @@ GitHub only when the site does not answer or answers nonsense; without one (FEED
 REKARINA_UPDATE_FEED names another feed (a test, a mirror).
 docs/distribution.md has the site's file layout.
 
+The test channel
+----------------
+A player who turns test builds on (channel() 'test', set_channel; launcher.json "channel") is offered test builds
+too: TEST_FEED lists them in the history's record shape, their files under TEST_DOWNLOADS/<version>/, signed as a
+release is. A test build's version has a suffix ("2.0.0-rc.1") and version_key() orders it before the release it
+leads to, so the release is offered to a player on its test builds. check() offers the newest of the newest release
+and the newest test build; list_releases() lists both. On the stable channel the test list is never asked for, and a
+test build on a list of releases (a GitHub pre-release) is left out.
+
 Who vouches for a download
 --------------------------
 SIGNING_KEYS holds the project's Ed25519 public keys (hex). With one in it, an archive is installed only when the
@@ -90,6 +99,12 @@ API = 'https://api.github.com'
 FEED = 'https://rekarina.dev/releases/latest.json'   # the site's release record; '' leaves GitHub as the only source
 HOME = 'https://rekarina.dev/'
 DOWNLOADS = 'https://dl.rekarina.dev/releases'   # the files of the site's history (docs/distribution.md)
+# The test channel (the Versions page's "Test builds" switch): the site's list of test builds and where their files are.
+# A test build is signed like a release and never named by latest.json or releases.json, so a launcher on the stable
+# channel, and every launcher made before the channel existed, never sees one.
+TEST_FEED = 'https://rekarina.dev/releases/test.json'
+TEST_DOWNLOADS = 'https://dl.rekarina.dev/test'
+CHANNELS = ('stable', 'test')
 # hex Ed25519 public keys of tools/release_sign.py keygen; () takes unsigned releases. The first signs the releases;
 # the second is the spare whose private half is kept offline, for a release after the first is lost or leaked.
 SIGNING_KEYS = ('3d2c5774c8f60fc0067af2a9f51480a7ca11f29f01c71bfdca15abbc5426a2e5',
@@ -127,6 +142,35 @@ def feed():
     return os.environ.get('REKARINA_UPDATE_FEED', '').strip() or FEED
 
 
+def test_feed():
+    return os.environ.get('REKARINA_UPDATE_TEST_FEED', '').strip() or TEST_FEED
+
+
+def test_downloads():
+    return (os.environ.get('REKARINA_UPDATE_TEST_DOWNLOADS', '').strip() or TEST_DOWNLOADS).rstrip('/')
+
+
+def channel():
+    """'test' when the player turned test builds on (launcher.json "channel"; REKARINA_UPDATE_CHANNEL overrides it),
+    else 'stable'."""
+    name = os.environ.get('REKARINA_UPDATE_CHANNEL', '').strip().lower()
+    if name not in CHANNELS:
+        name = launcher_state().get('channel')
+    return name if name in CHANNELS else 'stable'
+
+
+def set_channel(name):
+    """Follow the 'stable' or 'test' channel from now on. The last update answer is dropped, so the next check asks
+    the chosen channel at once. False when launcher.json could not be written."""
+    if name not in CHANNELS:
+        raise ValueError(f'no channel {name!r}')
+    saved = set_launcher_state(channel=name)
+    cache = load_cache()
+    if cache:
+        save_cache({**cache, 'checked': 0, 'retry_after': 0})
+    return saved
+
+
 def signing_keys():
     """The public keys as bytes; a text that is not 32 bytes of hex is a mistake in this file, not a missing key."""
     return [bytes.fromhex(k) for k in SIGNING_KEYS]
@@ -148,13 +192,32 @@ def parse_version(text):
     return tuple(int(n) for n in m.group(1).split('.')) if m else ()
 
 
+def version_key(text):
+    """The order of releases: the numbers (1.0 is 1.0.0), then a test build before the release it leads to
+    ('2.0.0-rc.1' < '2.0.0-rc.2' < '2.0.0'; any '-' suffix is a test build, its last number counts), build metadata
+    after '+' ignored. () for a text without a version. Two versions are one release when their keys are equal."""
+    m = re.match(r'\s*[vV]?(\d+(?:\.\d+)*)(-[0-9A-Za-z.-]*)?', text or '')
+    if not m:
+        return ()
+    numbers = tuple(int(n) for n in m.group(1).split('.'))
+    numbers = numbers + (0,) * (4 - len(numbers)) if len(numbers) < 4 else numbers
+    if not m.group(2):
+        return numbers + (1, 0)
+    last = re.findall(r'\d+', m.group(2))
+    return numbers + (0, int(last[-1]) if last else 0)
+
+
+def is_test_version(text):
+    """True for a test build's version ('2.0.0-rc.1'): a release has numbers only."""
+    key = version_key(text)
+    return bool(key) and key[-2] == 0
+
+
 def newer(candidate, current):
-    """True when version text candidate is a later release than current (1.0 equals 1.0.0; no version is never newer)."""
-    a, b = parse_version(candidate), parse_version(current)
-    if not a:
-        return False
-    n = max(len(a), len(b))
-    return a + (0,) * (n - len(a)) > b + (0,) * (n - len(b))
+    """True when version text candidate is a later release than current (1.0 equals 1.0.0; a test build comes before
+    its release; no version is never newer)."""
+    a, b = version_key(candidate), version_key(current)
+    return bool(a) and a > b
 
 
 def can_apply(root=None):
@@ -262,8 +325,9 @@ def check(root=None, force=False, now=None):
     current = net.local_version(root)
     now = int(time.time() if now is None else now)
     cache = load_cache()
+    chan = channel()
     kept = kept_version()   # an earlier version the player installed from the Versions page and keeps
-    if kept and (force or parse_version(kept) != parse_version(current)):
+    if kept and (force or version_key(kept) != version_key(current)):
         set_kept_version('')   # Check for updates lets it go; another version than the kept one runs here now
     elif kept:
         if newer(cache.get('latest') or '', current):   # the game's notice reads update.json: no newer one is named
@@ -271,7 +335,8 @@ def check(root=None, force=False, now=None):
             save_cache(cache)
         return {**result(cache, current, 'kept', root=root), 'kept': kept}
     if not force:
-        if cache.get('current') == current and cache.get('latest') and 0 <= now - int(cache.get('checked') or 0) < CACHE_SECONDS:
+        if (cache.get('current') == current and cache.get('latest') and (cache.get('channel') or 'stable') == chan
+                and 0 <= now - int(cache.get('checked') or 0) < CACHE_SECONDS):
             return result(cache, current, 'current', root=root)
         if now < int(cache.get('retry_after') or 0):
             return result(cache, current, 'unknown', 'rate_limit', root=root)
@@ -290,7 +355,17 @@ def check(root=None, force=False, now=None):
         return result(cache, current, 'unknown', 'offline', root=root)
     except (ValueError, TypeError, UnicodeDecodeError):
         return result(cache, current, 'unknown', 'bad_reply', root=root)
-    cache = {'format': FORMAT, **fields, 'checked': now, 'current': current, 'available': newer(fields['latest'], current)}
+    if chan == 'test':
+        # the newest test build, when it is later than the newest release; the test list failing leaves the release
+        try:
+            tests = ask_test_releases()
+        except (*net.NET_ERRORS, ValueError, TypeError, UnicodeDecodeError):
+            tests = []
+        if tests and newer(tests[0]['latest'], fields['latest']):
+            fields = {k: tests[0][k] for k in ('latest', 'notes', 'page', 'asset', 'sums_url', 'sig_url')}
+            fields['source'] = 'test'
+    cache = {'format': FORMAT, **fields, 'checked': now, 'current': current, 'channel': chan,
+             'available': newer(fields['latest'], current)}
     save_cache(cache)
     return result(cache, current, 'current', root=root)
 
@@ -415,7 +490,7 @@ def stage(archive, root, version, progress=None, cancel=None):
         if lacking:
             raise UpdateError('update.bad_archive', reason='it lacks ' + ', '.join(lacking))
         staged = (new / 'VERSION').read_text(encoding='utf-8').strip()
-        if parse_version(staged) != parse_version(version):
+        if version_key(staged) != version_key(version):
             raise UpdateError('update.bad_archive', reason=f'it holds version {staged}, not {version}')
         with open(staging / READY, 'w', encoding='utf-8', newline='\n') as f:
             f.write(staged + '\n')
@@ -487,16 +562,17 @@ def downloads():
     return (os.environ.get('REKARINA_UPDATE_DOWNLOADS', '').strip() or DOWNLOADS).rstrip('/')
 
 
-def release_entry(record):
+def release_entry(record, files_at=None):
     """read_release()'s fields of one record plus 'date' (YYYY-MM-DD, '' unknown) and 'xlate_id' (the translator's
     identity; '' unknown). A record is GitHub's shape (tag_name, assets, published_at) or the site history's
-    (website/publish_release.py: version, date, notes, files of name, size and sha256, each at <downloads>/<version>/;
-    SHA256SUMS.sig beside them, unlisted). ValueError when it is neither."""
+    (website/publish_release.py: version, date, notes, files of name, size and sha256, each at <downloads>/<version>/,
+    or at <files_at>/<version>/ for the test list; SHA256SUMS.sig beside them, unlisted). ValueError when it is
+    neither."""
     if isinstance(record, dict) and 'tag_name' not in record and isinstance(record.get('version'), str):
         version = record['version'].strip().lstrip('vV')
         if not parse_version(version) or not isinstance(record.get('files'), list):
             raise ValueError('not a release of the history')
-        base = f'{downloads()}/{version}'
+        base = f'{files_at or downloads()}/{version}'
         assets = [{'name': f['name'], 'browser_download_url': f'{base}/{f["name"]}', 'size': int(f.get('size') or 0),
                    'digest': 'sha256:' + f['sha256'] if f.get('sha256') else ''}
                   for f in record['files'] if isinstance(f, dict) and isinstance(f.get('name'), str)]
@@ -511,22 +587,50 @@ def release_entry(record):
             'xlate_id': record.get('xlate_id') if isinstance(record.get('xlate_id'), str) else ''}
 
 
+def history_entries(data, files_at=None):
+    """[release_entry] of a list of releases ({"releases": [...]} or a bare list), the newest first. ValueError when
+    it holds none."""
+    records = data.get('releases') if isinstance(data, dict) else data
+    if not isinstance(records, list):
+        raise ValueError('no list of releases')
+    out = []
+    for r in records:
+        try:
+            e = release_entry(r, files_at)
+        except (ValueError, TypeError):
+            continue   # a draft or a record of another shape: left out, the rest stay
+        if files_at is None and (is_test_version(e['latest']) or (isinstance(r, dict) and r.get('prerelease'))):
+            continue   # a test build on a list of releases (a GitHub pre-release): only the test channel lists those
+        out.append(e)
+    if not out:
+        raise ValueError('no release in the list')
+    return sorted(out, key=lambda e: version_key(e['latest']), reverse=True)
+
+
+def ask_test_releases():
+    """[release_entry] of every test build on the site's test list, the newest first ([] when the list is empty or
+    missing). Network errors and a list that makes no sense are the caller's to sort."""
+    try:
+        with net.open_url(test_feed(), CHECK_TIMEOUT, {'Accept': 'application/json'}) as r:
+            data = json.loads(r.read(8 << 20).decode('utf-8'))
+    except urllib.error.HTTPError as e:
+        e.close()
+        if e.code == 404:
+            return []   # no test build was ever published
+        raise
+    try:
+        return [{**e, 'test': True} for e in history_entries(data, test_downloads())]
+    except ValueError:
+        if isinstance(data, dict) and data.get('releases') == []:
+            return []   # every test build was pulled
+        raise
+
+
 def ask_releases():
     """[release_entry] of every release, the newest first, and the source ('feed' or 'github'). The errors of the
     GitHub request are the caller's to sort."""
     def entries(data):
-        records = data.get('releases') if isinstance(data, dict) else data
-        if not isinstance(records, list):
-            raise ValueError('no list of releases')
-        out = []
-        for r in records:
-            try:
-                out.append(release_entry(r))
-            except (ValueError, TypeError):
-                continue   # a draft or a record of another shape: left out, the rest stay
-        if not out:
-            raise ValueError('no release in the list')
-        return sorted(out, key=lambda e: parse_version(e['latest']), reverse=True)
+        return history_entries(data)
 
     url = releases_url()
     if url:
@@ -557,8 +661,10 @@ def xlate_id(root=None):
 def list_releases(root=None):
     """Every release for the Versions page: {'status': 'listed' | 'unknown', 'reason', 'current', 'kept', 'releases':
     [{'version', 'date', 'notes', 'page', 'asset', 'sums_url', 'sig_url', 'installed', 'newest', 'shaders' ('same': the same
-    translator as this folder's, 'other': another one, the shaders are prepared again; '': not known), 'can_apply'}]}.
-    Never raises, never waits longer than CHECK_TIMEOUT per source."""
+    translator as this folder's, 'other': another one, the shaders are prepared again; '': not known), 'can_apply',
+    'test' (a test build)}], 'channel' ('stable' | 'test'), 'test_reason' (why the test builds are missing)}. On the
+    test channel the test builds are listed with the releases. Never raises, never waits longer than CHECK_TIMEOUT per
+    source."""
     current = net.local_version(root)
     out = {'status': 'unknown', 'reason': '', 'current': current, 'kept': kept_version() == current, 'releases': []}
     try:
@@ -573,13 +679,30 @@ def list_releases(root=None):
     except (ValueError, TypeError, UnicodeDecodeError):
         out['reason'] = 'bad_reply'
         return out
+    out['channel'] = channel()
+    if out['channel'] == 'test':
+        # the test builds join the list in their place (a test build before the release it leads to); when their list
+        # cannot be read the releases are still shown, and test_reason says why the test builds are not
+        try:
+            tests = ask_test_releases()
+        except urllib.error.HTTPError as e:
+            e.close()
+            tests, out['test_reason'] = [], f'http_{e.code}'
+        except net.NET_ERRORS:
+            tests, out['test_reason'] = [], 'offline'
+        except (ValueError, TypeError, UnicodeDecodeError):
+            tests, out['test_reason'] = [], 'bad_reply'
+        known = {version_key(e['latest']) for e in entries}
+        entries = sorted(entries + [t for t in tests if version_key(t['latest']) not in known],
+                         key=lambda e: version_key(e['latest']), reverse=True)
     mine, apply = xlate_id(root), can_apply(root)
     for i, e in enumerate(entries):
-        installed = parse_version(e['latest']) == parse_version(current)
+        installed = version_key(e['latest']) == version_key(current)
         shaders = '' if not (mine and e['xlate_id']) else 'same' if e['xlate_id'] == mine else 'other'
         out['releases'].append({'version': e['latest'], 'date': e['date'], 'notes': e['notes'], 'page': e['page'],
                                 'asset': e['asset'], 'sums_url': e['sums_url'], 'sig_url': e['sig_url'],
-                                'installed': installed, 'newest': i == 0, 'shaders': shaders, 'can_apply': apply})
+                                'installed': installed, 'newest': i == 0, 'shaders': shaders, 'can_apply': apply,
+                                'test': bool(e.get('test'))})
     out['status'] = 'listed'
     return out
 
@@ -589,29 +712,25 @@ def launcher_state_path():
     return state_dir() / 'launcher.json'
 
 
-def kept_version():
-    """The earlier version the player chose to keep ('' none): check() offers no update while the folder runs it."""
+def launcher_state():
+    """launcher.json as a dict ({} when it is missing or unreadable)."""
     try:
         data = json.loads(launcher_state_path().read_text(encoding='utf-8'))
-        value = data.get('kept_version') if isinstance(data, dict) else ''
-        return value if isinstance(value, str) else ''
+        return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
-        return ''
+        return {}
 
 
-def set_kept_version(version):
-    """Keep version (the one being installed from the Versions page), or '' to let it go. The other keys of
-    launcher.json stay. False when the file could not be written."""
+def set_launcher_state(**values):
+    """Write these keys of launcher.json (a value of '' or None removes its key); the other keys stay. False when the
+    file could not be written."""
     path = launcher_state_path()
-    try:
-        data = json.loads(path.read_text(encoding='utf-8'))
-        data = data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        data = {}
-    if version:
-        data['kept_version'] = version
-    else:
-        data.pop('kept_version', None)
+    data = launcher_state()
+    for key, value in values.items():
+        if value in ('', None):
+            data.pop(key, None)
+        else:
+            data[key] = value
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + '.tmp')
@@ -621,6 +740,18 @@ def set_kept_version(version):
         return True
     except OSError:
         return False
+
+
+def kept_version():
+    """The earlier version the player chose to keep ('' none): check() offers no update while the folder runs it."""
+    value = launcher_state().get('kept_version')
+    return value if isinstance(value, str) else ''
+
+
+def set_kept_version(version):
+    """Keep version (the one being installed from the Versions page), or '' to let it go. The other keys of
+    launcher.json stay. False when the file could not be written."""
+    return set_launcher_state(kept_version=version or '')
 
 
 def install_version(entry, root=None, report=None, cancel=None):
