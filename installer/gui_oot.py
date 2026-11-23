@@ -2345,6 +2345,8 @@ class RekarinaApp(App):
             text = self.cat('ui.oot_update_current', version=version)
         else:
             text = self.cat('ui.oot_update_unknown', version=version)
+        if not staged and not self.checking and update.channel() == 'test':   # the Versions page's switch is on
+            text += '  ·  ' + self.cat('ui.oot_test_on')
         self.update_label.configure(text=text)
         # "update available": darker, and bold where the face has a bold
         self.stage.itemconfigure(self.update_label.item, fill=INK_WARN if news else INK_DIM,
@@ -3205,6 +3207,17 @@ def selftest(layout, shots=None):
             app.home_play.state(['!disabled'])
             app.home_text.configure(text=app.cat('ui.oot_home_text', dest=app.vars['dest'].get()))
             shot(f'oot-home-update-{lang}')
+            saved_channel = os.environ.get('REKARINA_UPDATE_CHANNEL')
+            os.environ['REKARINA_UPDATE_CHANNEL'] = 'test'   # a tester: the next test build offered, the switch named
+            app.update_info = sample_update('2.0.0-rc.2', True)
+            app.refresh_home()
+            shot(f'oot-home-update-test-{lang}')
+            if saved_channel is None:
+                os.environ.pop('REKARINA_UPDATE_CHANNEL', None)
+            else:
+                os.environ['REKARINA_UPDATE_CHANNEL'] = saved_channel
+            app.update_info = sample_update('1.0.1', True)
+            app.refresh_home()
             app.forced_versions = None
             for name, view in (('running', {'status': app.cat('ui.oot_bg_ready'), 'fraction': 0.38, 'button': 'ui.oot_shaders_pause',
                                             'note': app.cat('ui.oot_shaders_note'),
