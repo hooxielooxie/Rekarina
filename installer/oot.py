@@ -272,16 +272,26 @@ def free_bytes(path):
     return shutil.disk_usage(p).free
 
 
-def kill_tree(proc):
-    if proc.poll() is not None:
+def kill_tree(proc, tree=()):
+    """Kill proc and the processes below it. tree: their pids, listed while proc was still alive (on Linux a child
+    whose parent dies moves to the first process, and no walk from proc finds it afterwards; a proc that was not
+    started as the leader of its own process group takes no group kill either)."""
+    if proc.poll() is not None and not tree:
         return
     if WIN:
-        subprocess.run(['taskkill', '/T', '/F', '/PID', str(proc.pid)], capture_output=True)
+        if proc.poll() is None:
+            subprocess.run(['taskkill', '/T', '/F', '/PID', str(proc.pid)], capture_output=True)
         return
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except OSError:
-        proc.kill()
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+    for pid in tree:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass   # already gone
 
 
 def extra_python_path(ctx):
@@ -1428,7 +1438,7 @@ def stop_background(dest, proc=None, grace=BACKGROUND_GRACE + 0.5):
         if not ended:
             from . import shaderjob
             tree = shaderjob.descendants(shaderjob.process_table(), proc.pid)
-            kill_tree(proc)
+            kill_tree(proc, tree)
             try:
                 proc.wait(timeout=10)
             except (subprocess.TimeoutExpired, OSError):
