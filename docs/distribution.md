@@ -152,7 +152,8 @@ signature check with a local server.
 ## Source repository
 
 The sources' home is the project's own Forgejo at `https://git.rekarina.dev`, with GitHub as a push mirror; how
-the server is set up and run: [deploy/forgejo/README.md](../deploy/forgejo/README.md).
+the server is set up and run: [deploy/forgejo/README.md](../deploy/forgejo/README.md). Work happens on the `dev`
+branch (pull requests go there); `main` moves to the sources of each release.
 
 ## Community links
 

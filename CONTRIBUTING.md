@@ -32,6 +32,11 @@ GPL projects (yuzu, suyu, OpenSmash-Ultimate, Unicorn inside the game binary) ca
 
 Use the issue form. Include the port version and game update from the title line of the settings menu (F1), your GPU and driver (Copy system info in the menu's Advanced tab copies them), the log (`logs\rekarina.log` next to `Rekarina.exe`; after a crash, copy it before you start the game again), and the steps to reproduce. Screenshots are fine; recordings of long gameplay are not needed.
 
+## Branches
+
+- `dev` is where the work happens: base your branch on it and open your pull request against it.
+- `main` holds the released sources and moves to each release; it takes no pull requests.
+
 ## Pull requests
 
 - One topic per pull request.

@@ -11,7 +11,9 @@ Static recompilation of a Switch 2 game (ARM64) into a native Windows x86-64 exe
   `runtime/oot_warp.c`) are the one exception.
 - No pictures taken from a game: no screenshots, no frames of a video, no textures. Pictures of the launcher and charts
   are fine.
-- The public history is one commit per release of the sources; the working history stays in the local repository.
+- Development happens in public on the `dev` branch of the Forgejo repository (since 2026-11-23); `main` moves to each
+  release. The history before that point (up to 1.2.10, one commit per release) stays as it is: the older working
+  history is never pushed. Commits in `dev` carry no `Co-Authored-By` trailer.
 
 ## Names
 
