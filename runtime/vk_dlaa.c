@@ -435,6 +435,11 @@ static struct {
     uint64_t mv_frames, mv_none, masked;   // masked: frames with the characters' bias mask
     uint64_t why[3];             // history resets: scene size changed, no camera, scene target changed
     uint64_t out_addr;           // the storage of the game's output picture, where DLSS ran at the scaling dispatch
+    // DLAA's picture past the game's anti-aliasing and scaler (past_scaler): the scaler's compute shader, learnt from the
+    // frame before (the last dispatch of the frame that wrote a picture of the scene's size), and this frame's
+    const GfxShader *past_cs, *past_seen;
+    int past_wait;               // this frame's picture (pic) waits for the scaler's dispatch
+    uint64_t past_done, past_missed;   // frames the scaler's dispatch took DLAA's picture / evaluated frames it did not
     VkImage pic;                 // the picture the last evaluation showed (DLSS's output or its sharpened copy), pic_w x pic_h
     uint32_t pic_w, pic_h;
     uint64_t at_dispatch, at_pass;   // evaluations by where they ran (vk_dlaa_dispatch / vk_dlaa_pass)
@@ -2214,10 +2219,77 @@ static void hudless_at_pass(VkExec *ex) {
     hudless_log();
 }
 
+// DLAA's picture past the game's anti-aliasing and scaler (REKARINA_DLAA_PAST_SCALER=1; off by default until the
+// pictures are chosen). In DLAA DLSS runs in place right before the game's post chain first reads the light target
+// (vk_dlaa_dispatch), and the chain then still runs on DLSS's picture: the game's anti-aliasing (three dispatches: edges,
+// blend weights, the blend into another picture of the scene's size) and its scaler's network (one dispatch, at the
+// picture's own size in DLAA), which sharpens it. In the upscaling modes DLSS takes that dispatch's place. Here the
+// scaler's dispatch is known by its compute shader: the one of the last dispatch, after DLSS ran in the frame before
+// and before the HUD's pass (the first render pass into that dispatch's picture) or the window copy, that wrote a colour
+// picture of the scene's size other than the light target. That dispatch is not run and DLSS's picture (sharpened, where
+// the upscalers' sharpness asks) is copied into its image instead, so the HUD is drawn over DLSS's picture as the game
+// drew it over its scaler's. Until the shader is known, and in a frame where it does not come, the chain runs as before:
+// DLSS's picture went into the light target first in any case.
+static int past_on(void) {
+    static int on = -1;
+    if (on < 0) on = rt_knob("DLAA_PAST_SCALER", "0");
+    return on;
+}
+
+static const VkTexImage *past_seen_img;   // the picture of the frame's last such dispatch so far (past_scaler)
+
+static int past_scaler(VkExec *ex, const GfxShader *cs) {   // 1: the dispatch is replaced
+    const GfxShaderRes *r;
+    int n = gfx_shader_resources(cs, GFX_RES_IMG, &r);
+    const VkTexImage *out = NULL;
+    vk_texture_lock();
+    for (int i = 0; i < n && !out; i++) {
+        if (r[i].slot < 0 || r[i].slot >= 32) continue;
+        uint64_t h = ex->img[5][r[i].slot];   // the compute stage's images (NVN_STAGE_CS)
+        const VkTexImage *img = h ? vk_texture_by_id_locked((int)(h & 0xfffff), NULL, NULL) : NULL;
+        if (img && img->image && (img->aspect & VK_IMAGE_ASPECT_COLOR_BIT) && img != D.color.img &&
+            scene_color(img->format) && img->width == D.pic_w && img->height == D.pic_h)
+            out = img;
+    }
+    int take = out && cs == D.past_cs;
+    if (take) vk_texture_storage_bound_locked(out);   // the picture is written here, as the dispatch would have
+    vk_texture_unlock();
+    if (!out) return 0;
+    D.past_seen = cs, past_seen_img = out;
+    if (!take) return 0;
+    vk_exec_par_join();
+    vk_exec_pass_end(ex);
+    vk_exec_barrier(ex);
+    VkCommandBuffer cb = ex->cb;
+    full_barrier(cb);
+    VkImageBlit b = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                     .srcOffsets = {{0, 0, 0}, {(int32_t)D.pic_w, (int32_t)D.pic_h, 1}},
+                     .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                     .dstOffsets = {{0, 0, 0}, {(int32_t)D.pic_w, (int32_t)D.pic_h, 1}}};
+    vkCmdBlitImage(cb, D.pic, VK_IMAGE_LAYOUT_GENERAL, out->image, VK_IMAGE_LAYOUT_GENERAL, 1, &b, VK_FILTER_NEAREST);
+    full_barrier(cb);
+    ex->recorded += 3;
+    D.past_wait = 0;
+    if (!D.past_done++)
+        rt_log("dlaa: DLAA's picture goes past the game's anti-aliasing and scaler: their last dispatch (picture %llx %ux%u "
+               "format %d) takes it in its place", (unsigned long long)out->addr, out->width, out->height, (int)out->format);
+    return 1;
+}
+
+// A render pass while DLAA's picture waits for the scaler's dispatch: the HUD's pass into the last dispatch's picture,
+// or the window copy, ends the wait for this frame.
+static void past_pass(VkExec *ex) {
+    const VkExecTarget *c = &ex->color[0];
+    if (ex->pass_ncolor < 1 || !c->image) return;
+    if ((past_seen_img && c->img == past_seen_img) || (ex->pass_ncolor == 1 && !ex->depth.image && output_target(c->format)))
+        D.past_wait = 0;
+}
+
 static void vk_dlaa_pass_(VkExec *ex);
 void vk_dlaa_pass(VkExec *ex) {
     int armed0 = D.armed, done0 = D.done, ended0 = D.ended;
     if (D.hl_wait) hudless_at_pass(ex);
+    if (D.past_wait) past_pass(ex);
     vk_dlaa_pass_(ex);
     if (vk_dlaa_pathlog()) {
         const VkExecTarget *c = &ex->color[0], *z = &ex->depth;
@@ -2243,6 +2315,7 @@ int vk_dlaa_dispatch(VkExec *ex, const GfxShader *cs) {
     static int on = -1;
     if (on < 0) on = rt_knob("DLAA_AT_DISPATCH", "1");
     if (D.hl_wait && cs) hudless_track(ex, cs);   // after the evaluation: the picture the HUD-less copy is taken of
+    if (D.past_wait && cs && dl_active() && past_scaler(ex, cs)) return 1;   // DLAA's picture in place of the game's scaler's
     if (!on || !dl_active() || D.done || !D.armed || deferred || !cs) return 0;
     const GfxShaderRes *r;
     if (!res_dlss_upscales()) {
@@ -2262,7 +2335,10 @@ int vk_dlaa_dispatch(VkExec *ex, const GfxShader *cs) {
         if (!reads) return 0;
         vk_exec_pass_end(ex);
         D.ended = D.done = 1, D.up = 0, D.at_dispatch++;
-        D.hl_later = 1, evaluate(ex, NULL), D.hl_later = 0;
+        D.hl_later = 1;
+        int wrote = evaluate(ex, NULL);
+        D.hl_later = 0;
+        if (wrote && past_on() && D.pic) D.past_wait = 1, past_seen_img = NULL;   // past_scaler
         return 0;
     }
     int n = gfx_shader_resources(cs, GFX_RES_IMG, &r);
@@ -2550,10 +2626,24 @@ void vk_dlaa_frame(void) {
         D.reset = 1, D.cam_prev_ok = 0, D.jit_ok = D.jit_used = D.armed = D.done = D.gbuf = D.ended = D.up = 0;
         D.hold = 0;
         D.paused = 0, D.fails = 0;   // switched on again: tried at once (dl_pause)
+        D.past_wait = 0, D.past_seen = NULL, past_seen_img = NULL;
         return;
     }
     if (D.hl_wait) D.hl_missed++, D.hl_wait = 0;   // no pass of the HUD or the window copy came: no HUD-less picture
     D.hl_pic = NULL, D.hl_pic_image = VK_NULL_HANDLE, D.hl_pic_addr = 0;
+    // DLAA past the game's scaler (past_scaler): the frame's last dispatch of a picture is the scaler's from now on
+    if (D.past_seen && D.past_seen != D.past_cs) {
+        if (D.past_cs) D.past_missed++;
+        D.past_cs = D.past_seen;
+    }
+    if (D.past_wait) D.past_missed++, D.past_wait = 0;
+    D.past_seen = NULL, past_seen_img = NULL;
+    if (past_on() && (D.past_done == 300 || (D.past_done && D.past_done % 18000 == 0))) {
+        static uint64_t told;
+        if (told != D.past_done)
+            told = D.past_done, rt_log("dlaa: %llu frames past the game's scaler, %llu evaluated frames not",
+                                       (unsigned long long)D.past_done, (unsigned long long)D.past_missed);
+    }
     if (D.paused && D.on && !D.failed) {   // a failed creation's pause (dl_pause)
         dl_resume_check();
         return;

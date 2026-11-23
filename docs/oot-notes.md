@@ -5199,3 +5199,24 @@ Where DLSS reads the scene (REKARINA_DLAA_PATHLOG, DLSS Quality and DLAA): the c
 is drawn with the scene depth into a target of the scene's size, which arms the light target again (vk_dlaa_pass_), so
 every mode takes the picture before the game's own anti-aliasing (its edges, weights and blend dispatches) and its
 scaler. In the upscaling modes those three dispatches still run on the composite and nothing reads their result.
+
+## 2026-11-23: DLAA's picture past the game's anti-aliasing and scaler (a test switch)
+
+The game's post chain after its composite: three dispatches of its own anti-aliasing (edges into an RG16UI 640x360
+image, weights into an RGBA8 one, the blend into a picture of the scene's size) and one dispatch of its scaler, a
+network that writes the picture the HUD is drawn into (REKARINA_DLAA_PATHLOG with REKARINA_DISPLOG: programs
+0e93bca37d1f8420 and 1f0ccd15c28b87b8, then df55fc291b0f86ba at the picture's own size, 611ecfc1cf193e8c from a smaller
+scene). The upscaling modes write DLSS's picture in place of that dispatch; in DLAA, DLSS runs in place before the
+anti-aliasing, and the anti-aliasing and the network still run on its picture. A player on DLAA found the picture
+"overly sharp at 0" next to the other ports of the game.
+
+REKARINA_DLAA_PAST_SCALER=1 (vk_dlaa.c past_scaler) replaces that dispatch in DLAA too: DLAA's picture (sharpened at the
+upscalers' sharpness, sharpen_out) is copied into the scaler's output in its place. The dispatch is known by its
+compute shader: the frame's last dispatch after DLSS ran that wrote a colour picture of the scene's size other than the
+light target, before the HUD's pass (the first render pass into that picture) or the window copy, learnt in the frame
+before. DLSS still writes the light target first, so until the shader is known, and in a frame where it does not come,
+the picture is today's. Measured (as in the section before): every DLAA frame took it ("300 frames past the game's
+scaler, 0 evaluated frames not"), and DLAA's own picture is soft here: 4.4 / 3.7 at 0, 5.2 / 4.6 at 40, 6.5 / 6.1 at
+80, against 8.0 / 7.0 for DLAA as it runs today, where the network brings it up to the reference's 8.2 / 7.6. The other
+port of the game measured DLAA at 85 % of its reference; here it is 54 % (open: why DLSS's own picture is that soft).
+Off by default: whether DLAA's picture goes past the game's scaler is the owner's choice from the shots.
