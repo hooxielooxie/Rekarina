@@ -72,6 +72,9 @@ def process_table():
             rest = stat[close + 2:].split()
             if stat.find('(') < 0 or close < 0 or len(rest) < 2 or not rest[1].isdigit():
                 continue
+            if rest[0] in ('Z', 'X'):
+                continue   # a zombie has let go of everything (files, the driver's cache); only its exit code is left
+                           # for a parent that may never collect it (a container whose first process is no init)
             table[int(entry)] = (int(rest[1]), stat[stat.find('(') + 1:close])
         return table
     try:
