@@ -382,7 +382,8 @@ int vk_fsr_scene(VkCommandBuffer cb, VkImageView src, uint32_t w, uint32_t h, Vk
     VkCtx *c = vk_ctx();
     if (!S.tried) scene_init(c);
     if (!S.ok || !w || !h || !ow || !oh) return 0;
-    int sharp = cfg_int("REKARINA_SHARPNESS");
+    int sharp = vk_dlaa_up_sharpness();   // the upscalers' own sharpness; at auto, the Sharpness row's
+    if (sharp < 0) sharp = cfg_int("REKARINA_SHARPNESS");
     if (sharp < 0) sharp = 0;
     if (sharp > 100) sharp = 100;
     if (!scene_image(c, cb, 0, w, h) || (sharp > 0 && !scene_image(c, cb, 1, ow, oh))) return 0;
@@ -406,6 +407,21 @@ int vk_fsr_scene(VkCommandBuffer cb, VkImageView src, uint32_t w, uint32_t h, Vk
     vkCmdDispatch(cb, (ow + 7) / 8, (oh + 7) / 8, 1);
     static int told;
     if (!told++) rt_log("vk: FSR 1 scales the scene %ux%u to %ux%u (sharpness %d)", w, h, ow, oh, sharp);
+    return 1;
+}
+
+// RCAS alone on an upscaler's picture before the HUD is drawn over it (vk_dlaa.c sharpen_out): src and dst are RGBA16F
+// images of w x h in GENERAL, src sampled, dst written as storage. The scene FSR's pipelines (this runs on the replay
+// thread too). The caller orders the writes before and the reads after. sharp 1..100 (RCAS's stops as the present's:
+// 100 the strongest, each 50 below halves it). 0: nothing recorded.
+int vk_fsr_sharpen(VkCommandBuffer cb, VkImageView src, VkImageView dst, uint32_t w, uint32_t h, int sharp) {
+    VkCtx *c = vk_ctx();
+    if (!S.tried) scene_init(c);
+    if (!S.ok || !w || !h || sharp <= 0) return 0;
+    if (sharp > 100) sharp = 100;
+    float rcas[8] = {(float)w, (float)h, (float)(100 - sharp) / 50.0f, 0, 0, 0, 0, 0};
+    scene_pass(cb, S.rcas, src, dst, rcas);
+    vkCmdDispatch(cb, (w + 15) / 16, (h + 15) / 16, 1);
     return 1;
 }
 

@@ -360,6 +360,8 @@ static void series_shot(const tex_t *t, uint64_t n) {
     rt_write_png(path, out, ow, oh);
     free(out);
     free(px);
+    rt_log("boot: shot f%05llu at frame %llu", (unsigned long long)n,
+           (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED));   // a test's switches log frames
 }
 
 // A --seconds run ends at the first present after the world clock (game time since the save's first frame,

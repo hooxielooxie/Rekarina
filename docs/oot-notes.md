@@ -5161,3 +5161,41 @@ village, 1080p base mode, the same frames of three runs: the ground in the dista
 at a glance; the runs differ by the hero's idle and the wind (6.2 / 4.8 of 255 mean difference to the full run for
 Half / Quarter, with 7.7 / 6.1 % of the pixels over 16). Giving them a smaller copy is a change of its own (each layer's
 levels read from the full layout into a smaller image); it is the owner's decision.
+
+## 2026-11-23: the upscalers' own sharpness, before the HUD
+
+The Sharpness row (80 % by default) sharpened DLSS's picture only at the present, on the finished picture with its
+HUD, and only while "Scaling to the window" was FSR (vk_fsr.c vk_fsr_record, the RCAS-only path); with Bilinear it did
+nothing to it (a player's log: "sharpens 1 sharpness 0 upscaler bilinear"). FSR 3.1 took the row into its own RCAS and
+FSR 1 on the scene into its own. REKARINA_UPSCALER_SHARPNESS (upscaler_sharpness, live) is the upscalers' own value:
+0 to 100 sharpens their 3D picture at its own size before the HUD is drawn over it, whatever the window's scaling:
+RCAS from DLSS's output into an image of its size (vk_dlaa.c sharpen_out, vk_fsr.c vk_fsr_sharpen with the scene
+FSR's pipelines, RCAS's stops as the present's: 100 the strongest, each 50 below halves it), FSR 3.1's and FSR 4's own
+RCAS (vk_ffx.cpp), FSR 1's (vk_fsr.c vk_fsr_scene). auto, the default for now, keeps everything as it was; the
+present leaves DLSS's picture alone once a value is set (vk_dlaa_sharpens). The default value is the owner's choice
+from the pictures below.
+
+Measured (RTX 5070, 2560x1440, a 60 fps limit, the owner's save warped to the Market gate and the forest's exit, 9
+shots of the game's picture after each arrival; the mean luma step between neighbours over three boxes of static
+detail per place, scratch tools luma.py / pick.py; REKARINA_UPSCALER_SHARPNESS_CYCLE=0,40,80:30 steps the value in
+one run, a shot taken at least 5 frames from a switch):
+
+| picture (Market / forest) | 0 % | 40 % | 80 % |
+|---|---|---|---|
+| the 3D at 2880 lines, averaged down 2x2 | 8.2 / 7.6 | | |
+| the game's own (no upscaler: its scaler network at 1:1) | 13.2 / 14.2 | | |
+| DLSS Quality (1707x960), sharpened before the HUD | 5.1 / 3.5 | 6.2 / 4.6 | 7.9 / 6.2 |
+| FSR 3.1 Quality, its own RCAS | 4.0 / 3.3 | | 5.3 / 4.7 |
+| DLAA as it runs (the game's anti-aliasing and scaler after it) | 8.0 / 7.0 (row 0) | | 9.0 / 7.6 (row 80) |
+
+The texture bias of the upscaling modes stays NVIDIA's (log2 of the scene's share, minus one more level; ReLink keeps
+the same): REKARINA_DLSS_BIAS_FOLLOW=1 (a test) lets the sharpness take that extra level (none at 0, quarter levels),
+and at 0 it cost detail for little (Market 5.1 -> 4.6, forest 3.5 -> 3.4). DLAA has no such bias; at the Sharpness
+row's 0 the game's own -0.5 on its material samplers is taken back as before. The present's RCAS of today is not in
+these numbers: the shots are the game's picture, and the test window (2526x1421 inside its frame) is scaled at the
+present, which never takes the RCAS-only path.
+
+Where DLSS reads the scene (REKARINA_DLAA_PATHLOG, DLSS Quality and DLAA): the composite (scene, bloom, exposure, ACES)
+is drawn with the scene depth into a target of the scene's size, which arms the light target again (vk_dlaa_pass_), so
+every mode takes the picture before the game's own anti-aliasing (its edges, weights and blend dispatches) and its
+scaler. In the upscaling modes those three dispatches still run on the composite and nothing reads their result.

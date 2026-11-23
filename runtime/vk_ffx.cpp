@@ -35,6 +35,7 @@ extern "C" {
 #include "host.h"
 #include "vk.h"
 #include "vk_ffx.h"
+int vk_dlaa_up_sharpness(void);   // vk_dlaa.h
 }
 
 namespace {
@@ -315,8 +316,10 @@ extern "C" int vk_ffx_upscale(VkCommandBuffer cb, const VkFfxImage *color, const
     d.motionVectorScale = {1.0f, 1.0f};
     d.renderSize = {color->width, color->height};
     d.upscaleSize = {out->width, out->height};
-    // The sharpness slider (0-100) drives FSR's own RCAS here, as it does for FSR 1
-    int sharp = cfg_int("REKARINA_SHARPNESS");
+    // The upscalers' own sharpness (0-100, vk_dlaa.c vk_dlaa_up_sharpness) drives FSR's own RCAS here, as it does for
+    // FSR 1; at auto, the Sharpness row's value
+    int sharp = vk_dlaa_up_sharpness();
+    if (sharp < 0) sharp = cfg_int("REKARINA_SHARPNESS");
     d.enableSharpening = sharp > 0;
     d.sharpness = sharp > 100 ? 1.0f : sharp / 100.0f;
     d.frameTimeDelta = dt_ms;

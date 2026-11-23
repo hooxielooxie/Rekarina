@@ -42,6 +42,9 @@ int vk_dlaa_available(void);
 int vk_dlaa_dlss_offered(void);
 void vk_dlaa_warm(void);          // boot: the first DLSS feature, before the guest starts
 int vk_dlaa_sharpens(void);        // DLSS's picture is sharpened at the present on every frame (vk_fsr.c)
+// The upscalers' own sharpness, 0..100 (REKARINA_UPSCALER_SHARPNESS), sharpening their 3D before the HUD; -1 (auto):
+// each takes the Sharpness row where it did before (vk_dlaa.c).
+int vk_dlaa_up_sharpness(void);
 // vk_exec.c vk_exec_pass_begin, once the pass's targets are resolved and before its barrier: arms the frame on the
 // scene's light target or, at the first quarter-width pass after it, runs DLAA on that target. Each present ends the
 // frame (vk_dlaa_frame).

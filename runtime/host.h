@@ -407,6 +407,7 @@ int res_heapdef_build(const void *in, size_t n, void **out, size_t *out_n);   //
 void res_heapdef_served(void);                             // romfs.c serves the grown table
 void res_init(void);                                       // after rt_patches_init: the patch page and the sets
 float res_dlss_lod_bias(void);                             // REKARINA_DLSS upscaling: texture LOD bias (<= 0)
+float res_dlss_lod_bias_share(float share);                // ... with share (0..1) of its extra level
 int res_dlss_upscales(void);                               // a DLSS mode that scales; 0: DLAA, scene = output
 int res_dlss_mode(const char *mode);                       // REKARINA_DLSS changed while running: new scene size
 int res_dlss_model_present(void);                          // the DLSS model file is beside the executable (or unknown)

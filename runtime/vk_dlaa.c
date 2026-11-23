@@ -381,6 +381,10 @@ static struct {
         VkImage out, mv;
         VmaAllocation out_mem, mv_mem;
         VkImageView out_view, mv_view;
+        VkImage sharp;           // the output sharpened before the HUD (sharpen_out), made at its first use
+        VmaAllocation sharp_mem;
+        VkImageView sharp_view;
+        int sharp_failed;        // it could not be made: the output goes unsharpened
         VkImage mask, chars[2];  // the bias mask DLSS reads, the character class mask of this and last frame (R8)
         VmaAllocation mask_mem, chars_mem[2];
         VkImageView mask_view, chars_view[2];
@@ -431,6 +435,8 @@ static struct {
     uint64_t mv_frames, mv_none, masked;   // masked: frames with the characters' bias mask
     uint64_t why[3];             // history resets: scene size changed, no camera, scene target changed
     uint64_t out_addr;           // the storage of the game's output picture, where DLSS ran at the scaling dispatch
+    VkImage pic;                 // the picture the last evaluation showed (DLSS's output or its sharpened copy), pic_w x pic_h
+    uint32_t pic_w, pic_h;
     uint64_t at_dispatch, at_pass;   // evaluations by where they ran (vk_dlaa_dispatch / vk_dlaa_pass)
     int on;                      // the dlaa setting, read at each present (the menu switches it live)
     int preset, preset_dirty;    // the DLSS model features are created with (preset_value); a change pending
@@ -592,6 +598,8 @@ static void free_size(struct Size *e) {
     vk_queue_lock(), vkDeviceWaitIdle(c->device), vk_queue_unlock();   // a third scene size: the evicted images may still be in flight
     if (e->out_view) vkDestroyImageView(c->device, e->out_view, NULL);
     if (e->mv_view) vkDestroyImageView(c->device, e->mv_view, NULL);
+    if (e->sharp_view) vkDestroyImageView(c->device, e->sharp_view, NULL);
+    if (e->sharp) vmaDestroyImage(c->vma, e->sharp, e->sharp_mem);
     if (e->out) vmaDestroyImage(c->vma, e->out, e->out_mem);
     if (e->mv) vmaDestroyImage(c->vma, e->mv, e->mv_mem);
     if (e->mask_view) vkDestroyImageView(c->device, e->mask_view, NULL);
@@ -1773,6 +1781,57 @@ static int feature_make(VkCommandBuffer cb, NgxParam *p, struct Size *e, uint32_
     return 1;
 }
 
+// The upscalers' own sharpness (REKARINA_UPSCALER_SHARPNESS, live), -1 for auto. 0..100 sharpens the 3D picture of
+// DLSS, DLAA and FSR at its own size before the HUD is drawn over it, whatever "Scaling to the window" says: RCAS on
+// DLSS's output (sharpen_out), FSR 3.1's and FSR 4's own RCAS (vk_ffx.cpp), FSR 1's RCAS (vk_fsr.c vk_fsr_scene); 0
+// none. auto, the default, keeps each where it was: FSR's and FSR 1's at the Sharpness row's value, DLSS's at the
+// present on the finished picture, its HUD included, and only while the window's scaling is FSR (vk_fsr.c
+// vk_fsr_record), so with Bilinear the row sharpened nothing of DLSS's picture.
+int vk_dlaa_up_sharpness(void) {
+    const char *v = cfg_get("REKARINA_UPSCALER_SHARPNESS");
+    char *end;
+    long n = v && *v ? strtol(v, &end, 10) : 0;
+    if (!v || !*v || end == v) return -1;   // unset, auto or not a number
+    return n < 0 ? 0 : n > 100 ? 100 : (int)n;
+}
+
+static void to_general(VkCommandBuffer cb, VkImage img) {
+    VkImageMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                               .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                               .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                               .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                               .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                               .image = img, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b};
+    vkCmdPipelineBarrier2(cb, &di);
+}
+
+// DLSS's picture sharpened before the HUD at the upscalers' own sharpness: RCAS from its output into a second image of
+// its size (made at the first use, 8 bytes a pixel), which then goes where the picture goes (the scaling dispatch's
+// image, or the light target in DLAA). FSR 3.1 and FSR 4 sharpen in their own dispatch and FSR 1 in its own chain. The
+// picture to show: the output itself where nothing sharpens.
+static VkImage sharpen_out(VkCommandBuffer cb, struct Size *e, uint32_t ow, uint32_t oh) {
+    int s = vk_dlaa_up_sharpness();
+    if (s <= 0 || fsr3() || fsr1() || e->sharp_failed) return e->out;
+    if (!e->sharp) {
+        VkImageUsageFlags u = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        if (!image2d(ow, oh, VK_FORMAT_R16G16B16A16_SFLOAT, u, &e->sharp, &e->sharp_mem, &e->sharp_view)) {
+            const VkCtx *c = vk_ctx();
+            if (e->sharp) vmaDestroyImage(c->vma, e->sharp, e->sharp_mem);
+            e->sharp = VK_NULL_HANDLE, e->sharp_view = VK_NULL_HANDLE, e->sharp_failed = 1;
+            rt_log("dlaa: the sharpened picture's image (%ux%u) could not be made: DLSS's picture goes unsharpened", ow, oh);
+            return e->out;
+        }
+        to_general(cb, e->sharp);
+    }
+    if (!vk_fsr_sharpen(cb, e->out_view, e->sharp_view, ow, oh, s)) return e->out;
+    full_barrier(cb);
+    static int told = -1;
+    if (told != s) told = s, rt_log("dlaa: DLSS's picture sharpened before the HUD at %d %% (RCAS, %ux%u)", s, ow, oh);
+    return e->sharp;
+}
+
 static int evaluate(VkExec *ex, const VkExecTarget *dst) {   // 0: nothing written (failed, or paused: dl_pause)
     const VkExecTarget *t = &D.color, *z = &D.depth;
     if (!dst) dst = t;
@@ -1935,8 +1994,10 @@ evaluated:
     static int maskdebug = -1;
     if (maskdebug < 0) maskdebug = rt_knob("DLAA_MASKDEBUG", "0");
     // (REKARINA_DLAA_MASKDEBUG=1 shows whichever bias mask DLSS got: the reactive one, or the characters')
-    VkImage shown = mvdebug ? e->mv : maskdebug && mk ? mk->mask : maskdebug && masked ? e->mask : e->out;
-    if (shown != e->out) b.srcOffsets[1] = (VkOffset3D){(int32_t)w, (int32_t)h, 1};
+    VkImage pic = sharpen_out(cb, e, ow, oh);
+    VkImage shown = mvdebug ? e->mv : maskdebug && mk ? mk->mask : maskdebug && masked ? e->mask : pic;
+    if (shown != pic) b.srcOffsets[1] = (VkOffset3D){(int32_t)w, (int32_t)h, 1};
+    D.pic = pic, D.pic_w = ow, D.pic_h = oh;
     vkCmdBlitImage(cb, shown, VK_IMAGE_LAYOUT_GENERAL, dst->image, VK_IMAGE_LAYOUT_GENERAL, 1, &b, VK_FILTER_NEAREST);
     full_barrier(cb);
     if (dst != t) vk_dlaa_swap_img = t->img, vk_dlaa_swap_view = e->out_view;   // the scaling draw reads DLSS's picture
@@ -1959,7 +2020,7 @@ evaluated:
             D.hl_pic_addr = D.hl_pic ? D.hl_pic->addr : 0;
             D.hl_eval_w = ow, D.hl_eval_h = oh;
         } else {
-            hudless(cb, e->out, ow, oh);
+            hudless(cb, pic, ow, oh);
             D.hl_early++, D.hl_ow = ow, D.hl_oh = oh;
             hudless_log();
         }
@@ -2140,7 +2201,7 @@ static void hudless_at_pass(VkExec *ex) {
     D.hl_wait = 0;
     // without the picture found, the upscaler's own output, only where it has the size the copy is taken at
     VkImage src = pic ? c->image : D.hl_pic ? D.hl_pic_image
-                : D.last && D.hl_eval_w == D.hl_ow && D.hl_eval_h == D.hl_oh ? D.last->out : VK_NULL_HANDLE;
+                : D.last && D.pic && D.hl_eval_w == D.hl_ow && D.hl_eval_h == D.hl_oh ? D.pic : VK_NULL_HANDLE;
     if (!src) return;
     vk_exec_par_join();
     vk_exec_barrier(ex);   // the dispatches that wrote the picture are done (no pass is open here)
@@ -2314,10 +2375,12 @@ static void vk_dlaa_pass_(VkExec *ex) {
 // pixel and its picture goes soft within a few frames, and sharp again at the next camera motion. The present sharpens
 // DLSS's picture on every frame (vk_fsr.c), standing or not: RCAS's limiter narrows that difference from 5.5x to 1.7x.
 // Following the camera instead switched the sharpening on and off through a dialogue, which showed as flicker.
+// With the upscalers' own sharpness set (vk_dlaa_up_sharpness) DLSS's picture is sharpened before the HUD instead
+// (sharpen_out), and the present leaves it alone.
 int vk_dlaa_sharpens(void) {
     static int on = -1;
     if (on < 0) on = rt_knob("DLAA_SHARPEN", "1");
-    return on && dl_active() && !fsr3() && !fsr1();   // FSR 1 runs its own RCAS (vk_fsr_scene)
+    return on && dl_active() && !fsr3() && !fsr1() && vk_dlaa_up_sharpness() < 0;   // FSR 1 runs its own RCAS (vk_fsr_scene)
 }
 
 // The first DLSS feature of a process costs seconds, the model loading and its shaders compiling, and it fell into the
@@ -2387,8 +2450,52 @@ static void dlss_mode(void) {
         res_dlss_mode(m);
         bias_on = -1;
     }
+    {   // DEBUG-UPSHARPCYCLE: REKARINA_UPSCALER_SHARPNESS_CYCLE (or REKARINA_SHARPNESS_CYCLE, the Sharpness row's)
+        // =<v1>,<v2>,...:<presents> steps that sharpness through the values, each for that many presents (one camera,
+        // several values in one run)
+        static struct { const char *knob, *key; int nv, vals[8], cur; unsigned per; } cy[2] = {
+            {"REKARINA_UPSCALER_SHARPNESS_CYCLE", "REKARINA_UPSCALER_SHARPNESS", -1, {0}, -1, 0},
+            {"REKARINA_SHARPNESS_CYCLE", "REKARINA_SHARPNESS", -1, {0}, -1, 0}};
+        uint64_t presents = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);   // the frame the shots log
+        for (int k = 0; k < 2; k++) {
+            if (cy[k].nv < 0) {
+                cy[k].nv = 0;
+                const char *e = cfg_get(cy[k].knob), *colon = e ? strchr(e, ':') : NULL;
+                for (const char *p = e; colon && p < colon && cy[k].nv < 8; p++) {
+                    cy[k].vals[cy[k].nv++] = atoi(p);
+                    while (p < colon && *p != ',') p++;
+                }
+                cy[k].per = colon ? (unsigned)atoi(colon + 1) : 0;
+                if (!cy[k].per) cy[k].nv = 0;
+            }
+            if (!cy[k].nv) continue;
+            int want = cy[k].vals[(presents / cy[k].per) % (unsigned)cy[k].nv];
+            if (want == cy[k].cur) continue;
+            char v[16];
+            snprintf(v, sizeof v, "%d", cy[k].cur = want);
+            cfg_set(cy[k].key, v);
+            rt_log("dlaa: test cycle: %s %d from frame %llu", cy[k].key, want, (unsigned long long)presents);
+        }
+    }
+    // The texture bias. REKARINA_DLSS_BIAS_FOLLOW=1 (a test): the upscaling modes' extra level below log2(render /
+    // output), NVIDIA's -1, is taken by the upscalers' sharpness (the Sharpness row's at auto) in quarter levels: none at
+    // 0 %, all of it at 100 %.
     int b = dl_active();
-    if (b != bias_on) bias_on = b, vk_sampler_dlss_bias(b ? (fsr1() ? fsr1_bias() : res_dlss_lod_bias()) : 0.0f);
+    static float bias_now = 0.0f;
+    float bias = 0.0f;
+    if (b && fsr1()) bias = fsr1_bias();
+    else if (b) {
+        static int follow = -1;
+        if (follow < 0) follow = rt_knob("DLSS_BIAS_FOLLOW", "0");
+        int up = vk_dlaa_up_sharpness();
+        float share = !follow ? 1.0f : (float)(up >= 0 ? up : cfg_int("REKARINA_SHARPNESS")) / 100.0f;
+        bias = res_dlss_lod_bias_share(share < 0 ? 0.0f : share > 1 ? 1.0f : share);
+        if (follow) bias = roundf(bias * 4.0f) / 4.0f;
+    }
+    if (b != bias_on || bias != bias_now) {
+        if (b == bias_on && bias != bias_now) rt_log("dlaa: texture bias %.2f with the sharpness", bias);
+        bias_on = b, bias_now = bias, vk_sampler_dlss_bias(bias);
+    }
     // The sharpness slider below its default (80 %) takes back the game's own texture sharpening as well, all of it at
     // 0 % (vk_sampler_sharpness): at a native picture no RCAS runs, and 0 % still showed the game's sharp textures.
     // At the default and above the game's textures stay as they are.

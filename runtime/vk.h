@@ -200,6 +200,9 @@ int vk_fsr_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, 
 // FSR 1 on the 3D scene (vk_fsr.c, REKARINA_TAA = fsr1): records the scaling of src (the light target, w x h, GENERAL)
 // into out (an RGBA16F storage view, ow x oh, GENERAL), still linear light. 1 = recorded.
 int vk_fsr_scene(VkCommandBuffer cb, VkImageView src, uint32_t w, uint32_t h, VkImageView out, uint32_t ow, uint32_t oh);
+// RCAS alone from src into dst (RGBA16F views, w x h, GENERAL) at sharp 1..100, on the replay's command buffer: an
+// upscaler's picture sharpened before the HUD (vk_dlaa.c sharpen_out). 1 = recorded.
+int vk_fsr_sharpen(VkCommandBuffer cb, VkImageView src, VkImageView dst, uint32_t w, uint32_t h, int sharp);
 void vk_fsr_release(void);   // before the device goes away
 // Colour adjustment on the present (vk_color.c): with REKARINA_COLOR_* away from their defaults, records a pass that writes
 // src's crop rectangle {x, y, w, h}, adjusted, into an RGBA16F image of that size in GENERAL and returns it (the caller

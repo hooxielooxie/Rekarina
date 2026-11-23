@@ -380,11 +380,14 @@ void res_init(void) {
 
 // DLSS upscaling: textures are sampled for the output's resolution, not the scene's (NVIDIA's DLSS guide: a mip bias
 // of log2(render / output)), so their detail survives the scaling. 0 without a DLSS mode.
-float res_dlss_lod_bias(void) {
+float res_dlss_lod_bias(void) { return res_dlss_lod_bias_share(1.0f); }
+
+// The same with share (0..1) of the extra level: log2(render / output) + share * extra.
+float res_dlss_lod_bias_share(float share) {
     decide();
     static float extra = 1e9f;   // DEBUG-BIAS: REKARINA_DLSS_BIAS_EXTRA=<levels> on top (NVIDIA's guide subtracts one more)
     if (extra > 1e8f) { const char *e = cfg_get("REKARINA_DLSS_BIAS_EXTRA"); extra = e ? (float)atof(e) : -1.0f; }
-    return R.dlss_k ? (float)log2(R.dlss_k) + extra : 0.0f;
+    return R.dlss_k ? (float)log2(R.dlss_k) + share * extra : 0.0f;
 }
 
 // A DLSS mode that scales (REKARINA_DLSS quality ... ultra_performance); 0: the scene has the output's size (DLAA).
