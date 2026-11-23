@@ -5252,6 +5252,39 @@ averaged down (no network, row 0). The network's dispatch was replaced in 299 of
 (compute program df55fc291b0f86ba) replaced by a plain scaling: 2560x1440 read as format 123"), and the picture is the
 game's with the HUD drawn over it as usual.
 
+## 2026-11-23: DLSS's jitter, depth, motion and colour conventions checked (no fault)
+
+DLAA's own picture (REKARINA_DLAA_PAST_SCALER=1, sharpness 0) measured softer than the 3D drawn at twice the size, so
+every convention DLSS is given was tried against it (RTX 5070, 2560x1440, the Market gate, DLAA, 9 standing shots for
+the mean luma step over three boxes, then 16 frames in a row standing: the mean change from frame to frame, 8-bit luma):
+
+| arm | luma step | frame to frame |
+|---|---|---|
+| as it ships (projection jitter in the game's camera copies, DLSS told +jitter) | 4.40 | 0.10 |
+| no jitter (REKARINA_DLAA_PJITTER=0) | 4.89 | 0.11 |
+| DLSS told -x (REKARINA_DLAA_JSIGN=1) / -y (2) / both (3) | 4.25 / 4.31 / 4.07 | 0.18 / 0.15 / 0.26 |
+| the projection's y offset flipped (REKARINA_DLAA_PJ_YS=1) | 4.26 | 0.17 |
+| DepthInverted told (REKARINA_DLAA_FEAT_OR=8) | 4.38 | 0.16 |
+| IsHDR taken away (REKARINA_DLAA_FEAT_CLR=1) | 4.41 | 0.09 (0.87 in the next 24 frames) |
+| texture bias -1 in DLAA (REKARINA_DLAA_BIAS=-1) | 4.96 | 0.13 |
+| the 3D at 2880 lines without the game's network, averaged down | 5.10 | |
+
+Every flipped sign is softer and less steady, so the signs are right; the content side was measured directly too: with
+REKARINA_DLAA_RAW=1 (the light target itself in place of DLSS's picture) and REKARINA_DLAA_PJLOG every frame's offset,
+the shift between 15 pairs of frames in a row, per region of a 128-pixel grid (sub-pixel Lucas-Kanade), follows the
+logged offset with slopes kx +0.98, ky +1.00 in 35 of 36 regions (the 36th is the HUD's corner, which is not jittered):
+the whole scene moves by +jitter in window pixels (x right, y down), as DLSS is told. REKARINA_MV_CHECK agrees (the
+warp error with the offsets as told is the lowest in all 20 checks, 0.011-0.031, either axis or both flipped 0.018-0.071),
+and its
+calibration in a camera turn finds the vectors' scale right (k = 1 best of 0.5, 1, 1.5). The projection is OpenGL's
+(rows 9-10 of the scene context: -1.000008, -0.2; -1, 0) with depth -w..w mapped to 0..1, near at 0: not inverted, as
+DLSS is told. So DLSS's own picture is 86 / 83 % (Market / forest) of the 3D drawn at twice the size, the share the
+other port of the game measured (85 %); without jitter it measures sharper only because it keeps the aliasing. What
+remains is a picture choice: DLAA takes no texture bias (log2 of the scene's share is 0 and the upscaling modes' extra
+level is not given to it); -1 brings DLAA's own picture to 97 % of the reference with a little more change from frame
+to frame (0.13 against 0.10). REKARINA_DLAA_BIAS, REKARINA_DLAA_FEAT_CLR and the motion check's per-axis variants stay
+as test switches.
+
 ## 2026-11-23: AMD frame generation kept the HUD off its generated frames in HDR10
 
 A player's clip (RTX 2080 SUPER, HDR10, DLSS Balanced with AMD FSR 3.1 frame generation, a 25 fps capture of ~120 fps

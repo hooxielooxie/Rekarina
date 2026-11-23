@@ -1703,10 +1703,16 @@ static void next_jitter(uint32_t w, uint32_t ow) {
     D.jit_ok = !D.hold && !nj && D.cam_size == CAM_BLOCK && !fsr1();   // FSR 1 keeps no history to fill
 }
 
-// DEBUG-FEATFLAGS: REKARINA_DLAA_FEAT_OR=<bits> adds NGX feature flags (4: the motion vectors include the jitter)
+// DEBUG-FEATFLAGS: REKARINA_DLAA_FEAT_OR=<bits> adds NGX feature flags (4: the motion vectors include the jitter, 8: the
+// depth is inverted); REKARINA_DLAA_FEAT_CLR=<bits> takes flags away (1: IsHDR, 64: AutoExposure)
 static int dbg_feat_flags(void) {
     static int f = -1;
     if (f < 0) { const char *v = cfg_get("REKARINA_DLAA_FEAT_OR"); f = v ? atoi(v) : 0; }
+    return f;
+}
+static int dbg_feat_clear(void) {
+    static int f = -1;
+    if (f < 0) { const char *v = cfg_get("REKARINA_DLAA_FEAT_CLR"); f = v ? atoi(v) : 0; }
     return f;
 }
 
@@ -1755,7 +1761,7 @@ static int feature_make(VkCommandBuffer cb, NgxParam *p, struct Size *e, uint32_
     p_setu(p, "OutHeight", oh);
     p_seti(p, "PerfQualityValue", perf_quality(w, ow));
     // IsHDR | MVLowRes | AutoExposure: linear scene light, motion vectors at the render size, no exposure texture
-    p_seti(p, "DLSS.Feature.Create.Flags", (1 << 0) | (1 << 1) | (1 << 6) | dbg_feat_flags());
+    p_seti(p, "DLSS.Feature.Create.Flags", ((1 << 0) | (1 << 1) | (1 << 6) | dbg_feat_flags()) & ~dbg_feat_clear());
     p_seti(p, "DLSS.Enable.Output.Subrects", 0);
     // The model per mode (NVSDK_NGX_DLSS_Hint_Render_Preset: 1 A ... 11 K, 12 L, 13 M), as NVIDIA recommends for
     // DLSS 4.5 (310.x): K (transformer) for DLAA, Quality and Balanced, M for Performance, L for Ultra Performance.
@@ -2672,6 +2678,11 @@ static void dlss_mode(void) {
         float share = !follow ? 1.0f : (float)(up >= 0 ? up : cfg_int("REKARINA_SHARPNESS")) / 100.0f;
         bias = res_dlss_lod_bias_share(share < 0 ? 0.0f : share > 1 ? 1.0f : share);
         if (follow) bias = roundf(bias * 4.0f) / 4.0f;
+        // DEBUG-DLAABIAS: REKARINA_DLAA_BIAS=<levels>: a texture bias in DLAA too, where log2(render / output) is 0 and
+        // the extra level of the upscaling modes is not taken (the 3D drawn at twice the size samples one level finer)
+        static float dlaa_bias = 1e9f;
+        if (dlaa_bias > 1e8f) { const char *e = cfg_get("REKARINA_DLAA_BIAS"); dlaa_bias = e && *e ? (float)atof(e) : 0.0f; }
+        if (!res_dlss_upscales()) bias += dlaa_bias;
     }
     if (b != bias_on || bias != bias_now) {
         if (b == bias_on && bias != bias_now) rt_log("dlaa: texture bias %.2f with the sharpness", bias);
