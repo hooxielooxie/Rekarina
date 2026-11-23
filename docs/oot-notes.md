@@ -5182,7 +5182,8 @@ one run, a shot taken at least 5 frames from a switch):
 
 | picture (Market / forest) | 0 % | 40 % | 80 % |
 |---|---|---|---|
-| the 3D at 2880 lines, averaged down 2x2 | 8.2 / 7.6 | | |
+| the 3D at 2880 lines, averaged down 2x2, the game's network on it (it sharpens) | 8.2 / 7.6 | | |
+| the 3D at 2880 lines, averaged down 2x2, without the network (REKARINA_PLAIN_SCALER=1, row 0) | 5.1 / 4.5 | | |
 | the game's own (no upscaler: its scaler network at 1:1) | 13.2 / 14.2 | | |
 | DLSS Quality (1707x960), sharpened before the HUD | 5.1 / 3.5 | 6.2 / 4.6 | 7.9 / 6.2 |
 | FSR 3.1 Quality, its own RCAS | 4.0 / 3.3 | | 5.3 / 4.7 |
@@ -5217,9 +5218,39 @@ light target, before the HUD's pass (the first render pass into that picture) or
 before. DLSS still writes the light target first, so until the shader is known, and in a frame where it does not come,
 the picture is today's. Measured (as in the section before): every DLAA frame took it ("300 frames past the game's
 scaler, 0 evaluated frames not"), and DLAA's own picture is soft here: 4.4 / 3.7 at 0, 5.2 / 4.6 at 40, 6.5 / 6.1 at
-80, against 8.0 / 7.0 for DLAA as it runs today, where the network brings it up to the reference's 8.2 / 7.6. The other
-port of the game measured DLAA at 85 % of its reference; here it is 54 % (open: why DLSS's own picture is that soft).
+80, against 8.0 / 7.0 for DLAA as it runs today, where the network sharpens it. The 3D drawn at 2880 lines and averaged
+down without the network (the next section) is 5.1 / 4.5: DLAA's own picture is 86 / 83 % of it, as the other port of the
+game measured (85 %). An earlier reference had the network run on the 2880-line scene (8.2 / 7.6), which made DLSS look
+twice as soft as it is.
 Off by default: whether DLAA's picture goes past the game's scaler is the owner's choice from the shots.
+
+## 2026-11-23: a plain scaler in place of the game's network (a test switch)
+
+With no upscaler (DLSS, DLAA and FSR off: the base mode) the game's post chain runs as on the console: its
+anti-aliasing (three dispatches after the composite) and its scaler, a network (one dispatch) that on the console
+enlarges a 1920x1080 scene and sharpens as it does. Here the scene has the picture's own size, and all the network adds
+is that sharpening: the mean luma step of the game's own picture is 13.2 / 14.2 (Market / forest) against 5.1 / 4.5 for the
+3D drawn at 2880 lines and averaged down without the network, with halos on hair and leaves (a player's shot, RTX 2080
+SUPER: "the game's own sharpening is strong and the Sharpness row does nothing at 0"); the row only drove the present's
+FSR and the game's -0.5 texture bias.
+
+REKARINA_PLAIN_SCALER=1 (plain_scaler, live; off by default: the owner picks from the shots) replaces the network's
+dispatch (vk_dlaa.c plain_dispatch, known by its compute shader as DLAA's past_scaler knows it: the frame's last
+dispatch after the composite that wrote a colour picture of the scene's size or larger, before the HUD's pass or the
+window copy, learnt in the frame before). Its input is the anti-aliasing's picture, which holds the square roots of the
+light as RGB9E5 words and is sampled by the network through an E5B9G9R9 view (docs/oot-xlate.md, "integer image
+views"); the plain scaler reads it through the same view (vk_fsr.c vk_fsr_plain), sharpens it there by RCAS at the
+Sharpness row (the square roots are close to the eye's scale, as RCAS wants; 0 runs no RCAS at all), squares it back
+into light (tools/make_fsr_scene.py, the square pass) and blits it into the network's picture, bilinearly where the
+scene is smaller. An input sampled through any other format leaves the network in place (logged once). A first version
+that blitted the input as B10G11R11 gave garbage: the words are not that format.
+
+Measured as in the sections above (RTX 5070, 2560x1440, the Market gate / the forest's exit, REKARINA_SHARPNESS_CYCLE
+stepping the row in one run): with the plain scaler the mean luma step is 4.6 / 4.8 at 0, 6.2 / 7.0 at 40 and 9.2 / 10.8
+at 80 (the row's default), against 13.2 / 14.2 for the game's network and 5.1 / 4.5 for the 3D drawn at 2880 lines and
+averaged down (no network, row 0). The network's dispatch was replaced in 299 of the first 300 frames ("the game's scaler
+(compute program df55fc291b0f86ba) replaced by a plain scaling: 2560x1440 read as format 123"), and the picture is the
+game's with the HUD drawn over it as usual.
 
 ## 2026-11-23: AMD frame generation kept the HUD off its generated frames in HDR10
 

@@ -203,6 +203,11 @@ int vk_fsr_scene(VkCommandBuffer cb, VkImageView src, uint32_t w, uint32_t h, Vk
 // RCAS alone from src into dst (RGBA16F views, w x h, GENERAL) at sharp 1..100, on the replay's command buffer: an
 // upscaler's picture sharpened before the HUD (vk_dlaa.c sharpen_out). 1 = recorded.
 int vk_fsr_sharpen(VkCommandBuffer cb, VkImageView src, VkImageView dst, uint32_t w, uint32_t h, int sharp);
+// The game's scaler replaced (vk_dlaa.c plain_dispatch): src, a view of the scaler's input (square roots of the
+// light, sw x sh), sharpened by RCAS at sharp 1..100 (0: none), squared, into dst (dw x dh, GENERAL), bilinear where the
+// sizes differ. 1 = recorded.
+int vk_fsr_plain(VkCommandBuffer cb, VkImageView src, uint32_t sw, uint32_t sh, VkImage dst, uint32_t dw, uint32_t dh,
+                 int sharp);
 void vk_fsr_release(void);   // before the device goes away
 // Colour adjustment on the present (vk_color.c): with REKARINA_COLOR_* away from their defaults, records a pass that writes
 // src's crop rectangle {x, y, w, h}, adjusted, into an RGBA16F image of that size in GENERAL and returns it (the caller

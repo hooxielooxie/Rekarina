@@ -36,6 +36,7 @@
 static int vk_hdr_native(void) { return 0; }
 static int vk_hdr_native_picture(VkFormat f) { (void)f; return 0; }
 #include "vk_rec.h"
+#include "tex.h"
 #include "dlaa_mv_spv.h"
 
 typedef int NgxResult;   // NVSDK_NGX_Result: 1 success, 0xBAD00000 | n failures
@@ -2285,11 +2286,114 @@ static void past_pass(VkExec *ex) {
         D.past_wait = 0;
 }
 
+// The game's scaler without DLSS / DLAA / FSR (REKARINA_PLAIN_SCALER=1, live; off by default until the pictures are
+// chosen). With no upscaler the game's own post chain runs as on the console: its anti-aliasing (three dispatches),
+// then its scaler's network (one dispatch), which on the console enlarges a 1920x1080 scene and sharpens as it does,
+// and here runs on a scene of the picture's own size, where all it adds is that sharpening: halos on hair and leaves
+// (a player's shot), the mean luma step between neighbours about 1.7 times the 3D drawn at twice the size and averaged
+// down, and the Sharpness row could not take it back. Here the scaler's dispatch is not run: its input (the
+// anti-aliased picture) is copied into its output, scaled bilinearly where the scene is smaller than the picture, and
+// sharpened by RCAS at the Sharpness row (vk_fsr.c vk_fsr_plain), so the row reaches the picture with no upscaler too,
+// before the HUD as the upscalers' sharpening. The dispatch is known as DLAA's (past_scaler): the scene's last pass with
+// its depth arms the frame (the composite), and the scaler is the shader of the frame before's last dispatch after it
+// that wrote a picture of the scene's size or larger, before the HUD's pass or the window copy. Its input is the image
+// of the composite's size and the scene's colour format it samples.
+static struct {
+    int on;                          // the setting this frame (vk_dlaa_frame)
+    const VkTexImage *comp;          // this frame's composite
+    uint32_t w, h;
+    int wait;                        // after the composite, before the HUD's pass: the scaler may come
+    const GfxShader *cs, *seen;      // the scaler's shader (learnt), this frame's last candidate
+    const VkTexImage *seen_img;
+    uint64_t done, frames;           // frames whose scaler was replaced / frames with a composite
+} PL;
+
+static void plain_pass(VkExec *ex) {
+    const VkExecTarget *c = &ex->color[0], *z = &ex->depth;
+    if (ex->pass_ncolor == 1 && c->img && c->image && scene_color(c->format) && z->image && z->format == VK_FORMAT_D32_SFLOAT &&
+        c->width == z->width && c->height == z->height && c->width >= DLAA_SCENE_MIN_W && c->samples <= 1 && !c->is3d) {
+        if (!PL.wait) PL.frames++;
+        PL.comp = c->img, PL.w = c->width, PL.h = c->height, PL.wait = 1, PL.seen = NULL, PL.seen_img = NULL;
+        return;
+    }
+    if (!PL.wait || ex->pass_ncolor < 1 || !c->image) return;
+    if ((PL.seen_img && c->img == PL.seen_img) || (ex->pass_ncolor == 1 && !z->image && output_target(c->format)))
+        PL.wait = 0;   // the HUD's pass, or the window copy
+}
+
+static int plain_dispatch(VkExec *ex, const GfxShader *cs) {   // 1: the dispatch is replaced
+    const GfxShaderRes *r;
+    int n = gfx_shader_resources(cs, GFX_RES_IMG, &r);
+    const VkTexImage *out = NULL, *in = NULL;
+    VkFormat in_fmt = VK_FORMAT_UNDEFINED;   // the format the scaler samples its input through
+    vk_texture_lock();
+    for (int i = 0; i < n && !out; i++) {
+        if (r[i].slot < 0 || r[i].slot >= 32) continue;
+        uint64_t h = ex->img[5][r[i].slot];
+        const VkTexImage *img = h ? vk_texture_by_id_locked((int)(h & 0xfffff), NULL, NULL) : NULL;
+        if (img && img->image && (img->aspect & VK_IMAGE_ASPECT_COLOR_BIT) && img != PL.comp && scene_color(img->format) &&
+            img->width >= PL.w && img->height >= PL.h)
+            out = img;
+    }
+    int take = out && cs == PL.cs;
+    if (take) {   // its input: the picture of the composite's size it samples
+        int nt = gfx_shader_resources(cs, GFX_RES_TEX, &r);
+        for (int i = 0; i < nt && !in; i++) {
+            if (r[i].slot < 0 || r[i].slot >= 128) continue;
+            uint64_t h = ex->tex[5][r[i].slot];
+            view_t v;
+            int hv = 0;
+            const VkTexImage *img = h ? vk_texture_by_id_locked((int)(h & 0xfffff), &v, &hv) : NULL;
+            if (img && img->image && img != out && (img->aspect & VK_IMAGE_ASPECT_COLOR_BIT) && scene_color(img->format) &&
+                img->width == PL.w && img->height == PL.h) {
+                TexVkFormat tf;
+                in = img, in_fmt = hv && v.set_format && tex_vk_format(v.format, &tf) ? tf.vk : img->format;
+            }
+        }
+        // The anti-aliasing writes the square roots of the light as RGB9E5 words (docs/oot-xlate.md, "integer image
+        // views"), which the scaler samples through an E5B9G9R9 view: the one input the square pass understands
+        static int told;
+        if (in && in_fmt != VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 && !told++)
+            rt_log("dlaa: the game's scaler samples its input as format %d, not the shared-exponent picture the plain "
+                   "scaling reads: the scaler stays", (int)in_fmt);
+        if (in && in_fmt != VK_FORMAT_E5B9G9R9_UFLOAT_PACK32) in = NULL;
+        if (in) vk_texture_storage_bound_locked(out);   // the picture is written here, as the dispatch would have
+    }
+    vk_texture_unlock();
+    if (!out) return 0;
+    PL.seen = cs, PL.seen_img = out;
+    if (!take || !in) return 0;
+    vk_exec_par_join();
+    vk_exec_pass_end(ex);
+    vk_exec_barrier(ex);
+    VkCommandBuffer cb = ex->cb;
+    full_barrier(cb);
+    int s = cfg_int("REKARINA_SHARPNESS");
+    VkImageView iv = vk_exec_target_view(in, in_fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0);
+    if (!iv || !vk_fsr_plain(cb, iv, in->width, in->height, out->image, out->width, out->height, s)) {
+        PL.on = 0;   // no pipeline or view: the scaler runs (this run, until the setting changes)
+        return 0;
+    }
+    full_barrier(cb);
+    ex->recorded += 6;
+    vk_exec_draw_new_cb();   // RCAS bound a pipeline and descriptors of its own: the next draw binds everything again
+    PL.wait = 0;
+    if (!PL.done++) {
+        const uint8_t *iid = gfx_shader_input_id(cs);
+        rt_log("dlaa: the game's scaler (compute program %02x%02x%02x%02x%02x%02x%02x%02x) replaced by a plain scaling: "
+               "%ux%u read as format %d -> %ux%u format %d, sharpened at the Sharpness row (%d %%)", iid[0], iid[1], iid[2],
+               iid[3], iid[4], iid[5], iid[6], iid[7], in->width, in->height, (int)in_fmt, out->width, out->height,
+               (int)out->format, s);
+    }
+    return 1;
+}
+
 static void vk_dlaa_pass_(VkExec *ex);
 void vk_dlaa_pass(VkExec *ex) {
     int armed0 = D.armed, done0 = D.done, ended0 = D.ended;
     if (D.hl_wait) hudless_at_pass(ex);
     if (D.past_wait) past_pass(ex);
+    if (PL.on && !dl_active()) plain_pass(ex);
     vk_dlaa_pass_(ex);
     if (vk_dlaa_pathlog()) {
         const VkExecTarget *c = &ex->color[0], *z = &ex->depth;
@@ -2316,6 +2420,7 @@ int vk_dlaa_dispatch(VkExec *ex, const GfxShader *cs) {
     if (on < 0) on = rt_knob("DLAA_AT_DISPATCH", "1");
     if (D.hl_wait && cs) hudless_track(ex, cs);   // after the evaluation: the picture the HUD-less copy is taken of
     if (D.past_wait && cs && dl_active() && past_scaler(ex, cs)) return 1;   // DLAA's picture in place of the game's scaler's
+    if (PL.on && PL.wait && cs && !dl_active() && plain_dispatch(ex, cs)) return 1;   // no upscaler: a plain scaling
     if (!on || !dl_active() || D.done || !D.armed || deferred || !cs) return 0;
     const GfxShaderRes *r;
     if (!res_dlss_upscales()) {
@@ -2618,6 +2723,16 @@ void vk_dlaa_frame(void) {
     vk_dlaa_swap_img = NULL, vk_dlaa_swap_view = VK_NULL_HANDLE;
     dlss_mode();
     preset_check();
+    // the game's scaler with no upscaler (plain_dispatch): the frame's last candidate is the scaler from now on
+    if (PL.seen && PL.seen != PL.cs) PL.cs = PL.seen;
+    PL.wait = 0, PL.seen = NULL, PL.seen_img = NULL, PL.comp = NULL;
+    PL.on = cfg_bool("REKARINA_PLAIN_SCALER");
+    if (PL.on && (PL.frames == 300 || (PL.frames && PL.frames % 18000 == 0))) {
+        static uint64_t told;
+        if (told != PL.frames)
+            told = PL.frames, rt_log("dlaa: the game's scaler replaced by a plain scaling in %llu of %llu frames with a scene",
+                                     (unsigned long long)PL.done, (unsigned long long)PL.frames);
+    }
     int on = N.available && cfg_bool("REKARINA_DLAA");
     if (on != D.on) {
         rt_log("dlaa: %s", on ? "on" : "off");

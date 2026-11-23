@@ -180,6 +180,10 @@
 # FSR's at the sharpness above, DLSS's at the present only with the scaling to the window on fsr. Changes while the game
 # runs take effect at once.
 # upscaler_sharpness = auto
+# Without DLSS, DLAA or FSR: 1 replaces the game's own scaler (a network that sharpens the picture strongly, made to
+# enlarge a smaller scene) with a plain copy sharpened by RCAS at the sharpness above, so 0 there is no sharpening at
+# all. Changes while the game runs take effect at once.
+# plain_scaler = 0
 # Picture shape when the window's shape differs from the game resolution's (a 16:9 picture in a 21:9 fullscreen
 # window): fit, the default, keeps the shape, with black bars at the sides or above and below, so a 16:9 game in a wider
 # window is no longer stretched as it used to be; stretch fills the window. Changes while the game runs take effect at
