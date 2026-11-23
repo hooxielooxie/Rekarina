@@ -5220,3 +5220,30 @@ scaler, 0 evaluated frames not"), and DLAA's own picture is soft here: 4.4 / 3.7
 80, against 8.0 / 7.0 for DLAA as it runs today, where the network brings it up to the reference's 8.2 / 7.6. The other
 port of the game measured DLAA at 85 % of its reference; here it is 54 % (open: why DLSS's own picture is that soft).
 Off by default: whether DLAA's picture goes past the game's scaler is the owner's choice from the shots.
+
+## 2026-11-23: AMD frame generation kept the HUD off its generated frames in HDR10
+
+A player's clip (RTX 2080 SUPER, HDR10, DLSS Balanced with AMD FSR 3.1 frame generation, a 25 fps capture of ~120 fps
+output): frame by frame, in the stretches where frames were generated, the real frames carry the HUD and our overlay
+and the generated ones neither (during an arrival's fade from black, the real frames black with the overlay and the
+generated ones the scene). Frame generation makes its frames from the picture without the HUD and takes the interface
+from the real frame where the two differ (FidelityFX SDK, frameinterpolation/ffx_frameinterpolation_inpainting.h,
+computeInpainting: CalculateStaticContentFactor of the two converted to light). For an HDR10 picture that conversion is
+PQ to light divided by the display's maximum luminance, which AMD's swapchain takes from the HDR metadata given to its
+own vkSetHdrMetadataEXT (vk_fg.cpp vk_fg_hdr_metadata_fn). vk_hdr.c vk_hdr_metadata called the driver's function with
+AMD's swapchain, so AMD's swapchain knew no luminance, and no pixel of an HDR10 picture counted as interface.
+
+Now the metadata goes through AMD's function while its swapchain is the window's, and a generation dispatch that comes
+without a luminance for a PQ or scRGB picture gets the metadata's (0 to REKARINA_HDR_PEAK_NITS; vk_fg.cpp
+present_luminance, which logs the transfer function and the luminance the swapchain gave). Test switches:
+REKARINA_HDR_METADATA_DRIVER=1 (the driver's function, as before), REKARINA_FG_LUMINANCE_FILL=0 (no fill),
+REKARINA_FG_CAPTURE=<frame>:<n> (n presents in a row from that frame generation frame, generated ones included, as
+fg<frame>_<n>_<g|r>.png in REKARINA_SHOTS_DIR: a present callback of ours copies each presented frame, as AMD's own
+does with no interface texture registered, and copies it out).
+
+Checked on the RTX 5070 (DLSS Quality with AMD frame generation, the Market gate, 24 presents in a row captured from
+frame 3000, the hearts' corner counted): SDR, every generated frame has the HUD (the swapchain gives transfer function 0);
+HDR10 with the driver's metadata function as before, the swapchain gives "luminance 0..0 nits" and none of the 12
+generated frames has the hearts while every real one has (the player's clip); with the metadata through AMD's function
+it gives 0..1000 nits and every generated frame has them (12 of 12; with the fill switched on too, 9 of 9). The fill
+is a guard for a swapchain that still gives none (REKARINA_HDR_METADATA_DRIVER=1 with the fill on shows that case).

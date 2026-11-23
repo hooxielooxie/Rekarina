@@ -44,6 +44,7 @@
 #include "host.h"
 #include "nvn_api.h"
 #include "vk_exec.h"
+#include "vk_fg.h"
 #include "platform/platform.h"
 
 #define SLOTS 8
@@ -485,7 +486,12 @@ void vk_hdr_metadata(VkSwapchainKHR sc, int new_sc) {
     VkCtx *c = vk_ctx();
     if (!c->has_hdr_metadata || (!new_sc && cfg_version() == sent)) return;
     sent = cfg_version();
-    PFN_vkSetHdrMetadataEXT set = (PFN_vkSetHdrMetadataEXT)vkGetDeviceProcAddr(c->device, "vkSetHdrMetadataEXT");
+    // AMD's frame generation swapchain takes the metadata through its own function: its frame generation converts the
+    // HDR10 picture to light with the display's luminance from it, and the driver's function given AMD's swapchain left
+    // it at none (vk_fg.cpp present_luminance)
+    // (REKARINA_HDR_METADATA_DRIVER=1, a test: the driver's function in every case, as before)
+    PFN_vkSetHdrMetadataEXT set = rt_knob("HDR_METADATA_DRIVER", "0") ? NULL : vk_fg_hdr_metadata_fn();
+    if (!set) set = (PFN_vkSetHdrMetadataEXT)vkGetDeviceProcAddr(c->device, "vkSetHdrMetadataEXT");
     if (!set) return;
     Nits n = nits();
     VkHdrMetadataEXT m = {.sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT,
@@ -495,6 +501,8 @@ void vk_hdr_metadata(VkSwapchainKHR sc, int new_sc) {
                           .maxFrameAverageLightLevel = n.game};
     set(c->device, 1, &sc, &m);
 }
+
+float vk_hdr_peak_nits(void) { return nits().peak; }   // the metadata's peak (vk_fg.cpp present_luminance)
 
 // ---- 3. present passes
 
