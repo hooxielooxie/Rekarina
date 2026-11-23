@@ -1658,7 +1658,10 @@ static int par_on(void) {
 #endif
     }
     if (n > PAR_CHUNKS) n = PAR_CHUNKS;
-    if (rt_knob("VK_RECORDER", "0")) n = 1;   // the recorder thread makes the driver calls of one command buffer at a time
+    // The recorder thread (vk_rec.c) records the replay thread's own command buffers; the chunks' command buffers are
+    // recorded by their threads beside it, and vk_sync.c vk_sync_chain hands the recorder each new one of the replay's.
+    // REKARINA_REC_CHUNKS=0: with the recorder on, the replay thread alone, as up to 1.2.11.
+    if (rt_knob("VK_RECORDER", "0") && !rt_knob("REC_CHUNKS", "1")) n = 1;
     // chunks of one stretch at most: a few more than threads, so a thread that is done finds another
     // (REKARINA_PAR_CHUNKS with one thread: chunks recorded by the replay thread alone, a test of the mechanism)
     PAR.chunks = c && *c ? atoi(c) : n > 1 ? n + 4 : 0;

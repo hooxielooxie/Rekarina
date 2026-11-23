@@ -52,6 +52,7 @@ enum {
     R_DrawMesh, R_DrawMeshIndirect, R_ShadingRate, R_CondBegin, R_CondEnd,
 #endif
     R_EndAsync, R_SetCb,   // rec_end_async, and the rec_begin after it
+    R_Crumb, R_EndChain,   // rec_crumb; rec_chain_end (a part's command buffer that chunks of a draw stretch follow)
 };
 
 static uint64_t now_ns(void) { return plat_now_ns(); }
@@ -746,6 +747,29 @@ void rec_pass_mark(VkCommandBuffer cb, uint32_t id, int end) {
     pub();
 }
 
+// A breadcrumb (vk_crumbs.c vk_crumb) into the part the recorder records: in order with the commands around it. Made at
+// once into it, it raced the recorder's calls (the mesh count copies' crumbs of every frame, DEBUG-COPYCRUMB).
+typedef struct { int kind; uint64_t n; } A_Crumb;
+int rec_crumb(VkCommandBuffer cb, int kind, uint64_t n) {
+    if (!OWNED(cb)) return 0;
+    A_Crumb *a = put(R_Crumb, sizeof *a);
+    *a = (A_Crumb){kind, n};
+    pub();
+    return 1;
+}
+
+// The part's command buffer cb ends where the chunks of a draw stretch are chained behind it (vk_sync.c vk_sync_chain):
+// the recorder ends it when it gets there, without a wait; the part's submission waits for the flag of its last
+// command buffer (rec_end_async), which the recorder sets after this one. The next rec_begin hands it the new one.
+// 1: queued; 0: the recorder does not record cb, the caller ends it.
+int rec_chain_end(VkCommandBuffer cb) {
+    if (!OWNED(cb)) return 0;
+    put(R_EndChain, 0);
+    pub();
+    rec_async = 1;
+    return 1;
+}
+
 #ifdef GAME_NS2
 typedef struct { PFN_vkCmdDrawMeshTasksEXT fn; uint32_t x, y, z; } A_DrawMesh;
 void rec_draw_mesh(PFN_vkCmdDrawMeshTasksEXT fn, VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z) {
@@ -900,10 +924,15 @@ static void exec_packet(uint32_t op, void *p) {
 #endif
     case R_EndCb: {
         A_EndCb *a = p;
-        if (a->kind) vk_crumb(cb, a->kind, a->n);
+        if (a->kind) vk_crumb_now(cb, a->kind, a->n);
         vkEndCommandBuffer(cb);
         break;
     }
+    case R_Crumb: { A_Crumb *a = p; vk_crumb_now(cb, a->kind, a->n); break; }
+    case R_EndChain:
+        vkEndCommandBuffer(cb);
+        rec_cb = VK_NULL_HANDLE;
+        break;
     case R_EndAsync: {   // the part's end: its submitter waits for the flag
         A_EndAsync *a = p;
         vkEndCommandBuffer(cb);

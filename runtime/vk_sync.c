@@ -965,7 +965,10 @@ VkCommandBuffer vk_sync_chain(int n, VkCommandBuffer *cbs) {
     VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     VkCommandBuffer cb = slots[cur_slot].cb;
-    vkEndCommandBuffer(cb);
+    // With the recorder thread (vk_rec.c) recording cb, it ends cb when it gets there and records the next one after
+    // it (rec_begin below hands it over); the part's submission waits for its last command buffer's flag.
+    int rec = rec_chain_end(cb);
+    if (!rec) vkEndCommandBuffer(cb);
     chain_cb[chain_n++] = cb;
     for (int i = 0; i < n; i++) {
         int k = claim_slot(c, cur_fence);   // may move slots[]: the handle is taken at once
@@ -977,6 +980,7 @@ VkCommandBuffer vk_sync_chain(int n, VkCommandBuffer *cbs) {
     VkCommandBuffer nc = slots[cur_slot].cb;
     vkBeginCommandBuffer(nc, &bi);
     vk_crumb(nc, VK_CRUMB_SUBMIT, cur_fence);
+    if (rec) rec_begin(nc, cur_fence);
     return nc;
 }
 

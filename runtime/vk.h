@@ -109,7 +109,8 @@ void vk_crumbs_init(VkCtx *c);       // after the allocator exists
 void vk_crumbs_release(void);
 // Records crumb kind with number n (a timeline value, a batch number; the low 28 bits are kept) into cb. Only the
 // thread that records cb may call it: never into a replay part while the recorder thread owns it (vk_rec.h).
-void vk_crumb(VkCommandBuffer cb, int kind, uint64_t n);
+void vk_crumb(VkCommandBuffer cb, int kind, uint64_t n);       // in order: through the recorder when it records cb
+void vk_crumb_now(VkCommandBuffer cb, int kind, uint64_t n);   // into cb at once (the recorder's own packet)
 void vk_crumbs_report(void);         // logs the two codes and what they name
 
 // ---- pass marks (vk_crumbs.c): the replay (vk_exec.c vk_exec_pass_begin / vk_exec_pass_end, vk_exec_draw.c

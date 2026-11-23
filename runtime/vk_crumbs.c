@@ -62,7 +62,13 @@ void vk_crumbs_release(void) {
     vk_pass_marks_on = pm_amd = 0, set_checkpoint = NULL;
 }
 
+int rec_crumb(VkCommandBuffer cb, int kind, uint64_t n);   // vk_rec.c
 void vk_crumb(VkCommandBuffer cb, int kind, uint64_t n) {
+    if (!write_marker || !cb || rec_crumb(cb, kind, n)) return;
+    vk_crumb_now(cb, kind, n);
+}
+
+void vk_crumb_now(VkCommandBuffer cb, int kind, uint64_t n) {
     if (!write_marker || !cb) return;
     uint32_t code = (uint32_t)kind << 28 | (uint32_t)(n & 0x0fffffff);
     write_marker(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, buf, 0, code);
