@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rekarina: the big update</title>
+<meta name="description" content="Everything going into Rekarina's big update: what is done, what is being worked on, what is planned.">
+<meta name="theme-color" content="#2a1d12">
+<link rel="canonical" href="https://rekarina.dev/roadmap/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Rekarina">
+<meta property="og:title" content="Rekarina: the big update">
+<meta property="og:description" content="Everything going into the big update: what is done, what is being worked on, what is planned.">
+<meta property="og:url" content="https://rekarina.dev/roadmap/">
+<meta property="og:image" content="https://rekarina.dev/assets/share.jpg">
+<link rel="icon" href="/assets/icon-32.png" sizes="32x32" type="image/png">
+<link rel="icon" href="/assets/icon-64.png" sizes="64x64" type="image/png">
+<link rel="apple-touch-icon" href="/assets/icon-180.png">
+<link rel="stylesheet" href="/assets/site.css?v=20261120">
+<style>
+/* the big update's page: a summary plate with the counts and one bar, then one parchment sheet per area; each item has
+   the launcher's three plate states: amber = done, half amber = in progress, dark = planned */
+.rm-lead{max-width:780px;margin:0 0 26px;color:var(--soft);text-shadow:0 1px 3px rgba(0,0,0,.7);font-size:17px}
+.sum{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:0 0 12px}
+.sum .row{grid-template-columns:minmax(0,1fr) 84px;margin:0}
+.sum .row .c{font:700 26px/1 var(--title)}
+.sum .row.d{border-color:var(--amber-edge);background:linear-gradient(var(--amber-a),var(--amber-b))}
+.bar{display:flex;height:14px;border:1px solid var(--wood-edge);background:var(--cell);margin:0 0 10px}
+.bar i{display:block;height:100%}
+.bar .d{background:linear-gradient(var(--amber-a),var(--amber-b))}
+.bar .n{background:repeating-linear-gradient(135deg,var(--amber-b) 0 6px,#6a4a12 6px 12px)}
+.legend{display:flex;flex-wrap:wrap;gap:6px 22px;margin:0 0 34px;font-size:14.5px;color:var(--soft)}
+.legend span{display:inline-flex;align-items:center;gap:8px}
+.mk{display:inline-block;width:14px;height:14px;border:2px solid #9a6a16;flex:none}
+.mk.d{background:linear-gradient(var(--amber-a),var(--amber-b))}
+.mk.n{background:linear-gradient(135deg,var(--amber-a) 50%,transparent 50%)}
+.mk.p{border-color:#7d6234;background:transparent}
+.legend .mk.p{border-color:var(--dim)}
+.areas{display:flex;flex-direction:column;gap:30px}
+.area h2{display:flex;align-items:baseline;gap:14px;flex-wrap:wrap}
+.area h2 small{font:500 15px var(--label);color:#5a4424}
+.items{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 28px;margin:0;padding:0;list-style:none}
+.items li{display:grid;grid-template-columns:22px minmax(0,1fr);gap:0 10px;padding:10px 14px 11px 12px;
+          border-left:5px solid #7d6234;background:rgba(255,246,214,.16)}
+.items li.d{border-left-color:#c98a1c;background:rgba(232,166,46,.20)}
+.items li.n{border-left:5px solid transparent;border-image:repeating-linear-gradient(180deg,#c98a1c 0 7px,#5a3e10 7px 14px) 5;
+            background:rgba(232,166,46,.09)}
+.items li.p{background:rgba(255,246,214,.06)}
+.items li.p p{color:#5e4a2a}
+.items li{grid-template-columns:minmax(0,1fr)}
+.items .mk{display:none}   /* the status pill and the edge say it: the square is the legend's only */
+.legend .pl{font:600 11px/1 var(--label);letter-spacing:.06em;text-transform:uppercase;padding:4px 7px 3px}
+.legend .pl.d{color:#2a1a06;background:linear-gradient(var(--amber-a),var(--amber-b))}
+.legend .pl.n{color:var(--cream);background:repeating-linear-gradient(135deg,#a4700f 0 6px,#6a4a12 6px 12px)}
+.legend .pl.p{color:var(--soft);background:var(--cell);border:1px solid var(--wood-edge)}
+.items h3{font:500 16.5px/1.35 var(--label);margin:0 0 3px;display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+.items h3:after{font:600 11px/1 var(--label);letter-spacing:.06em;text-transform:uppercase;padding:4px 7px 3px;
+                white-space:nowrap;position:relative;top:-1px}
+.items li.d h3:after{content:"Done";color:#2a1a06;background:linear-gradient(var(--amber-a),var(--amber-b))}
+.items li.n h3:after{content:"In progress";color:var(--cream);
+                     background:repeating-linear-gradient(135deg,#a4700f 0 6px,#6a4a12 6px 12px)}
+.items li.p h3:after{content:"Planned";color:var(--soft);background:var(--cell)}
+.items p{margin:0;font-size:15px;line-height:1.5;color:#4a3719}
+.area .mini{display:flex;align-items:center;gap:12px;margin:-12px 0 20px;font:500 14px var(--label);color:#5a4424}
+.area .mini .bar{flex:1;max-width:420px;height:10px;margin:0;border-color:#7d6234}
+.items .num{font-variant-numeric:tabular-nums;font-weight:600;color:var(--ink)}
+.st{font:500 12.5px var(--label);color:#6b5228;margin-left:6px;white-space:nowrap}
+.rm-foot{margin:8px 0 0;font-size:14.5px;color:var(--dim);max-width:920px}
+@media (max-width:820px){.items,.sum{grid-template-columns:minmax(0,1fr)}.sheet{padding:28px 20px 24px}}
+</style>
+</head>
+<body>
+<a class="skip" href="#top">Skip to content</a>
+
+<header class="band">
+  <div class="in">
+    <a class="logo" href="/" aria-label="Rekarina"><img src="/assets/logo-band.png" alt="Rekarina" width="360" height="66"></a>
+    <nav aria-label="Site">
+      <a href="/#install">How it works</a>
+      <a href="/#requirements">Requirements</a>
+      <a href="/roadmap/">The big update</a>
+      <a href="https://discord.gg/6N8PKr9zZA" rel="noopener">Discord</a>
+    </nav>
+  </div>
+</header>
+
+<main id="top">
+<section class="block" style="padding-top:56px">
+  <div class="in">
+    <h2>The big update</h2>
+    <p class="rm-lead">Instead of small hotfixes, everything goes into one big release: crashes, smoothness, memory,
+    shadows, the picture, controls, the launcher, Linux. This is all of it, with where each piece stands. No date: it
+    goes out when it is tested.</p>
+
+    <div class="sum" aria-label="Progress">
+      <div class="row d"><div class="l">Done, in testing</div><div class="c" id="n-d">25</div></div>
+      <div class="row"><div class="l">In progress</div><div class="c" id="n-n">13</div></div>
+      <div class="row"><div class="l">Planned</div><div class="c" id="n-p">20</div></div>
+    </div>
+    <div class="bar" aria-hidden="true"><i class="d" id="b-d" style="width:43%"></i><i class="n" id="b-n" style="width:22%"></i></div>
+    <div class="legend"><span><i class="pl d">Done</i>in the update, being tested</span><span><i class="pl n">In progress</i>being worked on now</span><span><i class="pl p">Planned</i>coming in the update</span></div>
+
+    <div class="areas">
+
+      <div class="sheet area">
+        <h2>Crashes <small>the most reported problem</small></h2>
+        <ul class="items">
+          <li class="d"><i class="mk d"></i><div><h3>Full video memory no longer closes the game</h3><p>On 4 GB cards the
+            game frees what it can and tries again. A tour with the memory cut to a 4 GB card's used to crash on the way
+            into the field; now it plays through.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Radeon RX 6000 in the first dungeon</h3><p>The way shaders were put
+            together on AMD's older driver tripped it; that is now off there.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Long sessions stay healthy</h3><p>After 15 or more hours of play a
+            counter would have run out and textures would start missing updates. It no longer can.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Quitting always quits</h3><p>Closing the game ends it even if
+            something hung, so it no longer stays in the background with frame generation on.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Shaders the driver refuses get another try</h3><p>Instead of being
+            left out (the white plants on Intel Arc).</p></div></li>
+          <li class="n"><i class="mk n"></i><div><h3>Radeon RX 6000 at the start and in the village</h3><p>The crash right
+            after leaving the house. Players with these cards will get a build that shows where the card stops.</p></div></li>
+          <li class="n"><i class="mk n"></i><div><h3>Alt+Tab on Radeon</h3><p>A fix candidate for the device loss after
+            switching windows, to be confirmed on the player's machine.</p></div></li>
+          <li class="p"><i class="mk p"></i><div><h3>Radeon RX 9000 freezes</h3><p>The whole PC freezing on the newest
+            Radeon cards.</p></div></li>
+          <li class="p"><i class="mk p"></i><div><h3>Rare device loss on NVIDIA</h3><p>The occasional crash in the field
+            and the market.</p></div></li>
+        </ul>
+      </div>
+
+      <div class="sheet area">
+        <h2>Smoothness and frame rate</h2>
+        <ul class="items">
+          <li class="d"><i class="mk d"></i><div><h3>No more waiting on the graphics card</h3><p>A stall after frames is
+            gone. In the busy market on a 4-core processor the 1 % low went from <span class="num">41</span> to
+            <span class="num">56 fps</span>, frames over 25 ms from <span class="num">77</span> to
+            <span class="num">11</span>.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Faster everywhere we measured</h3><p>The market
+            <span class="num">97.5 → 100.4 fps</span>, the field <span class="num">96.8 → 98.7</span>, the village
+            <span class="num">110.7 → 112.4</span>, each with a higher 1 % low.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Steadier in the field</h3><p>Buffers are kept instead of made
+            again: the field's 1 % low <span class="num">60.9 → 66.4</span>.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Less processor load</h3><p>Helper threads sleep instead of
+            spinning: a quarter to half a core freed for the game.</p></div></li>
+          <li class="n"><i class="mk n"></i><div><h3>Less GPU work with DLSS and FSR</h3><p>Skipping steps whose result is
+            never shown.</p></div></li>
+          <li class="n"><i class="mk n"></i><div><h3>Movies faster on Radeon RX 7000 / 9000</h3><p>The game's video network
+            on the cards' matrix units.</p></div></li>
+          <li class="p"><i class="mk p"></i><div><h3>Using more processor cores</h3><p>Spreading the frame's work so strong
+            graphics cards stop waiting on one thread and 4-core processors keep up. The biggest step left.</p></div></li>
+          <li class="p"><i class="mk p"></i><div><h3>Fewer hitches the first time</h3><p>Getting what a new place needs
+            ready before you walk into it.</p></div></li>
+          <li class="p"><i class="mk p"></i><div><h3>Even frame pacing</h3><p>Frames shown at even intervals, not only at
+            a high average.</p></div></li>
+          <li class="p"><i class="mk p"></i><div><h3>Settings that fit your processor</h3><p>Thread counts chosen for the
+            CPU you have.</p></div></li>
+          <li class="p"><i class="mk p"></i><div><h3>Radeon: no shader preparation at every start</h3><p>And shadow maps
+            that reuse their memory.</p></div></li>
+          <li class="p"><i class="mk p"></i><div><h3>Faster updates</h3><p>Building a new version on your PC in less
+            time.</p></div></li>
+        </ul>
+      </div>
+
+      <div class="sheet area">
+        <h2>Memory</h2>
+        <ul class="items">
+          <li class="d"><i class="mk d"></i><div><h3>About 2.5 GB less memory</h3><p>Taken only when it is used; a save
+            loads 3 to 4 seconds sooner.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Half a gigabyte back on NVIDIA</h3><p>The shader cache is let go of
+            after the start.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Fewer texture swaps on small cards</h3><p>With the memory of a
+            4 GB card, textures thrown out and loaded again went down by about half.</p></div></li>
+          <li class="n"><i class="mk n"></i><div><h3>Texture quality that reaches the ground</h3><p>Half and Quarter now
+            shrink the largest ground textures too: <span class="num">0.4 – 0.7 GB</span> less in the field.</p></div></li>
+          <li class="p"><i class="mk p"></i><div><h3>4 GB cards under their budget</h3><p>Taking the rest of the way down,
+            where the driver and the game's own copies sit.</p></div></li>
+        </ul>
+      </div>
+
+      <div class="sheet area">
+        <h2>Shadows and picture</h2>
+        <ul class="items">
+          <li class="d"><i class="mk d"></i><div><h3>Shadow resolution setting</h3><p>1600, 2200 or 3072, Automatic by
+            video memory. At 3072 the shadows near you stay still as you walk instead of crawling.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Tree shadows on NVIDIA</h3><p>Full distance again, and less
+            shimmer in motion.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>The painted block puzzle</h3><p>The block tops show their picture
+            instead of a flat green.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Sharpness for DLSS, DLAA and FSR</h3><p>Each upscaler gets its own,
+            applied before the HUD; DLSS tries again if it fails to start.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>HUD on every frame with frame generation in HDR</h3><p>It no longer
+            drops out of the generated frames.</p></div></li>
+          <li class="n"><i class="mk n"></i><div><h3>Calmer distant shadows</h3><p>Smoothing the far shadows over frames:
+            about half the flicker when you turn.</p></div></li>
+          <li class="n"><i class="mk n"></i><div><h3>Far sunlight on Radeon RX 7000 / 9000</h3><p>A fix candidate for the
+            flicker, waiting for runs on those cards.</p></div></li>
+          <li class="n"><i class="mk n"></i><div><h3>Ghost portraits</h3><p>Very likely the same fix as the painted
+            blocks; being confirmed.</p></div></li>
+          <li class="n"><i class="mk n"></i><div><h3>Dark pause screens</h3><p>The wall behind the item board should be
+            lit.</p></div></li>
+          <li class="p"><i class="mk p"></i><div><h3>DLSS without smearing</h3><p>Proper motion for the hat and other
+            moving parts, and better handling of fire, water and particles.</p></div></li>
+          <li class="p"><i class="mk p"></i><div><h3>Radeon RX 6600 artefacts</h3><p>Red stripes near water and patterned
+            roads.</p></div></li>
+          <li class="p"><i class="mk p"></i><div><h3>HDR glow edges</h3><p>A glow that flickers in HDR instead of
+            shining.</p></div></li>
+        </ul>
+      </div>
+
+      <div class="sheet area">
+        <h2>Controls and comfort <small>what you asked for</small></h2>
+        <ul class="items">
+          <li class="d"><i class="mk d"></i><div><h3>Sprint on a stick press</h3><p>As a toggle, right in the
+            settings.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Instant text and camera speed</h3><p>Dialogue pages at once, and how
+            fast the stick turns the camera.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Voice language that sticks</h3><p>The voice follows its setting at
+            every start.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>16:10 screens</h3><p>The picture fills them, the HUD in
+            proportion.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>FSR 4 on more Radeon cards</h3><p>Wherever AMD's library runs
+            it.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>A stray click changes nothing</h3><p>The click that brings the window
+            back no longer flips a setting.</p></div></li>
+          <li class="n"><i class="mk n"></i><div><h3>DLSS Frame Generation on RTX 20 and 30</h3><p>Letting the game use it
+            where the card can run it.</p></div></li>
+          <li class="n"><i class="mk n"></i><div><h3>DualShock 4 right stick</h3><p>On some pads it moved the hero; a test
+            for the players who have it.</p></div></li>
+          <li class="p"><i class="mk p"></i><div><h3>Your controller on the controls page</h3><p>Xbox, PlayStation and
+            Steam Deck pictures in the game's own style.</p></div></li>
+          <li class="p"><i class="mk p"></i><div><h3>Quit from the game's own menu</h3><p>Where you expect it, with the
+            game's own wording.</p></div></li>
+          <li class="p"><i class="mk p"></i><div><h3>Achievements</h3><p>The game's own event log, shown the way
+            achievements are.</p></div></li>
+          <li class="p"><i class="mk p"></i><div><h3>Gyro that stays centred</h3><p>DualSense calibration at rest.</p></div></li>
+          <li class="p"><i class="mk p"></i><div><h3>High-DPI mice</h3><p>No frame rate drop from a fast-reporting
+            mouse.</p></div></li>
+        </ul>
+      </div>
+
+      <div class="sheet area">
+        <h2>Launcher, mods, Linux</h2>
+        <ul class="items">
+          <li class="d"><i class="mk d"></i><div><h3>Back to an earlier version</h3><p>Right from the launcher, checked
+            like an update.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Linux checks running again</h3><p>Every change is now built and
+            tested on Linux on our server, which already caught two bugs.</p></div></li>
+          <li class="n"><i class="mk n"></i><div><h3>Downloads that pick up where they stopped</h3><p>For DLSS and FSR,
+            when a connection drops.</p></div></li>
+          <li class="n"><i class="mk n"></i><div><h3>Linux and Steam Deck</h3><p>Together with abduznik
+            (GavlanWantSoul on Discord), who is already building and testing on a Deck; less memory needed there.</p></div></li>
+          <li class="p"><i class="mk p"></i><div><h3>Test builds from the launcher</h3><p>Opt in to try a fix before it is
+            released, go back in one click.</p></div></li>
+          <li class="p"><i class="mk p"></i><div><h3>More mod formats</h3><p>Mods in .rar and .7z, and setting up the game
+            from unpacked folders.</p></div></li>
+          <li class="p"><i class="mk p"></i><div><h3>Setup that never stalls</h3><p>The shader step finishing on every
+            machine.</p></div></li>
+        </ul>
+      </div>
+
+      <p class="rm-foot">Numbers come from our own runs on an RTX 5070 and on a 4-core setting of the same PC; your PC
+      will differ. Something missing? Tell us on Discord.</p>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="in">
+    <div>
+      <img src="/assets/logo-band.png" alt="Rekarina" width="360" height="66">
+      <p>Rekarina is an independent, non-commercial fan project. It is not affiliated with, endorsed by or sponsored by the game's publisher or any platform holder. All trademarks belong to their owners.</p>
+      <p>This site hosts no game files, dumps or keys. You need your own copy of the game.</p>
+      <p>Rekarina stands on <a href="https://github.com/valentderah/totk-pc-recomp" rel="noopener">the recompiler</a> by Valiantsin Dzerakh. Rekarina is free software under the <a href="https://www.gnu.org/licenses/gpl-3.0.html" rel="noopener">GNU General Public License, version 3</a> (GPL-3.0). This site sets no cookies and loads nothing from other sites.</p>
+    </div>
+    <nav aria-label="Links">
+      <a href="https://discord.gg/6N8PKr9zZA" rel="noopener">Discord</a>
+      <a href="/#help">Help</a>
+      <a href="/releases/">Releases</a>
+      <a href="https://git.rekarina.dev/rekarina/rekarina" rel="noopener">Source code</a>
+    </nav>
+  </div>
+</footer>
+<script>
+// the summary counts itself from the items, so the page never disagrees with its own list
+(function () {
+  var n = {d: 0, n: 0, p: 0}, all = 0;
+  document.querySelectorAll('.items li').forEach(function (li) {
+    var k = li.classList.contains('d') ? 'd' : li.classList.contains('n') ? 'n' : 'p';
+    n[k]++; all++;
+  });
+  ['d', 'n', 'p'].forEach(function (k) { var e = document.getElementById('n-' + k); if (e) e.textContent = n[k]; });
+  if (all) {
+    document.getElementById('b-d').style.width = (100 * n.d / all) + '%';
+    document.getElementById('b-n').style.width = (100 * n.n / all) + '%';
+  }
+  // each area gets the same bar as the top, under its heading, with its own counts
+  document.querySelectorAll('.area').forEach(function (area) {
+    var c = {d: 0, n: 0, p: 0}, t = 0;
+    area.querySelectorAll('.items li').forEach(function (li) {
+      c[li.classList.contains('d') ? 'd' : li.classList.contains('n') ? 'n' : 'p']++; t++;
+    });
+    if (!t) return;
+    var mini = document.createElement('div');
+    mini.className = 'mini';
+    mini.innerHTML = '<div class="bar"><i class="d" style="width:' + (100 * c.d / t) + '%"></i><i class="n" style="width:' +
+      (100 * c.n / t) + '%"></i></div><span>' + c.d + ' done &middot; ' + c.n + ' in progress &middot; ' + c.p + ' planned</span>';
+    area.querySelector('h2').after(mini);
+  });
+})();
+</script>
+</body>
+</html>
