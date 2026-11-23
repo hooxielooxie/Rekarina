@@ -16,6 +16,9 @@
 #pragma once
 
 void rec_begin(VkCommandBuffer cb, uint64_t fence);   // the submitting thread, sub_lock held; fence: the part's value
+// rec_begin for a command buffer the caller has not begun: the recorder begins it (1); 0: the recorder is off or
+// REKARINA_REC_BEGIN=0, and the caller begins cb, records what goes first, then calls rec_begin.
+int rec_begin_new(VkCommandBuffer cb, uint64_t fence);
 void rec_end(void);                   // waits for the recorder; no-op when rec_begin did not start it
 // The end of part cb: the breadcrumb crumb (0: none, vk_crumbs.c), then vkEndCommandBuffer, both made by the recorder
 // when it records cb, and the wait for it (1); otherwise rec_end and the breadcrumb, and the caller ends cb (0).

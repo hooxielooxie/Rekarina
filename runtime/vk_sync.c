@@ -959,7 +959,8 @@ static VkCommandBuffer chain_cb[CHAIN_MAX];
 static int chain_n;
 WEAK void vk_exec_par_join(void) {}
 
-VkCommandBuffer vk_sync_chain(int n, VkCommandBuffer *cbs) {
+VkCommandBuffer vk_sync_chain(int n, VkCommandBuffer *cbs) { return vk_sync_chain_ex(n, cbs, 1); }
+VkCommandBuffer vk_sync_chain_ex(int n, VkCommandBuffer *cbs, int begin) {
     VkCtx *c = vk_ctx();
     if (chain_n + n + 1 > CHAIN_MAX) return VK_NULL_HANDLE;
     VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -973,14 +974,16 @@ VkCommandBuffer vk_sync_chain(int n, VkCommandBuffer *cbs) {
     for (int i = 0; i < n; i++) {
         int k = claim_slot(c, cur_fence);   // may move slots[]: the handle is taken at once
         cbs[i] = chain_cb[chain_n++] = slots[k].cb;
-        vkBeginCommandBuffer(cbs[i], &bi);
+        if (begin) vkBeginCommandBuffer(cbs[i], &bi);
     }
     __atomic_fetch_add(&cb_serial, 1, __ATOMIC_RELAXED);
     cur_slot = claim_slot(c, cur_fence);
     VkCommandBuffer nc = slots[cur_slot].cb;
-    vkBeginCommandBuffer(nc, &bi);
+    if (!rec || !rec_begin_new(nc, cur_fence)) {   // the recorder begins it and makes the crumb after it in order
+        vkBeginCommandBuffer(nc, &bi);
+        if (rec) rec_begin(nc, cur_fence);
+    }
     vk_crumb(nc, VK_CRUMB_SUBMIT, cur_fence);
-    if (rec) rec_begin(nc, cur_fence);
     return nc;
 }
 
@@ -1078,6 +1081,11 @@ VkCommandBuffer vk_sync_split(void) {
     CmdSlot *s = take_slot(c, cur_fence);   // the submitted part keeps its slot until the value is reached
     VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    if (rec_begin_new(s->cb, cur_fence)) {   // the recorder begins it; the crumb and timestamps go through it in order
+        vk_crumb(s->cb, VK_CRUMB_SUBMIT, cur_fence);
+        ts_begin(s->cb);
+        return s->cb;
+    }
     vkBeginCommandBuffer(s->cb, &bi);
     vk_crumb(s->cb, VK_CRUMB_SUBMIT, cur_fence);
     ts_begin(s->cb);
@@ -1212,10 +1220,15 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
                                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     uint64_t t0 = perf_begin();
     test_stall();   // DEBUG-STALL
-    vkBeginCommandBuffer(s->cb, &bi);
-    vk_crumb(s->cb, VK_CRUMB_SUBMIT, fence);
-    ts_begin(s->cb);
-    rec_begin(s->cb, fence);
+    if (rec_begin_new(s->cb, fence)) {   // the recorder begins it; the crumb and timestamps go through it in order
+        vk_crumb(s->cb, VK_CRUMB_SUBMIT, fence);
+        ts_begin(s->cb);
+    } else {
+        vkBeginCommandBuffer(s->cb, &bi);
+        vk_crumb(s->cb, VK_CRUMB_SUBMIT, fence);
+        ts_begin(s->cb);
+        rec_begin(s->cb, fence);
+    }
     tl_recording = 1;
     int recorded = vk_exec_record(s->cb, handles, n, fence);
     tl_recording = 0;

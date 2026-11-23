@@ -60,7 +60,7 @@ static uint64_t now_ns(void) { return plat_now_ns(); }
 // ---- consumer
 
 typedef struct { volatile int32_t *ended; } A_EndAsync;
-typedef struct { VkCommandBuffer cb; } A_SetCb;
+typedef struct { VkCommandBuffer cb; int begin; } A_SetCb;   // begin: the recorder begins cb first (rec_begin_new)
 static int rec_async;   // producer: an R_EndAsync is queued and no drain came since: the recorder may still be busy
 static void exec_packet(uint32_t op, void *p);
 
@@ -148,7 +148,19 @@ void rec_drain(void) {
     rec_async = 0;
 }
 
-void rec_begin(VkCommandBuffer cb, uint64_t fence) {
+static int rec_begin_(VkCommandBuffer cb, uint64_t fence, int begin);
+void rec_begin(VkCommandBuffer cb, uint64_t fence) { rec_begin_(cb, fence, 0); }
+
+// rec_begin for a command buffer not begun yet: with the recorder on, it begins cb itself (a begin resets the slot's
+// last recording, the driver's most costly call per part), and the caller's breadcrumb and timestamps after this go
+// through it too; 1. 0: the recorder is off (or REKARINA_REC_BEGIN=0): the caller begins cb first and calls rec_begin.
+int rec_begin_new(VkCommandBuffer cb, uint64_t fence) {
+    static int on = -1;
+    if (on < 0) on = rt_knob("REC_BEGIN", "1");
+    return on && rec_begin_(cb, fence, 1);
+}
+
+static int rec_begin_(VkCommandBuffer cb, uint64_t fence, int begin) {
     static int mode = -1;
     if (mode < 0) {
         // Default off on AMD GPUs. With the recorder those drivers lost the device or hung the GPU at startup on
@@ -186,13 +198,14 @@ void rec_begin(VkCommandBuffer cb, uint64_t fence) {
             }
         }
     }
-    RS_.parts++;
-    if (!RT_KNOB_ON(mode)) return;
+    if (!begin) RS_.parts++;
+    if (!RT_KNOB_ON(mode)) return 0;
+    if (begin) RS_.parts++;
     RS_.parts_on++;
     prod_cb = cb;
-    if (rec_async) {   // the part before ended without a wait (rec_end_async): the recorder takes cb when it gets here
+    if (rec_async || begin) {   // the part before ended without a wait (rec_end_async): the recorder takes cb when it gets here
         A_SetCb *a = put(R_SetCb, sizeof *a);
-        a->cb = cb;
+        a->cb = cb, a->begin = begin;
         pub();
     } else {
         rec_cb = cb;   // the recorder is idle: rec_end drained it
@@ -200,6 +213,7 @@ void rec_begin(VkCommandBuffer cb, uint64_t fence) {
     __atomic_store_n(&part_h0, put_h, __ATOMIC_RELEASE);
     __atomic_store_n(&part_fence, fence, __ATOMIC_RELEASE);
     rec_live = 1;
+    return 1;
 }
 
 void rec_end(void) {
@@ -942,6 +956,11 @@ static void exec_packet(uint32_t op, void *p) {
     }
     case R_SetCb: {
         A_SetCb *a = p;
+        if (a->begin) {
+            VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                           .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+            vkBeginCommandBuffer(a->cb, &bi);
+        }
         rec_cb = a->cb;
         break;
     }

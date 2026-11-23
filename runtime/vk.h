@@ -467,6 +467,8 @@ int vk_mem_early_results(VkCommandBuffer cb, int *bound);   // REKARINA_WB_EARLY
 void vk_completion_add_result(uint64_t fence, void (*fn)(void *), void *arg);   // a CPU-visible side effect (vk_sync.c)
 int vk_sync_results_sent(void);          // the submission being recorded has issued its results point
 VkCommandBuffer vk_sync_chain(int n, VkCommandBuffer *cbs);   // the part goes on in n command buffers for other threads and a new one
+// The same, the n command buffers not begun when begin is 0: the threads that record them begin them (vk_exec.c par_run).
+VkCommandBuffer vk_sync_chain_ex(int n, VkCommandBuffer *cbs, int begin);
 int vk_sync_chain_pending(void);         // command buffers the part being recorded holds beside the current one
 void vk_exec_par_join(void);             // vk_exec.c: every chained command buffer is recorded and ended
 uint64_t vk_sync_cb_serial(void);        // changes whenever the replay starts a command buffer (its state is unset)

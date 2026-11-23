@@ -83,6 +83,7 @@ typedef struct {
     uint32_t updn, useq;                 // inline uniform updates noted and snapshot drops by them at the handout
     uint32_t pass_step;                  // pass marks: the step of the stretch's pass in its submission
     uint16_t chunk, nchunks;             // pass marks: this chunk's place in the stretch, the chunks asked for
+    uint8_t begin;                       // the thread that records cb begins it (REKARINA_PAR_BEGIN)
 } ParJob;
 static struct {
     int threads;                         // -1: not read; 0: off
@@ -1490,6 +1491,11 @@ static int chunk_log_on(void) {
 
 // Records one chunk into its command buffer; any thread.
 static void par_run(ParJob *j) {
+    if (j->begin) {   // REKARINA_PAR_BEGIN: the begin (the reset of the slot's last recording) on this thread
+        VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        vkBeginCommandBuffer(j->cb, &bi);
+    }
     VkExec *ex = &PX;
     *ex = j->st;
     ex->cb = j->cb;
@@ -1851,7 +1857,12 @@ static const op_hdr *par_try(VkExec *ex, const op_hdr *h) {
             if (__atomic_load_n(&PAR.asleep[i], __ATOMIC_SEQ_CST)) plat_event_set(&PAR.ev[i]);
     vk_exec_draw_par_prepare(ex);
     VkCommandBuffer cbs[PAR_CHUNKS];
-    VkCommandBuffer next = vk_sync_chain(want, cbs);
+    // REKARINA_PAR_BEGIN=1: the chunks' command buffers are begun by the threads that record them. A begin resets the
+    // slot's last recording: in the village's replay-thread profile (agent F, 2026-11-17) vk_sync_chain's driver time,
+    // the begins with the end of the replay's own command buffer, was 2.3 % of the thread's samples.
+    static int pbegin = -1;
+    if (pbegin < 0) pbegin = rt_knob("PAR_BEGIN", "0");
+    VkCommandBuffer next = vk_sync_chain_ex(want, cbs, !pbegin);
     if (!next) rt_fatal("vk: no room in the part for %d chunks", want);
     ex->cb = next;
     ex->dirty = VK_EXEC_DIRTY_ALL;
@@ -1879,7 +1890,7 @@ static const op_hdr *par_try(VkExec *ex, const op_hdr *h) {
         j->st = *ex, j->from = (first_op), j->to = NULL, j->cb = cbs[k];                                                    \
         j->crumb = crumb0 ? crumb0 | (uint32_t)(k & 15) : 0;                                                                \
         j->asof = asof_mark, j->updn = upd_mark, j->useq = useq_mark;                                                       \
-        j->pass_step = pstep, j->chunk = (uint16_t)k, j->nchunks = (uint16_t)want;                                          \
+        j->pass_step = pstep, j->chunk = (uint16_t)k, j->nchunks = (uint16_t)want, j->begin = (uint8_t)pbegin;            \
         j->slot = PAR.slots + PAR.nslots, j->cond = PAR.conds + PAR.nconds;                                                 \
         memcpy(j->ca, PAR.ca, sizeof j->ca), j->da = PAR.da, j->sa = PAR.sa, j->ri = PAR.ri;                                \
         j->ri.pColorAttachments = j->ca;                                                                                    \
@@ -1930,7 +1941,14 @@ static const op_hdr *par_try(VkExec *ex, const op_hdr *h) {
     __atomic_store_n(&j->to, e, __ATOMIC_RELEASE);
     __atomic_store_n(&PAR.walked, e, __ATOMIC_RELEASE);
     k++;
-    for (int i = k; i < want; i++) vkEndCommandBuffer(cbs[i]);   // not used by the walk: empty, but part of the batch
+    for (int i = k; i < want; i++) {   // not used by the walk: empty, but part of the batch
+        if (pbegin) {
+            VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                           .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+            vkBeginCommandBuffer(cbs[i], &bi);
+        }
+        vkEndCommandBuffer(cbs[i]);
+    }
     vk_par_walk = 0;
     vk_exec_op_window++;                 // resets and reports end a stretch of ops that write no memory
     // The pass ends in the bookkeeping: targets written, the predicate copies of the stretch's reports, which go into
