@@ -2519,7 +2519,67 @@ static uint64_t *ht_pub;                      // the newest finished reading: a 
 static uint32_t ht_gen, ht_taken;             // readings finished / taken in by the replay (tex_lock)
 static uint64_t ht_frame;                     // the frame the newest reading finished in
 static uint8_t samp_reg[4096];                // registered sampler ids (racy reads by the thread: a late id is seen next time)
-static struct { uint64_t scans, bytes, words, fails, ids, marked, revived; } HS;   // since the last perf line
+static struct { uint64_t scans, bytes, words, fails, ids, marked, revived, cut, cut_bytes; } HS;   // since the last perf line
+
+// ---- the light table cut at the game's count (REKARINA_HT_COUNT=1; unset or 0: every word, as before)
+// One of the handle tables is the game's light table: a 16-byte header, word 0 the number of lights this frame and word 2
+// the capacity, then records of HT_LT_REC bytes, each with its shadow map's handle in one column. The game fills as
+// many records as the frame has lights (a handful in the forest, about 20 in the Market by day, up to 40 at night); the
+// records behind them are leftovers of earlier frames, whose handles name slots the game has released and given to other
+// textures since. Read as handles, they kept those textures in use and brought evicted ones back (Longshot's 3.2
+// changes, b9bd74a2, found its re-upload storms there: 6-11 GB in the 5 s after the pause menu). A table is taken for
+// one only when it says so: the capacity is the buffer's size in whole records past the header (rounded down), the
+// count is not over it, and the live records have a handle-shaped word in one column. Then only the records under the
+// largest count of its last HT_LT_KEEP readings (about 2 s) are read: a light that comes back keeps its texture.
+#define HT_LT_REC 96
+#define HT_LT_KEEP 8
+static struct { uint64_t addr; uint32_t n[HT_LT_KEEP]; uint8_t ni, ok; } ht_lt[HT_N];   // ht_main only
+
+static int ht_count_on(void) {
+    static int on = -1;
+    if (on < 0) on = rt_knob("HT_COUNT", "0");
+    return on;
+}
+
+// The bytes of table [addr, addr + size) to read: size, or for a light table the header and its live records.
+static uint64_t ht_light_cut(uint64_t addr, uint64_t size, const uint8_t *head, size_t have) {
+    if (size < 16 + 2 * HT_LT_REC || have < 16) return size;
+    uint32_t w[3];
+    memcpy(w, head, sizeof w);
+    uint32_t n = w[0], cap = w[2];
+    if (cap < 2 || n > cap || (size - 16) / HT_LT_REC != cap) return size;
+    int s = -1;
+    for (int i = 0; i < HT_N && s < 0; i++)
+        if (ht_lt[i].addr == addr) s = i;
+    if (s < 0) {   // a table not seen before takes the slot of one gone, else the first
+        for (int i = 0; i < HT_N && s < 0; i++)
+            if (!ht_lt[i].addr) s = i;
+        if (s < 0) s = (int)(addr >> 4) % HT_N;
+        memset(&ht_lt[s], 0, sizeof ht_lt[s]);
+        ht_lt[s].addr = addr;
+    }
+    if (n) {   // the handle column: one word offset where every live record read here has a handle
+        uint32_t k_max = n < 8 ? n : 8;
+        if (16 + (uint64_t)k_max * HT_LT_REC > have) return size;
+        int col = 0;
+        for (uint32_t j = 0; j < HT_LT_REC && !col; j += 4) {
+            uint32_t k = 0;
+            for (; k < k_max; k++) {
+                uint32_t v;
+                memcpy(&v, head + 16 + k * HT_LT_REC + j, 4);
+                if (!v || !samp_reg[v >> 20]) break;
+            }
+            col = k == k_max;
+        }
+        ht_lt[s].ok = (uint8_t)col;
+    }
+    if (!ht_lt[s].ok) return size;
+    ht_lt[s].n[ht_lt[s].ni++ % HT_LT_KEEP] = n;
+    uint32_t m = 0;
+    for (int i = 0; i < HT_LT_KEEP; i++)
+        if (ht_lt[s].n[i] > m) m = ht_lt[s].n[i];
+    return 16 + (uint64_t)m * HT_LT_REC;
+}
 
 static void ht_main(void *arg) {
     (void)arg;
@@ -2538,7 +2598,7 @@ static void ht_main(void *arg) {
             if (htab[i].addr && now - htab[i].frame <= HT_KEEP_FRAMES) t[n++] = htab[i];
         plat_mutex_unlock(&ht_lock);
         memset(bits, 0, HT_IDS / 8);
-        uint64_t bytes = 0, words = 0, fails = 0;
+        uint64_t bytes = 0, words = 0, fails = 0, cuts = 0, cut_bytes = 0;
         for (int i = 0; i < n; i++) {
             uint64_t size = t[i].size < HT_TABLE_MAX ? t[i].size : HT_TABLE_MAX;
             for (uint64_t off = 0; off < size; off += CHUNK) {
@@ -2552,6 +2612,14 @@ static void ht_main(void *arg) {
                         pn = 4096 - (size_t)((t[i].addr + off + pg) & 4095);   // up to the page's end
                         if (pn > m - pg) pn = m - pg;
                         if (!plat_mem_read(t[i].addr + off + pg, buf + pg, pn)) memset(buf + pg, 0, pn), fails++;
+                    }
+                }
+                if (!off && ht_count_on()) {   // REKARINA_HT_COUNT: a light table is read up to its live records
+                    uint64_t cut = ht_light_cut(t[i].addr, size, buf, m);
+                    if (cut < size) {
+                        cuts++, cut_bytes += size - cut;
+                        size = cut;
+                        if (m > cut) m = (size_t)cut;
                     }
                 }
                 bytes += m;
@@ -2568,7 +2636,7 @@ static void ht_main(void *arg) {
         if (!ht_pub) ht_pub = calloc(HT_IDS / 8, 1);
         if (ht_pub) memcpy(ht_pub, bits, HT_IDS / 8), ht_gen++;
         ht_frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
-        HS.scans++, HS.bytes += bytes, HS.words += words, HS.fails += fails;
+        HS.scans++, HS.bytes += bytes, HS.words += words, HS.fails += fails, HS.cut += cuts, HS.cut_bytes += cut_bytes;
         plat_mutex_unlock(&ht_lock);
     }
 }
@@ -6864,11 +6932,13 @@ void vk_texture_new_submit(void) {
             int nt = 0;
             for (int i = 0; i < HT_N; i++) nt += htab[i].addr && (int64_t)(f * 60 - htab[i].frame) <= HT_KEEP_FRAMES;
             rt_log("perf: frame %llu: handle tables: %d read, %llu readings of %.1f MiB each, %llu handle-like words a reading, "
-                   "%llu reads failed; slots named %llu a reading, entries kept in use %llu, evicted ones brought back %llu",
+                   "%llu reads failed; slots named %llu a reading, entries kept in use %llu, evicted ones brought back %llu; "
+                   "light tables cut at their count %.1f a reading (%.1f KiB left out each, REKARINA_HT_COUNT)",
                    (unsigned long long)f * 60, nt, (unsigned long long)HS.scans, HS.scans ? HS.bytes / 1048576.0 / HS.scans : 0.0,
                    (unsigned long long)(HS.scans ? HS.words / HS.scans : 0), (unsigned long long)HS.fails,
                    (unsigned long long)(HS.scans ? HS.ids / HS.scans : 0), (unsigned long long)(HS.scans ? HS.marked / HS.scans : 0),
-                   (unsigned long long)HS.revived);
+                   (unsigned long long)HS.revived, HS.scans ? (double)HS.cut / HS.scans : 0.0,
+                   HS.cut ? HS.cut_bytes / 1024.0 / HS.cut : 0.0);
             memset(&HS, 0, sizeof HS);
             plat_mutex_unlock(&ht_lock);
         }
