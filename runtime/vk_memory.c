@@ -618,7 +618,8 @@ static void mirror_drop_now(VkCtx *c, PoolRec *r) {
         gone[i].a = r->da[1], gone[i].n = rec_span(r, 1), gone[i].lo = r->lo, gone[i].at_ns = plat_now_ns();
         gone[i].which = 1, gone[i].kind = (uint8_t)r->kind;
     }
-    vmaDestroyBuffer(c->vma, r->mbuf, r->malloc_);
+    if (r->msparse) sparse_destroy(c, r);   // (its bitmap stays until the record goes: a late look reads "no memory")
+    else vmaDestroyBuffer(c->vma, r->mbuf, r->malloc_);
     r->mbuf = VK_NULL_HANDLE, r->malloc_ = NULL, r->da_of[1] = VK_NULL_HANDLE;
 }
 static Quar *quar;
@@ -1560,12 +1561,31 @@ static VkMemGen reg_max[RT_ADDRESS_LIMIT >> REG_SHIFT];
 // mirror summary, all consumers together; the queries that found written pages (they also flush TLBs) apart.
 static uint64_t ww_calls, ww_bytes, ww_ticks, ww_dirty_calls, ww_dirty_ticks, ww_pages;
 
+// DEBUG-WWCLASS (REKARINA_TRACE=perf): whose pages the queries find written. A 2 MiB region also holds guest memory
+// outside any pool, and each written page a query reports is reset by it (0.33 us a page at the Market, 2,007 pages a
+// frame, where the mirrors took 663). The pages found in the first eight frames of every 600 are kept here and sorted
+// by owner with the mirror statistics (wwclass_log).
+#define WWC_N 32768
+static uint64_t wwc_page[WWC_N];
+static uint32_t wwc_n, wwc_frames, wwc_lost;
+static uint64_t wwc_frame = ~0ull;
+static void wwc_note(const uint64_t *pg, uint64_t n) {   // gen_lock held exclusively
+    uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    if (f % 600 >= 8) return;
+    if (f != wwc_frame) wwc_frame = f, wwc_frames++;
+    for (uint64_t i = 0; i < n; i++) {
+        if (wwc_n < WWC_N) wwc_page[wwc_n++] = pg[i];
+        else wwc_lost++;
+    }
+}
+
 static uint64_t ww_query(uint64_t addr, uint64_t size) {
     uint64_t t0 = qpc();
     uint64_t n = mem_written_pages(addr, size, gen_pages, sizeof gen_pages / sizeof *gen_pages);
     uint64_t dt = qpc() - t0;
     ww_ticks += dt, ww_calls++, ww_bytes += size;
     if (n && n != UINT64_MAX) ww_dirty_calls++, ww_dirty_ticks += dt, ww_pages += n;
+    if (n && n != UINT64_MAX && (rt_trace & RT_TRACE_PERF)) wwc_note(gen_pages, n);   // DEBUG-WWCLASS
     return n;
 }
 
@@ -3632,7 +3652,7 @@ static void cen_log(uint64_t frame) {
     plat_mutex_unlock_shared(&pool_lock);
 }
 
-// ---- Partial mirrors (REKARINA_MIRROR_SPARSE=1; off by default until proven)
+// ---- Partial mirrors (REKARINA_MIRROR_SPARSE=auto|0|1; auto: on with NVIDIA's driver, where they were measured)
 // A mirror used to be a device-local buffer of its pool's whole size, made at the pool's first binding and filled with
 // one copy. At the Market on a 4 GB card the mirrors held 1.06 to 1.13 GiB that no eviction could touch, and the census
 // (DEBUG-MIRCENSUS above) showed what of it the GPU is known to use: of the three pools flagged SHADER_CODE (the game's
@@ -3679,11 +3699,15 @@ static struct {
 static int sparse_on(void) {
     if (SP.on < 0) {
         VkCtx *c = vk_ctx();
-        int want = rt_knob("MIRROR_SPARSE", "0");
+        // auto (the default): NVIDIA's driver, where the runs were made (the Market route, a long tour of seven
+        // arrivals with the use check, a run beside a program holding 8 GB: 666 MiB of pools kept 312 MiB resident, the
+        // frame rate as before). Other drivers' sparse buffers are not measured yet: 1 turns it on there.
+        const char *sm = cfg_get("REKARINA_MIRROR_SPARSE");   // (a number: rt_knob would read 2 as 1)
+        int want = sm && *sm && strcmp(sm, "auto") ? atoi(sm) : c && c->props.vendorID == 0x10de && !vk_caps.mesa;
         SP.on = want && c && c->has_sparse_buffer && c->has_buffer_device_address && !mirror_verify;
         sp_zero_test = SP.on && want == 2;
         if (want)
-            rt_log("mem: partial mirrors %s (REKARINA_MIRROR_SPARSE=%d): pools of %llu MiB and more keep video memory only "
+            rt_log("mem: partial mirrors %s (REKARINA_MIRROR_SPARSE=%d; 0 keeps whole mirrors): pools of %llu MiB and more keep video memory only "
                    "under the 64 KiB pieces in use%s", SP.on ? "on" : "not available on this device", want,
                    (unsigned long long)(PIECES_MIN_POOL >> 20),
                    sp_zero_test ? "; TEST: loads by address from pieces without memory read zeros" : "");
@@ -3888,6 +3912,41 @@ int vk_mem_sparse_wait(VkSemaphoreSubmitInfo *out) {
                                    .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
     SP.wait_val = 0;
     return 1;
+}
+
+// DEBUG-WWCLASS: the sampled written pages by owner (a page counts for the first pool that overlaps it).
+static void wwclass_log(uint64_t frame) {
+    static uint64_t last;
+    if (!(rt_trace & RT_TRACE_PERF) || frame / 600 == last) return;
+    last = frame / 600;
+    plat_mutex_lock(&gen_lock);
+    uint32_t n = wwc_n, fr = wwc_frames, lost = wwc_lost;
+    uint64_t *pg = n ? malloc((size_t)n * sizeof *pg) : NULL;
+    if (pg) memcpy(pg, wwc_page, (size_t)n * sizeof *pg);
+    wwc_n = wwc_frames = wwc_lost = 0;
+    plat_mutex_unlock(&gen_lock);
+    if (!pg || !fr) { free(pg); return; }
+    // 0 a pool with a mirror; 1 an imported pool without one; 2 another pool (the runtime's own memory); 3 no pool
+    uint64_t c[4] = {0}, small = 0;
+    plat_mutex_lock_shared(&pool_lock);
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t a = pg[i], e = a + (1ull << GEN_PAGE_SHIFT);
+        int cls = 3;
+        for (int k = pidx_upper(&pool_index, e - 1) - 1; k >= 0 && pool_index.maxhi[k] > a; k--) {
+            if (pool_index.e[k].hi <= a || pool_index.e[k].lo >= e) continue;
+            const PoolRec *r = pool_index.e[k].buf;
+            cls = r->kind != POOL_IMPORT ? 2 : r->mstate == MS_ON ? 0 : 1;
+            if (cls == 0 && r->import_hi - r->import_lo <= (2u << 20)) small++;
+            break;
+        }
+        c[cls]++;
+    }
+    plat_mutex_unlock_shared(&pool_lock);
+    free(pg);
+    rt_log("mem: WWCLASS frame %llu: written pages the queries found, per frame over %u frames: %.0f in pools with a mirror "
+           "(%.0f of them in pools of 2 MiB or less), %.0f in imported pools without one, %.0f in other pools, %.0f in no "
+           "pool; %u not kept", (unsigned long long)frame, fr, (double)c[0] / fr, (double)small / fr, (double)c[1] / fr,
+           (double)c[2] / fr, (double)c[3] / fr, lost);
 }
 
 static void sparse_log(uint64_t frame) {   // with the mirror statistics (mirror_log), every 600 frames
@@ -6665,6 +6724,7 @@ static void mirror_log(uint64_t frame) {
     host_bind_log(frame, f);
     cen_log(frame);   // DEBUG-MIRCENSUS
     sparse_log(frame);
+    wwclass_log(frame);   // DEBUG-WWCLASS
     {   // DEBUG-SYNCCLASS
         static uint64_t last;
         if ((rt_trace & RT_TRACE_PERF) && frame / 600 != last) {
