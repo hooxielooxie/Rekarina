@@ -412,12 +412,15 @@ def write_png(path, img):
 
 
 # ---- the shadow
-# The game's shadow of its picture, measured on its own pair: the picture's silhouette blurred by a Gaussian of 48
-# picture pixels, 0.01..0.30 of that stretched to 0..183, sampled on the shadow's texels (texel x covers picture
-# x = 1.5 * x - 80: the pane shows the 440 texels at 1.5 times their size and mirrored, its middle on the picture's;
-# y = 1.5 * y - 97: the shadow's node sits 2 units under the picture's, its 870 units on the picture's 680).
-# Mean difference from the game's own: 2 % of its range.
-SHADOW_SIGMA, SHADOW_LO, SHADOW_HI, SHADOW_MAX = 48.0, 0.01, 0.30, 183
+# The game's shadow of its picture, as its own pair shows it on the page: the picture's silhouette blurred by a
+# Gaussian of 78 picture pixels, 0.10..0.38 of that stretched to 0..172, sampled on the shadow's texels (texel x covers
+# picture x = 1.5 * x - 80: the pane shows the 440 texels at 1.5 times their size and mirrored, its middle on the
+# picture's; y = 1.5 * y - 97: the shadow's node sits 2 units under the picture's, its 870 units on the picture's 680).
+# Fitted on the shadow's value against the distance from the outline on the page, the game's own shadow of its own
+# picture the bound: ours is nowhere darker and no wider (at 1440p, 4-16 px out 163-147 against the game's 169-149,
+# 50-60 px 12 against 18, 60-75 px 1.4 against 1.7). An earlier fit on the texels alone (48, 0.01..0.30, 183) was up
+# to 4 points of darkening darker within 24 px of the outline and fell off sooner (in-game shots, 2026-11-24).
+SHADOW_SIGMA, SHADOW_LO, SHADOW_HI, SHADOW_MAX = 78.0, 0.10, 0.38, 172
 SHADOW_SCALE, SHADOW_X0, SHADOW_Y0 = 1.5, -80.0, -97.0
 
 
