@@ -1200,9 +1200,9 @@ SHADER_SHARD = re.compile(r'[0-9a-f]{2}$')   # tools/pack_shader_cache.py SHARD:
 
 
 def has_loose_shader_files(cache):
-    """Whether a shader cache holds files tools/pack_shader_cache.py would fold into its pack: stops at the first one.
-    The game writes them into one folder per first byte of the name (<cache>/<2 hex digits>, in/<2 hex digits>);
-    versions before 2.0 wrote them into the cache and in/ themselves."""
+    """Whether a shader cache holds what tools/pack_shader_cache.py would fold into its pack: the game's store, or a
+    loose file (stops at the first one): in the cache and in/ themselves (versions before 2.0), or in one folder per
+    first byte of the name (<cache>/<2 hex digits>, in/<2 hex digits>)."""
     def any_in(folder, loose):
         """A loose file in folder or in one of its folders of loose files."""
         try:
@@ -1220,6 +1220,11 @@ def has_loose_shader_files(cache):
         except OSError:
             pass
         return False
+    try:   # the game's store of what it translated since the pack (runtime/gfx_shader.c, section "the store")
+        if (cache / 'shader-cache.added').stat().st_size > 0:
+            return True
+    except OSError:
+        pass
     return any_in(cache, LOOSE_SHADER_FILE.match) or any_in(cache / 'in', lambda n: n.endswith('.in'))
 
 

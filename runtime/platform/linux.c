@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -1533,6 +1534,18 @@ PlatFile *plat_fs_open(const char *path, int write, int *err) {
 
 PlatFile *plat_fs_create(const char *path, int *err) {
     int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (fd < 0 && err) *err = fs_err(errno);
+    return fd < 0 ? NULL : (PlatFile *)(intptr_t)(fd + 1);
+}
+
+// An advisory lock (flock) stands for Windows' share mode: every writer of these files takes it, readers do not.
+PlatFile *plat_fs_open_sole(const char *path, int *err) {
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB)) {
+        int e = errno;
+        close(fd);
+        fd = -1, errno = e == EWOULDBLOCK ? EBUSY : e;
+    }
     if (fd < 0 && err) *err = fs_err(errno);
     return fd < 0 ? NULL : (PlatFile *)(intptr_t)(fd + 1);
 }

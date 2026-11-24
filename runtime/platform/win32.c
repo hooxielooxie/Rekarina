@@ -1600,6 +1600,11 @@ PlatFile *plat_fs_open(const char *path, int write, int *err) {
 
 PlatFile *plat_fs_create(const char *path, int *err) { return fs_open(path, GENERIC_WRITE, 0, CREATE_NEW, err); }
 
+// Others may read (FILE_SHARE_READ) but not write: a second writer's open fails with a sharing violation.
+PlatFile *plat_fs_open_sole(const char *path, int *err) {
+    return fs_open(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, OPEN_ALWAYS, err);
+}
+
 int64_t plat_file_pwrite(PlatFile *f, const void *buf, uint32_t n, uint64_t off) {
     static __thread HANDLE ev;
     if (!ev && !(ev = CreateEventW(NULL, TRUE, FALSE, NULL))) return -1;

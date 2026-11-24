@@ -119,6 +119,56 @@ class PackTest(unittest.TestCase):
         self.sharded('later')   # a translation in play after the pack: found again
         self.assertTrue(oot.has_loose_shader_files(self.cache))
 
+    def store(self, records, cut=0):
+        """The game's store as runtime/gfx_shader.c store_put writes it: (kind, name hex, bytes, compress) records,
+        each a 48-byte head and its stored bytes in shader-cache.added, an entry each in shader-cache.added.idx; cut:
+        bytes chopped off the data's end (a run that ended inside a write)."""
+        import zlib
+        data, ix = bytearray(), bytearray(b'TKSAIDX1' + bytes(8))
+        for kind, nm, raw, squeeze in records:
+            word, body = kind, raw
+            if squeeze:
+                word, body = kind | psc.ZSTD, psc.zstandard.ZstdCompressor(level=3).compress(raw)
+            nb = bytes.fromhex(nm)
+            ix += struct.pack('<32sIIQ', nb, word, len(body), len(data))
+            data += struct.pack('<II32sII', psc.STORE_MAGIC, word, nb, len(body), zlib.crc32(body)) + body
+        (self.cache / psc.STORE).write_bytes(bytes(data[:len(data) - cut]))
+        (self.cache / psc.STORE_IDX).write_bytes(bytes(ix))
+
+    def test_the_games_store_is_folded_in_and_removed(self):
+        """The store (runtime/gfx_shader.c, section "the store"): its records go into the pack (a compressed one as it
+        is), a later record of a name wins, a damaged one and one a crash cut short are left out, a loose file wins over
+        a stored one; the store's two files are deleted, and the launcher sees a store as something to fold in."""
+        sys.path.insert(0, str(ROOT))
+        from installer import oot
+        old = self.shader('packed')
+        psc.pack(self.cache)
+        big = b'\x03\x02\x23\x07' + bytes(4000)
+        bad, cut, loose = name('bad'), name('cut'), self.shader('loose')
+        self.store([(1, name('s1'), big, True), (2, name('s1'), b'{"s":1}', False), (3, name('u1'), USE, False),
+                    (4, name('i1'), b'TKSIstored', False), (2, name('s1'), b'{"s":2}', False),   # the later one wins
+                    (2, old, b'{"newer":1}', False), (2, loose, b'{"stored":1}', False),
+                    (1, bad, b'\x03\x02\x23\x07bad', False), (1, cut, big, False)], cut=10)
+        raw = bytearray((self.cache / psc.STORE).read_bytes())
+        raw[raw.index(b'\x03\x02\x23\x07bad') + 5] ^= 1   # the record of bad no longer matches its CRC
+        (self.cache / psc.STORE).write_bytes(bytes(raw))
+        n, new, skipped, _ = psc.pack(self.cache)
+        got = read_pack(self.cache / psc.PACK)
+        self.assertEqual(got[(1, name('s1'))], big)
+        self.assertEqual(stored_kind(self.cache / psc.PACK, 1, name('s1')) & psc.ZSTD, psc.ZSTD)
+        self.assertEqual(got[(2, name('s1'))], b'{"s":2}')
+        self.assertEqual(got[(3, name('u1'))], USE)
+        self.assertEqual(got[(4, name('i1'))], b'TKSIstored')
+        self.assertEqual(got[(2, old)], b'{"newer":1}')    # the store over the pack
+        self.assertEqual(got[(2, loose)], b'{"x":1}')      # a loose file over the store
+        self.assertNotIn((1, bad), got)
+        self.assertNotIn((1, cut), got)
+        self.assertEqual(new, 4 + 5)                        # the loose shader's four files, five stored entries won
+        self.assertFalse((self.cache / psc.STORE).exists() or (self.cache / psc.STORE_IDX).exists())
+        self.assertFalse(oot.has_loose_shader_files(self.cache))
+        self.store([(4, name('later'), b'TKSIlater', False)])   # a translation in play after the pack
+        self.assertTrue(oot.has_loose_shader_files(self.cache))
+
     def test_it_counts_its_files_for_the_setups_time_left(self):
         """The "N of M files" lines (Say), which installer/oot.py pack_counter turns into the counter of the phase
         'pack': the files packed, then the loose ones removed, the last line at the total."""

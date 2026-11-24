@@ -66,10 +66,13 @@ loads the saves 1.4.3 wrote.
    patches and the shaders (`tools/make_romfs_patches.py`, `tools/prepare_shaders.py`,
    `totk.exe --prepare-shaders`) in the install folder, then fold the shader cache's loose files (four per shader, about
    117,000) into `shader-cache/shader-cache.pack` (`tools/pack_shader_cache.py`). totk.exe reads the pack first and
-   writes the translations it makes in play as loose files; running the tool again with the game closed folds those in.
-   The loose files lie in one folder per first byte of their names (`shader-cache/<2 hex digits>`,
-   `shader-cache/in/<2 hex digits>`; `runtime/gfx_shader.c`, section "loose files"): Wine and Proton read a whole
-   folder for every name that is not in it, and one folder of 250,000 files made a Proton setup's shader step 7.2 hours.
+   appends the translations it makes to one file, the store (`shader-cache/shader-cache.added` and its `.idx`;
+   `runtime/gfx_shader.c`, section "the store"), as Longshot and ReLink keep theirs; running the tool again with the
+   game closed folds the store in and deletes it. Versions before 2.0 wrote four loose files per shader, which the game
+   and the tool still read: Wine and Proton read a whole folder for every name that is not in it, a translation made
+   about eight such names, and one folder of 250,000 files made a Proton setup's shader step 7.2 hours. A second copy
+   of the game on a folder whose store the first holds writes loose files, one folder per first byte of the name
+   (`shader-cache/<2 hex digits>`, `shader-cache/in/<2 hex digits>`).
    The patches are written four times: `romfs-patches`, `romfs-patches-xbox` and `romfs-patches-xbox-label`
    (`--prompts`: Xbox button prompts for `prompts = xbox`, the first for `pad_layout = nintendo`, the second for `xbox`
    and `auto`), and `romfs-patches-pc` (keyboard and mouse prompts for `prompts = pc`). The three prompt folders are

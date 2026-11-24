@@ -18,10 +18,12 @@
 // (64 hex digits) overrides it. A translator change therefore changes every cache key without a hand-made KEY_VERSION
 // bump; KEY_VERSION is for changes on this side (key layout, how the output is used).
 //
-// Pack: tools/pack_shader_cache.py folds the .spv, .res.json, .use and in/*.in files into <cache>/shader-cache.pack
-// (one file instead of four per shader: ~117,000 files after an install) and deletes them; the installer runs it after
-// preparing the shaders. The pack is read-only here. Every read looks in the pack first and then for the loose file,
-// and new translations are written as loose files as before, until the tool runs again (section "cache pack").
+// Pack and store: tools/pack_shader_cache.py folds what was translated into <cache>/shader-cache.pack (section "cache
+// pack"); the installer runs it after preparing the shaders. The pack is read-only here. New translations go into the
+// store, one file this process appends to (section "the store"), and the tool folds that in too. The loose files of
+// versions before it (.spv, .res.json, .use, in/*.in, four per shader) are read and folded in as well, and written
+// when the store cannot be (a second process on the folder). Every read looks in the pack, then the store, then for
+// a loose file.
 //
 // Stored inputs: every translation also writes <cache>/in/<k>/<input id>.in (magic "TKSI"; stage, the full answers, the
 // control section, the code up to its length, c1), so a pipeline key record (vk_pipeline.c), which names its shaders by
@@ -298,6 +300,227 @@ static uint8_t *pack_read(uint32_t kind, const uint8_t name[32], uint64_t *size)
     return buf;
 }
 
+// ---- the store (<cache>/shader-cache.added and its index shader-cache.added.idx): what was translated since the pack
+// Every file the loose layout had (section "loose files") goes into one file this process appends to, under the kind
+// and name the pack gives it, so a translation makes no file that stays. Longshot and ReLink keep their translations
+// so (one *_programs.bin they append to, an .idx beside it). The loose files cost a Wine or Proton setup about eight
+// file operations a shader, each slower the fuller the folder: a Proton setup's shader step took 7.2 hours.
+// tools/pack_shader_cache.py folds the store into the pack and removes it, as it does the loose files.
+// Data, little-endian: per record a StoreHead ("TKSA", the kind word as the pack's, PACK_ZSTD for one zstd frame of
+// the file, the name, the stored size, the CRC-32 of the stored bytes), then the stored bytes. Index: "TKSAIDX1", 8
+// bytes of zero, then a PackEnt per record in the order written (offset: its head). The data is written before its
+// entry; an entry whose record lies past the data's end, or whose head does not match when it is read, is a write a
+// crash cut short and counts as missing (translated again). Nothing is flushed per record: a power cut costs
+// translations, never a file read wrong. A later entry of the same kind and name replaces an earlier one.
+// One writer: this process opens both files so that no other may write them (plat_fs_open_sole). A second process on
+// the same folder (a second copy of the game) reads the store as it was when it started and writes loose files.
+// REKARINA_SHADER_STORE=0: no store (loose files only).
+#define STORE_MAGIC 0x41534b54u                            // "TKSA"
+typedef struct { uint32_t magic, kind; uint8_t name[32]; uint32_t size, check; } StoreHead;
+_Static_assert(sizeof(StoreHead) == 48, "store record head");
+static PlatFile *store_data, *store_idx;
+static uint64_t store_end, store_idx_end;                  // where the next record and the next entry go
+static PackEnt *store_ix;                                  // the entries, in the order written
+static uint32_t store_n, store_cap, *store_hash, store_slots;   // hash: an entry's index + 1 (0: free), open addressing
+static PlatMutex store_lock = PLAT_MUTEX_INIT;             // shared to look up, exclusive to add
+static int store_on, store_write;                          // read from it; append to it (this process holds it)
+static char work_dir[PATH_CAP + 16];                       // <cache>/work: the translator's files while it is asked
+
+static uint32_t store_crc_table[256];                      // filled by store_open, before any record is read or written
+
+static uint32_t store_check(const uint8_t *p, size_t n) {  // CRC-32 (zlib's), which the pack tool has in C (zlib.crc32)
+    uint32_t crc = ~0u;
+    for (size_t i = 0; i < n; i++) crc = store_crc_table[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
+    return ~crc;
+}
+
+static uint32_t store_probe(uint32_t kind, const uint8_t name[32]) {   // (store_lock held) the slot of kind, name
+    uint32_t h, mask = store_slots - 1;
+    memcpy(&h, name, 4);
+    for (uint32_t s = (h ^ kind * 0x9e3779b9u) & mask;; s = (s + 1) & mask) {
+        uint32_t i = store_hash[s];
+        if (!i || ((store_ix[i - 1].kind & PACK_KIND) == kind && !memcmp(store_ix[i - 1].name, name, 32))) return s;
+    }
+}
+
+// (store_lock held exclusively) e as the next entry, in the table under its kind and name; 0 when out of memory
+static int store_add(const PackEnt *e) {
+    if (store_n == store_cap) {
+        uint32_t cap = store_cap ? store_cap * 2 : 4096;
+        PackEnt *ix = realloc(store_ix, (size_t)cap * sizeof *ix);
+        if (!ix) return 0;
+        store_ix = ix, store_cap = cap;
+    }
+    if ((store_n + 1) * 2 > store_slots) {                // at most half full: grown and filled again in order
+        uint32_t slots = store_slots ? store_slots * 2 : 8192, *hash = calloc(slots, sizeof *hash);
+        if (!hash) return 0;
+        free(store_hash);
+        store_hash = hash, store_slots = slots;
+        for (uint32_t i = 0; i < store_n; i++) store_hash[store_probe(store_ix[i].kind & PACK_KIND, store_ix[i].name)] = i + 1;
+    }
+    store_ix[store_n] = *e;
+    store_hash[store_probe(e->kind & PACK_KIND, e->name)] = ++store_n;
+    return 1;
+}
+
+static int store_find(uint32_t kind, const uint8_t name[32], PackEnt *out) {
+    if (!store_on) return 0;
+    plat_mutex_lock_shared(&store_lock);
+    uint32_t i = store_n ? store_hash[store_probe(kind, name)] : 0;
+    if (i) *out = store_ix[i - 1];
+    plat_mutex_unlock_shared(&store_lock);
+    return i != 0;
+}
+
+// A stored file as pack_read gives a packed one: malloc'd, NUL after the last byte; NULL when absent, cut short or
+// damaged.
+static uint8_t *store_read(uint32_t kind, const uint8_t name[32], uint64_t *size) {
+    PackEnt e;
+    if (!store_find(kind, name, &e)) return NULL;
+    uint8_t *buf = malloc(sizeof(StoreHead) + (size_t)e.size + 1);
+    if (!buf) return NULL;
+    StoreHead h;
+    int64_t want = (int64_t)(sizeof h + e.size);
+    if (plat_file_pread(store_data, buf, (uint32_t)want, e.offset) != want) return free(buf), NULL;
+    memcpy(&h, buf, sizeof h);
+    uint8_t *data = buf + sizeof h;
+    if (h.magic != STORE_MAGIC || h.kind != e.kind || h.size != e.size || memcmp(h.name, name, 32) ||
+        h.check != store_check(data, e.size))
+        return free(buf), NULL;
+    if (e.kind & PACK_ZSTD) {
+        unsigned long long raw = ZSTD_getFrameContentSize(data, e.size);
+        uint8_t *out = raw && raw < (1ull << 30) ? malloc((size_t)raw + 1) : NULL;
+        size_t got = out ? ZSTD_decompress(out, (size_t)raw, data, e.size) : 0;
+        free(buf);
+        if (!out || ZSTD_isError(got) || got != raw) return free(out), NULL;
+        out[raw] = 0;
+        *size = raw;
+        return out;
+    }
+    memmove(buf, data, e.size);
+    buf[e.size] = 0;
+    *size = e.size;
+    return buf;
+}
+
+// Appends a file of kind under name (as pack_shader_cache.py would pack it: a zstd frame where that is a sixteenth
+// smaller, never a use mask); 1 when it is in the store.
+static int store_put(uint32_t kind, const uint8_t name[32], const void *bytes, size_t n) {
+    if (!store_write || !n || n >= (1u << 30)) return 0;
+    size_t bound = kind != PACK_USE && n >= 256 ? ZSTD_compressBound(n) : 0, stored = n;
+    uint8_t *rec = malloc(sizeof(StoreHead) + (bound > n ? bound : n));
+    if (!rec) return 0;
+    StoreHead h = {STORE_MAGIC, kind, {0}, 0, 0};
+    if (bound) {
+        size_t z = ZSTD_compress(rec + sizeof h, bound, bytes, n, 3);
+        if (!ZSTD_isError(z) && z < n - n / 16) stored = z, h.kind |= PACK_ZSTD;
+    }
+    if (!(h.kind & PACK_ZSTD)) memcpy(rec + sizeof h, bytes, n);
+    memcpy(h.name, name, 32);
+    h.size = (uint32_t)stored, h.check = store_check(rec + sizeof h, stored);
+    memcpy(rec, &h, sizeof h);
+    int64_t len = (int64_t)(sizeof h + stored);
+    int ok = 0;
+    plat_mutex_lock(&store_lock);
+    if (store_write) {
+        PackEnt e = {{0}, h.kind, h.size, store_end};
+        memcpy(e.name, name, 32);
+        if (plat_file_pwrite(store_data, rec, (uint32_t)len, store_end) == len) {
+            store_end += (uint64_t)len;
+            if (plat_file_pwrite(store_idx, &e, sizeof e, store_idx_end) == (int64_t)sizeof e) {
+                store_idx_end += sizeof e;
+                ok = store_add(&e);
+            }
+        }
+        if (!ok) {
+            store_write = 0;
+            rt_log("gfx_shader: the shader store could not be written (disk full?): loose files from now on");
+        }
+    }
+    plat_mutex_unlock(&store_lock);
+    free(rec);
+    return ok;
+}
+
+static int work_clear_one(const char *name, void *ctx) {
+    (void)ctx;
+    char p[PATH_CAP + 120];
+    snprintf(p, sizeof p, "%s/%s", work_dir, name);
+    plat_file_delete(p);
+    return 1;
+}
+
+// Opens the store (paths); the one folder the translator writes into while it is asked, emptied of what a run that
+// ended inside a translation left.
+static void store_open(void) {
+    if (!rt_knob("SHADER_STORE", "1")) return;
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+        store_crc_table[i] = c;
+    }
+    char p[PATH_CAP + 32], pi[PATH_CAP + 40];
+    snprintf(p, sizeof p, "%s/shader-cache.added", cache_dir);
+    snprintf(pi, sizeof pi, "%s/shader-cache.added.idx", cache_dir);
+    mkdir_p(cache_dir);
+    int err = 0, err_i = 0;
+    PlatFile *d = plat_fs_open_sole(p, &err), *x = d ? plat_fs_open_sole(pi, &err_i) : NULL;
+    int sole = d && x;
+    if (!sole) {                                           // another process writes it: read what it holds now
+        if (d) plat_file_close(d);
+        d = plat_fs_open(p, 0, NULL), x = d ? plat_fs_open(pi, 0, NULL) : NULL;
+        if (!d || !x) {
+            if (d) plat_file_close(d);
+            if (err != PLAT_FS_BUSY && err_i != PLAT_FS_BUSY)
+                rt_log("gfx_shader: the shader store %s cannot be opened (%d %d): loose files", p, err, err_i);
+            return;
+        }
+    }
+    PlatFileId di = {0}, xi = {0};
+    uint8_t *ix = NULL;
+    uint64_t n = 0;
+    if (plat_file_id(d, &di) && plat_file_id(x, &xi) && xi.size >= 16 && xi.size < (1ull << 31) &&
+        (ix = malloc((size_t)xi.size)) && plat_file_pread(x, ix, (uint32_t)xi.size, 0) == (int64_t)xi.size &&
+        !memcmp(ix, "TKSAIDX1", 8))
+        n = (xi.size - 16) / sizeof(PackEnt);
+    else if (sole) {                                       // new, or an index that is not one: both start empty
+        static const uint8_t head[16] = "TKSAIDX1";
+        if (plat_file_set_size(d, 0) || plat_file_set_size(x, 0) || plat_file_pwrite(x, head, 16, 0) != 16) {
+            rt_log("gfx_shader: the shader store %s cannot be started: loose files", p);
+            free(ix), plat_file_close(d), plat_file_close(x);
+            return;
+        }
+        di.size = 0;
+    }
+    uint32_t bad = 0;
+    plat_mutex_lock(&store_lock);
+    for (uint64_t i = 0; i < n; i++) {
+        PackEnt e;
+        memcpy(&e, ix + 16 + i * sizeof e, sizeof e);
+        if (e.offset + sizeof(StoreHead) + e.size > di.size || e.kind & ~(uint32_t)(PACK_KIND | PACK_ZSTD) ||
+            !(e.kind & PACK_KIND) || (e.kind & PACK_KIND) > PACK_IN || !store_add(&e))
+            bad++;
+    }
+    plat_mutex_unlock(&store_lock);
+    free(ix);
+    store_data = d, store_idx = x;
+    store_end = di.size, store_idx_end = 16 + n * sizeof(PackEnt);
+    store_on = 1, store_write = sole;
+    if (sole) {
+        snprintf(work_dir, sizeof work_dir, "%s/work", cache_dir);
+        mkdir_p(work_dir);
+        static const char *const left[] = {".code", ".spv", ".res.json", ".job", ".tmp"};
+        for (int i = 0; i < 5; i++) plat_file_list(work_dir, left[i], work_clear_one, NULL);
+        if (!plat_dir_exists(work_dir)) {                  // the translator would have nowhere to write: loose files
+            store_write = 0;
+            rt_log("gfx_shader: %s cannot be made: new translations as loose files", work_dir);
+        }
+    }
+    rt_log("gfx_shader: shader store %s: %u files, %.1f MiB since the last pack%s%s", p, store_n, di.size / 1048576.0,
+           bad ? " (some entries cut short by an earlier run's end)" : "",
+           sole ? "" : "; another process writes it: read only, new translations as loose files");
+}
+
 // Appends a UTF-8 string as a JSON string body: ASCII as is, quotes and backslashes escaped, the rest as \uXXXX
 // (UTF-16 units), so the service's stdin encoding does not matter.
 static void json_esc(char **o, const char *s) {
@@ -396,7 +619,7 @@ static void init_paths(void *param) {
     if (cache_cfg && *cache_cfg && strlen(cache_cfg) < sizeof cache_dir) strcpy(cache_dir, cache_cfg);
     else if (exe_dir[0]) snprintf(cache_dir, sizeof cache_dir, "%s/shader-cache", exe_dir);
     xlate_identity();
-    if (cache_dir[0]) pack_open();
+    if (cache_dir[0]) pack_open(), store_open();
     use_preload_start();
     return;
 }
@@ -681,22 +904,22 @@ static int spirv_complete(const uint32_t *w, uint64_t n) {
     return i == n;
 }
 
-// Reads <key>.spv and <key>.res.json from the pack (packed 1) or the loose files; NULL if either is missing or
-// malformed. iid: the input id, NULL when the caller sets it.
-static GfxShader *disk_load_from(const uint8_t key[32], const uint8_t *iid, int packed) {
+enum { FROM_LOOSE, FROM_PACK, FROM_STORE };
+
+// A shader of res and spv (malloc'd, NUL after the last byte; taken over and freed on failure); NULL if either is
+// missing or malformed. iid: the input id, NULL when the caller sets it.
+static GfxShader *shader_of(const uint8_t key[32], const uint8_t *iid, uint8_t *res, uint64_t res_size, uint8_t *spv,
+                            uint64_t spv_size) {
     static volatile int32_t n_bad;
-    char hex[65];
-    key_hex(key, hex);
-    uint64_t spv_size = 0, res_size = 0;
-    uint8_t *res = packed ? pack_read(PACK_RES, key, &res_size) : loose_read(0, hex, ".res.json", &res_size);
-    if (!res) return NULL;
+    if (!res) return free(spv), NULL;
     if (!reflection_valid((const char *)res, res_size)) {
+        char hex[65];
+        key_hex(key, hex);
         int32_t n = plat_inc32(&n_bad);
         if (n <= 3 || !(n & (n - 1))) rt_log("gfx_shader: %s.res.json is malformed, translating again (%d so far)", hex, n);
-        free(res);
+        free(res), free(spv);
         return NULL;
     }
-    uint8_t *spv = packed ? pack_read(PACK_SPV, key, &spv_size) : loose_read(0, hex, ".spv", &spv_size);
     uint32_t magic = 0;
     if (spv && spv_size >= 20) memcpy(&magic, spv, 4);
     if (!spv || spv_size % 4 || magic != 0x07230203 || !spirv_complete((const uint32_t *)spv, spv_size / 4)) {
@@ -704,6 +927,7 @@ static GfxShader *disk_load_from(const uint8_t key[32], const uint8_t *iid, int 
         return NULL;
     }
     GfxShader *s = calloc(1, sizeof *s);
+    if (!s) rt_fatal("gfx_shader: out of memory");
     memcpy(s->key, key, 32);
     if (iid) memcpy(s->iid, iid, 32);
     s->spirv = (uint32_t *)spv;
@@ -807,11 +1031,31 @@ const GfxShader *gfx_shader_meshc_vs(const GfxShader *s) {
     return v;
 }
 
-// The pack, then the loose files (a newer translation of a key the pack holds a bad copy of); NULL when neither has a
-// valid pair (the caller translates again and writes loose files).
+// <key>.spv and <key>.res.json from the pack, the store or the loose files; NULL if either is missing or malformed.
+static GfxShader *disk_load_from(const uint8_t key[32], const uint8_t *iid, int from) {
+    uint64_t spv_size = 0, res_size = 0;
+    uint8_t *res, *spv;
+    if (from == FROM_PACK) {
+        res = pack_read(PACK_RES, key, &res_size);
+        spv = res ? pack_read(PACK_SPV, key, &spv_size) : NULL;
+    } else if (from == FROM_STORE) {
+        res = store_read(PACK_RES, key, &res_size);
+        spv = res ? store_read(PACK_SPV, key, &spv_size) : NULL;
+    } else {
+        char hex[65];
+        key_hex(key, hex);
+        res = loose_read(0, hex, ".res.json", &res_size);
+        spv = res ? loose_read(0, hex, ".spv", &spv_size) : NULL;
+    }
+    return shader_of(key, iid, res, res_size, spv, spv_size);
+}
+
+// The pack, then the store, then the loose files (a newer translation of a key an earlier place holds a bad copy of);
+// NULL when none has a valid pair (the caller translates again).
 static GfxShader *disk_load(const uint8_t key[32], const uint8_t *iid) {
-    GfxShader *s = pack_n ? disk_load_from(key, iid, 1) : NULL;
-    return s ? s : disk_load_from(key, iid, 0);
+    GfxShader *s = pack_n ? disk_load_from(key, iid, FROM_PACK) : NULL;
+    if (!s && store_on) s = disk_load_from(key, iid, FROM_STORE);
+    return s ? s : disk_load_from(key, iid, FROM_LOOSE);
 }
 
 // ---- request building
@@ -1705,8 +1949,8 @@ static uint8_t *use_read(const uint8_t name[32], uint64_t *n) {   // a loose mas
 // preload for each loose file it had to open, so a later start lists the loose files' names and opens none of them. A
 // development folder held 90,703 packed masks and 86,159 loose .use files: read one by one they took a background
 // thread 11-13 s with a warm file cache and 83 s with a cold one, a sixth of a four-processor machine while the first
-// scene played (2026-11-19). The loose files are still written and kept: an older rekarina.exe on the same folder and
-// tools/pack_shader_cache.py read them. A record that fails its check (a write cut short by a crash) is skipped byte
+// scene played (2026-11-19). The masks also go into the store (or loose .use files without one), where
+// tools/pack_shader_cache.py takes them into the pack. A record that fails its check (a write cut short by a crash) is skipped byte
 // by byte up to the next one that passes.
 #define USE_FILE_BUCKETS 65536
 typedef struct UseFile { struct UseFile *next; uint8_t name[32]; UseMask m; } UseFile;
@@ -1943,6 +2187,7 @@ static int use_find(const uint8_t h[32], UseMask *m) {
     } else {
         uint64_t n = 0;
         uint32_t *f = ready ? NULL : (uint32_t *)pack_read(PACK_USE, name, &n);   // from 1 on the pack is in the table
+        if (!f && store_on) f = (uint32_t *)store_read(PACK_USE, name, &n);
         if (!f) f = (uint32_t *)use_read(name, &n);
         known = f && n == 20 && f[0] == USE_MAGIC && f[1] == USE_VERSION;
         if (known) m->slots = f[2], m->attrs = f[3], m->fouts = f[4];
@@ -1969,9 +2214,11 @@ static void use_store(const uint8_t h[32], const UseMask *m) {
     char p[PATH_CAP + 80];
     uint8_t name[32];
     use_name(h, name);
-    use_path_of(name, p);
     uint32_t f[5] = {USE_MAGIC, USE_VERSION, m->slots, m->attrs, m->fouts};
-    cache_write(p, f, sizeof f);
+    if (!store_put(PACK_USE, name, f, sizeof f)) {         // the store, else a loose file
+        use_path_of(name, p);
+        cache_write(p, f, sizeof f);
+    }
     UseRec r;
     use_rec_fill(&r, name, m);
     plat_mutex_lock(&use_files_lock);
@@ -2381,8 +2628,9 @@ typedef struct {
 static void in_store(const uint8_t iid[32], int stage, const uint8_t *control, const uint8_t *code, const Req *r,
                      const GfxShaderAnswers *a) {
     char p[PATH_CAP + 80], hex[65];
+    PackEnt se;
     key_hex(iid, hex);
-    if (pack_find(PACK_IN, iid) || loose_exists(1, hex, ".in")) return;
+    if (pack_find(PACK_IN, iid) || store_find(PACK_IN, iid, &se) || loose_exists(1, hex, ".in")) return;
     GfxShaderAnswers zero = {0};
     InHeader h = {IN_MAGIC, IN_VERSION, (uint32_t)stage, r->length, r->c1_len, sizeof(GfxShaderAnswers)};
     size_t n = sizeof h + sizeof zero + CONTROL_SIZE + r->length + r->c1_len;
@@ -2393,9 +2641,11 @@ static void in_store(const uint8_t iid[32], int stage, const uint8_t *control, c
     memcpy(o, control, CONTROL_SIZE), o += CONTROL_SIZE;
     memcpy(o, code, r->length), o += r->length;
     if (r->c1_len) memcpy(o, r->c1, r->c1_len);
-    shard_make(1, hex);
-    loose_path(1, hex, ".in", p);
-    cache_write(p, buf, n);
+    if (!store_put(PACK_IN, iid, buf, n)) {                // the store, else a loose file
+        shard_make(1, hex);
+        loose_path(1, hex, ".in", p);
+        cache_write(p, buf, n);
+    }
     free(buf);
 }
 
@@ -2405,6 +2655,7 @@ static int in_load(const uint8_t iid[32], Inputs *in) {
     key_hex(iid, hex);
     uint64_t n = 0;
     uint8_t *f = pack_read(PACK_IN, iid, &n);
+    if (!f && store_on) f = store_read(PACK_IN, iid, &n);
     if (!f) f = loose_read(1, hex, ".in", &n);
     InHeader h;
     if (!f || n < sizeof h) return free(f), 0;
@@ -2456,6 +2707,45 @@ static const GfxShader *fail_keep(const uint8_t key[32], const char *why, const 
     return fail(why, hex);
 }
 
+// The translator's two files in the work folder as a shader, put into the store under the cache key (and its use
+// mask, for a provisional key), the files removed; NULL when they are missing or malformed. A store that cannot be
+// written any more gets loose files instead.
+static GfxShader *translated_into_store(const Req *r, const GfxShaderAnswers *a, const char *spv_path,
+                                        const char *res_path) {
+    uint64_t spv_size = 0, res_size = 0;
+    uint8_t *res = read_file(res_path, &res_size), *spv = read_file(spv_path, &spv_size);
+    plat_file_delete(spv_path), plat_file_delete(res_path);
+    // copies for the store: the shader takes the buffers over, and a fragment shader's own SPIR-V changes in memory
+    // (vk_hdr_shader_swap) while the cache keeps the translator's
+    uint8_t *spv_kept = res && spv ? malloc(spv_size) : NULL, *res_kept = spv_kept ? malloc(res_size) : NULL;
+    if (res_kept) memcpy(spv_kept, spv, spv_size), memcpy(res_kept, res, res_size);
+    GfxShader *s = res_kept ? shader_of(r->key, r->iid, res, res_size, spv, spv_size) : (free(res), free(spv), NULL);
+    if (!s) return free(spv_kept), free(res_kept), NULL;
+    UseMask m;
+    uint8_t mk[32], miid[32];
+    const uint8_t *name = r->key;
+    if (!r->final) {                                       // named after the cache key, its mask remembered
+        m = use_of(s);
+        build_key(r->code_hash, a, &m, mk, miid);
+        name = mk;
+    }
+    if (!store_put(PACK_SPV, name, spv_kept, spv_size) || !store_put(PACK_RES, name, res_kept, res_size)) {
+        char nhex[65], p[PATH_CAP + 80];
+        key_hex(name, nhex);
+        shard_make(0, nhex);
+        loose_path(0, nhex, ".spv", p);
+        cache_write(p, spv_kept, spv_size);
+        loose_path(0, nhex, ".res.json", p);
+        cache_write(p, res_kept, res_size);
+    }
+    free(spv_kept), free(res_kept);
+    if (!r->final) {
+        use_store(r->code_hash, &m);
+        memcpy(s->key, mk, 32), memcpy(s->iid, miid, 32);
+    }
+    return s;
+}
+
 static const GfxShader *translate_one(const Req *r, int stage, const uint8_t *control, const uint8_t *code,
                                       const GfxShaderAnswers *a) {
     const uint8_t *key = r->key;
@@ -2472,13 +2762,20 @@ static const GfxShader *translate_one(const Req *r, int stage, const uint8_t *co
 #ifndef GAME_NS2
     uint64_t skip = stage == GFX_STAGE_CS ? 0 : CODE_SKIP;
 #endif
-    char hex[65], dir[PATH_CAP + 80], code_path[PATH_CAP + 80], spv_path[PATH_CAP + 80], res_path[PATH_CAP + 80];
+    char hex[65], dir[PATH_CAP + 80], code_path[PATH_CAP + 200], spv_path[PATH_CAP + 200], res_path[PATH_CAP + 200];
     key_hex(key, hex);
-    shard_make(0, hex);                                    // the code file and the translator's two files go there
-    shard_dir(0, hex, dir);
-    loose_path(0, hex, ".code", code_path);
-    loose_path(0, hex, ".spv", spv_path);
-    loose_path(0, hex, ".res.json", res_path);
+    // The code file and the translator's two files. With the store they only pass through the work folder, which holds
+    // a few at a time, and what they hold goes into the store (section "the store"); without it they stay as loose files.
+    int stored = store_write;
+    if (stored) {
+        snprintf(dir, sizeof dir, "%s", work_dir);
+    } else {
+        shard_make(0, hex);
+        shard_dir(0, hex, dir);
+    }
+    snprintf(code_path, sizeof code_path, "%s/%s.code", dir, hex);
+    snprintf(spv_path, sizeof spv_path, "%s/%s.spv", dir, hex);
+    snprintf(res_path, sizeof res_path, "%s/%s.res.json", dir, hex);
 #ifdef GAME_NS2
     if (!write_file(code_path, code + r->xskip, (size_t)(r->xlen - r->xskip))) return fail("cannot write the code file", hex);
 #else
@@ -2495,8 +2792,8 @@ static const GfxShader *translate_one(const Req *r, int stage, const uint8_t *co
     if (keep < 0) keep = rt_knob("XLATE_KEEP", "0");
     int kept = keep && a && a->mvprev;
     if (kept) {
-        char job_path[PATH_CAP + 80];
-        loose_path(0, hex, ".job", job_path);
+        char job_path[PATH_CAP + 200];
+        snprintf(job_path, sizeof job_path, "%s/%s.job", dir, hex);
         write_file(job_path, req, strlen(req));
     }
     free(req);
@@ -2505,6 +2802,13 @@ static const GfxShader *translate_one(const Req *r, int stage, const uint8_t *co
     if (strncmp(reply, "ok ", 3)) {
         plat_file_delete(spv_path), plat_file_delete(res_path);
         return fail_keep(key, reply, hex);
+    }
+    if (stored) {
+        s = translated_into_store(r, a, spv_path, res_path);
+        if (!s) return fail_keep(key, "translator output missing or malformed", hex);
+        in_store(s->iid, stage, control, code, r, a);
+        plat_inc64(&n_xlated);
+        return mem_insert(s);
     }
     if (cache_flush) plat_file_flush(spv_path), plat_file_flush(res_path);   // the translator wrote them: on disk first
     if (!(s = disk_load(key, r->iid))) return fail_keep(key, "translator output missing or malformed", hex);
@@ -2762,7 +3066,9 @@ static void warm_worker(void *arg) {
             char hex[65];
             key_of_input(iid, key);
             key_hex(key, hex);
-            if (pack_find(PACK_SPV, key) || loose_exists(0, hex, ".spv")) plat_inc32(&w->other_cached);
+            PackEnt se;
+            if (pack_find(PACK_SPV, key) || store_find(PACK_SPV, key, &se) || loose_exists(0, hex, ".spv"))
+                plat_inc32(&w->other_cached);
             else gfx_shader_load_input(iid, 1);
         }
         plat_inc64(&w->done);
@@ -2806,6 +3112,18 @@ static size_t other_inputs(const uint8_t (*named)[32], size_t n_named, uint8_t (
         key_hex(pack_ix[i].name, name);
         memcpy(name + 64, ".in", 4);
         if (!in_collect(name, &l)) break;
+    }
+    if (store_on) {   // the stored ones the pack does not hold (in_store adds none the pack has)
+        plat_mutex_lock_shared(&store_lock);
+        for (uint32_t i = 0; i < store_n; i++) {
+            if ((store_ix[i].kind & PACK_KIND) != PACK_IN || pack_find(PACK_IN, store_ix[i].name) ||
+                store_hash[store_probe(PACK_IN, store_ix[i].name)] != i + 1)   // (a later entry of the same name)
+                continue;
+            key_hex(store_ix[i].name, name);
+            memcpy(name + 64, ".in", 4);
+            if (!in_collect(name, &l)) break;
+        }
+        plat_mutex_unlock_shared(&store_lock);
     }
     // in_store writes no loose file for a packed input or one already loose in either place: no duplicates
     plat_file_list(dir, ".in", in_collect, &l);   // the one folder of older versions
