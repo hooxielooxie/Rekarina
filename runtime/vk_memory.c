@@ -88,6 +88,7 @@ typedef struct PoolRec {
     uint8_t shader_written;            // a shader wrote into its mirror: its uploads read guest memory late (snap_late)
     uint8_t drv_backed;                // POOL_IMPORT on driver memory placed over the guest pages (backed_pool): mem holds them
     uint64_t *cen;                     // DEBUG-MIRCENSUS: four bitmaps of 64 KiB pieces (cen_get), NULL without the census
+    uint64_t *res;                     // DEBUG-PIECES: the 2 MiB pieces of its mirror that are resident (res_mark), NULL: all
 } PoolRec;
 
 static void mirror_forget(PoolRec *r);   // pool_lock exclusive: off the mirrored list
@@ -558,6 +559,7 @@ static void destroy_rec_now(VkCtx *c, PoolRec *r) {
     if (r->alloc_tw) vmaFreeMemory(c->vma, r->alloc_tw);
     free(r->pt);
     free(r->cen);   // DEBUG-MIRCENSUS
+    free(r->res);   // DEBUG-PIECES
     free(r);
 }
 
@@ -2831,6 +2833,51 @@ int vk_mem_gmem_table(VkMemGmemEnt *e, int cap, uint64_t *gen) {
     return m;
 }
 
+// DEBUG-PIECES (REKARINA_MIRROR_PIECES, the block above mirror_create): a mirrored pool's ranges for the table by its
+// resident pieces. Runs of resident pieces point into the mirror; the others into the import buffer (mode 1), merged
+// into runs too, or each alone onto a zeroed 2 MiB buffer (mode 2).
+static int pieces_mode(void);
+static const uint64_t *gmem_res_of(PoolRec *r) { return pieces_mode() ? __atomic_load_n(&r->res, __ATOMIC_ACQUIRE) : NULL; }
+static VkDeviceAddress gmem_zero_address(VkCtx *c) {
+    static VkBuffer zb;
+    static VmaAllocation za;
+    static VkDeviceAddress zaddr;
+    if (zb) return zaddr;
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 2ull << 20,
+                             .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                             .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO,
+                                  .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
+    VmaAllocationInfo info;
+    if (vmaCreateBuffer(c->vma, &bi, &ai, &zb, &za, &info) != VK_SUCCESS || !info.pMappedData) { zb = VK_NULL_HANDLE; return 0; }
+    memset(info.pMappedData, 0, 2u << 20);
+    vmaFlushAllocation(c->vma, za, 0, VK_WHOLE_SIZE);
+    zaddr = buffer_address(c, zb);
+    rt_log("mem: PIECES: the zeroed buffer for the pieces no one named is at %#llx (REKARINA_MIRROR_PIECES=2)", (unsigned long long)zaddr);
+    return zaddr;
+}
+static void gmem_add_pieces(VkCtx *c, PoolRec *r, const uint64_t *res, VkDeviceAddress maddr, VkMemGmemEnt *e, int *n, int cap,
+                            uint64_t *end, int *over) {
+    uint64_t size = r->import_hi - r->import_lo, np = (size + (2ull << 20) - 1) >> 21;
+    VkDeviceAddress baddr = rec_address(c, r, 0), zaddr = pieces_mode() == 2 || pieces_mode() == 3 ? gmem_zero_address(c) : 0;
+    uint64_t plo = r->lo, phi = r->lo + r->size;   // the pool's own range inside the import
+    for (uint64_t k = 0; k < np;) {
+        int on = (int)(__atomic_load_n(&res[k >> 6], __ATOMIC_RELAXED) >> (k & 63) & 1);
+        uint64_t j = k + 1;
+        if (on || !zaddr)
+            while (j < np && (int)(__atomic_load_n(&res[j >> 6], __ATOMIC_RELAXED) >> (j & 63) & 1) == on) j++;
+        uint64_t lo = r->import_lo + (k << 21), hi = r->import_lo + (j << 21);
+        if (lo < plo) lo = plo;
+        if (hi > phi) hi = phi;
+        if (lo < hi) {
+            if (on) gmem_add(e, n, cap, lo, hi, maddr - r->import_lo, -1, end, over);
+            else if (zaddr) gmem_add(e, n, cap, lo, hi, zaddr - (r->import_lo + (k << 21)), 0, end, over);
+            else if (baddr) gmem_add(e, n, cap, lo, hi, baddr - r->import_lo, 1, end, over);
+        }
+        k = j;
+    }
+}
+
 static int gmem_table_ordered(VkMemGmemEnt *e, int cap, uint64_t *gen) {
     VkCtx *c = vk_ctx();
     int n = 1, over = 0;
@@ -2846,6 +2893,9 @@ static int gmem_table_ordered(VkMemGmemEnt *e, int cap, uint64_t *gen) {
             if (use_mirror < 0) use_mirror = rt_knob("GMEM_MIRROR", "1");
             int mirror = use_mirror && r->mstate == MS_ON && r->mbuf;   // replay thread: mstate and mbuf change there only
             VkDeviceAddress a = rec_address(c, r, mirror);
+            const uint64_t *res = mirror ? gmem_res_of(r) : NULL;   // DEBUG-PIECES
+            if (a && res) gmem_add_pieces(c, r, res, a, e, &n, cap, &end, &over);
+            else
             if (a) gmem_add(e, &n, cap, r->lo, r->lo + r->size, a - r->import_lo, mirror ? -1 : 1, &end, &over);
         } else if (r->kind == POOL_PHYS && r->buf) {
             VkDeviceAddress a = rec_address(c, r, 0);
@@ -3184,6 +3234,7 @@ static int range_cmp(const void *x, const void *y) {
 // DEBUG-UPLOG: REKARINA_UPLOG=<pool address>: every range copied from guest memory into that pool's mirror, with the
 // frame (20,000 lines at most): a pool the GPU writes should take nothing, and what it takes is older than its mirror.
 static void cen_mark_fwd(PoolRec *r, int which, uint64_t off, uint64_t len);   // DEBUG-MIRCENSUS (cen_mark)
+static void mres_mark_fwd(PoolRec *r, uint64_t off, uint64_t len);   // DEBUG-PIECES (res_mark)
 static void uplog(const PoolRec *r, uint64_t off, uint64_t size, const char *how) {
     static uint64_t want = 1;
     static int n;
@@ -3308,6 +3359,59 @@ static int mirror_fits(uint64_t n, uint64_t *used, uint64_t *room, uint64_t *sho
 
 static PoolRec *code_pool;   // DEBUG-CODEPOOL (host_bind_note)
 
+// DEBUG-PIECES (REKARINA_MIRROR_PIECES=1|2, off by default): the table's half of partial mirrors. A mirrored pool of
+// PIECES_MIN_POOL or more keeps a bitmap of its 2 MiB pieces (offsets from import_lo) that are resident: a binding
+// covered them (vk_mem_census_use), the CPU wrote them after the mirror's first copy (copy_ranges, the snapshots), or
+// the GPU wrote them (gpu_wrote). gmem_table_ordered sends loads by address into the mirror for resident pieces only;
+// the rest go to the import buffer (1: the game's own pages, the right bytes whatever a shader reads) or to a zeroed
+// buffer (2: the test of whether any shader reads them). 3 and 4 are 2 and 1 with a stricter residence: a piece the
+// CPU wrote but no binding covered stays out too. A piece's first mark bumps gmem_mgen: the table is built again
+// before its next use.
+#define PIECE_SHIFT 21
+#define PIECES_MIN_POOL (8ull << 20)
+static int pieces_mode_ = -1;
+static uint64_t pieces_res, pieces_all;   // pieces resident and pieces in all, over the pools that keep a bitmap
+static int pieces_mode(void) {
+    if (pieces_mode_ < 0) {
+        pieces_mode_ = rt_knob("MIRROR_PIECES", "0");
+        if (pieces_mode_) vk_mircen = vk_mircen > 0 ? vk_mircen : 2;   // the bindings' ranges are noted (VK_MEM_CENSUS)
+    }
+    return pieces_mode_;
+}
+static void mres_init(PoolRec *r) {   // mirror_create, replay thread
+    uint64_t n = r->import_hi - r->import_lo;
+    if (!pieces_mode() || n < PIECES_MIN_POOL || r->res) return;
+    uint64_t np = (n + (1ull << PIECE_SHIFT) - 1) >> PIECE_SHIFT;
+    uint64_t *b = calloc((size_t)((np + 63) >> 6), sizeof *b);
+    if (!b) return;
+    __atomic_store_n(&r->res, b, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&pieces_all, np, __ATOMIC_RELAXED);
+}
+static void mres_mark(PoolRec *r, uint64_t off, uint64_t len) {
+    uint64_t *b = __atomic_load_n(&r->res, __ATOMIC_ACQUIRE);
+    uint64_t n = r->import_hi - r->import_lo;
+    if (!b || !len || off >= n) return;
+    if (len > n - off) len = n - off;
+    int fresh = 0;
+    for (uint64_t k = off >> PIECE_SHIFT, e = (off + len - 1) >> PIECE_SHIFT; k <= e; k++)
+        if (!(__atomic_load_n(&b[k >> 6], __ATOMIC_RELAXED) >> (k & 63) & 1) &&
+            !(__atomic_fetch_or(&b[k >> 6], 1ull << (k & 63), __ATOMIC_RELAXED) >> (k & 63) & 1))
+            fresh++;
+    if (fresh) {
+        __atomic_add_fetch(&pieces_res, (uint64_t)fresh, __ATOMIC_RELAXED);
+#ifdef GAME_NS2
+        __atomic_add_fetch(&gmem_mgen, 1, __ATOMIC_RELEASE);   // the pool table sends this piece's loads to the mirror now
+#endif
+    }
+}
+static void mres_gone(PoolRec *r) {   // the mirror goes: its pieces leave the sums
+    uint64_t *b = r->res, n = r->import_hi - r->import_lo, np = (n + (1ull << PIECE_SHIFT) - 1) >> PIECE_SHIFT, got = 0;
+    if (!b) return;
+    for (uint64_t k = 0; k < (np + 63) >> 6; k++) got += (uint64_t)__builtin_popcountll(b[k]);
+    __atomic_sub_fetch(&pieces_res, got, __ATOMIC_RELAXED);
+    __atomic_sub_fetch(&pieces_all, np, __ATOMIC_RELAXED);
+}
+
 // DEBUG-MIRCENSUS (REKARINA_MIRROR_CENSUS=1): what of each imported pool of 1 MiB or more the GPU is known to need, in
 // 64 KiB pieces: (0) pieces a vertex, index, uniform, storage or indirect binding covered, with the binding's length;
 // (1) pieces the CPU wrote after the mirror's first whole copy (the syncs' uploads); (2) pieces that are the storage of
@@ -3317,9 +3421,15 @@ static PoolRec *code_pool;   // DEBUG-CODEPOOL (host_bind_note)
 // read through the pool table by address only, or never read by the GPU; the census cannot tell which.
 int vk_mircen = -1;   // -1 until the first call reads the switch (VK_MEM_CENSUS calls in while it is not 0)
 static uint64_t cen_open;   // bindings whose length was the whole rest of a pool over 1 MiB
+static int cen_knob = -1;
 static int cen_is_on(void) {
-    if (vk_mircen < 0) vk_mircen = rt_knob("MIRROR_CENSUS", "0") != 0;
-    return vk_mircen;
+    if (cen_knob < 0) {
+        cen_knob = rt_knob("MIRROR_CENSUS", "0") != 0;
+        if (vk_mircen < 0) vk_mircen = cen_knob;
+        else if (cen_knob) vk_mircen = 1;
+        pieces_mode();
+    }
+    return cen_knob;
 }
 static uint64_t *cen_get(PoolRec *r) {
     if (!cen_is_on() || r->kind != POOL_IMPORT) return NULL;
@@ -3328,7 +3438,7 @@ static uint64_t *cen_get(PoolRec *r) {
     uint64_t n = r->import_hi - r->import_lo;
     if (n < (1u << 20)) return NULL;
     uint64_t w = (((n + 0xffff) >> 16) + 63) >> 6;
-    uint64_t *fresh = calloc((size_t)(4 * w), sizeof *fresh), *expect = NULL;
+    uint64_t *fresh = calloc((size_t)(5 * w), sizeof *fresh), *expect = NULL;   // bitmap 4: declared by a buffer object
     if (!fresh) return NULL;
     if (__atomic_compare_exchange_n(&r->cen, &expect, fresh, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return fresh;
     free(fresh);
@@ -3343,14 +3453,32 @@ static void cen_mark(PoolRec *r, int which, uint64_t off, uint64_t len) {
     for (uint64_t k = off >> 16, e = (off + len - 1) >> 16; k <= e; k++)
         if (!(__atomic_load_n(&b[k >> 6], __ATOMIC_RELAXED) >> (k & 63) & 1)) __atomic_or_fetch(&b[k >> 6], 1ull << (k & 63), __ATOMIC_RELAXED);
 }
-static void cen_mark_fwd(PoolRec *r, int which, uint64_t off, uint64_t len) { cen_mark(r, which, off, len); }
+static void cen_mark_fwd(PoolRec *r, int which, uint64_t off, uint64_t len) {
+    cen_mark(r, which, off, len);
+    // DEBUG-PIECES: the CPU wrote it after the mirror's first copy. Modes 3 and 4 leave such a piece without residence
+    // until a binding covers it or the GPU writes it (the test of whether shaders read what the game only wrote)
+    if (which == 1 && pieces_mode() < 3) mres_mark(r, off, len);
+}
+static void mres_mark_fwd(PoolRec *r, uint64_t off, uint64_t len) { mres_mark(r, off, len); }
 void vk_mem_census_use(const VkMemSpan *sp, uint64_t n) {
     PoolRec *r = sp->pool;
     if (!r) return;
     if (n >= sp->avail && n > (1u << 20)) __atomic_add_fetch(&cen_open, 1, __ATOMIC_RELAXED);
     cen_mark(r, 0, sp->offset, n);
     cen_mark(r, 3, sp->offset, n);
+    mres_mark(r, sp->offset, n);   // DEBUG-PIECES
 }
+// The game made a buffer object over [addr, addr + size) (nvn_api_core.c nvnBufferInitialize).
+static uint64_t cen_decl_n, cen_decl_whole;   // buffer objects seen; those covering their whole pool of 1 MiB or more
+void vk_mem_census_decl(uint64_t addr, uint64_t size) {
+    VkMemSpan sp;
+    if (!cen_is_on() || !addr || !size || !vk_mem_resolve(addr, 1, &sp) || !sp.pool) return;
+    PoolRec *r = sp.pool;
+    __atomic_add_fetch(&cen_decl_n, 1, __ATOMIC_RELAXED);
+    if (size >= (1u << 20) && size + (1u << 16) >= r->import_hi - r->import_lo) __atomic_add_fetch(&cen_decl_whole, 1, __ATOMIC_RELAXED);
+    cen_mark(r, 4, sp.offset, size);
+}
+__attribute__((constructor)) static void cen_decl_hook_set(void) { nvn_buffer_decl_hook = vk_mem_census_decl; }
 void vk_mem_census_tex(uint64_t addr, uint64_t size) {
     VkMemSpan sp;
     if (!cen_is_on() || !addr || !size || !vk_mem_resolve(addr, 1, &sp) || !sp.pool) return;
@@ -3358,12 +3486,12 @@ void vk_mem_census_tex(uint64_t addr, uint64_t size) {
 }
 static void cen_log(uint64_t frame) {
     static uint64_t last;
-    if (!cen_is_on() || frame / 600 == last) return;
+    if ((!cen_is_on() && !pieces_mode()) || frame / 600 == last) return;
     last = frame / 600;
     enum { TOP = 16 };
-    struct { PoolRec *r; uint64_t v[6]; } top[TOP];
+    struct { PoolRec *r; uint64_t v[9]; } top[TOP];
     int nt = 0, counted = 0, small = 0;
-    uint64_t sum[6] = {0}, small_bytes = 0, all = 0;
+    uint64_t sum[9] = {0}, small_bytes = 0, all = 0;
     plat_mutex_lock_shared(&pool_lock);
     for (int i = 0; i < nm; i++) {
         PoolRec *r = mlist[i];
@@ -3372,7 +3500,7 @@ static void cen_log(uint64_t frame) {
         all += n;
         if (!c && n >= (1u << 20)) c = cen_get(r);
         if (!c) { small++, small_bytes += n; continue; }
-        uint64_t np = (n + 0xffff) >> 16, w = (np + 63) >> 6, v[6] = {0};
+        uint64_t np = (n + 0xffff) >> 16, w = (np + 63) >> 6, v[9] = {0};
         for (uint64_t k = 0; k < w; k++) {
             uint64_t b = c[k], wr = c[w + k], t = c[2 * w + k], rc = __atomic_exchange_n(&c[3 * w + k], 0, __ATOMIC_RELAXED);
             v[0] += (uint64_t)__builtin_popcountll(b);
@@ -3381,10 +3509,14 @@ static void cen_log(uint64_t frame) {
             v[3] += (uint64_t)__builtin_popcountll(b | wr | t);
             v[4] += (uint64_t)__builtin_popcountll(rc);
             v[5] += (uint64_t)__builtin_popcountll(b & t);
+            uint64_t dc = c[4 * w + k];
+            v[6] += (uint64_t)__builtin_popcountll(dc);          // declared by a buffer object
+            v[7] += (uint64_t)__builtin_popcountll(b & ~dc);     // bound outside every declared range
+            v[8] += (uint64_t)__builtin_popcountll(wr & ~b & dc);   // written, never bound, declared
         }
         v[3] = np - v[3];
         counted++;
-        for (int j = 0; j < 6; j++) sum[j] += v[j];
+        for (int j = 0; j < 9; j++) sum[j] += v[j];
         int at = nt < TOP ? nt++ : -1;
         if (at < 0) {
             at = 0;
@@ -3399,6 +3531,14 @@ static void cen_log(uint64_t frame) {
            "named by nothing %.1f; %d smaller mirrors %.1f MiB; all mirrors %.1f MiB; %llu open-ended bindings",
            (unsigned long long)frame, counted, sum[0] / P, sum[4] / P, sum[5] / P, sum[1] / P, sum[2] / P, sum[3] / P,
            small, small_bytes / 1048576.0, all / 1048576.0, (unsigned long long)__atomic_load_n(&cen_open, __ATOMIC_RELAXED));
+    rt_log("mem: MIRCENSUS frame %llu: declared by the game's buffer objects %.1f MiB (%llu objects so far, %llu of them a "
+           "whole pool); bound outside every declared range %.1f MiB; written, never bound, but declared %.1f MiB",
+           (unsigned long long)frame, sum[6] / P, (unsigned long long)__atomic_load_n(&cen_decl_n, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&cen_decl_whole, __ATOMIC_RELAXED), sum[7] / P, sum[8] / P);
+    if (pieces_mode())
+        rt_log("mem: PIECES frame %llu: %llu of %llu pieces of 2 MiB resident (%.0f of %.0f MiB) in the pools of %llu MiB or more",
+               (unsigned long long)frame, (unsigned long long)pieces_res, (unsigned long long)pieces_all, pieces_res * 2.0,
+               pieces_all * 2.0, (unsigned long long)(PIECES_MIN_POOL >> 20));
     for (int k = 0; k < nt; k++) {   // largest first
         int b = 0;
         for (int j = 1; j < nt; j++)
@@ -3407,9 +3547,9 @@ static void cen_log(uint64_t frame) {
         char f[160];
         flag_names(top[b].r->flags, f, sizeof f);
         rt_log("mem: MIRCENSUS   pool %#llx %.1f MiB (%s): bound %.1f (recent %.1f, texture too %.1f), written only %.1f, "
-               "texture only %.1f, nothing %.1f", (unsigned long long)top[b].r->lo,
+               "texture only %.1f, nothing %.1f; declared %.1f, bound undeclared %.1f", (unsigned long long)top[b].r->lo,
                (top[b].r->import_hi - top[b].r->import_lo) / 1048576.0, f, top[b].v[0] / P, top[b].v[4] / P, top[b].v[5] / P,
-               top[b].v[1] / P, top[b].v[2] / P, top[b].v[3] / P);
+               top[b].v[1] / P, top[b].v[2] / P, top[b].v[3] / P, top[b].v[6] / P, top[b].v[7] / P);
         top[b].r = NULL;
     }
     plat_mutex_unlock_shared(&pool_lock);
@@ -3508,6 +3648,7 @@ static void mirror_create(PoolRec *r) {
     plat_mutex_unlock(&pool_lock);
     r->acc_sub = msub;
     r->use_frame = (uint32_t)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    mres_init(r);   // DEBUG-PIECES
     r->mstate = MS_ON;
 #ifdef GAME_NS2
     __atomic_add_fetch(&gmem_mgen, 1, __ATOMIC_RELEASE);   // the global memory table points into the mirror from now on
@@ -3520,6 +3661,8 @@ static void mirror_create(PoolRec *r) {
 
 static void mirror_forget(PoolRec *r) {
     __atomic_add_fetch(&mirror_gen, 1, __ATOMIC_RELEASE);
+    mres_gone(r);   // DEBUG-PIECES
+    free(__atomic_exchange_n(&r->res, NULL, __ATOMIC_ACQ_REL));
     for (int i = 0; i < nm; i++)
         if (mlist[i] == r) {
             memmove(mlist + i, mlist + i + 1, (size_t)(nm - i - 1) * sizeof *mlist);
@@ -4566,6 +4709,7 @@ static int gpu_wrote(const VkMemSpan *sp, uint64_t size, int shader) {
         }
     }
     if (!r || r->mstate != MS_ON || sp->buffer != r->mbuf || !size) return 0;
+    mres_mark_fwd(r, sp->offset, size);   // DEBUG-PIECES: the mirror holds the newest bytes of these pieces
     if (shader) r->shader_written = 1;
     if (nawbr) awb_check(r, sp->offset, size);   // async write-back: wait for one that still reads this range
     static uint64_t rw_max = 1;   // DEBUG-RESULTWATCH: REKARINA_RESULT_WATCH_MAX=<bytes> (default 4096)

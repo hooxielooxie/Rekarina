@@ -331,6 +331,7 @@ void vk_mem_pick(VkMemSpan *sp);
 extern int vk_mircen;
 void vk_mem_census_use(const VkMemSpan *sp, uint64_t n);
 void vk_mem_census_tex(uint64_t addr, uint64_t size);
+void vk_mem_census_decl(uint64_t addr, uint64_t size);
 #define VK_MEM_CENSUS(sp, n) do { if (__builtin_expect(vk_mircen, 0) && (sp).pool) vk_mem_census_use(&(sp), (n)); } while (0)
 #define VK_MEM_PICK(sp) do { if (vk_mirror_on && (sp).pool) vk_mem_pick(&(sp)); } while (0)
 // Both return 1 when the write lands in a VRAM mirror and goes back to guest memory whole (a plain copy at the end of

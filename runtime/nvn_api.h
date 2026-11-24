@@ -32,6 +32,8 @@ static inline int nvn_gpu_only(uint64_t a) { return a - RT_GPU_VA_BASE < RT_GPU_
 // game's storage, the GPU address equals the guest address.
 
 typedef struct { NVNdevice *dev; pool_t *pool; int64_t off; uint64_t size; } buf_builder_t;   FITS(buf_builder_t, NVNbufferBuilder);
+// DEBUG-MIRCENSUS: called with the range of every buffer object the game makes, when set (vk_memory.c sets it).
+extern void (*nvn_buffer_decl_hook)(uint64_t addr, uint64_t size);
 typedef struct { uint32_t magic; pool_t *pool; int64_t off; uint64_t size; } buf_t;           FITS(buf_t, NVNbuffer);
 typedef struct {                                           // NVNmappingRequest as main passes it (0x28 bytes)
     const NVNmemoryPool *physical_pool;                    // NULL unmaps

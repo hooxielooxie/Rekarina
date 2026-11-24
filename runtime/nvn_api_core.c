@@ -564,6 +564,7 @@ NVN_API(nvnBufferBuilderSetStorage) {
     b->off = (int64_t)arg_x(c, 2);
     b->size = arg_x(c, 3);
 }
+void (*nvn_buffer_decl_hook)(uint64_t addr, uint64_t size);   // DEBUG-MIRCENSUS (nvn_api.h)
 // NVNboolean nvnBufferInitialize(NVNbuffer *b, const NVNbufferBuilder *builder)
 NVN_API(nvnBufferInitialize) {
     buf_t *o = arg_p(c, 0);
@@ -574,6 +575,7 @@ NVN_API(nvnBufferInitialize) {
         return;
     }
     *o = (buf_t){BUF_MAGIC, s->pool, s->off, s->size};
+    if (nvn_buffer_decl_hook && s->pool->mem) nvn_buffer_decl_hook((uintptr_t)s->pool->mem + (uint64_t)s->off, s->size);
     ret_x(c, 1);
 }
 // void nvnBufferFinalize(NVNbuffer *b)
