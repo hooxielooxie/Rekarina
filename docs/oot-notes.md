@@ -5161,6 +5161,35 @@ DEPTH_NDC=shader is the candidate fix with no picture change; SHADOW_CLAMP=0 a f
 / 4 player's dump decides it: with REKARINA_DEPTH_NDC=shader, cascade layers 1 and 2 drawn (thousands of distinct
 values, as layer 0) and no flicker in play.
 
+2026-11-24, night: the player's two runs of 2.0.0-rc.2 at his spot decided it the other way. With
+REKARINA_DEPTH_NDC=shader (the log's line of the switch, over 3,000 shaders converted, none left) the forest flickered as
+before; with REKARINA_SHADOW_CLAMP=0 there was no flicker and every layer was filled. So the clip space is not the
+cause and the conversion is not the fix: the fault goes with the device's depth clamp (the near and far clip off) on
+that hardware, in either clip space. What the lost layers have that the good one has not: cascade 0 is orthographic,
+cascades 1 and 2 carry a perspective warp, so only they have vertices behind the projection's eye (w < 0), which a
+rasterizer without a near clip must cut at w = 0 itself. Unproven that this is the step RDNA 3 gets wrong.
+
+REKARINA_SHADOW_CLAMP=auto|shader|0|1 (vk_exec_draw.c shadow_clamp_mode, gfx_shader.c gfx_shader_near_twin). shader:
+a draw into the cascade array that the game clamps goes without the device's clamp, and its last stage before the
+rasterizer is a twin whose module writes z = z < -w ? -w : z at every Position (the depth twins' converter with a mode;
+z < 0 ? 0 : z after the conversion when REKARINA_DEPTH_NDC=shader is on as well). A primitive in front of the near plane
+lies on it as with the clamp; one that crosses it is drawn whole, a little deeper between the crossing and its inner
+vertices; the far side is clipped, where the clamp writes 1.0 into a map cleared to 1.0 under LESS; a vertex with
+w < 0 gets a depth beyond the far plane, so the far clip cuts its primitive where w crosses 0; a NaN stays one and is
+clipped. The twins are made at a cascade draw's first use of a shader (a handful of mesh shaders in the field), with
+their own key and input id. auto, the default: shader on AMD's Windows driver for RDNA 3 and 4 (vk_caps.amd_prop
+without amd_sc), the device's clamp (1) on every other driver. REKARINA_DEPTH_NDC's default is off again.
+
+Checked on the RTX 5070 the same way (the field in front of the Market, frame 2600, plain twice, the switch, the clamp
+off): the share of pixels off by more than 2, two plain runs against plain and switch: the scene's depth 0.642 /
+0.669 %, the cascades 0.243 / 0.196 %, the far map 0.099 / 0.079 %. The cascade layers' share at 1.0 (nothing drawn)
+and at 0 (held on the near plane): plain 14.9 | 35.4, 57.7 | 7.2, 69.9 | 24.2; switch 14.9 | 34.6, 57.7 | 5.6,
+69.9 | 24.2; clamp off 22.6 | 0.3, 64.0 | 0.0, 94.0 | 0.0. So the shader's hold keeps every caster (the cover equals
+the plain runs' to a tenth of a percent) where the clamp simply off loses a third of the far layer's; the 0.8 and
+1.6 points fewer texels at exactly 0 in layers 0 and 1 are the triangles that cross the near plane. No fault, no
+lost device. Not run on an RDNA 3 or 4 card: these draws now use the state that player's second run had, with the
+casters kept; his run of the next test build decides it, REKARINA_SHADOW_CLAMP=0 beside it to compare.
+
 ## 2026-11-23: the shadow mask filtered over time (on by default since 2026-11-24)
 
 What still shimmers with the larger map is the far half of the picture, the sun's cascades 1 and 2 (10-160 m): they
