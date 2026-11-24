@@ -140,7 +140,7 @@ static int fsr3(void) {
         fsr3_on = !strcmp(cfg_value("REKARINA_TAA"), "fsr3");
         if (!fsr3_on && fg_asked() && !strcmp(cfg_value("REKARINA_TAA"), "fsr1")) {
             fsr3_on = 1;
-            rt_log("dlaa: FSR 3.1 in place of FSR 1 for frame generation, which needs motion vectors");
+            rt_log("dlaa: AMD FSR (temporal) in place of FSR 1 for frame generation, which needs motion vectors");
         }
     }
     return fsr3_on;
@@ -1908,8 +1908,8 @@ static int evaluate(VkExec *ex, const VkExecTarget *dst) {   // 0: nothing writt
     }
     rec_drain();   // NGX records into the command buffer itself: the recorder thread must have made every call so far
     if (timed) T.cpu_drain += kern_now_ns() - c0;
-    if (fsr3()) {   // FSR 3.1 (vk_ffx.cpp) in DLSS's place: the same images, then the same blit below
-        if (t->level || t->base_layer || z->level || z->base_layer) return dl_fail("FSR 3.1 on a target that is not level 0, layer 0", 0), 0;
+    if (fsr3()) {   // AMD FSR 4.1 or 3.1 (vk_ffx.cpp) in DLSS's place: the same images, then the same blit below
+        if (t->level || t->base_layer || z->level || z->base_layer) return dl_fail("AMD FSR on a target that is not level 0, layer 0", 0), 0;
         if (D.last_color != t->image) D.reset = 1, D.why[2]++, D.last_color = t->image;
         uint64_t now = plat_now_ns();
         double dt = D.last_eval_ns ? (now - D.last_eval_ns) / 1e6 : 0;
@@ -1917,10 +1917,12 @@ static int evaluate(VkExec *ex, const VkExecTarget *dst) {   // 0: nothing writt
         VkFfxImage fc = {t->image, t->format, w, h, 0}, fz = {z->image, z->format, w, h, 0},
                    fm = {e->mv, VK_FORMAT_R16G16_SFLOAT, w, h, 1}, fo = {e->out, VK_FORMAT_R16G16B16A16_SFLOAT, ow, oh, 1};
         if (!vk_ffx_upscale(cb, &fc, &fz, &fm, &fo, jx, jy, D.reset, dt > 0 && dt < 100 ? (float)dt : 16.67f, 0))
-            return dl_pause("FSR 3.1", 0), 0;
+            return dl_pause("AMD FSR", 0), 0;
+        // named by the version the library's context reports (vk_ffx_running): FSR 4.1 runs on this path as well
         static int told;
-        if (!told++) rt_log("dlaa: FSR 3.1 at %ux%u -> %ux%u (scene format %d, depth format %d)", w, h, ow, oh,
-                            (int)t->format, (int)z->format);
+        const char *ver = vk_ffx_running();
+        if (!told++) rt_log("dlaa: AMD FSR %s at %ux%u -> %ux%u (scene format %d, depth format %d)", ver[0] ? ver : "3.1",
+                            w, h, ow, oh, (int)t->format, (int)z->format);
         goto evaluated;
     }
     if (!e->feat && !feature_make(cb, p, e, w, h, ow, oh, t->format, z->format)) return dl_pause("DLSS feature creation", D.feat_res), 0;
