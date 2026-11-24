@@ -421,11 +421,17 @@ def write_png(path, img):
 # 50-60 px 12 against 18, 60-75 px 1.4 against 1.7). An earlier fit on the texels alone (48, 0.01..0.30, 183) was up
 # to 4 points of darkening darker within 24 px of the outline and fell off sooner (in-game shots, 2026-11-24).
 SHADOW_SIGMA, SHADOW_LO, SHADOW_HI, SHADOW_MAX = 78.0, 0.10, 0.38, 172
+# Each pad's shadow so made, measured on the page at 1440p (the parchment's darkening against the distance from the
+# outline, in-game shots of 2026-11-24), against the game's own shadow of its own picture: the straighter edges of ours
+# hold a little more of it within 8-24 px of the outline (up to 1.8 points of darkening of the game's 16.7-19.3 %, the
+# Steam Deck's long edges 2.7, and 11.6 % against 10.4 % within 60 px). Each is that much lighter, so none is darker
+# than the game's at any distance.
+SHADOW_STRENGTH = {'xbox': 0.89, 'ps5': 0.90, 'ps4': 0.94, 'deck': 0.88, 'sc': 0.93, 'sc1': 0.93}
 SHADOW_SCALE, SHADOW_X0, SHADOW_Y0 = 1.5, -80.0, -97.0
 
 
-def make_shadow(alpha, w, h):
-    """(h, w) shadow values from the picture's (680, 1160) alpha (0..1)."""
+def make_shadow(alpha, w, h, strength=1.0):
+    """(h, w) shadow values from the picture's (680, 1160) alpha (0..1), times strength."""
     pad = 256
     big = np.zeros((alpha.shape[0] + 2 * pad, alpha.shape[1] + 2 * pad))
     big[pad:pad + alpha.shape[0], pad:pad + alpha.shape[1]] = alpha
@@ -441,7 +447,7 @@ def make_shadow(alpha, w, h):
             ty, tx = (ys - y0)[:, None], (xs - x0)[None, :]
             acc += ((blur[y0][:, x0] * (1 - tx) + blur[y0][:, x0 + 1] * tx) * (1 - ty) +
                     (blur[y0 + 1][:, x0] * (1 - tx) + blur[y0 + 1][:, x0 + 1] * tx) * ty)
-    v = np.clip((acc / 4 - SHADOW_LO) / (SHADOW_HI - SHADOW_LO), 0, 1) * SHADOW_MAX
+    v = np.clip((acc / 4 - SHADOW_LO) / (SHADOW_HI - SHADOW_LO), 0, 1) * SHADOW_MAX * strength
     return np.rint(v).astype(np.uint8)
 
 
@@ -701,7 +707,7 @@ def build(fs, out, preview=None):
             V = var[v]
             pic_n, sh_n, guide_n = V['names']
             pic_blocks = blocks.reshape(V['poffs'].shape + (16,)).copy()
-            shadow = make_shadow(rgba[..., 3] / 255.0, *V['size'])
+            shadow = make_shadow(rgba[..., 3] / 255.0, *V['size'], SHADOW_STRENGTH.get(pad, 1.0))
             sh_blocks = bc4_encode(image_to_blocks(shadow)).reshape(V['soffs'].shape + (8,))
             masks = [make_mask(V['guides'][m], shapes[m]) for m in range(5)]
             mask_blocks = [bc4_encode(image_to_blocks(masks[m])).reshape(V['goffs'].shape + (8,)) for m in range(5)]
