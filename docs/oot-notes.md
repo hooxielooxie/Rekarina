@@ -5491,8 +5491,15 @@ kernel. Not the cause, by test: the commands of a refused creation (NGX records 
 generation (off in the second loss), the order of the creation's commands (in its own command buffer in the second
 loss). In six later runs with NGX's memory calls logged, all 60 creations (the first of a run allocates 32 MiB in 19
 calls, the later ones nothing) and every evaluation got every allocation, bind and address they asked for; those runs
-had no such loss, so whether a refused allocation inside NGX came before the two losses is not known. The cause is not
-found; what follows narrows the paths and takes Longshot's rules.
+had no such loss. Then the second report's own sequence (the test switch's four refusals first, so that the real tries
+come with the card full) answered it: NGX reported two creations made (00000001) while the driver had refused 12 of
+their vkAllocateMemory calls (-2), 60 calls and 49.4 MiB, then 24 calls and 21.7 MiB. So NGX does not fail a
+creation whose memory the driver refused (proven by those two lines). That DLSS's kernel then writes through the
+missing memory at address 0 is inferred, not observed: both losses came at a run's first feature (the one that
+allocates; later ones in a run allocate nothing) with the card full, from code loaded at NGX's start, and the guard
+below (REKARINA_NGX_ALLOC_GUARD) dropped both features before any use; the third try got its memory, was used, and
+the run lost nothing. A count of losses does not prove it yet (about one run in eight lost the device that way on the
+RTX 5070 before the guard).
 
 - NGX gets its Vulkan functions through our getters (`vk_dlaa.c ngx_gipa`, `ngx_gdpa`; REKARINA_NGX_GETTERS=0: the
   loader's): its allocations, binds, buffer and image view addresses and its kernels' modules are counted per creation
@@ -5509,7 +5516,10 @@ found; what follows narrows the paths and takes Longshot's rules.
   other answer leaves the game's own scaling until DLSS is switched again (REKARINA_DLSS_RETRY_SAFE=0: every answer
   tried again after 1, 2, 4, 8, 16 and 30 s or at the next loading screen's end, as before). Longshot's other rules were
   ours already: NGX after a drain of the recorder, a full barrier after its evaluation, old features released after a
-  wait for the device.
+  wait for the device. In that run the tries came 577 to 600 frames apart by the log's frame marks (2063, 2640, 3240;
+  3463, 4049, 4641, 6169, 8220), a loading screen's end included, so a creation in the frame after NGX's own refusal,
+  as in the report, cannot happen with the rule on. The same sequence with the rule off (=0) made its first feature
+  cleanly and then lost the device 85 frames later the over-commit way (below), not through DLSS.
 - `early_full`'s second feature no longer takes the slot of the feature this frame uses: as the least recently used
   entry `size_for` could free it after a device wait that does not cover the command buffer being recorded.
 - `REKARINA_DLSS_RELOAD` (a test) frees every feature at each loading screen so that the scene's first frame makes one
