@@ -1908,6 +1908,12 @@ static int evaluate(VkExec *ex, const VkExecTarget *dst) {   // 0: nothing writt
     }
     rec_drain();   // NGX records into the command buffer itself: the recorder thread must have made every call so far
     if (timed) T.cpu_drain += kern_now_ns() - c0;
+    if (__builtin_expect(vk_uc_on_, 0)) {   // DEBUG-USECHECK: the images NGX or FSR 3.1 record their own commands on
+        vk_uc_note(cb, (uint64_t)(uintptr_t)t->image, UC_SAMPLED, __builtin_return_address(0));
+        vk_uc_note(cb, (uint64_t)(uintptr_t)z->image, UC_SAMPLED, __builtin_return_address(0));
+        vk_uc_note(cb, (uint64_t)(uintptr_t)e->mv, UC_SAMPLED, __builtin_return_address(0));
+        vk_uc_note(cb, (uint64_t)(uintptr_t)e->out, UC_STORAGE, __builtin_return_address(0));
+    }
     if (fsr3()) {   // AMD FSR 4.1 or 3.1 (vk_ffx.cpp) in DLSS's place: the same images, then the same blit below
         if (t->level || t->base_layer || z->level || z->base_layer) return dl_fail("AMD FSR on a target that is not level 0, layer 0", 0), 0;
         if (D.last_color != t->image) D.reset = 1, D.why[2]++, D.last_color = t->image;

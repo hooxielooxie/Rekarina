@@ -5406,3 +5406,39 @@ the Market in one tour 102.2 / 112.5, 82.4 / 97.0, 85.8 / 98.0 fps against 87.7 
 8.80 / 8.22, 10.21 / 9.49, 7.82 / 7.43 ms against 8.67 / 8.76, 10.05 / 9.50, 7.66 / 7.40): the runs drift more between
 the first and the last of a set than the arms differ. No pass of 9 ms came back. The integrated Radeon at 720p, standing in the meadow before the temple where the fog
 runs: 10.2 / 9.7 fps, GPU busy p50 92.0 / 93.1 ms kept, against 9.8 / 9.9 fps and 92.6 / 91.2 ms dropped.
+
+## 2026-11-24: the use check (REKARINA_USE_CHECK): which command still names an image when it is destroyed
+
+A player's RTX 3050 Laptop (4 GB, 1.2.10, the village, 4917 of 3367 MiB in use) lost the device on "write invalid at
+0x48e3ff000"; the address had been inside an image's range until 291 ms before the report, when the image was
+destroyed. The report's label for that image (128x38 R8) is not proof: labels are kept by handle, NVIDIA's driver gives a
+destroyed image's handle to the next image at once, and that label lacked the end note `destroy_tex` adds to every
+texture image it lets go. What the timing says: the image went when the timeline reached its stamp plus the deferral's
+grace of 24 submissions, and the write came at least 25 submissions after the stamp.
+
+`REKARINA_USE_CHECK=1` (`runtime/vk_usecheck.c`, a test mode: each command takes a lock) looks for that class directly,
+below every path that hands an image to a command. Every vkCmd* the runtime records goes through `vk_rec.c`'s wrappers,
+and there each command that names an image notes it with its command buffer: copies, blits, resolves, uploads,
+read-backs, clears, barriers, render target attachments (through their views: `vkCreateImageView` is followed to the
+image), pushed descriptors, the draws' descriptors including templates (`vk_exec_draw.c bind_resources_`), the images
+handed to NGX or FSR 3.1 (`vk_dlaa.c evaluate`) and to frame generation's preparation (`vk_fg.cpp`). Every submission is
+numbered per queue with its timeline signal or fence (a signal covers what was submitted before it on its queue). Every
+image's destruction (`vkDestroyImage`, `vmaDestroyImage`, whichever path) looks up its newest uses: one in a command
+buffer not submitted since, or submitted and not complete, is logged as `USE CHECK: HAZARD` with the image's label and
+creation, the command, the code that recorded it, the code that destroyed it and the deferral's stamp (code addresses
+as offsets from `vk_defer_image`, which the map turns into functions). Also logged: a command that names an image
+destroyed already (STALE), and a replay command recorded into a later submission than the stamp the image was handed to
+the deferral with (LATE: the grace hides it, or not). `REKARINA_USE_CHECK=2` adds a self-test: a clear recorded at the
+first submission after frame 1200, looked up as a destruction would look it up, must come out unfinished, and the image's
+real destruction later must find nothing. The calls are routed by macros in `vk_usecheck.h` (included last by `vk.h`);
+off, each hook is one load and a branch. Not seen: the commands NGX and FidelityFX record themselves, and the texture
+pool's set (sampled reads, which `vk_texpool.c` hands the stand-in when an image goes).
+
+Runs on the RTX 5070 (2026-11-24, lane O13): the 4 GB emulation (budget 3360 MiB, Quarter) on a seven-stay tour with the
+village (default grace, no grace, DLSS balanced), the first report's own route (the fountain, the domain, the field, the
+river, the woods, the village, the field) without an upscaler and with 8 GiB of the card held by
+`REKARINA_VRAM_HOG_MB=8192` so that the driver refuses device-local allocations as on the laptops (255 refusals in that
+run), and the second report's settings under the same hog: over 200,000 images destroyed, 0 HAZARD, 0 LATE, 0 STALE, no
+device lost by a released image. The self-test reported its own unfinished clear and stayed silent at its destruction.
+So in these runs no path of the runtime recorded a command into an image after its deferral's stamp; the first report's
+write is not reproduced and its cause is not known.

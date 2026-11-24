@@ -509,9 +509,29 @@ void rc_vkCmdBindVertexBuffers2(VkCommandBuffer cb, uint32_t first, uint32_t n, 
     pub();
 }
 
+// DEBUG-USECHECK: the images a command names, noted before it is recorded or queued (vk_usecheck.h)
+#define UC_NOTE(cb, img, op)                                                                                             \
+    do {                                                                                                                \
+        if (__builtin_expect(vk_uc_on_, 0)) vk_uc_note(cb, (uint64_t)(uintptr_t)(img), op, __builtin_return_address(0)); \
+    } while (0)
+#define UC_NOTE_VIEW(cb, view, op)                                                                                       \
+    do {                                                                                                                \
+        if (__builtin_expect(vk_uc_on_, 0) && (view))                                                                  \
+            vk_uc_note_view(cb, (uint64_t)(uintptr_t)(view), op, __builtin_return_address(0));                         \
+    } while (0)
+
+#define UC_BlitImage_SRC UC_BLIT_SRC
+#define UC_BlitImage_DST UC_BLIT_DST
+#define UC_CopyImage_SRC UC_COPY_SRC
+#define UC_CopyImage_DST UC_COPY_DST
+#define UC_ResolveImage_SRC UC_RESOLVE_SRC
+#define UC_ResolveImage_DST UC_RESOLVE_DST
+
 typedef struct { VkImage s; VkImageLayout sl; VkImage d; VkImageLayout dl; uint32_t n; const void *r; VkFilter f; } A_Img;
 #define IMG_CMD(name, rtype, params, call, ...)                                                                         \
     void rc_vkCmd##name params {                                                                                       \
+        UC_NOTE(cb, s, UC_##name##_SRC);                                                                               \
+        UC_NOTE(cb, d, UC_##name##_DST);                                                                               \
         if (!OWNED(cb)) { vkCmd##name call; return; }                                                                  \
         A_Img *a = put(R_##name, sizeof *a + sizeof(rtype) * n);                                                       \
         uint8_t *at = (uint8_t *)(a + 1);                                                                              \
@@ -527,8 +547,12 @@ IMG_CMD(ResolveImage, VkImageResolve, (VkCommandBuffer cb, VkImage s, VkImageLay
         uint32_t n, const VkImageResolve *r), (cb, s, sl, d, dl, n, r), s, sl, d, dl, n, NULL, 0)
 
 typedef struct { uint64_t s, d; VkImageLayout l; uint32_t n; const void *r; } A_Xfer;   // buffer or image handles
+#define UC_XFER_CopyBuffer(cb, s, d)
+#define UC_XFER_CopyBufferToImage(cb, s, d) UC_NOTE(cb, d, UC_UPLOAD_DST)
+#define UC_XFER_CopyImageToBuffer(cb, s, d) UC_NOTE(cb, s, UC_READBACK_SRC)
 #define XFER_CMD(name, rtype, params, call, S, D, L)                                                                    \
     void rc_vkCmd##name params {                                                                                       \
+        UC_XFER_##name(cb, S, D);                                                                                       \
         if (!OWNED(cb)) { vkCmd##name call; return; }                                                                  \
         A_Xfer *a = put(R_##name, sizeof *a + sizeof(rtype) * n);                                                      \
         uint8_t *at = (uint8_t *)(a + 1);                                                                              \
@@ -557,6 +581,7 @@ typedef struct { VkImage i; VkImageLayout l; union { VkClearColorValue c; VkClea
                  const VkImageSubresourceRange *r; } A_ClearImage;
 void rc_vkCmdClearColorImage(VkCommandBuffer cb, VkImage i, VkImageLayout l, const VkClearColorValue *c, uint32_t n,
                              const VkImageSubresourceRange *r) {
+    UC_NOTE(cb, i, UC_CLEAR);
     if (!OWNED(cb)) { vkCmdClearColorImage(cb, i, l, c, n, r); return; }
     A_ClearImage *a = put(R_ClearColorImage, sizeof *a + sizeof *r * n);
     uint8_t *at = (uint8_t *)(a + 1);
@@ -565,6 +590,7 @@ void rc_vkCmdClearColorImage(VkCommandBuffer cb, VkImage i, VkImageLayout l, con
 }
 void rc_vkCmdClearDepthStencilImage(VkCommandBuffer cb, VkImage i, VkImageLayout l, const VkClearDepthStencilValue *c,
                                     uint32_t n, const VkImageSubresourceRange *r) {
+    UC_NOTE(cb, i, UC_CLEAR);
     if (!OWNED(cb)) { vkCmdClearDepthStencilImage(cb, i, l, c, n, r); return; }
     A_ClearImage *a = put(R_ClearDepthStencilImage, sizeof *a + sizeof *r * n);
     uint8_t *at = (uint8_t *)(a + 1);
@@ -593,6 +619,8 @@ void rc_vkCmdPushConstants(VkCommandBuffer cb, VkPipelineLayout l, VkShaderStage
 }
 
 void rc_vkCmdPipelineBarrier2(VkCommandBuffer cb, const VkDependencyInfo *di) {
+    for (uint32_t i = 0; __builtin_expect(vk_uc_on_, 0) && i < di->imageMemoryBarrierCount; i++)
+        UC_NOTE(cb, di->pImageMemoryBarriers[i].image, UC_BARRIER);
     if (!OWNED(cb)) { vkCmdPipelineBarrier2(cb, di); return; }
     int chained = di->pNext != NULL;
     for (uint32_t i = 0; i < di->memoryBarrierCount; i++) chained |= di->pMemoryBarriers[i].pNext != NULL;
@@ -612,6 +640,14 @@ void rc_vkCmdPipelineBarrier2(VkCommandBuffer cb, const VkDependencyInfo *di) {
 }
 
 void rc_vkCmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo *ri) {
+    if (__builtin_expect(vk_uc_on_, 0)) {
+        for (uint32_t i = 0; i < ri->colorAttachmentCount; i++) {
+            UC_NOTE_VIEW(cb, ri->pColorAttachments[i].imageView, UC_COLOR_TARGET);
+            UC_NOTE_VIEW(cb, ri->pColorAttachments[i].resolveImageView, UC_RESOLVE_TARGET);
+        }
+        if (ri->pDepthAttachment) UC_NOTE_VIEW(cb, ri->pDepthAttachment->imageView, UC_DEPTH_TARGET);
+        if (ri->pStencilAttachment) UC_NOTE_VIEW(cb, ri->pStencilAttachment->imageView, UC_DEPTH_TARGET);
+    }
     if (!OWNED(cb)) { vkCmdBeginRendering(cb, ri); return; }
     int chained = ri->pNext != NULL || (ri->pDepthAttachment && ri->pDepthAttachment->pNext) ||
                   (ri->pStencilAttachment && ri->pStencilAttachment->pNext);
@@ -645,6 +681,10 @@ typedef struct { PFN_vkCmdPushDescriptorSetKHR fn; VkPipelineBindPoint bp; VkPip
                  VkWriteDescriptorSet *w; } A_Push;
 void rec_push(PFN_vkCmdPushDescriptorSetKHR fn, VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout layout,
               uint32_t set, uint32_t n, const VkWriteDescriptorSet *w) {
+    for (uint32_t i = 0; __builtin_expect(vk_uc_on_, 0) && i < n; i++)
+        for (uint32_t k = 0; w[i].pImageInfo && k < w[i].descriptorCount; k++)
+            UC_NOTE_VIEW(cb, w[i].pImageInfo[k].imageView,
+                         w[i].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? UC_STORAGE : UC_SAMPLED);
     if (!OWNED(cb)) { fn(cb, bp, layout, set, n, w); return; }
     size_t bytes = A8(sizeof *w * n);
     int chained = 0;

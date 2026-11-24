@@ -2492,6 +2492,7 @@ static void runlog(const uint64_t *handles, int n) {
 
 static int exec_record_(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t fence) {
     runlog(handles, n);
+    if (__builtin_expect(vk_uc_on_ > 1, 0)) vk_uc_selftest(cb);   // DEBUG-USECHECK: REKARINA_USE_CHECK=2
     VkExec *ex = &X;
     if (!x_ready) state_reset(ex), vk_dump_init(), x_ready = 1;
     if (interleave < 0) {

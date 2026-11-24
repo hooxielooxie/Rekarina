@@ -533,6 +533,11 @@ extern "C" void vk_fg_frame(VkCommandBuffer cb, VkSwapchainKHR sc, VkFormat fmt,
     ffxReturnCode_t r = vk_ffx_configure(&F.fg, &cfg.header);
     if (r != FFX_API_RETURN_OK) return fail("frame generation configuration", r);
     if (!on) return;
+    if (__builtin_expect(vk_uc_on_, 0)) {   // DEBUG-USECHECK: the images the preparation below records its reads of
+        vk_uc_note(cb, (uint64_t)(uintptr_t)depth.image, UC_SAMPLED, __builtin_return_address(0));
+        vk_uc_note(cb, (uint64_t)(uintptr_t)mv.image, UC_SAMPLED, __builtin_return_address(0));
+        if (hudless) vk_uc_note(cb, (uint64_t)(uintptr_t)hudless, UC_SAMPLED, __builtin_return_address(0));
+    }
     static uint64_t last_ns;
     uint64_t now = plat_now_ns();
     double dt = last_ns ? (now - last_ns) / 1e6 : 16.67;

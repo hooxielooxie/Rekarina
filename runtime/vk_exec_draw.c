@@ -3487,6 +3487,9 @@ static void bind_resources_(VkExec *ex, const VkPipeInfo *info) {
                     o[k].w[2] = (uint32_t)o[k].image.imageLayout;   // zero the tail padding
                     if (e) *e = (ScTex){SC.stamp, h, r->type, r->separate, o[k].image}, SC.misses++;
                 }
+                for (uint32_t k = 0; __builtin_expect(vk_uc_on_, 0) && k < cnt; k++)   // DEBUG-USECHECK: whatever path sets them
+                    vk_uc_note_view(ex->cb, (uint64_t)(uintptr_t)o[k].image.imageView, img ? UC_STORAGE : UC_SAMPLED,
+                                    __builtin_return_address(0));
                 // REKARINA_TEX_HOLD=binding: the lock a lookup of this binding took goes now, not at the draw's last
                 // binding: the buffers resolved after it (uniform and storage ranges, the mirrors' notes) ran with the
                 // texture lock held, and the replay thread waited behind chunk threads' holds (A's LOCKWHO 2026-11-17).

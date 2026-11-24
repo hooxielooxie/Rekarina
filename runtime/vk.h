@@ -959,3 +959,4 @@ void vk_movienet_frame(void);
 VkPipeline vk_pipeline_compute_passthrough(const GfxShader *cs, const VkPipeInfo **info);
 
 #include "vk_rec.h"   // last: its macros route the vkCmd* calls of every file that includes vk.h
+#include "vk_usecheck.h"   // the same for the image, view, semaphore and submission calls (REKARINA_USE_CHECK)

@@ -7161,6 +7161,8 @@ static void defer(int kind, uint64_t handle, VmaAllocation alloc) {
     uint64_t hold = defer_quiet && hold_ms_now ? plat_now_ns() + (uint64_t)hold_ms_now * 1000000ull : 0;
     dead[ndead++] = (Dead){kind, handle, alloc, open_active ? open_b.seq : next_seq, tl, hold, defer_site};
     dd_defer(kind, handle, defer_site);   // DEBUG-DOUBLEDEFER
+    if (__builtin_expect(vk_uc_on_, 0) && (kind == DEAD_IMAGE || kind == DEAD_IMAGE_VMA))   // DEBUG-USECHECK: the stamp
+        vk_uc_deferred(handle, tl, dead[ndead - 1].seq, defer_site);
     if (kind <= DEAD_VIEW) {   // DEBUG-WHONAMES: who deferred it, for the device fault report (vk_mem_defer_who)
         if (!dr_ring) dr_ring = calloc(DR_N, sizeof *dr_ring);
         if (dr_ring)

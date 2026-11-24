@@ -104,6 +104,17 @@ void vk_addr_note(uint64_t handle, const char *fmt, ...) {
     plat_mutex_unlock(&ab_lock);
 }
 
+// DEBUG-USECHECK: an image's label and notes into out (vk_usecheck.c); 0 when the handle has none.
+int vk_addr_label_get(uint64_t handle, char *out, size_t n) {
+    if (!ab_labels || !handle || !n) return 0;
+    plat_mutex_lock(&ab_lock);
+    const AddrLabel *l = &ab_labels[(handle * 0x9E3779B97F4A7C15ull) >> 48];
+    int have = l->handle == handle && l->text[0];
+    if (have) snprintf(out, n, "%s", l->text);
+    plat_mutex_unlock(&ab_lock);
+    return have;
+}
+
 // DEBUG-IMGWATCH: an image's label and notes, logged (vk_texture.c vk_texture_reap_check).
 void vk_addr_label_print(uint64_t handle) {
     if (!ab_labels || !handle) return;
@@ -830,6 +841,7 @@ static int create_device(void) {
                      : " (the default here; REKARINA_NONUNIFORM=0 turns it off)");
     }
     if (r != VK_SUCCESS) { rt_log("vk: vkCreateDevice failed (%d)", (int)r); return 0; }
+    vk_uc_init(g_vk.device);   // DEBUG-USECHECK: before the first image, view or semaphore
     vk_dlssg_device_ready(g_vk.device);
     vkGetDeviceQueue(g_vk.device, g_vk.gfx_family, 0, &g_vk.gfx_queue);
     if (nq_gfx >= 2) {
