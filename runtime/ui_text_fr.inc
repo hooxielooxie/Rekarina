@@ -419,7 +419,8 @@
     [UI_UPDATE_TITLE] = "mise à jour %s disponible",
     [UI_MENU_DISCORD_RPC] = "Discord Rich Presence",
     [UI_MENU_DISCORD_RPC_DESC] = "Affiche « Joue à " RT_PORT_NAME " » avec le temps de jeu dans votre statut Discord tant que le "
-                                 "jeu tourne. discord_app_id et discord_image dans " RT_INI_FILE " choisissent l'application.",
+                                 "jeu tourne. discord_app_id et discord_image dans " RT_INI_FILE " choisissent l'application."
+                                 " En jeu, il indique aussi le lieu où vous êtes, avec les mots du jeu lui-même, votre âge et vos cœurs.",
 
     [UI_MENU_ADV_WARNING] = "Ces paramètres servent aux tests et au dépannage. Ne les modifiez que si vous savez pourquoi.",
     [UI_MENU_GROUP_SCHED] = "Ordonnancement", [UI_MENU_GROUP_SHADERS] = "Shaders et pipelines",

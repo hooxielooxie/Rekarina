@@ -416,7 +416,8 @@
     [UI_UPDATE_TITLE] = "aggiornamento %s disponibile",
     [UI_MENU_DISCORD_RPC] = "Discord Rich Presence",
     [UI_MENU_DISCORD_RPC_DESC] = "Mostra \"Sta giocando a " RT_PORT_NAME "\" con il tempo di gioco nel tuo stato di Discord mentre "
-                                 "il gioco è in esecuzione. discord_app_id e discord_image in " RT_INI_FILE " scelgono l'applicazione.",
+                                 "il gioco è in esecuzione. discord_app_id e discord_image in " RT_INI_FILE " scelgono l'applicazione."
+                                 " Durante il gioco mostra anche il luogo in cui ti trovi, con le parole del gioco stesso, la tua età e i tuoi cuori.",
 
     [UI_MENU_ADV_WARNING] = "Queste impostazioni servono per i test e la risoluzione dei problemi. Modificale solo se sai perché.",
     [UI_MENU_GROUP_SCHED] = "Scheduling", [UI_MENU_GROUP_SHADERS] = "Shader e pipeline",

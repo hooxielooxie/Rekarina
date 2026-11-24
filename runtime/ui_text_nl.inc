@@ -417,7 +417,8 @@
     [UI_UPDATE_TITLE] = "update %s beschikbaar",
     [UI_MENU_DISCORD_RPC] = "Discord Rich Presence",
     [UI_MENU_DISCORD_RPC_DESC] = "Toont \"Speelt " RT_PORT_NAME "\" met de speeltijd in je Discord-status zolang het "
-                                 "spel draait. discord_app_id en discord_image in " RT_INI_FILE " bepalen de applicatie.",
+                                 "spel draait. discord_app_id en discord_image in " RT_INI_FILE " bepalen de applicatie."
+                                 " Tijdens het spelen staat er ook de plek waar je bent, in de woorden van het spel zelf, je leeftijd en je hartjes.",
 
     [UI_MENU_ADV_WARNING] = "Deze instellingen zijn voor testen en probleemoplossing. Wijzig ze alleen als je weet waarom.",
     [UI_MENU_GROUP_SCHED] = "Scheduling", [UI_MENU_GROUP_SHADERS] = "Shaders en pipelines",

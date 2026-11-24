@@ -403,7 +403,8 @@
     [UI_UPDATE_TITLE] = "%s 업데이트 있음",
     [UI_MENU_DISCORD_RPC] = "Discord Rich Presence",
     [UI_MENU_DISCORD_RPC_DESC] = "게임을 실행하는 동안 Discord 상태에 \"" RT_PORT_NAME " 플레이 중\"이라는 문구와 플레이 "
-                                 "시간을 표시합니다. 애플리케이션은 " RT_INI_FILE "의 discord_app_id와 discord_image로 지정합니다.",
+                                 "시간을 표시합니다. 애플리케이션은 " RT_INI_FILE "의 discord_app_id와 discord_image로 지정합니다."
+                                 " 플레이 중에는 지금 있는 장소(게임 자체의 표기)와 나이, 하트 수도 표시합니다.",
 
     [UI_MENU_ADV_WARNING] = "테스트와 문제 해결을 위한 설정입니다. 이유를 알고 있을 때만 변경하세요.",
     [UI_MENU_GROUP_SCHED] = "스케줄링", [UI_MENU_GROUP_SHADERS] = "셰이더 및 파이프라인",

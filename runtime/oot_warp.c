@@ -66,6 +66,10 @@ enum {
     GAME_DATA_SLOT = 0x4c7e180,   // main+: -> holder -> the game data manager
     FN_GAME_DATA_BOOL = 0x20d9c0, // (manager, bool *out, name hash) -> found
     FN_GAME_DATA_TEXT = 0xcb0ea0, // (manager, const char **out, name hash) -> found: a String64 value
+    // (manager, int32_t *out, name hash) -> found: a 32-bit integer. The manager keeps one table per value type, 0xc0
+    // apart from +0x10 (booleans the first, String64 the ninth); this is the getter of the second, whose records hold
+    // the value at +0; its code is the bool getter's with that table and a 32-bit store (main+0xb2a480 is a copy).
+    FN_GAME_DATA_INT = 0x837070,
     FN_GAME_DATA_SET_TEXT = 0xd24e50,   // (manager, const char **value, name hash): queues a String64 write
     FN_ARG_MAKE = 0xd79f10,       // (arg): the request argument's constructor
     FN_EVENT_REQUEST = 0xd7a820,  // (event manager, arg) -> nonzero when taken
@@ -99,6 +103,8 @@ enum {
 #define HASH_CURRENT_MAP 0x1d6189dau      // "Sequence_CurrentBanc"
 #define HASH_RESERVED_MAP 0xee27bf71u     // "Sequence_ReservedNextBanc"
 #define HASH_RESERVED_START 0x0b570ab2u   // "Sequence_ReservedNextStartPosName"
+#define HASH_LIFE 0x31ab5580u             // "PlayerStatus.Life" (32-bit integers, as another port reads them)
+#define HASH_MAX_LIFE 0xfbe01da1u         // "PlayerStatus.MaxLife"
 #define DEG (180.0f / 3.14159265f)
 
 // The game's own names of the maps, start positions and arrival events are kept here with every letter moved 13 places
@@ -209,6 +215,20 @@ static int game_flag(Cpu *c, uint64_t base, uint32_t hash, int *value) {
     c->sp = out;
     int found = (int)(rt_call(c, base + FN_GAME_DATA_BOOL, 3, mgr, out, (uint64_t)hash) & 1);
     *value = *(uint8_t *)(uintptr_t)out & 1;
+    *c = saved;
+    return found;
+}
+
+// A game data 32-bit integer by its name's hash: 1 found (and *value), 0 not there.
+static int game_int(Cpu *c, uint64_t base, uint32_t hash, int *value) {
+    uint64_t mgr = singleton(base, GAME_DATA_SLOT);
+    if (!mgr) return 0;
+    Cpu saved = *c;
+    uint64_t out = (c->sp - 0x40) & ~0xfull;
+    wr64(out, 0);
+    c->sp = out;
+    int found = (int)(rt_call(c, base + FN_GAME_DATA_INT, 3, mgr, out, (uint64_t)hash) & 1);
+    *value = (int)rd32(out);
     *c = saved;
     return found;
 }
@@ -822,6 +842,29 @@ static void place_tick(Cpu *c, uint64_t base, uint64_t now) {
 
 static PlatMutex place_lock = PLAT_MUTEX_INIT;
 static char place_line[256];   // "<map>@x,y,z,yaw" and what goes with it, the latest seen
+static char now_map[64];       // the map the hero was last seen in, his age (1 child, 0 grown-up, -1 unknown), when
+static int now_child = -1;
+static int now_life = -1, now_max_life = -1;   // the game's own numbers (-1 not read)
+static uint64_t now_seen_ns;
+
+// The map the hero is in and his age, for the Discord status (oot_place_names.c): 1 when he was seen in the last
+// 5 s (a title screen or a long load has no hero, and the status then names no place).
+int oot_place_current(char *map, size_t n, int *child) {
+    plat_mutex_lock(&place_lock);
+    int ok = now_map[0] && now_seen_ns && plat_now_ns() - now_seen_ns < 5000000000ull;
+    if (ok) snprintf(map, n, "%s", now_map), *child = now_child;
+    plat_mutex_unlock(&place_lock);
+    return ok;
+}
+
+// The hero's life and its most, as the game keeps them, seen with the place above: 1 when both were read.
+int oot_hero_life(int *life, int *max_life) {
+    plat_mutex_lock(&place_lock);
+    int ok = now_seen_ns && plat_now_ns() - now_seen_ns < 5000000000ull && now_life >= 0 && now_max_life > 0;
+    if (ok) *life = now_life, *max_life = now_max_life;
+    plat_mutex_unlock(&place_lock);
+    return ok;
+}
 
 int oot_place_text(char *out, size_t n) {
     plat_mutex_lock(&place_lock);
@@ -848,7 +891,21 @@ static void place_watch(Cpu *c, uint64_t base, uint64_t now) {
     if (!hero_pose(base, p, &yaw) || !game_text(c, base, HASH_CURRENT_MAP, map, sizeof map) || !map[0]) return;
     int child = -1, have_cam = camera_yaw(base, &cam), quiet = perf_scene_frames_ago() <= 2 && !busy(base, c);
     game_flag(c, base, HASH_IS_CHILD, &child);
+    int life = -1, max_life = -1;
+    if (!game_int(c, base, HASH_LIFE, &life)) life = -1;
+    if (!game_int(c, base, HASH_MAX_LIFE, &max_life)) max_life = -1;
+    {   // the raw numbers into the log the first time and when the most changes: their unit shows there
+        static int said_max = -2;
+        if (max_life != said_max) {
+            said_max = max_life;
+            rt_log("place: the hero's life reads %d of %d (game data)", life, max_life);
+        }
+    }
     time_text(when, sizeof when);
+    plat_mutex_lock(&place_lock);
+    snprintf(now_map, sizeof now_map, "%s", map), now_child = child, now_seen_ns = now;
+    now_life = life, now_max_life = max_life;
+    plat_mutex_unlock(&place_lock);
     char line[256];
     snprintf(line, sizeof line, "%s@%.2f,%.2f,%.2f,%.0f (%s, %s, camera %s%.0f)", map, p[0], p[1], p[2], yaw,
              child < 0 ? "age unknown" : child ? "child" : "grown-up", when, have_cam ? "" : "unknown ", have_cam ? cam : 0);

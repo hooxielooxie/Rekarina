@@ -472,7 +472,8 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_UPDATE_TITLE] = "update %s available",
     [UI_MENU_DISCORD_RPC] = "Discord Rich Presence",
     [UI_MENU_DISCORD_RPC_DESC] = "Shows \"Playing " RT_PORT_NAME "\" with the play time in your Discord status while the "
-                                 "game runs. discord_app_id and discord_image in " RT_INI_FILE " choose the application.",
+                                 "game runs. discord_app_id and discord_image in " RT_INI_FILE " choose the application."
+                                 " In play it also names the place you are in, in the game's own words, your age and your hearts.",
 
     [UI_MENU_ADV_WARNING] = "These settings are for testing and troubleshooting. Change them only when you know why.",
     [UI_MENU_GROUP_SCHED] = "Scheduling", [UI_MENU_GROUP_SHADERS] = "Shaders and pipelines",
@@ -1106,7 +1107,8 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
     [UI_UPDATE_TITLE] = "доступно обновление %s",
     [UI_MENU_DISCORD_RPC] = "Discord Rich Presence",
     [UI_MENU_DISCORD_RPC_DESC] = "Пока игра запущена, показывает «Играю в " RT_PORT_NAME "» со временем игры в статусе "
-                                 "Discord. Приложение выбирают discord_app_id и discord_image в " RT_INI_FILE ".",
+                                 "Discord. Приложение выбирают discord_app_id и discord_image в " RT_INI_FILE "."
+                                 " Во время игры там же видно место, где вы находитесь (словами самой игры), возраст героя и его сердца.",
 
     [UI_MENU_ADV_WARNING] = "Эти настройки нужны для тестов и поиска неполадок. Меняйте их, только если знаете зачем.",
     [UI_MENU_GROUP_SCHED] = "Планирование", [UI_MENU_GROUP_SHADERS] = "Шейдеры и конвейеры",
@@ -1587,7 +1589,8 @@ static const char *const text_pt_br[UI_TEXT_COUNT] = {
     [UI_MENU_DISCORD_RPC] = "Discord Rich Presence",
     [UI_MENU_DISCORD_RPC_DESC] = "Mostra \"Jogando " RT_PORT_NAME "\" com o tempo de jogo no seu status do Discord "
                                  "enquanto o jogo roda. discord_app_id e discord_image no " RT_INI_FILE " escolhem a "
-                                 "aplicação.",
+                                 "aplicação."
+                                 " Durante o jogo também mostra o lugar onde você está, com as palavras do próprio jogo, a sua idade e os seus corações.",
 
     [UI_MENU_ADV_WARNING] = "Estas configurações são para testes e solução de problemas. Altere-as só quando souber "
                             "por quê.",
@@ -2336,7 +2339,8 @@ static const char *const text_zh_hans[UI_TEXT_COUNT] = {
     [UI_MENU_CHANNELS_AUTO] = "自动", [UI_MENU_CHANNELS_STEREO] = "立体声", [UI_MENU_CHANNELS_51] = "5.1 环绕声",
     [UI_MENU_DISCORD_RPC] = "Discord Rich Presence",
     [UI_MENU_DISCORD_RPC_DESC] = "游戏运行时在 Discord 状态中显示“正在玩 " RT_PORT_NAME "”及游戏时长。" RT_INI_FILE " 中的 "
-                                 "discord_app_id 和 discord_image 选择应用。",
+                                 "discord_app_id 和 discord_image 选择应用。"
+                                 "游戏中还会用游戏自身的文字显示你所在的地点，以及年龄和心数。",
     [UI_MENU_ADV_WARNING] = "这些设置用于测试和排查问题，请在了解原因后再修改。",
     [UI_MENU_GROUP_SCHED] = "调度",
     [UI_MENU_GROUP_SHADERS] = "着色器和管线",

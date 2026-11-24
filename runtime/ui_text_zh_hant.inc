@@ -395,7 +395,8 @@
     [UI_UPDATE_TITLE] = "可更新至 %s",
     [UI_MENU_DISCORD_RPC] = "Discord Rich Presence",
     [UI_MENU_DISCORD_RPC_DESC] = "遊戲執行期間，在你的 Discord 狀態中顯示「正在玩 " RT_PORT_NAME "」與遊玩時間。"
-                                 RT_INI_FILE " 中的 discord_app_id 與 discord_image 用來選擇應用程式。",
+                                 RT_INI_FILE " 中的 discord_app_id 與 discord_image 用來選擇應用程式。"
+                                 "遊戲中還會用遊戲本身的文字顯示你所在的地點，以及年齡和心數。",
 
     [UI_MENU_ADV_WARNING] = "這些設定用於測試與排除問題。請在清楚原因時才變更。",
     [UI_MENU_GROUP_SCHED] = "排程", [UI_MENU_GROUP_SHADERS] = "著色器與管線",

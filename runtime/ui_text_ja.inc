@@ -397,7 +397,8 @@
     [UI_UPDATE_TITLE] = "アップデート %s あり",
     [UI_MENU_DISCORD_RPC] = "Discord Rich Presence",
     [UI_MENU_DISCORD_RPC_DESC] = "ゲームの実行中、Discordのステータスに「" RT_PORT_NAME " をプレイ中」とプレイ時間を表示します。"
-                                 "使用するアプリケーションは、" RT_INI_FILE "のdiscord_app_idとdiscord_imageで指定します。",
+                                 "使用するアプリケーションは、" RT_INI_FILE "のdiscord_app_idとdiscord_imageで指定します。"
+                                 "プレイ中は、今いる場所（ゲーム自体の表記）、年齢、ハートの数も表示します。",
 
     [UI_MENU_ADV_WARNING] = "これらはテストとトラブルシューティング用の設定です。理由がわかっている場合にだけ変更してください。",
     [UI_MENU_GROUP_SCHED] = "スケジューリング", [UI_MENU_GROUP_SHADERS] = "シェーダーとパイプライン",

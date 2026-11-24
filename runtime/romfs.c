@@ -597,6 +597,14 @@ static void *read_served(const char *rel, Overlay **base, size_t *n, const char 
     return in;
 }
 
+// The whole of RomFS file rel as the game reads it, for a host reader after fs_init (oot_place_names.c): malloc'd,
+// *n bytes; NULL when missing or unreadable (logged with keeps). Any thread: game_read takes the .nup's file as the
+// game's own reads do.
+void *romfs_read_whole(const char *rel, size_t *n, const char *keeps) {
+    Overlay *base;
+    return read_served(rel, &base, n, keeps);
+}
+
 // Serves out[0..out_n) (malloc'd, freed here) in place of RomFS file `rel` and of an overlay that replaces it (base):
 // written to <profile>/<sub>/<file name of rel>. `what` names the change in the log. 0 when it cannot be written.
 static int serve_generated(const char *rel, Overlay *base, void *out, size_t out_n, const char *sub, const char *what,
