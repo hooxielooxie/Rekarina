@@ -852,6 +852,20 @@ class ChannelTest(SiteSandbox):
         self.assertEqual([r['version'] for r in listed['releases']], ['1.0.2', '1.0.1', '1.0.0'])
         self.assertNotIn('/releases/test.json', self.server.hits)                  # not even asked
 
+    def test_a_test_build_follows_the_test_channel_until_turned_off(self):
+        """A launcher that is a test build itself (installed by the first one's link, the switch never touched) is
+        offered the next test build; once the player turns test builds off it follows the releases."""
+        self.site()
+        self.serve_tests()
+        root = self.root('2.0.0-rc.1')
+        self.assertEqual(update.channel(), 'stable')                                # no folder named: the player's choice
+        self.assertEqual(update.channel(root), 'test')
+        info = update.check(root, now=1)
+        self.assertEqual((info['status'], info['version']), ('available', '2.0.0-rc.2'))
+        self.assertTrue(update.set_channel('stable'))                               # the Versions page's switch, off
+        self.assertEqual(update.channel(root), 'stable')
+        self.assertEqual(update.check(root, now=2)['status'], 'current')            # no release above rc.1 yet
+
     def test_test_channel_offers_the_newest_test_build(self):
         self.site()
         self.serve_tests()

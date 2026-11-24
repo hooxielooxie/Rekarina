@@ -150,12 +150,16 @@ def test_downloads():
     return (os.environ.get('REKARINA_UPDATE_TEST_DOWNLOADS', '').strip() or TEST_DOWNLOADS).rstrip('/')
 
 
-def channel():
+def channel(root=None):
     """'test' when the player turned test builds on (launcher.json "channel"; REKARINA_UPDATE_CHANNEL overrides it),
-    else 'stable'."""
+    else 'stable'. A launcher that is a test build itself (root's version, when given) follows the test channel while
+    the player has not chosen: the first test build went out by its link, and a tester who never turned the switch on
+    was offered no later one. launcher.json is the user's, shared by every game folder, so nothing is written here."""
     name = os.environ.get('REKARINA_UPDATE_CHANNEL', '').strip().lower()
     if name not in CHANNELS:
         name = launcher_state().get('channel')
+    if name not in CHANNELS and root is not None and '-rc.' in net.local_version(root):   # (not a checkout's -dev)
+        name = 'test'
     return name if name in CHANNELS else 'stable'
 
 
@@ -325,7 +329,7 @@ def check(root=None, force=False, now=None):
     current = net.local_version(root)
     now = int(time.time() if now is None else now)
     cache = load_cache()
-    chan = channel()
+    chan = channel(root)
     kept = kept_version()   # an earlier version the player installed from the Versions page and keeps
     if kept and (force or version_key(kept) != version_key(current)):
         set_kept_version('')   # Check for updates lets it go; another version than the kept one runs here now
@@ -679,7 +683,7 @@ def list_releases(root=None):
     except (ValueError, TypeError, UnicodeDecodeError):
         out['reason'] = 'bad_reply'
         return out
-    out['channel'] = channel()
+    out['channel'] = channel(root)
     if out['channel'] == 'test':
         # the test builds join the list in their place (a test build before the release it leads to); when their list
         # cannot be read the releases are still shown, and test_reason says why the test builds are not

@@ -2082,7 +2082,7 @@ class RekarinaApp(App):
                 else self.cat('ui.versions_band', version=current))
         c.itemconfigure(self.versions_now, text=self.clip(band, 'RekBody', STAGE_W - 68 - 36))   # one line, in the band
         c.coords(self.versions_now, 34 + 18, y + 22)
-        testing = update.channel() == 'test'
+        testing = update.channel(self.layout.root) == 'test'
         line = self.cat('ui.versions_test_note') if testing else self.cat('ui.versions_note')
         if info and info.get('kept'):
             line = self.cat('ui.versions_kept', version=current) + '\n' + line
@@ -2136,7 +2136,7 @@ class RekarinaApp(App):
         check asks the chosen channel at once."""
         if self.job or self.process:
             return
-        update.set_channel('stable' if update.channel() == 'test' else 'test')
+        update.set_channel('stable' if update.channel(self.layout.root) == 'test' else 'test')
         if self.forced_versions is None:
             self.open_versions()
         else:
@@ -2356,7 +2356,7 @@ class RekarinaApp(App):
             text = self.cat('ui.oot_update_current', version=version)
         else:
             text = self.cat('ui.oot_update_unknown', version=version)
-        if not staged and not self.checking and update.channel() == 'test':   # the Versions page's switch is on
+        if not staged and not self.checking and update.channel(root) == 'test':   # the Versions page's switch is on
             text += '  ·  ' + self.cat('ui.oot_test_on')
         self.update_label.configure(text=text)
         # "update available": darker, and bold where the face has a bold
