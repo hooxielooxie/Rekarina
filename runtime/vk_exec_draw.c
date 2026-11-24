@@ -4139,7 +4139,7 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
         }
     }
     vk_dlaa_draw(ex);
-    vk_maskfilter_draw(ex);   // the shadow mask filter's camera (REKARINA_MASK_FILTER, a test switch)
+    vk_maskfilter_draw(ex);   // the shadow mask filter's camera (REKARINA_MASK_FILTER, on in OoT)
     vk_dlaa_pjitter(ex, NVN_STAGE_VS);
     vk_dlaa_ubodump(ex, s.vs, NULL, s.fs, 0);
     vk_mvsurvey_draw(ex);

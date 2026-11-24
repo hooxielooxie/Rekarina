@@ -1,5 +1,5 @@
-// The shadow mask's temporal filter (OoT), a test switch: REKARINA_MASK_FILTER=<percent> (the history's weight, 1 to 95;
-// unset or 0: off).
+// The shadow mask's temporal filter (OoT): REKARINA_MASK_FILTER=<percent> (the history's weight, 1 to 95; 80 when unset,
+// the default since 2026-11-24; 0: off, as before, a test value).
 //
 // Every sun shadow the player sees goes through one screen-space mask before the lighting reads it: an RGBA8 target of
 // the scene's size, MIN-blended by full-screen passes, first those with the scene depth attached (the grass's and the
@@ -68,12 +68,22 @@ static struct {
 
 static int filter_on(void) {
     if (__builtin_expect(M.on >= 0, 1)) return M.on;
+    // On by default in OoT: it halves the far ground's shadow shimmer in motion at no measurable frame rate
+    // (docs/oot-notes.md, "the shadow mask filtered over time"); 0 turns it off.
+#ifdef GAME_OOT
+    const char *def = "80";
+#else
+    const char *def = "0";
+#endif
     const char *e = cfg_env("REKARINA_MASK_FILTER");
-    int pct = e && *e ? atoi(e) : 0;
+    int pct = atoi(e && *e ? e : def);
     M.on = pct > 0;
     if (M.on) {
         M.weight = (pct > 95 ? 95 : pct) / 100.0f;
-        rt_log("vk: the shadow mask is filtered over time, the history's weight %.2f (REKARINA_MASK_FILTER)", M.weight);
+        rt_log("vk: the shadow mask is filtered over time, the history's weight %.2f (REKARINA_MASK_FILTER=0 turns it off)",
+               M.weight);
+    } else {
+        rt_log("vk: the shadow mask is not filtered over time (REKARINA_MASK_FILTER=%s)", e && *e ? e : def);
     }
     return M.on;
 }

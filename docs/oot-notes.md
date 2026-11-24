@@ -5119,20 +5119,21 @@ logs where a move of the hero's stick comes from: the keyboard and mouse, a scri
 left stick rests (another program that types keys for the controller shows there), or the gamepad's own left stick
 leaving its rest while its right stick is held (the controller or its driver), each with SDL's raw axes.
 ## 2026-11-23: the shadow mask filtered over time (a test switch)
+## 2026-11-23: the shadow mask filtered over time (on by default since 2026-11-24)
 
 What still shimmers with the larger map is the far half of the picture, the sun's cascades 1 and 2 (10-160 m): they
 carry a perspective warp along the view, so they cannot be held still in the world without losing resolution ("Shadow
-resolution" above), and their texels slide under the scene in every frame of motion. REKARINA_MASK_FILTER=<percent> (a
-test switch, off by default; runtime/vk_maskfilter.c) filters the one place every sun shadow passes through, the
-screen-space shadow mask, over time: after the sun's pass into the mask (the frame's last write to it) a compute pass
-(runtime/mask_filter_spv.h, written by tools/make_mask_filter.py) takes each pixel's surface to last frame's picture by
-the camera's motion (its depth, and this frame's view-projection against last frame's from the game's scene context
-block, as the motion vectors of DLAA take them), reads last frame's filtered mask there, holds it within the range of
-this frame's 3x3 neighbourhood, so a shadow that moves or ground that comes into view takes this frame's value at once,
-and mixes it in by the weight (green and blue, the hard shadows and the grass's; red and alpha pass through). The result
-is copied over the mask and kept as the next frame's history (two RGBA8 images of the scene's size). A first version
-that read the mask as a storage image crashed once inside NVIDIA's shader compiler (nvgpucomp64.dll) in the field; the
-mask is read through a sampled view now, and the same runs played through.
+resolution" above), and their texels slide under the scene in every frame of motion. REKARINA_MASK_FILTER=<percent> (80
+by default in OoT since 2026-11-24, 0 turns it off; runtime/vk_maskfilter.c) filters the one place every sun shadow
+passes through, the screen-space shadow mask, over time: after the sun's pass into the mask (the frame's last write to
+it) a compute pass (runtime/mask_filter_spv.h, written by tools/make_mask_filter.py) takes each pixel's surface to
+last frame's picture by the camera's motion (its depth, and this frame's view-projection against last frame's from the
+game's scene context block, as the motion vectors of DLAA take them), reads last frame's filtered mask there, holds it
+within the range of this frame's 3x3 neighbourhood, so a shadow that moves or ground that comes into view takes this
+frame's value at once, and mixes it in by the weight (green and blue, the hard shadows and the grass's; red and alpha
+pass through). The result is copied over the mask and kept as the next frame's history (two RGBA8 images of the
+scene's size). A first version that read the mask as a storage image crashed once inside NVIDIA's shader compiler
+(nvgpucomp64.dll) in the field; the mask is read through a sampled view now, and the same runs played through.
 
 The mask's toggles with REKARINA_MASK_FILTER=80 against none (1080p, the map at 3072 as Automatic picks it on the RTX
 5070, the same method as above; still / turning / walking, lower 40 % | upper half where it matters):
@@ -5145,10 +5146,18 @@ The mask's toggles with REKARINA_MASK_FILTER=80 against none (1080p, the map at 
 
 (the forest's walking figure off is batch 1's 3072 run, 108 frames; the DLAA run without the filter ended before its
 walk). The whole picture, where most toggles are other things than the shadows: the forest turning 3.00 % against
-2.80-2.88 %, walking 3.23 % against 2.80 % and 3.26 % (two runs), DLAA standing 0.09 % against 0.06-0.07 %. Looked at frame by frame, the camera turning around the hero in the forest and
-the hero walking onto the drawbridge and past a tree: no trail of the hero's shadow or of anything else, the legs'
-shadows on the stones as sharp as without it. Its frame rate is still to come (no frame rate could be read while
-another program used the GPU), so the filter stays off by default until then.
+2.80-2.88 %, walking 3.23 % against 2.80 % and 3.26 % (two runs), DLAA standing 0.09 % against 0.06-0.07 %. Looked at
+frame by frame, the camera turning around the hero in the forest and the hero walking onto the drawbridge and past a
+tree: no trail of the hero's shadow or of anything else, the legs' shadows on the stones as sharp as without it.
+
+Its frame rate (2026-11-24, RTX 5070, 1080p base mode, 240 limit, the camera turning, 1500 frames from 1000 after the
+arrival, off / 80 / 80 / off): the field 114.2 and 121.0 fps off (1 % low 56.2 / 57.9) against 113.3 and 118.0 with
+the filter (58.1 / 64.3), the forest 131.3 and 126.4 off (93.3 / 82.7) against 131.3 and 129.0 (96.0 / 88.5): the
+means -1.6 % and +1.0 %, inside the spread of each arm's own two runs (up to 6.8 fps), the 1 % low higher with the
+filter in both places, no frame over 25 ms more. The integrated Radeon (RDNA 2, 720p base mode, the forest, the camera
+turning, 600 frames from 300 after the arrival, off / 80 / 80 / off): 6.2 and 6.1 fps off (1 % low 4.9 / 4.8) against
+6.3 and 6.1 with the filter (5.0 / 4.7), no FATAL, no lost device. So the filter is on by default in OoT;
+REKARINA_MASK_FILTER=0 is the old picture as a test value.
 
 ## 2026-11-23: texture quality Half and Quarter take the large arrays too
 
