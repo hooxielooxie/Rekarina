@@ -1350,6 +1350,7 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
     e->t = *t;
     e->f = f;
     e->pub.addr = k->addr;
+    if (__builtin_expect(vk_mircen, 0)) vk_mem_census_tex(k->addr, t->L.size);   // DEBUG-MIRCENSUS
     VkImage img = VK_NULL_HANDLE;
     uint64_t spk_t0 = plat_now_ns();   // DEBUG-SPIKE
     int spk_alias = 0;

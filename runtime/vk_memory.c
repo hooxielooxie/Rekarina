@@ -87,6 +87,7 @@ typedef struct PoolRec {
     volatile uint8_t stouched;         // on the touched list: the GPU may use it in the submission being recorded
     uint8_t shader_written;            // a shader wrote into its mirror: its uploads read guest memory late (snap_late)
     uint8_t drv_backed;                // POOL_IMPORT on driver memory placed over the guest pages (backed_pool): mem holds them
+    uint64_t *cen;                     // DEBUG-MIRCENSUS: four bitmaps of 64 KiB pieces (cen_get), NULL without the census
 } PoolRec;
 
 static void mirror_forget(PoolRec *r);   // pool_lock exclusive: off the mirrored list
@@ -556,6 +557,7 @@ static void destroy_rec_now(VkCtx *c, PoolRec *r) {
     if (r->alloc) vmaFreeMemory(c->vma, r->alloc);
     if (r->alloc_tw) vmaFreeMemory(c->vma, r->alloc_tw);
     free(r->pt);
+    free(r->cen);   // DEBUG-MIRCENSUS
     free(r);
 }
 
@@ -3181,6 +3183,7 @@ static int range_cmp(const void *x, const void *y) {
 
 // DEBUG-UPLOG: REKARINA_UPLOG=<pool address>: every range copied from guest memory into that pool's mirror, with the
 // frame (20,000 lines at most): a pool the GPU writes should take nothing, and what it takes is older than its mirror.
+static void cen_mark_fwd(PoolRec *r, int which, uint64_t off, uint64_t len);   // DEBUG-MIRCENSUS (cen_mark)
 static void uplog(const PoolRec *r, uint64_t off, uint64_t size, const char *how) {
     static uint64_t want = 1;
     static int n;
@@ -3219,6 +3222,8 @@ static int copy_ranges(VkCommandBuffer cb, MRange *a, int n, int to_mirror, uint
         for (int j = 0; j < k; j++) *bytes += mregions[j].size;
         if (to_mirror) for (int j = 0; j < k; j++) r->up_bytes += mregions[j].size, r->hot_bytes += mregions[j].size;
         if (to_mirror) for (int j = 0; j < k; j++) uplog(r, mregions[j].srcOffset, mregions[j].size, "copy");
+        if (to_mirror) for (int j = 0; j < k; j++)   // DEBUG-MIRCENSUS: a whole copy is the mirror's first, not a write
+            if (mregions[j].srcOffset || mregions[j].size < lim) cen_mark_fwd(r, 1, mregions[j].srcOffset, mregions[j].size);
         *copies += (uint64_t)k;
     }
     return rec;
@@ -3302,6 +3307,114 @@ static int mirror_fits(uint64_t n, uint64_t *used, uint64_t *room, uint64_t *sho
 }
 
 static PoolRec *code_pool;   // DEBUG-CODEPOOL (host_bind_note)
+
+// DEBUG-MIRCENSUS (REKARINA_MIRROR_CENSUS=1): what of each imported pool of 1 MiB or more the GPU is known to need, in
+// 64 KiB pieces: (0) pieces a vertex, index, uniform, storage or indirect binding covered, with the binding's length;
+// (1) pieces the CPU wrote after the mirror's first whole copy (the syncs' uploads); (2) pieces that are the storage of
+// a texture the game registered (the picture is uploaded apart, into an image: a mirror holds those bytes for nothing
+// unless a shader loads them by address); (3) pieces bound since the last census line. Logged every 600 frames with
+// the mirror statistics: the sums over the mirrors and the largest sixteen one by one. What no bitmap names is either
+// read through the pool table by address only, or never read by the GPU; the census cannot tell which.
+int vk_mircen = -1;   // -1 until the first call reads the switch (VK_MEM_CENSUS calls in while it is not 0)
+static uint64_t cen_open;   // bindings whose length was the whole rest of a pool over 1 MiB
+static int cen_is_on(void) {
+    if (vk_mircen < 0) vk_mircen = rt_knob("MIRROR_CENSUS", "0") != 0;
+    return vk_mircen;
+}
+static uint64_t *cen_get(PoolRec *r) {
+    if (!cen_is_on() || r->kind != POOL_IMPORT) return NULL;
+    uint64_t *c = __atomic_load_n(&r->cen, __ATOMIC_ACQUIRE);
+    if (c) return c;
+    uint64_t n = r->import_hi - r->import_lo;
+    if (n < (1u << 20)) return NULL;
+    uint64_t w = (((n + 0xffff) >> 16) + 63) >> 6;
+    uint64_t *fresh = calloc((size_t)(4 * w), sizeof *fresh), *expect = NULL;
+    if (!fresh) return NULL;
+    if (__atomic_compare_exchange_n(&r->cen, &expect, fresh, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return fresh;
+    free(fresh);
+    return expect;
+}
+static void cen_mark(PoolRec *r, int which, uint64_t off, uint64_t len) {
+    uint64_t *c = cen_get(r);
+    uint64_t n = r->import_hi - r->import_lo;
+    if (!c || !len || off >= n) return;
+    if (len > n - off) len = n - off;
+    uint64_t *b = c + (uint64_t)which * ((((n + 0xffff) >> 16) + 63) >> 6);
+    for (uint64_t k = off >> 16, e = (off + len - 1) >> 16; k <= e; k++)
+        if (!(__atomic_load_n(&b[k >> 6], __ATOMIC_RELAXED) >> (k & 63) & 1)) __atomic_or_fetch(&b[k >> 6], 1ull << (k & 63), __ATOMIC_RELAXED);
+}
+static void cen_mark_fwd(PoolRec *r, int which, uint64_t off, uint64_t len) { cen_mark(r, which, off, len); }
+void vk_mem_census_use(const VkMemSpan *sp, uint64_t n) {
+    PoolRec *r = sp->pool;
+    if (!r) return;
+    if (n >= sp->avail && n > (1u << 20)) __atomic_add_fetch(&cen_open, 1, __ATOMIC_RELAXED);
+    cen_mark(r, 0, sp->offset, n);
+    cen_mark(r, 3, sp->offset, n);
+}
+void vk_mem_census_tex(uint64_t addr, uint64_t size) {
+    VkMemSpan sp;
+    if (!cen_is_on() || !addr || !size || !vk_mem_resolve(addr, 1, &sp) || !sp.pool) return;
+    cen_mark(sp.pool, 2, sp.offset, size);
+}
+static void cen_log(uint64_t frame) {
+    static uint64_t last;
+    if (!cen_is_on() || frame / 600 == last) return;
+    last = frame / 600;
+    enum { TOP = 16 };
+    struct { PoolRec *r; uint64_t v[6]; } top[TOP];
+    int nt = 0, counted = 0, small = 0;
+    uint64_t sum[6] = {0}, small_bytes = 0, all = 0;
+    plat_mutex_lock_shared(&pool_lock);
+    for (int i = 0; i < nm; i++) {
+        PoolRec *r = mlist[i];
+        if (r->mstate != MS_ON) continue;
+        uint64_t n = r->import_hi - r->import_lo, *c = __atomic_load_n(&r->cen, __ATOMIC_ACQUIRE);
+        all += n;
+        if (!c && n >= (1u << 20)) c = cen_get(r);
+        if (!c) { small++, small_bytes += n; continue; }
+        uint64_t np = (n + 0xffff) >> 16, w = (np + 63) >> 6, v[6] = {0};
+        for (uint64_t k = 0; k < w; k++) {
+            uint64_t b = c[k], wr = c[w + k], t = c[2 * w + k], rc = __atomic_exchange_n(&c[3 * w + k], 0, __ATOMIC_RELAXED);
+            v[0] += (uint64_t)__builtin_popcountll(b);
+            v[1] += (uint64_t)__builtin_popcountll(wr & ~b);
+            v[2] += (uint64_t)__builtin_popcountll(t & ~(b | wr));
+            v[3] += (uint64_t)__builtin_popcountll(b | wr | t);
+            v[4] += (uint64_t)__builtin_popcountll(rc);
+            v[5] += (uint64_t)__builtin_popcountll(b & t);
+        }
+        v[3] = np - v[3];
+        counted++;
+        for (int j = 0; j < 6; j++) sum[j] += v[j];
+        int at = nt < TOP ? nt++ : -1;
+        if (at < 0) {
+            at = 0;
+            for (int j = 1; j < TOP; j++) if (top[j].r->import_hi - top[j].r->import_lo < top[at].r->import_hi - top[at].r->import_lo) at = j;
+            if (top[at].r->import_hi - top[at].r->import_lo >= n) at = -1;
+        }
+        if (at >= 0) { top[at].r = r; memcpy(top[at].v, v, sizeof v); }
+    }
+    const double P = 16.0;   // pieces per MiB
+    rt_log("mem: MIRCENSUS frame %llu: %d mirrors of 1 MiB or more, in MiB: bound by a binding %.1f (%.1f since the last "
+           "line; %.1f of it texture storage too), written by the CPU and never bound %.1f, texture storage only %.1f, "
+           "named by nothing %.1f; %d smaller mirrors %.1f MiB; all mirrors %.1f MiB; %llu open-ended bindings",
+           (unsigned long long)frame, counted, sum[0] / P, sum[4] / P, sum[5] / P, sum[1] / P, sum[2] / P, sum[3] / P,
+           small, small_bytes / 1048576.0, all / 1048576.0, (unsigned long long)__atomic_load_n(&cen_open, __ATOMIC_RELAXED));
+    for (int k = 0; k < nt; k++) {   // largest first
+        int b = 0;
+        for (int j = 1; j < nt; j++)
+            if (top[j].r && (!top[b].r || top[j].r->import_hi - top[j].r->import_lo > top[b].r->import_hi - top[b].r->import_lo)) b = j;
+        if (!top[b].r) break;
+        char f[160];
+        flag_names(top[b].r->flags, f, sizeof f);
+        rt_log("mem: MIRCENSUS   pool %#llx %.1f MiB (%s): bound %.1f (recent %.1f, texture too %.1f), written only %.1f, "
+               "texture only %.1f, nothing %.1f", (unsigned long long)top[b].r->lo,
+               (top[b].r->import_hi - top[b].r->import_lo) / 1048576.0, f, top[b].v[0] / P, top[b].v[4] / P, top[b].v[5] / P,
+               top[b].v[1] / P, top[b].v[2] / P, top[b].v[3] / P);
+        top[b].r = NULL;
+    }
+    plat_mutex_unlock_shared(&pool_lock);
+}
+
 // Replay thread: the pool's mirror on its first buffer use.
 static void mirror_create(PoolRec *r) {
     VkCtx *c = vk_ctx();
@@ -5285,6 +5398,7 @@ static int copy_ranges_snap(VkCommandBuffer cb, MRange *a, int n, uint64_t *byte
             *bytes += mregions[j].size;
             r->up_bytes += mregions[j].size, r->hot_bytes += mregions[j].size;
             uplog(r, mregions[j].dstOffset, mregions[j].size, "snap");
+            cen_mark_fwd(r, 1, mregions[j].dstOffset, mregions[j].size);   // DEBUG-MIRCENSUS
         }
         vkCmdCopyBuffer(cb, msn.buf, r->mbuf, (uint32_t)k, mregions);
         rec++;
@@ -6023,6 +6137,7 @@ static void mirror_log(uint64_t frame) {
            a.presnap_queries / f, a.presnap_bytes / f / M, a.sync_queries / f, a.prologues / f, qpc_ms(a.presnap_t + a.sync_t) / f,
            qpc_ms(a.presnap_t) / f, qpc_ms(a.sync_t) / f, ver);
     host_bind_log(frame, f);
+    cen_log(frame);   // DEBUG-MIRCENSUS
     {
         uint64_t gr, gf, gw, gns;
         mem_copy_guard_stats(&gr, &gf, &gw, &gns);

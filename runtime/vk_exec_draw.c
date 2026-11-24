@@ -1491,6 +1491,7 @@ static int bind_range(VkExec *ex, uint64_t addr, uint64_t size, uint64_t align, 
     if (!n) return 0;
     if (sp.offset % align == 0) {
         VK_MEM_USE(sp);
+        VK_MEM_CENSUS(sp, n);
         *out = (VkDescriptorBufferInfo){sp.buffer, sp.offset, n};
         if (written) {
             plat_mutex_lock(&vk_par_lock);   // a chunk of a draw stretch and the replay thread may both note one
@@ -3756,6 +3757,7 @@ static void bind_vertex_buffers(VkExec *ex) {
         if (!r->address || !vk_mem_resolve(r->address, 1, &sp)) continue;
         VK_MEM_USE(sp);
         uint64_t n = r->size && r->size < sp.avail ? r->size : sp.avail;
+        VK_MEM_CENSUS(sp, n);
         vb[b] = sp.buffer, vo[b] = sp.offset, vsz[b] = n, vcls[b] = sp.cls, vpool[b] = sp.pool;
     }
     memcpy(B.vcls, vcls, sizeof vcls), memcpy(B.vpool, vpool, sizeof vpool);
@@ -4484,6 +4486,7 @@ static uint32_t mo_vertex_buffers(VkExec *ex) {
         if (!r->address || !vk_mem_resolve(r->address, 1, &sp)) continue;
         VK_MEM_USE(sp);
         v->b[b] = sp.buffer, v->o[b] = sp.offset, v->sz[b] = r->size && r->size < sp.avail ? r->size : sp.avail;
+        VK_MEM_CENSUS(sp, v->sz[b]);
     }
     memcpy(MQ.vin, ex->vbuf, sizeof MQ.vin);
     MQ.vgen = gen;
@@ -5358,6 +5361,7 @@ static void op_draw_idx(VkExec *ex, const p_draw_idx *d) {
         return warn_once(W_INDEX, "index buffer %#llx is not aligned to its index size: draw skipped", (unsigned long long)d->ibuf);
     } else {
         VK_MEM_USE(sp);
+        VK_MEM_CENSUS(sp, bytes);
         VkIndexType it = d->itype == NVN_INDEX_TYPE_UNSIGNED_SHORT ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
         static int keep = -1;
         if (keep < 0) keep = rt_knob("IB_KEEP", "1");
@@ -5404,6 +5408,8 @@ static void op_draw_idx_ind(VkExec *ex, const p_draw_idx_ind *d) {
     grass_log(ex, "idx-ind", 0, 0, 0, 0, d->ibuf, d->itype == NVN_INDEX_TYPE_UNSIGNED_SHORT ? 2 : 4, d->ind);   // DEBUG-GRASSLOG
     VK_MEM_USE(ip);
     VK_MEM_USE(ib);
+    VK_MEM_CENSUS(ip, sizeof(VkDrawIndexedIndirectCommand));
+    VK_MEM_CENSUS(ib, ib.avail);   // an indirect draw's index count is the GPU's: the buffer's rest
     ibs_buf = VK_NULL_HANDLE;
     vkCmdBindIndexBuffer(ex->cb, ib.buffer, ib.offset, d->itype == NVN_INDEX_TYPE_UNSIGNED_SHORT ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
     GPU_COND_BEGIN(ex);
@@ -5716,6 +5722,7 @@ static int mesh_ind_copy(VkExec *ex, uint64_t ind, VkBuffer *ib, VkDeviceSize *i
     static const uint32_t init[3] = {0, 1, 1};
     memcpy(scratch(ex, sizeof init, ib, io), init, sizeof init);
     VK_MEM_USE(ip);
+    VK_MEM_CENSUS(ip, 8);
     VkBufferCopy cp = {ip.offset, *io, 4};
     vkCmdCopyBuffer(ex->cb, ip.buffer, *ib, 1, &cp);
     mc_record(ex, ip.buffer, ip.offset, ind, ip.avail);   // DEBUG-MESHCOUNT
@@ -6025,6 +6032,7 @@ static void op_draw_mesh(VkExec *ex, const p_draw_mesh *d, const p_draw_mesh_ind
         memcpy(scratch(ex, sizeof init, &ib, &io), init, sizeof init);
         vk_exec_barrier(ex);   // earlier writes of the record are visible to the copy
         VK_MEM_USE(ip);
+        VK_MEM_CENSUS(ip, 8);
         {   // DEBUG-MESHLOG: REKARINA_MESHLOG=<frame>: from that frame, 400 records: the record, the buffer the copy reads it from and the pool table's entry for it
             static int on = -1, nl;
             static uint64_t from;
@@ -6433,6 +6441,7 @@ static void op_dispatch_ind(VkExec *ex, const p_dispatch_ind *d) {
     if (!p || !info) return warn_once(W_PIPELINE, "a compute pipeline could not be created: dispatches with it are skipped");
     vk_exec_barrier(ex);
     VK_MEM_USE(ip);
+    VK_MEM_CENSUS(ip, sizeof(VkDispatchIndirectCommand));
     bind_pipeline(ex, VK_PIPELINE_BIND_POINT_COMPUTE, p);
     c0_dim[0] = c0_dim[1] = c0_dim[2] = 0;
     B.c0_valid[C0_K(NVN_STAGE_CS)] = 0;   // a fresh c0 range: the copy below must not change one an earlier dispatch reads
