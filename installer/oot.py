@@ -1196,19 +1196,31 @@ def seed_from_folder(ctx, step_id, build):
 
 
 LOOSE_SHADER_FILE = re.compile(r'[0-9a-f]{64}\.(spv|res\.json|use)$')   # tools/pack_shader_cache.py NAME, beside in/*.in
+SHADER_SHARD = re.compile(r'[0-9a-f]{2}$')   # tools/pack_shader_cache.py SHARD: a folder of loose files
 
 
 def has_loose_shader_files(cache):
-    """Whether a shader cache holds files tools/pack_shader_cache.py would fold into its pack: stops at the first one."""
-    try:
-        with os.scandir(cache) as it:
-            for e in it:
-                if LOOSE_SHADER_FILE.match(e.name):
-                    return True
-        with os.scandir(cache / 'in') as it:
-            return any(e.name.endswith('.in') for e in it)
-    except OSError:
+    """Whether a shader cache holds files tools/pack_shader_cache.py would fold into its pack: stops at the first one.
+    The game writes them into one folder per first byte of the name (<cache>/<2 hex digits>, in/<2 hex digits>);
+    versions before 2.0 wrote them into the cache and in/ themselves."""
+    def any_in(folder, loose):
+        """A loose file in folder or in one of its folders of loose files."""
+        try:
+            with os.scandir(folder) as it:
+                shards = []
+                for e in it:
+                    if loose(e.name):
+                        return True
+                    if SHADER_SHARD.match(e.name):
+                        shards.append(e.path)
+            for s in shards:
+                with os.scandir(s) as it:
+                    if any(loose(e.name) for e in it):
+                        return True
+        except OSError:
+            pass
         return False
+    return any_in(cache, LOOSE_SHADER_FILE.match) or any_in(cache / 'in', lambda n: n.endswith('.in'))
 
 
 class Package(Step):

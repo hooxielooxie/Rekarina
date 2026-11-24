@@ -1,7 +1,9 @@
 """Fold the loose files of a shader cache into <cache>/shader-cache.pack and delete them.
 
-The translator writes four files per shader into the cache (runtime/gfx_shader.c): <key>.spv, <key>.res.json,
-<name>.use and in/<input id>.in, about 250,000 files after an install, which are slow to copy, back up, scan and sync.
+The translator writes four files per shader into the cache (runtime/gfx_shader.c): <k>/<key>.spv, <k>/<key>.res.json,
+<k>/<name>.use and in/<k>/<input id>.in (<k>: the name's first two hex digits; versions before 2.0 wrote them into
+the cache and in/ themselves, which are still read), about 250,000 files after an install, which are slow to copy,
+back up, scan and sync.
 rekarina.exe reads the pack first and the loose files after it, and keeps writing new translations as loose files, so
 this tool can run again at any time the game is closed: it merges the existing pack with the loose files (a loose file
 wins over a packed one of the same name) and writes the pack anew. The installer runs it after preparing the shaders.
@@ -40,6 +42,7 @@ MAGIC, MAGIC_PLAIN = b'TKSPACK2', b'TKSPACK1'
 PACK = 'shader-cache.pack'
 KINDS = {'.spv': 1, '.res.json': 2, '.use': 3, '.in': 4}
 NAME = re.compile(r'([0-9a-f]{64})(\.spv|\.res\.json|\.use|\.in)')
+SHARD = re.compile(r'[0-9a-f]{2}')   # a folder of loose files: the first byte of their names
 USE_SIZE = 20     # gfx_shader.c use_store: magic, version, three masks
 ZSTD = 0x100      # in an entry's kind: the data is a zstd frame
 LEVEL = 3         # 400 MB/s a thread; level 19 gains a tenth for forty times the time
@@ -62,12 +65,26 @@ class Say:
             print(f'pack_shader_cache: {done} of {self.total} files', flush=True)
 
 
-def loose_files(cache):
-    """{(kind, name): path} of the cache's loose files; *.in only in in/."""
-    found = {}
-    for folder, kinds in ((cache, (1, 2, 3)), (cache / 'in', (4,))):
-        if not folder.is_dir():
+def loose_folders(cache):
+    """(folder, kinds it holds) of every place the game writes loose files: one folder per first byte of the name
+    (<cache>/<2 hex digits>, in/<2 hex digits>; runtime/gfx_shader.c, section "loose files"), each set before the
+    one folder of the versions before (<cache>, in/): a name loose in both is taken from its own folder, and a folder
+    comes before the one that holds it."""
+    out = []
+    for top, kinds in ((cache, (1, 2, 3)), (cache / 'in', (4,))):
+        if not top.is_dir():
             continue
+        with os.scandir(top) as it:
+            out += sorted((Path(e.path), kinds) for e in it if SHARD.fullmatch(e.name) and e.is_dir())
+        out.append((top, kinds))
+    return out
+
+
+def loose_files(cache):
+    """{(kind, name): [paths]} of the cache's loose files; *.in only under in/. A name can be loose in its folder and
+    in the one folder of before: both are folded in as one entry and both are removed."""
+    found = {}
+    for folder, kinds in loose_folders(cache):
         with os.scandir(folder) as it:
             for e in it:
                 m = NAME.fullmatch(e.name)
@@ -75,7 +92,7 @@ def loose_files(cache):
                     continue
                 kind = KINDS[m.group(2)]
                 if kind in kinds:
-                    found[(kind, bytes.fromhex(m.group(1)))] = Path(e.path)
+                    found.setdefault((kind, bytes.fromhex(m.group(1))), []).append(Path(e.path))
     return found
 
 
@@ -164,20 +181,20 @@ def pack(cache, keep=False):
         # installer runs this after every prepare. A pack of the layout before is written anew once, compressed.
         return len(packed), 0, 0, out.stat().st_size if out.is_file() else 0
     keys = sorted(set(packed) | set(loose))
-    say = Say(len(keys) + (0 if keep else len(loose)))
+    say = Say(len(keys) + (0 if keep else sum(len(v) for v in loose.values())))
     tmp = out.with_name(PACK + '.tmp')
     index, written, skipped, offset = [], [], 0, 16 + 48 * len(keys)
     old = open(out, 'rb') if packed else None
 
     def one(key):
-        """(kind word, bytes, the loose file it came from or None) of a key, None when nothing valid holds it. The
+        """(kind word, bytes, the loose files it came from or None) of a key, None when nothing valid holds it. The
         packed copy is read by the writing thread (one handle): this gives its place instead of its bytes."""
-        if key in loose:   # a valid loose file, else the packed copy, else nothing
+        for path in loose.get(key, ()):   # a valid loose file, else the packed copy, else nothing
             try:
-                data = loose[key].read_bytes()
+                data = path.read_bytes()
             except OSError:
-                data = None
-            if data is not None and valid(key[0], data):
+                continue
+            if valid(key[0], data):
                 return stored(key[0], data) + (loose[key],)
         return packed.get(key)
 
@@ -204,7 +221,7 @@ def pack(cache, keep=False):
                         continue
                     kind, data, source = g
                     if source is not None:
-                        written.append(source)
+                        written += source
                     f.write(data)
                     index.append(struct.pack('<32sIIQ', key[1], kind, len(data), offset))
                     offset += len(data)
@@ -222,10 +239,12 @@ def pack(cache, keep=False):
             p.unlink(missing_ok=True)
             say(len(keys) + n)
         say(say.total, last=True)
-        try:
-            (cache / 'in').rmdir()   # only when empty
-        except OSError:
-            pass
+        for folder, _ in loose_folders(cache):   # in/'s folders before in/ itself; the cache stays
+            if folder != cache:
+                try:
+                    folder.rmdir()   # only when empty
+                except OSError:
+                    pass
     return len(index), len(written), skipped, offset
 
 

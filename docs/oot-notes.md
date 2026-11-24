@@ -364,7 +364,7 @@ of the 1.1.1 modules.
   2af742e8c18226ef 5.3 ms, acc70d7fd4a21a9b 2.2 ms for one 16x16 group, plus a one-draw 480x270 pass (fs
   4f7c7df85013c1b2) at 2.9 ms. VRAM stood at 9.7 of 10.2 GiB of budget; 2,000 released textures (2.9 GiB, all GPU
   content, so never dropped) sat in the cache, and pools that wanted a VRAM mirror stayed in host memory.
-- Finding a pass's shader: the id GPU_PASSTIME prints is the first 8 bytes of the input id; shader-cache/in/<id>.in
+- Finding a pass's shader: the id GPU_PASSTIME prints is the first 8 bytes of the input id; shader-cache/in/<first 2 hex digits>/<id>.in (or the pack)
   holds the input, and the cache key is sha256("TKSK", u32 4, translator id, input id) where the translator id is
   sha256(totk_xlate.id bytes + "TKHO f64=1 sbuf=16 sg=32,32,32 gmem_map float_atomics") (gfx_shader.c
   gfx_shader_set_host). spirv-cross (old scratch me/spvx) runs with the LLVM toolchain's bin on PATH.

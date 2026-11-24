@@ -83,6 +83,42 @@ class PackTest(unittest.TestCase):
         left = sorted(p.name for p in self.cache.iterdir())
         self.assertEqual(left, sorted([psc.PACK, 'notes.txt', f'{keys[0]}.code']))   # in/ removed when empty
 
+    def sharded(self, seed):
+        """A shader as the game writes it since 2.0: each loose file in the folder of its name's first byte."""
+        k, u, i = name(seed), name('use' + seed), name('in' + seed)
+        for folder, file, data in ((self.cache / k[:2], f'{k}.spv', b'\x03\x02\x23\x07spirv' + seed.encode()),
+                                   (self.cache / k[:2], f'{k}.res.json', b'{"x":2}'),
+                                   (self.cache / u[:2], f'{u}.use', USE),
+                                   (self.cache / 'in' / i[:2], f'{i}.in', b'TKSI' + seed.encode())):
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / file).write_bytes(data)
+        return k
+
+    def test_the_folders_of_loose_files_and_the_one_folder_before_are_both_packed(self):
+        """Loose files in the 256 folders (runtime/gfx_shader.c, section "loose files") and in the one folder of the
+        versions before, a name in both: one entry each, every loose file removed, the emptied folders too; the
+        launcher sees loose files in either place (installer/oot.py has_loose_shader_files)."""
+        sys.path.insert(0, str(ROOT))
+        from installer import oot
+        self.assertFalse(oot.has_loose_shader_files(self.cache))
+        new = [self.sharded(f's{i}') for i in range(40)]
+        self.assertTrue(oot.has_loose_shader_files(self.cache))
+        old = [self.shader(f'o{i}') for i in range(10)]
+        twice = self.sharded('o3')   # also loose in the one folder: the folder's copy (newer) and the old one both go
+        self.assertEqual(twice, old[3])
+        n, removed, skipped, _ = psc.pack(self.cache)
+        self.assertEqual((n, removed, skipped), (200, 204, 0))
+        got = read_pack(self.cache / psc.PACK)
+        self.assertEqual(got[(2, twice)], b'{"x":2}')   # its own folder's copy
+        self.assertEqual(got[(1, new[5])], b'\x03\x02\x23\x07spirvs5')
+        self.assertEqual(got[(2, new[5])], b'{"x":2}')
+        self.assertEqual(got[(4, name('ins7'))], b'TKSIs7')
+        self.assertEqual(got[(1, old[2])], b'\x03\x02\x23\x07spirvo2')
+        self.assertEqual(sorted(p.name for p in self.cache.iterdir()), [psc.PACK])   # every folder emptied and removed
+        self.assertFalse(oot.has_loose_shader_files(self.cache))
+        self.sharded('later')   # a translation in play after the pack: found again
+        self.assertTrue(oot.has_loose_shader_files(self.cache))
+
     def test_it_counts_its_files_for_the_setups_time_left(self):
         """The "N of M files" lines (Say), which installer/oot.py pack_counter turns into the counter of the phase
         'pack': the files packed, then the loose ones removed, the last line at the total."""

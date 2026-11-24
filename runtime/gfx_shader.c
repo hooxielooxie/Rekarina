@@ -1,8 +1,8 @@
 // Shader service client: turns an NVN program (control section, code, c1 constants and the
 // translator's answers) into SPIR-V plus reflection through `totk_xlate.exe --serve` children, started lazily with
 // pipes and kept for the life of the process (a pool: REKARINA_XLATE_PROCS at run time, more for the boot prewarm).
-// Results are cached in memory and on disk (shader-cache/<key>.spv and <key>.res.json next to rekarina.exe), so a shader
-// is translated once per machine and translator.
+// Results are cached in memory and on disk (shader-cache/<k>/<key>.spv and <key>.res.json next to rekarina.exe, <k>
+// the key's first two hex digits: section "loose files"), so a shader is translated once per machine and translator.
 //
 // Keys. The code hash is sha256 over stage (u32), the 0x880-byte control section, code_size (u64), the code, the c1
 // length (u32) and bytes. Per code hash and translator the cache holds a use mask (<sha256("TKSU", xlate id, code
@@ -23,7 +23,7 @@
 // preparing the shaders. The pack is read-only here. Every read looks in the pack first and then for the loose file,
 // and new translations are written as loose files as before, until the tool runs again (section "cache pack").
 //
-// Stored inputs: every translation also writes <cache>/in/<input id>.in (magic "TKSI"; stage, the full answers, the
+// Stored inputs: every translation also writes <cache>/in/<k>/<input id>.in (magic "TKSI"; stage, the full answers, the
 // control section, the code up to its length, c1), so a pipeline key record (vk_pipeline.c), which names its shaders by
 // input id, can be translated again under a new translator without guest memory (gfx_shader_load_input,
 // gfx_shader_prewarm).
@@ -146,6 +146,56 @@ static PlatOnce paths_once = PLAT_ONCE_INIT;
 #define mkdir_p plat_file_mkdir_p
 #define read_file plat_file_read
 #define write_file plat_file_write
+
+// ---- loose files, one folder per first byte of the name (<cache>/<2 hex digits>/<name>.<ext>, in/<2 hex>/<id>.in)
+//
+// A preparation leaves ~250,000 loose files before tools/pack_shader_cache.py folds them into the pack. In one folder
+// that cost Wine and Proton dearly: Wine matches a name that is not there by reading the whole folder (Linux file
+// systems are case-sensitive, Windows names are not), and every new file is such a name, as is every miss of a lookup.
+// A translation makes about eight of them, so each shader cost more the fuller the folder got: a Proton setup
+// translated 26,522 shaders in its first 33 minutes and under 100 a minute at the end, 7.2 hours in all. Split over 256
+// folders, none holds more than about a thousand. Windows lists a large folder through an index and is not affected.
+// Loose files of the one folder from before (an older rekarina.exe, a cache not packed since) are still read.
+static volatile uint8_t shard_made[2][256];                // folders made in this run: [0] the cache's, [1] in/'s
+
+static void shard_dir(int in, const char *hex, char *d) {  // d: PATH_CAP + 80 bytes
+    snprintf(d, PATH_CAP + 80, in ? "%s/in/%.2s" : "%s/%.2s", cache_dir, hex);
+}
+
+static void loose_path(int in, const char *hex, const char *ext, char *p) {   // the place a loose file is written
+    snprintf(p, PATH_CAP + 80, in ? "%s/in/%.2s/%s%s" : "%s/%.2s/%s%s", cache_dir, hex, hex, ext);
+}
+
+static void legacy_path(int in, const char *hex, const char *ext, char *p) {  // the one folder of older versions
+    snprintf(p, PATH_CAP + 80, in ? "%s/in/%s%s" : "%s/%s%s", cache_dir, hex, ext);
+}
+
+static void shard_make(int in, const char *hex) {         // the folder of hex's loose files, made once a run
+    int b = (hex[0] >= 'a' ? hex[0] - 'a' + 10 : hex[0] - '0') << 4 | (hex[1] >= 'a' ? hex[1] - 'a' + 10 : hex[1] - '0');
+    if (b < 0 || b > 255 || __atomic_load_n(&shard_made[in][b], __ATOMIC_ACQUIRE)) return;
+    char d[PATH_CAP + 80];
+    shard_dir(in, hex, d);
+    mkdir_p(d);
+    __atomic_store_n(&shard_made[in][b], 1, __ATOMIC_RELEASE);
+}
+
+// A loose file's bytes: its folder, then the one folder of older versions.
+static uint8_t *loose_read(int in, const char *hex, const char *ext, uint64_t *size) {
+    char p[PATH_CAP + 80];
+    loose_path(in, hex, ext, p);
+    uint8_t *f = read_file(p, size);
+    if (f) return f;
+    legacy_path(in, hex, ext, p);
+    return read_file(p, size);
+}
+
+static int loose_exists(int in, const char *hex, const char *ext) {
+    char p[PATH_CAP + 80];
+    loose_path(in, hex, ext, p);
+    if (file_exists(p)) return 1;
+    legacy_path(in, hex, ext, p);
+    return file_exists(p);
+}
 
 // ---- cache pack (<cache>/shader-cache.pack, written by tools/pack_shader_cache.py)
 // Little-endian: "TKSPACK2", u32 count, u32 0, then count entries sorted by (kind, name), then the data. name is the
@@ -635,11 +685,10 @@ static int spirv_complete(const uint32_t *w, uint64_t n) {
 // malformed. iid: the input id, NULL when the caller sets it.
 static GfxShader *disk_load_from(const uint8_t key[32], const uint8_t *iid, int packed) {
     static volatile int32_t n_bad;
-    char hex[65], p[PATH_CAP + 80];
+    char hex[65];
     key_hex(key, hex);
     uint64_t spv_size = 0, res_size = 0;
-    snprintf(p, PATH_CAP + 80, "%s/%s.res.json", cache_dir, hex);
-    uint8_t *res = packed ? pack_read(PACK_RES, key, &res_size) : read_file(p, &res_size);
+    uint8_t *res = packed ? pack_read(PACK_RES, key, &res_size) : loose_read(0, hex, ".res.json", &res_size);
     if (!res) return NULL;
     if (!reflection_valid((const char *)res, res_size)) {
         int32_t n = plat_inc32(&n_bad);
@@ -647,8 +696,7 @@ static GfxShader *disk_load_from(const uint8_t key[32], const uint8_t *iid, int 
         free(res);
         return NULL;
     }
-    snprintf(p, PATH_CAP + 80, "%s/%s.spv", cache_dir, hex);
-    uint8_t *spv = packed ? pack_read(PACK_SPV, key, &spv_size) : read_file(p, &spv_size);
+    uint8_t *spv = packed ? pack_read(PACK_SPV, key, &spv_size) : loose_read(0, hex, ".spv", &spv_size);
     uint32_t magic = 0;
     if (spv && spv_size >= 20) memcpy(&magic, spv, 4);
     if (!spv || spv_size % 4 || magic != 0x07230203 || !spirv_complete((const uint32_t *)spv, spv_size / 4)) {
@@ -1631,10 +1679,17 @@ static void use_name(const uint8_t h[32], uint8_t name[32]) {
     rt_sha256(buf, sizeof buf, name);
 }
 
-static void use_path_of(const uint8_t name[32], char *p) {
+static void use_path_of(const uint8_t name[32], char *p) {   // where a mask is written (its folder made)
     char hex[65];
     key_hex(name, hex);
-    snprintf(p, PATH_CAP + 80, "%s/%s.use", cache_dir, hex);
+    shard_make(0, hex);
+    loose_path(0, hex, ".use", p);
+}
+
+static uint8_t *use_read(const uint8_t name[32], uint64_t *n) {   // a loose mask: its folder, then the one of before
+    char hex[65];
+    key_hex(name, hex);
+    return loose_read(0, hex, ".use", n);
 }
 
 // Every use mask of the cache in one table by file name, filled by a background thread when the paths are set
@@ -1719,7 +1774,7 @@ static int hex_byte(const char *c) {
 }
 
 #define USE_LOG_BATCH 1024                                 // records the preload appends to the log at a time
-typedef struct { int n, bad, listed; size_t nrec; UseRec rec[USE_LOG_BATCH]; } UsePreload;
+typedef struct { int n, bad, listed; size_t nrec; const char *dir; UseRec rec[USE_LOG_BATCH]; } UsePreload;
 
 static int use_add_locked(const uint8_t name[32], const UseMask *m) {
     plat_mutex_lock(&use_files_lock);
@@ -1784,11 +1839,11 @@ static void use_preload_flush(UsePreload *st) {
     st->nrec = 0;
 }
 
-// One <64 hex digits>.use file of the cache directory into the table, and into the log: read only when the pack and
-// the log did not name it.
+// One <64 hex digits>.use file of st->dir (a folder of the cache's loose files) into the table, and into the log: read
+// only when the pack and the log did not name it.
 static int use_preload_file(const char *name, void *ctx) {
     UsePreload *st = ctx;
-    char p[PATH_CAP + 80];
+    char p[PATH_CAP + 160];
     uint8_t nm[32];
     int ok = strlen(name) == 68;
     for (int i = 0; ok && i < 32; i++) {
@@ -1802,7 +1857,7 @@ static int use_preload_file(const char *name, void *ctx) {
     st->listed++;
     if (use_file_find(nm)) return 1;
     uint64_t len = 0;
-    snprintf(p, sizeof p, "%s/%s", cache_dir, name);
+    snprintf(p, sizeof p, "%s/%s", st->dir, name);
     uint32_t *u = (uint32_t *)read_file(p, &len);
     if (u && len == 20 && u[0] == USE_MAGIC && u[1] == USE_VERSION) {
         UseMask m = {u[2], u[3], u[4]};
@@ -1829,7 +1884,16 @@ static void use_preload(void *arg) {
     uint64_t t1 = plat_now_ns();
     UsePreload *st = calloc(1, sizeof *st);
     if (st) {
+        char d[PATH_CAP + 80];
+        st->dir = cache_dir;   // the one folder of older versions, then the 256 of the loose files now
         plat_file_list(cache_dir, ".use", use_preload_file, st);
+        for (int b = 0; b < 256; b++) {
+            char hex[3];
+            snprintf(hex, sizeof hex, "%02x", b);
+            shard_dir(0, hex, d);
+            st->dir = d;
+            plat_file_list(d, ".use", use_preload_file, st);
+        }
         use_preload_flush(st);
         bad += st->bad;
     }
@@ -1877,11 +1941,9 @@ static int use_find(const uint8_t h[32], UseMask *m) {
     } else if (ready == 2) {   // complete: a name not in it has no file
         known = 0;
     } else {
-        char p[PATH_CAP + 80];
-        use_path_of(name, p);
         uint64_t n = 0;
         uint32_t *f = ready ? NULL : (uint32_t *)pack_read(PACK_USE, name, &n);   // from 1 on the pack is in the table
-        if (!f) f = (uint32_t *)read_file(p, &n);
+        if (!f) f = (uint32_t *)use_read(name, &n);
         known = f && n == 20 && f[0] == USE_MAGIC && f[1] == USE_VERSION;
         if (known) m->slots = f[2], m->attrs = f[3], m->fouts = f[4];
         free(f);
@@ -2115,8 +2177,9 @@ static char *ns2_request(char *o, const char *stage, const uint8_t *control) {
 #define CTL_NORM(control) (void)0
 #endif
 
+// out: the folder the translator writes <hex>.spv and <hex>.res.json into (the request's "out").
 static size_t build_request(char *o0, const char *hex, const char *stage, const char *code_path, const uint8_t *c1,
-                            uint32_t c1_len, const GfxShaderAnswers *a, const uint8_t *control) {
+                            uint32_t c1_len, const GfxShaderAnswers *a, const uint8_t *control, const char *out) {
     char *o = o0;
     o += sprintf(o, "{\"job\":{\"key\":\"");
     json_esc(&o, hex);
@@ -2179,7 +2242,7 @@ static size_t build_request(char *o0, const char *hex, const char *stage, const 
     if (gfx_shader_coop_matrix) o += sprintf(o, ",\"coop_matrix\":true");
 #endif
     o += sprintf(o, "},\"out\":\"");
-    json_esc(&o, cache_dir);
+    json_esc(&o, out);
     o += sprintf(o, "\"}");
     return (size_t)(o - o0);
 }
@@ -2314,18 +2377,12 @@ typedef struct {
     GfxShaderAnswers a;
 } Inputs;
 
-static void in_path(const uint8_t iid[32], char *p) {
-    char hex[65];
-    key_hex(iid, hex);
-    snprintf(p, PATH_CAP + 80, "%s/in/%s.in", cache_dir, hex);
-}
-
 // Stores the inputs of a translation unless they are stored already; the file appears whole (written, then renamed).
 static void in_store(const uint8_t iid[32], int stage, const uint8_t *control, const uint8_t *code, const Req *r,
                      const GfxShaderAnswers *a) {
-    char p[PATH_CAP + 80], tmp[PATH_CAP + 120];
-    in_path(iid, p);
-    if (pack_find(PACK_IN, iid) || file_exists(p)) return;
+    char p[PATH_CAP + 80], hex[65];
+    key_hex(iid, hex);
+    if (pack_find(PACK_IN, iid) || loose_exists(1, hex, ".in")) return;
     GfxShaderAnswers zero = {0};
     InHeader h = {IN_MAGIC, IN_VERSION, (uint32_t)stage, r->length, r->c1_len, sizeof(GfxShaderAnswers)};
     size_t n = sizeof h + sizeof zero + CONTROL_SIZE + r->length + r->c1_len;
@@ -2336,19 +2393,19 @@ static void in_store(const uint8_t iid[32], int stage, const uint8_t *control, c
     memcpy(o, control, CONTROL_SIZE), o += CONTROL_SIZE;
     memcpy(o, code, r->length), o += r->length;
     if (r->c1_len) memcpy(o, r->c1, r->c1_len);
-    snprintf(tmp, PATH_CAP + 120, "%s/in", cache_dir);
-    mkdir_p(tmp);
+    shard_make(1, hex);
+    loose_path(1, hex, ".in", p);
     cache_write(p, buf, n);
     free(buf);
 }
 
 // Reads stored inputs into *in (free in->buf); 0 when absent or malformed.
 static int in_load(const uint8_t iid[32], Inputs *in) {
-    char p[PATH_CAP + 80];
-    in_path(iid, p);
+    char hex[65];
+    key_hex(iid, hex);
     uint64_t n = 0;
     uint8_t *f = pack_read(PACK_IN, iid, &n);
-    if (!f) f = read_file(p, &n);
+    if (!f) f = loose_read(1, hex, ".in", &n);
     InHeader h;
     if (!f || n < sizeof h) return free(f), 0;
     memcpy(&h, f, sizeof h);
@@ -2415,12 +2472,13 @@ static const GfxShader *translate_one(const Req *r, int stage, const uint8_t *co
 #ifndef GAME_NS2
     uint64_t skip = stage == GFX_STAGE_CS ? 0 : CODE_SKIP;
 #endif
-    char hex[65], code_path[PATH_CAP + 80], spv_path[PATH_CAP + 80], res_path[PATH_CAP + 80];
+    char hex[65], dir[PATH_CAP + 80], code_path[PATH_CAP + 80], spv_path[PATH_CAP + 80], res_path[PATH_CAP + 80];
     key_hex(key, hex);
-    mkdir_p(cache_dir);
-    snprintf(code_path, PATH_CAP + 80, "%s/%s.code", cache_dir, hex);
-    snprintf(spv_path, PATH_CAP + 80, "%s/%s.spv", cache_dir, hex);
-    snprintf(res_path, PATH_CAP + 80, "%s/%s.res.json", cache_dir, hex);
+    shard_make(0, hex);                                    // the code file and the translator's two files go there
+    shard_dir(0, hex, dir);
+    loose_path(0, hex, ".code", code_path);
+    loose_path(0, hex, ".spv", spv_path);
+    loose_path(0, hex, ".res.json", res_path);
 #ifdef GAME_NS2
     if (!write_file(code_path, code + r->xskip, (size_t)(r->xlen - r->xskip))) return fail("cannot write the code file", hex);
 #else
@@ -2429,7 +2487,7 @@ static const GfxShader *translate_one(const Req *r, int stage, const uint8_t *co
     size_t cap = 2 * PATH_CAP * 6 + 2 * r->c1_len + 8192;
     char *req = malloc(cap), reply[LINE_MAX_LEN];
     if (!req) return plat_file_delete(code_path), fail("out of memory", hex);
-    build_request(req, hex, r->stage_name, code_path, r->c1, r->c1_len, a, control);
+    build_request(req, hex, r->stage_name, code_path, r->c1, r->c1_len, a, control, dir);
     int ok = svc_request(req, reply, sizeof reply);
     // REKARINA_XLATE_KEEP=1: a last-frame variant's job stays as <key>.job (one request line) with its code, to run the
     // translator on by hand (totk_xlate --serve < <key>.job)
@@ -2438,7 +2496,7 @@ static const GfxShader *translate_one(const Req *r, int stage, const uint8_t *co
     int kept = keep && a && a->mvprev;
     if (kept) {
         char job_path[PATH_CAP + 80];
-        snprintf(job_path, sizeof job_path, "%s/%s.job", cache_dir, hex);
+        loose_path(0, hex, ".job", job_path);
         write_file(job_path, req, strlen(req));
     }
     free(req);
@@ -2455,10 +2513,11 @@ static const GfxShader *translate_one(const Req *r, int stage, const uint8_t *co
         build_key(r->code_hash, a, &m, mk, miid);
         char mhex[65], to[PATH_CAP + 80];
         key_hex(mk, mhex);
-        snprintf(to, PATH_CAP + 80, "%s/%s.spv", cache_dir, mhex);
+        shard_make(0, mhex);                               // the cache key's folder, which may be another one
+        loose_path(0, mhex, ".spv", to);
         int (*move)(const char *, const char *) = cache_flush ? plat_file_replace : plat_file_replace_lazy;
         int moved = move(spv_path, to);
-        snprintf(to, PATH_CAP + 80, "%s/%s.res.json", cache_dir, mhex);
+        loose_path(0, mhex, ".res.json", to);
         moved = moved && move(res_path, to);
         if (moved) {
             use_store(r->code_hash, &m);
@@ -2700,11 +2759,10 @@ static void warm_worker(void *arg) {
         } else {
             const uint8_t *iid = w->other[i - w->n_named];
             uint8_t key[32];
-            char hex[65], p[PATH_CAP + 80];
+            char hex[65];
             key_of_input(iid, key);
             key_hex(key, hex);
-            snprintf(p, PATH_CAP + 80, "%s/%s.spv", cache_dir, hex);
-            if (pack_find(PACK_SPV, key) || file_exists(p)) plat_inc32(&w->other_cached);
+            if (pack_find(PACK_SPV, key) || loose_exists(0, hex, ".spv")) plat_inc32(&w->other_cached);
             else gfx_shader_load_input(iid, 1);
         }
         plat_inc64(&w->done);
@@ -2749,7 +2807,14 @@ static size_t other_inputs(const uint8_t (*named)[32], size_t n_named, uint8_t (
         memcpy(name + 64, ".in", 4);
         if (!in_collect(name, &l)) break;
     }
-    plat_file_list(dir, ".in", in_collect, &l);   // in_store writes no loose file for a packed input: no duplicates
+    // in_store writes no loose file for a packed input or one already loose in either place: no duplicates
+    plat_file_list(dir, ".in", in_collect, &l);   // the one folder of older versions
+    for (int b = 0; b < 256; b++) {
+        char hex[3], d[PATH_CAP + 80];
+        snprintf(hex, sizeof hex, "%02x", b);
+        shard_dir(1, hex, d);
+        plat_file_list(d, ".in", in_collect, &l);
+    }
     return *out = l.v, l.n;
 }
 
