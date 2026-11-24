@@ -150,27 +150,46 @@ def permanent(error):
 def fetch_file(url, path, size=None, sha256=None, progress=None, cancel=None, tries=TRIES, timeout=30, sleep=None):
     """Download url to path. The bytes go to <path>.part and get the name only when the size and the SHA-256 (each
     checked when given) are right, so a file under its name is always whole. A failed try is repeated after 1, 2, 4...
-    seconds, tries times in all; an answer that will not change (404) is not. progress(done, total) and cancel() are
-    called per block. Returns the SHA-256 of the file; DownloadError when it could not be had."""
+    seconds, tries times in all; an answer that will not change (404) is not. A try that ends early (the connection
+    cut, or the server ending the file short of its size) keeps its bytes, and the next try asks only for the rest with
+    an HTTP Range request: a player whose line cut every library short at the same few megabytes got none of them,
+    each try starting from the first byte again. A server that answers the range with the whole file, or another part
+    of it, starts the file again. progress(done, total) and cancel() are called per block. Returns the SHA-256 of the
+    file; DownloadError when it could not be had."""
     path = Path(path)
     part = path.with_name(path.name + '.part')
     path.parent.mkdir(parents=True, exist_ok=True)
+    part.unlink(missing_ok=True)   # bytes of an earlier run were never checked against anything: not taken
     reason = 'no try was made'
+    keep = False                   # the .part holds the first bytes of the file, worth resuming from
     for attempt in range(tries):
         if attempt:
             (sleep or pause)(2 ** (attempt - 1))
         try:
             h, done = hashlib.sha256(), 0
-            with open_url(url, timeout) as r, open(part, 'wb') as f:
-                total = size or int(r.headers.get('Content-Length') or 0) or None
-                while block := r.read(CHUNK):
-                    if cancel and cancel():
-                        raise Cancelled
-                    f.write(block)
-                    h.update(block)
-                    done += len(block)
-                    if progress:
-                        progress(done, total)
+            if keep and part.is_file():
+                with open(part, 'rb') as f:   # the hash over what is there, read back rather than trusted
+                    while block := f.read(CHUNK):
+                        h.update(block)
+                        done += len(block)
+            keep = False
+            with open_url(url, timeout, {'Range': f'bytes={done}-'} if done else None) as r:
+                if done and not resumes_at(r, done):
+                    h, done = hashlib.sha256(), 0   # the whole file (or another part of it) came: start again
+                with open(part, 'ab' if done else 'wb') as f:
+                    length = int(r.headers.get('Content-Length') or 0)
+                    total = size or (done + length if length else None)
+                    while block := r.read(CHUNK):
+                        if cancel and cancel():
+                            raise Cancelled
+                        f.write(block)
+                        h.update(block)
+                        done += len(block)
+                        if progress:
+                            progress(done, total)
+            if size is not None and done < size:
+                keep = done > 0
+                raise DownloadError(f'{done} bytes arrived, {size} expected')
             if size is not None and done != size:
                 raise DownloadError(f'{done} bytes arrived, {size} expected')
             if sha256 and h.hexdigest() != sha256.lower():
@@ -181,11 +200,23 @@ def fetch_file(url, path, size=None, sha256=None, progress=None, cancel=None, tr
             part.unlink(missing_ok=True)
             raise
         except (DownloadError, *NET_ERRORS) as e:
-            part.unlink(missing_ok=True)
+            if isinstance(e, NET_ERRORS) and not permanent(e) and getattr(e, 'code', None) != 416:
+                keep = part.is_file() and part.stat().st_size > 0   # cut mid-file: the next try resumes
+            if not keep:
+                part.unlink(missing_ok=True)
             reason = str(e) or type(e).__name__
             if permanent(e):
                 break
+    part.unlink(missing_ok=True)
     raise DownloadError(f'{url}: {reason}')
+
+
+def resumes_at(response, offset):
+    """True when response is the partial content (206) that begins at byte offset, as a resumed download asked for."""
+    if (getattr(response, 'status', None) or response.getcode()) != 206:
+        return False
+    m = re.match(r'\s*bytes\s+(\d+)-', response.headers.get('Content-Range') or '')
+    return bool(m) and int(m.group(1)) == offset
 
 
 class RemoteZip:

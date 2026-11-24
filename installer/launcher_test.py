@@ -44,7 +44,7 @@ class Server:
                 span = self.headers.get('Range')
                 if ranges and status == 200 and span and span.startswith('bytes='):
                     first, _, last = span[6:].partition('-')
-                    first, last = int(first), min(int(last), len(body) - 1)
+                    first, last = int(first), min(int(last), len(body) - 1) if last else len(body) - 1   # "N-": to the end
                     headers = {**headers, 'Content-Range': f'bytes {first}-{last}/{len(body)}'}
                     status, body = 206, body[first:last + 1]
                 self.send_response(status)
@@ -298,6 +298,21 @@ class DownloadTest(Sandbox):
         path = update.download(info, self.dir / 'dl', sleep=lambda s: None)
         self.assertEqual((path.read_bytes(), len(calls)), (archive, 3))
 
+    def test_server_without_ranges_starts_again(self):
+        """A file cut short and a server that answers the resume with the whole file: the file starts again, whole."""
+        data = bytes(range(256)) * 4000
+        asks = []
+
+        def cut_once(handler):
+            asks.append(handler.headers.get('Range'))
+            return (200, {}, data[:300_000]) if len(asks) == 1 else (200, {}, data)
+        self.server.routes['/lib.dll'] = cut_once
+        got = net.fetch_file(self.server.url + '/lib.dll', self.dir / 'lib.dll', len(data),
+                             hashlib.sha256(data).hexdigest(), sleep=lambda s: None)
+        self.assertEqual(((self.dir / 'lib.dll').read_bytes(), got), (data, hashlib.sha256(data).hexdigest()))
+        self.assertEqual(asks, [None, 'bytes=300000-'])
+        self.assertFalse(list(self.dir.glob('*.part')))
+
     def test_sha256sums(self):
         info, archive = self.info(digest=False, sums=True)
         good = f'{hashlib.sha256(b"other").hexdigest()}  other.zip\n{hashlib.sha256(archive).hexdigest()} *{info["asset"]["name"]}\n'
@@ -318,6 +333,59 @@ class DownloadTest(Sandbox):
         with self.assertRaises(net.Cancelled):
             update.download(info, self.dir / 'dl', cancel=lambda: True)
         self.assertFalse(list((self.dir / 'dl').glob('*')))
+
+
+class ResumeTest(Sandbox):
+    """A download cut short goes on from the bytes that arrived (net.fetch_file with a server that honours Range, as
+    GitHub's raw files and R2 do): a player's line cut every optional library short at the same few megabytes."""
+    ranges = True
+
+    def test_cut_short_resumes(self):
+        data = bytes(range(256)) * 4000
+        asks = []
+
+        def cut_twice(handler):
+            asks.append(handler.headers.get('Range'))
+            if len(asks) == 1:
+                return 200, {}, data[:300_000]          # the server ends the file early
+            if len(asks) == 2:
+                return 200, {}, data                    # a range: sent from 300,000 ...
+            return 200, {}, data
+        self.server.routes['/lib.dll'] = cut_twice
+        seen = []
+        got = net.fetch_file(self.server.url + '/lib.dll', self.dir / 'lib.dll', len(data),
+                             hashlib.sha256(data).hexdigest(), progress=lambda d, t: seen.append((d, t)),
+                             sleep=lambda s: None)
+        self.assertEqual((self.dir / 'lib.dll').read_bytes(), data)
+        self.assertEqual(got, hashlib.sha256(data).hexdigest())
+        self.assertEqual(asks, [None, 'bytes=300000-'])          # the second try asked only for the rest
+        self.assertEqual(seen[-1], (len(data), len(data)))
+        self.assertFalse(list(self.dir.glob('*.part')))
+
+    def test_wrong_bytes_after_a_resume_start_over(self):
+        data = bytes(range(256)) * 4000
+        bad = data[:300_000] + b'X' * (len(data) - 300_000)
+        asks = []
+
+        def route(handler):
+            asks.append(handler.headers.get('Range'))
+            if len(asks) == 1:
+                return 200, {}, data[:300_000]
+            return 200, {}, (bad if len(asks) == 2 else data)   # the resumed rest is wrong once: the next try is whole
+        self.server.routes['/lib.dll'] = route
+        net.fetch_file(self.server.url + '/lib.dll', self.dir / 'lib.dll', len(data), hashlib.sha256(data).hexdigest(),
+                       sleep=lambda s: None)
+        self.assertEqual((self.dir / 'lib.dll').read_bytes(), data)
+        self.assertEqual(asks, [None, 'bytes=300000-', None])
+
+    def test_stale_part_is_not_taken(self):
+        data = b'right bytes' * 1000
+        (self.dir / 'lib.dll.part').write_bytes(b'wrong' * 100)   # left by an earlier run: never checked
+        self.server.routes['/lib.dll'] = (200, {}, data)
+        asks = []
+        self.server.routes['/lib.dll'] = lambda h: (asks.append(h.headers.get('Range')), (200, {}, data))[1]
+        net.fetch_file(self.server.url + '/lib.dll', self.dir / 'lib.dll', len(data), hashlib.sha256(data).hexdigest())
+        self.assertEqual(((self.dir / 'lib.dll').read_bytes(), asks), (data, [None]))
 
 
 class CertFallbackTest(unittest.TestCase):
