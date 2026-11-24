@@ -2372,6 +2372,8 @@ static uint32_t pool_slots;         // registered slots
 // and scene rounds goes too: a second or so, so only what the picture of this moment does not use.
 #define COLD_OVER 90
 static uint64_t scene_frame;        // gfx_counters.frames when a submission last drew a scene
+static uint64_t scene_since;        // gfx_counters.frames when the scene on screen began (the first one drawn after
+                                    // COLD_LOAD presents without a scene: a map change, or a full-screen menu closing)
 static int room_short;              // sweep_pressure: the room for new textures is under its reserve
 static int cs_trim_due;   // sweep_pressure found video memory short: vk_texture_new_submit trims the unused compute pipelines
 static uint64_t n_over_sweeps;      // sweeps that found the driver's use over its budget (mode 3 of evict_cold)
@@ -2875,6 +2877,17 @@ static int hot_made(const TexKey *k) {   // entry_of, tex_lock held
     return hot_keys.n && nvn_hm_get(&hot_keys, k) != NULL;
 }
 
+static uint64_t n_left_cand, n_left_evicted;   // evict_cold: left textures met as candidates, and evicted, so far
+static int left_on(void) {
+    static int on = -1;
+    if (on < 0) on = rt_knob("TEX_LEFT", "1") != 0;
+    return on;
+}
+// e was not drawn since the scene on screen began, and that scene is COLD_SHORT presents old or more (evict_cold).
+static int tex_left(const Tex *e, uint64_t now) {
+    return left_on() && scene_since && e->draw_frame < scene_since && now - scene_since >= COLD_SHORT;
+}
+
 // mode: 0 long cold, 1 short cold, 2 anything no draw named for COLD_LOAD presents (no scene is on screen), 3 over the
 // budget: anything no draw named for COLD_OVER presents (over_budget_on).
 static uint64_t evict_until_ns;   // no eviction batch before then (REKARINA_EVICT_HOLD_MS, at the end of evict_cold)
@@ -2888,11 +2901,22 @@ static uint64_t evict_cold(uint64_t want, uint64_t used, uint64_t budget, int mo
     for (uint32_t i = 0; i < by_key.cap; i++) {   // the EVICT_STEP candidates no draw named for the longest, those first
         Tex *e = by_key.vals[i];
         if (!e || e->released || !e->bytes || !comes_back_intact(e) || !evictable(e)) continue;
-        if (mode == 2 ? now - e->draw_frame < COLD_LOAD : !cold(e, now, min_age)) continue;
-        if (e->hot && (mode == 1 || mode == 3) && !cold(e, now, COLD_LONG)) {   // came back soon once: not for this
+        // left: no draw named it since the scene on screen began, COLD_SHORT presents ago or more: a texture of the map
+        // the player left (or of this one, out of view since a full-screen menu closed). While room is short it goes
+        // whatever the short-cold age has grown to and whatever its mark says: both were made for what the camera turns
+        // away from and back to within one scene, and both keep a left map's textures when the player comes and goes
+        // between two maps within a minute. A 4 GB card's budget (3,370 MiB), the market town and the field by turns
+        // every 30 s (a player's report, 2.0.0-rc.2: 30 fps at the first stay, 12 at the sixth): 7,754 evictions,
+        // 3,538 textures marked, the sweeps left a marked one 111,210 times, the age stood at COLD_LONG, and the
+        // textures of both maps stayed, 1.4 to 1.85 GiB of them against 1.15 at the first stay.
+        // REKARINA_TEX_LEFT=0: as before.
+        int left = (mode == 1 || mode == 3) && tex_left(e, now);
+        if (mode == 2 ? now - e->draw_frame < COLD_LOAD : !left && !cold(e, now, min_age)) continue;
+        if (e->hot && !left && (mode == 1 || mode == 3) && !cold(e, now, COLD_LONG)) {   // came back soon once: not for this
             n_hot_left++;
             continue;
         }
+        if (left) n_left_cand++;
         uint64_t age = now - e->draw_frame;   // presents: the round clock stands still behind a loading screen
         int at = nv;
         while (at > 0 && now - v[at - 1]->draw_frame < age) at--;
@@ -2903,15 +2927,19 @@ static uint64_t evict_cold(uint64_t want, uint64_t used, uint64_t budget, int mo
     }
     uint64_t freed = 0;
     int n = 0;
+    uint32_t n_short = 0;   // of them, those not left (what the short-cold age counts)
     if (cold_keys.n > 65536) nvn_hm_clear(&cold_keys, NULL), n_cold = 0;   // mostly marks of finalized textures: start over
     for (; n < nv && freed < want; n++) {
         freed += v[n]->bytes;
         cold_put(&v[n]->key, v[n]->ever_drawn || fmt_astc(&v[n]->f) ? COLD_KEY : COLD_TAB);
-        hot_evicted(&v[n]->key, mode);
+        int left = (mode == 1 || mode == 3) && tex_left(v[n], now);
+        if (left) n_left_evicted++;
+        else n_short++;
+        hot_evicted(&v[n]->key, left ? 2 : mode);   // a left one is no short-cold eviction (short_age_note's count)
         destroy_tex(v[n]);
     }
     if (!n) return 0;
-    if (mode == 1) short_age_note((uint32_t)n);
+    if (mode == 1 && n_short) short_age_note(n_short);
     n_evict += (uint64_t)n, n_evict_bytes += freed;
     n_evict_all += (uint64_t)n, n_evict_all_bytes += freed;
     lf_count(LF_EVICT, n), lf_count(LF_EVICT_BYTES, (int64_t)freed);
@@ -2929,11 +2957,12 @@ static uint64_t evict_cold(uint64_t want, uint64_t used, uint64_t budget, int mo
         if (evict_logs < 4) evict_logs++;
         rt_log("vk: video memory %.0f of %.0f MiB in use: %llu textures no draw used lately evicted so far (%.2f GiB), "
                "the longest unused first%s; one comes back when a draw uses it (%llu did, %u wait; %llu came back within "
-               "%d s and stay until long cold, left by the sweeps %llu times; short-cold age %u)", used / 1048576.0,
+               "%d s and stay until long cold, left by the sweeps %llu times; short-cold age %u; %llu of the evicted "
+               "were not drawn since their scene began)", used / 1048576.0,
                budget / 1048576.0, (unsigned long long)n_evict_all, n_evict_all_bytes / 1073741824.0,
                mode == 2 ? " (behind a loading screen)" : mode == 3 ? " (over the budget)" : mode ? " (room is short)" : "",
                (unsigned long long)n_cold_back, n_cold, (unsigned long long)n_hot_marked, HOT_BACK_MS / 1000,
-               (unsigned long long)n_hot_left, short_age);
+               (unsigned long long)n_hot_left, short_age, (unsigned long long)n_left_evicted);
     }
     return freed;
 }
@@ -6875,8 +6904,11 @@ void vk_texture_new_submit(void) {
     lock();
     if (round_checks && (uint64_t)round_checks * 2 >= pool_slots) look_round++;   // the last one walked the pool
     round_checks = 0;
-    if (draw_checks >= DRAW_SUBMIT_MIN)   // the last one drew a scene
-        draw_round++, scene_frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    if (draw_checks >= DRAW_SUBMIT_MIN) {   // the last one drew a scene
+        uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+        if (f - scene_frame >= COLD_LOAD) scene_since = f;   // the first after a loading screen: evict_cold's "left"
+        draw_round++, scene_frame = f;
+    }
     draw_checks = 0;
     ht_take();
     if (!++submit_epoch) submit_epoch = 1;
