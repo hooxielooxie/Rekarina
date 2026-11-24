@@ -882,9 +882,6 @@ static int create_device(void) {
         rt_log("vk: mesh shaders store a primitive's indices %s (REKARINA_MESH_INDICES)",
                gfx_shader_mesh_whole ? "whole, one thread a primitive" : "split, one thread an index");
     }
-    // REKARINA_DEPTH_NDC's auto (gfx_shader.c gfx_mesh_ndc_shader): AMD's own Windows driver on its LLPC branch, the
-    // RDNA 3 and 4 cards, where depth without clipping in the -w..w clip space loses the far shadow cascades.
-    gfx_shader_ndc_default = vk_caps.amd_prop && !vk_caps.amd_sc;
     rt_log("vk: float atomic add %s", gfx_shader_float_atomics ? "native (VK_EXT_shader_atomic_float)" : "as compare-and-swap loops");
     rt_log("vk: NVN2 global memory pool table %s", gfx_shader_gmem ? "on (bufferDeviceAddress)" : "off: no bufferDeviceAddress");
 #endif

@@ -104,6 +104,11 @@ struct GfxShader {
     // ndc_twin, the twin of this shader, where its module could be converted
     uint8_t ndc_done;
     struct GfxShader *ndc_twin;
+    // DEBUG-SHADOWCLAMP (REKARINA_SHADOW_CLAMP=shader, gfx_shader_near_twin): near_twin[c], the twin of this shader whose
+    // module holds the depth at the near plane itself (c 1: and converts the depth as an ndc twin does), made at the
+    // first draw that asks for it; near_tried[c]: asked for once (a module that could not be patched is not tried again)
+    struct GfxShader *near_twin[2];
+    uint8_t near_tried[2];
     // Arrays from the texture pool (gfx.h GFX_POOL_SET): their translator bindings and GFX_POOL_* kinds, which the
     // reflection leaves out of res[]; pool_mask: the kinds patch_pool_arrays moved to the pool set.
     uint16_t pool_bind[8];
@@ -639,7 +644,7 @@ static void paths(void) { plat_once(&paths_once, init_paths, NULL); }
 // exact storage offsets, 32 lanes, no gather bias, undefined locals) are mixed into the translator identity, so they
 // get their own cache keys.
 #ifdef GAME_NS2
-int gfx_shader_gmem, gfx_shader_float_atomics, gfx_shader_coop_matrix, gfx_shader_mesh_whole, gfx_shader_ndc_default;
+int gfx_shader_gmem, gfx_shader_float_atomics, gfx_shader_coop_matrix, gfx_shader_mesh_whole;
 #endif
 void gfx_shader_set_host(int float64, uint32_t sbuf_align, const uint32_t subgroup[3], uint32_t gather_bits, int zero_locals) {
     paths();
@@ -853,6 +858,8 @@ static GfxShader *mem_find(const uint8_t key[32]) {
 static void shader_free(GfxShader *s) {
     for (int k = 0; k < GFX_RES_KINDS; k++) free(s->res[k]);
     if (s->ndc_twin) free(s->ndc_twin->spirv), free(s->ndc_twin);   // (its reflection is s's)
+    for (int c = 0; c < 2; c++)
+        if (s->near_twin[c]) free(s->near_twin[c]->spirv), free(s->near_twin[c]);
     free(s->spirv), free(s->zcode), free(s->reflection), free(s);
 }
 
@@ -1425,26 +1432,21 @@ out:
 // depth themselves (eden's RuntimeInfo::convert_depth_mode) and keep the game's depth clamp. BatzZie's RX 7900 XTX draws
 // the sun's cascade layers 1-2 as all 0 with clamp plus negativeOneToOne, through the native and the emulated mesh path
 // alike, and fills them with the clamp off (his own Vulkan layer, 2026-11-24). Only for a game in the -w..w mode (OoT).
-// auto (the default): on with AMD's Windows driver for RDNA 3 and 4 (gfx_shader_ndc_default, vk_device.c), off
-// elsewhere; shader: on; 0: off. Why there without a card at hand: AMD's published driver source (XGL, PAL; read
-// 2026-11-24) programs the same clip and viewport registers for RDNA 2 and RDNA 3 from one file, and RDNA 2 draws the
-// layers; and with its setting depthClampBasedOnZExport "clamp off" does not switch the hardware's clamp to the
-// viewport's range off for a draw that writes no depth from its fragment shader, it only brings the near and far
-// clip back. So the one thing his layer changed is the clip: the fault is depth without clipping in the -w..w clip
-// space on that hardware, a pairing no Direct3D title and few Vulkan ones use. With the conversion the same draws
-// run without clipping in the 0..w clip space, which every title with shadow pancaking uses. Not confirmed on a
-// card yet. The first start with it builds the pipelines of the converted stages anew.
+// shader: on; anything else (the default): off. It is NOT the fix for that card: his run of 2.0.0-rc.2 with the switch
+// (2026-11-24: the log's line of the switch, over 3,000 shaders converted, none left) flickered as before, while the
+// same build with the clamp off for the cascade draws (REKARINA_SHADOW_CLAMP=0) did not. So the clip space is not the
+// cause; what the card gets wrong goes with the depth clamp itself (no near and far clip), and the answer is
+// REKARINA_SHADOW_CLAMP's shader mode (gfx_shader_near_twin, vk_exec_draw.c shadow_clamp_mode). The switch stays as a
+// test. The first start with it builds the pipelines of the converted stages anew.
 int gfx_mesh_ndc_shader(void) {
     static int on = -1;
     if (on < 0) {
         const char *e = cfg_env("REKARINA_DEPTH_NDC"), *m = cfg_env("REKARINA_MESH_NDC");
         const char *v = e && *e ? e : m;
-        int set = v && *v && strcmp(v, "auto");
-        on = set ? !strcmp(v, "shader") : gfx_shader_ndc_default;
+        on = v && !strcmp(v, "shader");
         if (on)
             rt_log("gfx_shader: the last stage before the rasterizer converts the depth itself, its draws without "
-                   "negativeOneToOne (%s; REKARINA_DEPTH_NDC=0: the driver converts it)",
-                   set ? "REKARINA_DEPTH_NDC=shader" : "AMD's Windows driver for RDNA 3 and 4");
+                   "negativeOneToOne (REKARINA_DEPTH_NDC=shader; REKARINA_DEPTH_NDC=0: the driver converts it)");
     }
     return on;
 }
@@ -1464,11 +1466,14 @@ int gfx_mesh_ndc_shader(void) {
 // - a geometry shader: the same before each OpEmitVertex / OpEmitStreamVertex, and the unconverted value stored back
 //   after it (a shader that emits twice from one write is not converted twice).
 // One OpConstant 0.5 is added before the first function. NULL and *why when the module is not as expected.
+// mode 0 is that conversion. Mode 1 (DEBUG-SHADOWCLAMP, gfx_shader_near_twin) writes at the same points
+// z = z < -w ? -w : z instead, the depth held at the near plane of the -w..w clip space; mode 2 converts and then
+// holds at 0. Both add an OpTypeBool where the module has none (mode 2 a constant 0.0 too).
 enum { MN_TYPE_FLOAT = 22, MN_TYPE_VECTOR = 23, MN_TYPE_ARRAY = 28, MN_TYPE_POINTER = 32, MN_CONSTANT = 43,
        MN_FUNCTION = 54, MN_FUNCTION_END = 56, MN_VARIABLE = 59, MN_LOAD = 61, MN_STORE = 62, MN_ACCESS = 65,
        MN_ACCESS_IB = 66, MN_DECORATE = 71, MN_MEMBER_DECORATE = 72, MN_EXTRACT = 81, MN_INSERT = 82, MN_FADD = 129,
        MN_FMUL = 133, MN_EMIT = 218, MN_EMIT_STREAM = 220, MN_RETURN = 253, MN_ENTRY_POINT = 15, MN_SC_OUTPUT = 3,
-       MN_DEC_BUILTIN = 11, MN_BI_POSITION = 0 };
+       MN_DEC_BUILTIN = 11, MN_BI_POSITION = 0, MN_TYPE_BOOL = 20, MN_FNEGATE = 127, MN_SELECT = 169, MN_FLESS = 184 };
 
 // instructions whose words never use the block (debug, annotations, the module's header): not looked at
 static int mn_annotation(uint32_t op) {
@@ -1479,10 +1484,9 @@ static int mn_annotation(uint32_t op) {
 
 static volatile int32_t mn_converted, mn_left;
 
-static uint32_t *ndc_convert(const GfxShader *s, uint64_t *out_words, int *points, const char **why) {
-    const uint32_t *w = s->spirv;
-    uint64_t n = s->words;
-    int mesh = s->stage == GFX_STAGE_MS, gs = s->stage == GFX_STAGE_GS;
+static uint32_t *ndc_convert(const uint32_t *w, uint64_t n, int stage, int mode, uint64_t *out_words, int *points,
+                             const char **why) {
+    int mesh = stage == GFX_STAGE_MS, gs = stage == GFX_STAGE_GS;
     *why = NULL, *points = 0;
     if (n < 5) return *why = "a module too short", NULL;
     uint32_t bound = w[3] < (1u << 20) ? w[3] : (1u << 20);
@@ -1497,7 +1501,7 @@ static uint32_t *ndc_convert(const GfxShader *s, uint64_t *out_words, int *point
     uint8_t *iscon = calloc(bound, 1);                    // an OpConstant of one word, and its value
     uint32_t *cval = calloc(bound, sizeof *cval);
     uint32_t *o = NULL;
-    uint32_t f32 = 0, i32 = 0, entry = 0, pos = 0, posvec = 0, block = 0, bstruct = 0, ptrv4 = 0;
+    uint32_t f32 = 0, i32 = 0, entry = 0, pos = 0, posvec = 0, block = 0, bstruct = 0, ptrv4 = 0, tbool = 0;
     uint64_t first_fn = 0;
     int vars = 0, in_entry = 0;
     if (!kind || !pointee || !acty || !vec4f || !pmem || !smem || !iscon || !cval) { *why = "out of memory"; goto out; }
@@ -1506,6 +1510,7 @@ static uint32_t *ndc_convert(const GfxShader *s, uint64_t *out_words, int *point
         if (!len || i + len > n) { *why = "a malformed instruction"; break; }
         if (op == MN_ENTRY_POINT && len >= 3 && !entry) entry = w[i + 2];
         if (op == MN_TYPE_FLOAT && len == 3 && w[i + 2] == 32 && !f32) f32 = w[i + 1];
+        if (op == MN_TYPE_BOOL && len == 2 && !tbool) tbool = w[i + 1];
         if (op == MN_TYPE_VECTOR && len == 4 && w[i + 1] < bound && f32 && w[i + 2] == f32 && w[i + 3] == 4) vec4f[w[i + 1]] = 1;
         if (op == MN_MEMBER_DECORATE && len >= 5 && w[i + 1] < bound && w[i + 3] == MN_DEC_BUILTIN && w[i + 4] == MN_BI_POSITION) {
             if (w[i + 2] == 0) kind[w[i + 1]] = 1;
@@ -1571,17 +1576,21 @@ static uint32_t *ndc_convert(const GfxShader *s, uint64_t *out_words, int *point
         for (uint32_t id = 0; id < bound && !*why; id++)
             if (kind[id] == 5 && (acty[id] >= bound || !vec4f[pointee[acty[id]]])) *why = "a chain of an unknown type";
     if (*why) goto out;
-    o = malloc((n + 16 + (uint64_t)*points * 48) * sizeof *o);
+    o = malloc((n + 24 + (uint64_t)*points * 64) * sizeof *o);
     if (!o) { *why = "out of memory"; goto out; }
     uint64_t k = 0;
-    uint32_t next = w[3], half = next++, cmem = block ? next++ : 0, newptr = block && !ptrv4 ? next++ : 0;
+    uint32_t next = w[3], half = mode != 1 ? next++ : 0, cmem = block ? next++ : 0, newptr = block && !ptrv4 ? next++ : 0;
+    uint32_t zero = mode == 2 ? next++ : 0, newbool = mode && !tbool ? next++ : 0;
+    if (newbool) tbool = newbool;
     if (newptr) ptrv4 = newptr;
     in_entry = 0;
     for (uint64_t i = 0; i < 5; i++) o[k++] = w[i];
     for (uint64_t i = 5; i < n;) {
         uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
         if (i == first_fn) {
-            o[k++] = 4u << 16 | MN_CONSTANT, o[k++] = f32, o[k++] = half, o[k++] = 0x3f000000u;   // 0.5f
+            if (half) o[k++] = 4u << 16 | MN_CONSTANT, o[k++] = f32, o[k++] = half, o[k++] = 0x3f000000u;   // 0.5f
+            if (zero) o[k++] = 4u << 16 | MN_CONSTANT, o[k++] = f32, o[k++] = zero, o[k++] = 0;             // 0.0f
+            if (newbool) o[k++] = 2u << 16 | MN_TYPE_BOOL, o[k++] = newbool;
             if (cmem) o[k++] = 4u << 16 | MN_CONSTANT, o[k++] = i32, o[k++] = cmem, o[k++] = pmem[bstruct] - 1;   // the member
             if (newptr) o[k++] = 4u << 16 | MN_TYPE_POINTER, o[k++] = newptr, o[k++] = MN_SC_OUTPUT, o[k++] = posvec;
         }
@@ -1598,11 +1607,22 @@ static uint32_t *ndc_convert(const GfxShader *s, uint64_t *out_words, int *point
             o[k++] = 4u << 16 | MN_LOAD, o[k++] = vec4, o[k++] = val, o[k++] = ptr;
         }
         if (vec4) {
-            uint32_t z = next++, ww = next++, sum = next++, h = next++, nv = next++;
+            uint32_t z = next++, ww = next++, h = z, nv = next++;
             o[k++] = 5u << 16 | MN_EXTRACT, o[k++] = f32, o[k++] = z, o[k++] = val, o[k++] = 2;
             o[k++] = 5u << 16 | MN_EXTRACT, o[k++] = f32, o[k++] = ww, o[k++] = val, o[k++] = 3;
-            o[k++] = 5u << 16 | MN_FADD, o[k++] = f32, o[k++] = sum, o[k++] = z, o[k++] = ww;
-            o[k++] = 5u << 16 | MN_FMUL, o[k++] = f32, o[k++] = h, o[k++] = sum, o[k++] = half;
+            if (mode != 1) {   // z = (z + w) / 2
+                uint32_t sum = next++;
+                h = next++;
+                o[k++] = 5u << 16 | MN_FADD, o[k++] = f32, o[k++] = sum, o[k++] = z, o[k++] = ww;
+                o[k++] = 5u << 16 | MN_FMUL, o[k++] = f32, o[k++] = h, o[k++] = sum, o[k++] = half;
+            }
+            if (mode) {   // z = z < near ? near : z, near -w or (converted) 0; a NaN stays one, so its primitive is clipped
+                uint32_t nearz = zero, lt = next++, held = next++;
+                if (mode == 1) nearz = next++, o[k++] = 4u << 16 | MN_FNEGATE, o[k++] = f32, o[k++] = nearz, o[k++] = ww;
+                o[k++] = 5u << 16 | MN_FLESS, o[k++] = tbool, o[k++] = lt, o[k++] = h, o[k++] = nearz;
+                o[k++] = 6u << 16 | MN_SELECT, o[k++] = f32, o[k++] = held, o[k++] = lt, o[k++] = nearz, o[k++] = h;
+                h = held;
+            }
             o[k++] = 6u << 16 | MN_INSERT, o[k++] = vec4, o[k++] = nv, o[k++] = h, o[k++] = val, o[k++] = 2;
             o[k++] = 3u << 16 | MN_STORE, o[k++] = ptr, o[k++] = nv;
         }
@@ -1631,7 +1651,7 @@ static void ndc_twin_make(GfxShader *s) {
     uint64_t words = 0;
     int points = 0;
     const char *why = NULL;
-    uint32_t *code = ndc_convert(s, &words, &points, &why);
+    uint32_t *code = ndc_convert(s->spirv, s->words, s->stage, 0, &words, &points, &why);
     GfxShader *t = code ? malloc(sizeof *t) : NULL;
     if (!t) {
         free(code);
@@ -1660,6 +1680,70 @@ static void ndc_twin_make(GfxShader *s) {
 
 int gfx_shader_ndc_done(const GfxShader *s) { return s && s->ndc_done; }
 const GfxShader *gfx_shader_ndc_twin(const GfxShader *s) { return s ? s->ndc_twin : NULL; }
+
+// DEBUG-SHADOWCLAMP: REKARINA_SHADOW_CLAMP=shader (vk_exec_draw.c shadow_clamp_mode, where the why is). The game draws
+// its sun shadow maps with the depth clamp: what lies between the sun and a cascade's near plane is not clipped away,
+// it lands on the near plane and still casts its shadow (a third of the nearest cascade's texels in the field hold
+// such a caster). The twin does that part in the shader so that the draw can go WITHOUT the device's clamp, with the
+// near and far clip on: every Position it writes gets z = max(z, near) in clip space, near = -w (or 0 after the
+// conversion of an ndc twin, converted 1). What that keeps and what it changes against the device's clamp:
+// - a primitive wholly in front of the near plane lies on it, as with the clamp (depth 0, the same cover);
+// - a primitive that crosses the near plane is drawn whole too, but its depth runs from 0 at the moved vertices to
+//   the others' own depth, so between the crossing and those vertices it lies a little deeper than the clamp's
+//   (which is 0 up to the crossing and the true depth after it): only texels of such crossing triangles differ;
+// - the far side is clipped, where the clamp writes depth 1.0 into a map cleared to 1.0 under a LESS test: the same map;
+// - a vertex behind the projection's eye (w < 0; cascades 1 and 2 carry a perspective warp) gets z = -w, which is
+//   beyond the far plane (-w > w there), so the far clip cuts its primitive exactly where w crosses 0, the place a
+//   rasterizer without a near clip must cut it at;
+// - a NaN stays a NaN (ordered compare), so its primitive is clipped instead of landing on the near plane.
+// Made at the first call for (s, converted), under one lock, from the shader's words (unpacked and pinned for the
+// calling thread when they are parked); it has its own key and input id, so its own pipelines and no pipeline-file
+// record. NULL where the module is not as ndc_convert expects: logged with the reason, the first 4.
+static PlatMutex near_lock = PLAT_MUTEX_INIT;
+const GfxShader *gfx_shader_near_twin(const GfxShader *cs, int converted) {
+    static volatile int32_t n_made, n_left;
+    GfxShader *s = (GfxShader *)cs;
+    int c = converted != 0;
+    if (!s || (s->stage != GFX_STAGE_VS && s->stage != GFX_STAGE_TES && s->stage != GFX_STAGE_GS && s->stage != GFX_STAGE_MS))
+        return NULL;
+    if (__atomic_load_n(&s->near_tried[c], __ATOMIC_ACQUIRE)) return __atomic_load_n(&s->near_twin[c], __ATOMIC_ACQUIRE);
+    plat_mutex_lock(&near_lock);
+    if (!s->near_tried[c]) {
+        uint64_t n = 0, words = 0;
+        int points = 0;
+        const char *why = NULL;
+        const uint32_t *w = gfx_shader_spirv(s, &n);
+        uint32_t *code = w ? ndc_convert(w, n, s->stage, c ? 2 : 1, &words, &points, &why) : NULL;
+        GfxShader *t = code ? malloc(sizeof *t) : NULL;
+        if (t) {
+            *t = *s;   // the reflection is shared: the twin is freed with s, its own module only (shader_free)
+            t->next = NULL, t->ndc_twin = NULL, t->ndc_done = (uint8_t)c;
+            t->near_twin[0] = t->near_twin[1] = NULL, t->near_tried[0] = t->near_tried[1] = 1;
+            t->spirv = code, t->words = words;
+            t->zcode = NULL, t->zsize = 0, t->pins = 0, t->code_used = 0, t->parkable = 0;   // never parked
+            t->key[31] ^= c ? 0x3c : 0xa5;
+            static const uint8_t none[32];
+            if (memcmp(t->iid, none, 32)) t->iid[31] ^= c ? 0x3c : 0xa5;
+            __atomic_store_n(&s->near_twin[c], t, __ATOMIC_RELEASE);
+            int32_t made = plat_inc32(&n_made);
+            if (made <= 4 || !(made & 63))
+                rt_log("gfx_shader: a %s shader holds the depth at the near plane itself at %d points%s; %d such shaders so "
+                       "far, %d left to the device's clamp (REKARINA_SHADOW_CLAMP)",
+                       s->stage == GFX_STAGE_MS ? "mesh" : s->stage == GFX_STAGE_GS ? "geometry" : "vertex", points,
+                       c ? " and converts it" : "", (int)made, (int)__atomic_load_n(&n_left, __ATOMIC_RELAXED));
+        } else {
+            free(code);
+            if (plat_inc32(&n_left) <= 4)
+                rt_log("gfx_shader: a %s shader (key %02x%02x%02x%02x%02x%02x%02x%02x) keeps the device's depth clamp: %s "
+                       "(REKARINA_SHADOW_CLAMP)", s->stage == GFX_STAGE_MS ? "mesh" : s->stage == GFX_STAGE_GS ? "geometry" : "vertex",
+                       s->key[0], s->key[1], s->key[2], s->key[3], s->key[4], s->key[5], s->key[6], s->key[7],
+                       why ? why : "out of memory");
+        }
+        __atomic_store_n(&s->near_tried[c], 1, __ATOMIC_RELEASE);
+    }
+    plat_mutex_unlock(&near_lock);
+    return s->near_twin[c];
+}
 
 // ---- arrays over the texture pool (gfx.h GFX_POOL_SET)
 // The translator declares such an array with 32 elements in set 0 and clamps the index it takes from the handle:

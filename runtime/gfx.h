@@ -65,7 +65,6 @@ extern int gfx_shader_gmem;
 extern int gfx_shader_float_atomics;
 extern int gfx_shader_coop_matrix;   // HMMA.16816 f16 on VK_NV_cooperative_matrix (vk_device.c; translator patch 0033)
 extern int gfx_shader_mesh_whole;    // mesh shaders store a primitive's indices whole (vk_device.c; translator patch 0041)
-extern int gfx_shader_ndc_default;   // REKARINA_DEPTH_NDC's auto: the device takes the shader depth conversion (vk_device.c)
 #define GFX_CB_GMEM (-2)
 #endif
 // Translator answers for this device (vk_caps.c): shaderFloat64, storage offset rounding, subgroup size per vs/fs/cs.
@@ -154,6 +153,12 @@ int gfx_shader_meshc(const GfxShader *s, uint32_t *vec4s, uint32_t *max_meshlets
 int gfx_mesh_ndc_shader(void);
 int gfx_shader_ndc_done(const GfxShader *s);
 const GfxShader *gfx_shader_ndc_twin(const GfxShader *s);
+// DEBUG-SHADOWCLAMP: REKARINA_SHADOW_CLAMP=shader (vk_exec_draw.c shadow_clamp_mode): the twin of a vertex, tessellation
+// evaluation, geometry or mesh shader whose module holds the depth at the near plane itself, z = max(z, near), for a
+// draw the game asked the depth clamp for and that is made without it; converted 1: the twin also converts the -w..w
+// depth as an ndc twin does (its pipeline goes without negativeOneToOne). Made at the first call for s, from any
+// thread; NULL when the module could not be patched (the draw then keeps the device's clamp).
+const GfxShader *gfx_shader_near_twin(const GfxShader *s, int converted);
 const GfxShader *gfx_shader_meshc_vs(const GfxShader *s);
 int gfx_shader_resources(const GfxShader *s, int kind, const GfxShaderRes **res);   // count of GFX_RES_* kind; array in *res
 uint32_t gfx_shader_slot_mask(const GfxShader *s);                    // texture/image slots whose type its translation read

@@ -3872,26 +3872,44 @@ static void sim_mix_hit(int kind, uint64_t *t, uint64_t key) {
 static int stages_has(VkExec *ex, int st);
 static int prepare_stages(VkExec *ex, int mesh, int prim, int restart);
 
-// DEBUG-SHADOWCLAMP: REKARINA_SHADOW_CLAMP=0 (a test switch for Radeon RDNA 3 / 4, 2026-11-24): draws into the sun's
-// cascade array, a D16 depth target that is one layer of an image of several and has no colour target beside it, are
-// made with the depth clamp off whatever the game asks (BatzZie's own Vulkan layer did the same on an RX 7900 XTX: the
-// cascade layers 1-2, all 0 with the clamp and negativeOneToOne, came out filled, no flicker). Logged once.
-static int shadow_clamp_off(const VkExec *ex) {
-    static int on = -1;
-    if (on < 0) {
+// DEBUG-SHADOWCLAMP: REKARINA_SHADOW_CLAMP=auto|shader|0|1: how a draw into the sun's cascade array (a D16 depth target
+// that is one layer of an image of several, no colour target beside it) gets the depth clamp the game asks for.
+// 1: from the device (depthClampEnable), as every other draw. 0: no clamp at all (a test: what lies in front of a
+// cascade's near plane is clipped and its shadow lost). shader: without the device's clamp, the draw's last stage
+// before the rasterizer holding the depth at the near plane itself (gfx_shader.c gfx_shader_near_twin, where what
+// that keeps and changes is listed). auto, the default: shader on AMD's Windows driver for RDNA 3 and 4 (its LLPC
+// branch: vk_caps.amd_prop without amd_sc), 1 everywhere else.
+// Why: on an RX 7900 XTX the cascade layers 1 and 2 (the two with a perspective warp; layer 0 is orthographic and
+// right) come out all 0 in a fifth to a third of the frames, so their shadows blink; RDNA 2 and NVIDIA draw them. Its
+// owner's runs: his own Vulkan layer forcing the clamp off for these draws, and 2.0.0-rc.2 with REKARINA_SHADOW_CLAMP=0:
+// every layer filled, no flicker; rc.2 with REKARINA_DEPTH_NDC=shader (the 0..w clip space, the clamp kept): flicker
+// as before; the emulated mesh path: flicker; steady mesh counts. So the fault goes with the device's clamp (the
+// near and far clip off) on that hardware, in either clip space, and the draws must not use it there. With the
+// clamp simply off the field's nearest cascade loses the casters in front of its near plane (the RTX 5070,
+// 2026-11-24: the share of its texels at depth 0 falls from 35.4 to 0.2 %), so the shader holds them instead.
+// Returns 0: the draw keeps the game's state; 1: clamp off; 2: clamp off with the near twin where it can be made.
+static int shadow_clamp_mode(const VkExec *ex) {
+    static int mode = -1;
+    if (mode < 0) {
         const char *e = cfg_env("REKARINA_SHADOW_CLAMP");
-        on = e && *e == '0';
+        int llpc = vk_caps.amd_prop && !vk_caps.amd_sc;
+        mode = e && !strcmp(e, "shader") ? 2 : e && *e == '0' ? 1 : e && *e == '1' ? 0 : llpc ? 2 : 0;
     }
-    if (!on) return 0;
+    if (!mode || !ex->pipe.depth_clamp) return 0;
     const VkExecTarget *z = &ex->depth;
     if (!z->image || z->format != VK_FORMAT_D16_UNORM || !z->img || z->img->layers < 2) return 0;
     for (int i = 0; i < 8; i++)
         if (ex->color[i].image) return 0;
     static volatile int32_t told;
-    if (!__atomic_exchange_n(&told, 1, __ATOMIC_RELAXED))
-        rt_log("vk_exec: the depth clamp is off for draws into the sun's cascade array (%ux%u D16, %u layers) "
-               "(REKARINA_SHADOW_CLAMP=0)", z->width, z->height, z->img->layers);
-    return 1;
+    if (!__atomic_exchange_n(&told, 1, __ATOMIC_RELAXED)) {
+        const char *e = cfg_env("REKARINA_SHADOW_CLAMP");
+        rt_log("vk_exec: draws into the sun's cascade array (%ux%u D16, %u layers) go without the device's depth clamp%s "
+               "(%s; REKARINA_SHADOW_CLAMP=1: the device's clamp)", z->width, z->height, z->img->layers,
+               mode == 2 ? ", their last stage holds the depth at the near plane itself" : ", nothing in its place",
+               e && *e && strcmp(e, "auto") ? mode == 2 ? "REKARINA_SHADOW_CLAMP=shader" : "REKARINA_SHADOW_CLAMP=0"
+                                            : "AMD's Windows driver for RDNA 3 and 4");
+    }
+    return mode;
 }
 
 // DEBUG-SKIPSH: REKARINA_SKIP_SH=<hash>[,<hash>...]: draws with a shader whose SPIR-V FNV-1a hash (vk_dump.c shader_hash,
@@ -4084,7 +4102,11 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     // DEBUG-DEPTHNDC: REKARINA_DEPTH_NDC=shader: the vertex shader, last before the rasterizer here, converts the depth
     // itself where its twin could be made (gfx_shader.c ndc_twin_make): the twin is drawn, without negativeOneToOne
     const GfxShader *ndc = gfx_mesh_ndc_shader() ? gfx_shader_ndc_twin(vs) : NULL;
-    if (ndc) s.vs = ndc;
+    // DEBUG-SHADOWCLAMP: a cascade draw without the device's clamp takes the twin that holds the depth at the near plane
+    int scm = shadow_clamp_mode(ex);
+    const GfxShader *held = scm == 2 ? gfx_shader_near_twin(vs, ndc != NULL) : NULL;
+    if (held) s.vs = held;
+    else if (ndc) s.vs = ndc;
     if (gfx_shader_debug_mark(fs)) s.chmask.mask = 0xffffffffu, s.color.blend_en = 0;   // DEBUG-UVDEBUG: its colour lands
     {   // DEBUG-DRAWLIST: REKARINA_DRAWLIST=<frame>: every draw of that frame: pass, shader hashes (as the dump), c4, depth state
         static int on = -1;
@@ -4117,7 +4139,7 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     s.feedback = (uint8_t)((fbl & 0xff ? 1 : 0) | (fbl & 0x100 ? 2 : 0));
     s.prim = (uint8_t)prim;
     s.depth_minus_w = (uint8_t)(nvn_depth_minus_w() != 0 && !ndc);   // DEBUG-DEPTHNDC: a twin converts it itself
-    if (shadow_clamp_off(ex)) s.depth_clamp = 0;                     // DEBUG-SHADOWCLAMP
+    if (scm == 1 || held) s.depth_clamp = 0;                         // DEBUG-SHADOWCLAMP
     s.y_flip = 1;
     s.prim_restart = (uint8_t)(restart != 0);
     const VkPipeInfo *info = NULL;
@@ -5573,7 +5595,11 @@ static int prepare_stages(VkExec *ex, int mesh, int prim, int restart) {
     // could be made (gfx_shader.c ndc_twin_make): the twin is drawn, without negativeOneToOne
     int last = mesh == 1 || (mesh == 0 && sh[1]) ? 1 : 0;
     const GfxShader *ndc = gfx_mesh_ndc_shader() ? gfx_shader_ndc_twin(sh[last]) : NULL;
-    if (ndc) sh[last] = ndc;
+    // DEBUG-SHADOWCLAMP: a cascade draw without the device's clamp takes the twin that holds the depth at the near plane
+    int scm = shadow_clamp_mode(ex);
+    const GfxShader *held = scm == 2 ? gfx_shader_near_twin(sh[last], ndc != NULL) : NULL;
+    if (held) sh[last] = held;
+    else if (ndc) sh[last] = ndc;
     VkPipeState s = ex->pipe;
     s.vs = mesh == 1 ? NULL : sh[0], s.fs = sh[2];
     if (mesh) foliage_shadow_cull(ex, &s);
@@ -5582,7 +5608,7 @@ static int prepare_stages(VkExec *ex, int mesh, int prim, int restart) {
     s.feedback = 0;
     s.prim = (uint8_t)prim;
     s.depth_minus_w = (uint8_t)(nvn_depth_minus_w() != 0 && !ndc);   // DEBUG-DEPTHNDC: a twin converts it itself
-    if (shadow_clamp_off(ex)) s.depth_clamp = 0;                     // DEBUG-SHADOWCLAMP
+    if (scm == 1 || held) s.depth_clamp = 0;                         // DEBUG-SHADOWCLAMP
     s.y_flip = 1;
     s.prim_restart = (uint8_t)(restart != 0);
     const VkPipeInfo *info = NULL;
