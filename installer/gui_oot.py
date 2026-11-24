@@ -2504,12 +2504,28 @@ class RekarinaApp(App):
         super().cancel()
 
     def on_close(self):
+        job = self.shader_job
+        if job is not None and job.active and not self.job and not self.process:
+            # The background preparation is asked to end as Play asks it (the libraries in the driver's hands finished
+            # first, oot.BACKGROUND_STOP_WAIT at most), with the window already gone: stopping it on the window's
+            # thread held a closed launcher on screen as "not responding" for seconds.
+            self.root.withdraw()
+            job.stop_begin()
+            self.close_when_stopped()
+            return
         self.shader_stop()   # no question: the preparation goes on at the next start
         if self.job:
             if not messagebox.askyesno(self.cat('ui.oot_title'), self.cat('ui.confirm_cancel')):
                 return
             self.closing = True
             self.cancel()
+            return
+        super().on_close()
+
+    def close_when_stopped(self):
+        job = self.shader_job
+        if job is not None and not job.stop_poll(oot.BACKGROUND_STOP_WAIT):
+            self.root.after(100, self.close_when_stopped)
             return
         super().on_close()
 
