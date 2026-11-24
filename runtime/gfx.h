@@ -65,6 +65,7 @@ extern int gfx_shader_gmem;
 extern int gfx_shader_float_atomics;
 extern int gfx_shader_coop_matrix;   // HMMA.16816 f16 on VK_NV_cooperative_matrix (vk_device.c; translator patch 0033)
 extern int gfx_shader_mesh_whole;    // mesh shaders store a primitive's indices whole (vk_device.c; translator patch 0041)
+extern int gfx_shader_ndc_default;   // REKARINA_DEPTH_NDC's auto: the device takes the shader depth conversion (vk_device.c)
 #define GFX_CB_GMEM (-2)
 #endif
 // Translator answers for this device (vk_caps.c): shaderFloat64, storage offset rounding, subgroup size per vs/fs/cs.

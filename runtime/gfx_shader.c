@@ -639,7 +639,7 @@ static void paths(void) { plat_once(&paths_once, init_paths, NULL); }
 // exact storage offsets, 32 lanes, no gather bias, undefined locals) are mixed into the translator identity, so they
 // get their own cache keys.
 #ifdef GAME_NS2
-int gfx_shader_gmem, gfx_shader_float_atomics, gfx_shader_coop_matrix, gfx_shader_mesh_whole;
+int gfx_shader_gmem, gfx_shader_float_atomics, gfx_shader_coop_matrix, gfx_shader_mesh_whole, gfx_shader_ndc_default;
 #endif
 void gfx_shader_set_host(int float64, uint32_t sbuf_align, const uint32_t subgroup[3], uint32_t gather_bits, int zero_locals) {
     paths();
@@ -1425,12 +1425,26 @@ out:
 // depth themselves (eden's RuntimeInfo::convert_depth_mode) and keep the game's depth clamp. BatzZie's RX 7900 XTX draws
 // the sun's cascade layers 1-2 as all 0 with clamp plus negativeOneToOne, through the native and the emulated mesh path
 // alike, and fills them with the clamp off (his own Vulkan layer, 2026-11-24). Only for a game in the -w..w mode (OoT).
+// auto (the default): on with AMD's Windows driver for RDNA 3 and 4 (gfx_shader_ndc_default, vk_device.c), off
+// elsewhere; shader: on; 0: off. Why there without a card at hand: AMD's published driver source (XGL, PAL; read
+// 2026-11-24) programs the same clip and viewport registers for RDNA 2 and RDNA 3 from one file, and RDNA 2 draws the
+// layers; and with its setting depthClampBasedOnZExport "clamp off" does not switch the hardware's clamp to the
+// viewport's range off for a draw that writes no depth from its fragment shader, it only brings the near and far
+// clip back. So the one thing his layer changed is the clip: the fault is depth without clipping in the -w..w clip
+// space on that hardware, a pairing no Direct3D title and few Vulkan ones use. With the conversion the same draws
+// run without clipping in the 0..w clip space, which every title with shadow pancaking uses. Not confirmed on a
+// card yet. The first start with it builds the pipelines of the converted stages anew.
 int gfx_mesh_ndc_shader(void) {
     static int on = -1;
     if (on < 0) {
         const char *e = cfg_env("REKARINA_DEPTH_NDC"), *m = cfg_env("REKARINA_MESH_NDC");
-        on = (e && !strcmp(e, "shader")) || (m && !strcmp(m, "shader"));
-        if (on) rt_log("gfx_shader: the last stage before the rasterizer converts the depth itself, its draws without negativeOneToOne (REKARINA_DEPTH_NDC=shader)");
+        const char *v = e && *e ? e : m;
+        int set = v && *v && strcmp(v, "auto");
+        on = set ? !strcmp(v, "shader") : gfx_shader_ndc_default;
+        if (on)
+            rt_log("gfx_shader: the last stage before the rasterizer converts the depth itself, its draws without "
+                   "negativeOneToOne (%s; REKARINA_DEPTH_NDC=0: the driver converts it)",
+                   set ? "REKARINA_DEPTH_NDC=shader" : "AMD's Windows driver for RDNA 3 and 4");
     }
     return on;
 }
