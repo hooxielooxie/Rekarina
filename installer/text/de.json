@@ -296,6 +296,7 @@
  "phase.oot_components.dlss": "NVIDIA DLSS 310.9.1 herunterladen (NVIDIA RTX SDKs License, github.com/NVIDIA/DLSS)",
  "phase.oot_components.dlssg": "NVIDIA DLSS Frame Generation 310.9.16 und Streamline 2.14.16 herunterladen (NVIDIA RTX SDKs License, MIT License; github.com/NVIDIA/DLSS, github.com/NVIDIA-RTX/Streamline)",
  "oot.components_failed": "Einige optionale Grafikbibliotheken ließen sich nicht herunterladen ({files}): {detail} Das Spiel läuft auch ohne sie; „Erneut versuchen“ im Launcher oder der nächste Setup-Lauf lädt sie herunter.",
+ "oot.components_certificate": "Einige optionale Grafikbibliotheken ließen sich nicht herunterladen ({files}): Die Prüfung des Zertifikats des Download-Servers schlug fehl, im Launcher und auch über Windows: {detail} Das Spiel läuft auch ohne sie; „Erneut versuchen“ im Launcher oder der nächste Setup-Lauf lädt sie herunter.",
  "step.update_download": "Update herunterladen und prüfen",
  "step.update_unpack": "Update entpacken",
  "step.update_restart": "Launcher neu starten",

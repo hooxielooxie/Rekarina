@@ -11,13 +11,18 @@ import io
 import json
 import os
 import shutil
+import ssl
 import struct
 import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 from . import components, ed25519, eta, net, oot, update
 
@@ -388,27 +393,32 @@ class ResumeTest(Sandbox):
         self.assertEqual(((self.dir / 'lib.dll').read_bytes(), asks), (data, [None]))
 
 
+def answer(body, asked=None):
+    """A stand-in for net.windows_open that answers body (and notes each address in asked)."""
+    return lambda url, timeout, headers=None: (asked.append(url) if asked is not None else None) or io.BytesIO(body)
+
+
+CERT_REFUSED = ssl.SSLCertVerificationError(1, '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: unable to '
+                                               'get local issuer certificate (_ssl.c:1032)')
+CERT_REFUSED.verify_message = 'unable to get local issuer certificate'
+
+
 class CertFallbackTest(unittest.TestCase):
     """net.fetch_bytes: when Python's certificate check fails (an HTTPS-scanning antivirus or proxy, a chain without
     its intermediate), the file comes through Windows' own TLS; a cut connection is tried again and then through Windows;
     an answer that will not change (404) stays a failure."""
 
     def test_a_failed_certificate_check_goes_through_windows(self):
-        import ssl
-        import urllib.error
-        import urllib.request
         saved = urllib.request.urlopen
         said, asked = [], []
-        bad = ssl.SSLCertVerificationError(1, '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: unable to '
-                                              'get local issuer certificate (_ssl.c:1032)')
 
         def refuse(*a, **k):
-            raise urllib.error.URLError(bad)
+            raise urllib.error.URLError(CERT_REFUSED)
 
         urllib.request.urlopen = refuse
         try:
             data, how = net.fetch_bytes('https://example.org/x.json', 5, said.append,
-                                        windows=lambda url, timeout: asked.append(url) or b'{"ok": 1}')
+                                        windows=answer(b'{"ok": 1}', asked))
             self.assertEqual((data, how, asked), (b'{"ok": 1}', 'windows', ['https://example.org/x.json']))
             self.assertIn("certificate check failed", said[0])
 
@@ -418,15 +428,16 @@ class CertFallbackTest(unittest.TestCase):
                 tried.append(1)
                 raise urllib.error.URLError(ConnectionResetError(10054, 'reset'))
 
-            def no_windows(url, timeout):
+            def no_windows(url, timeout, headers=None):
                 raise OSError('Windows could not fetch it either')
 
             urllib.request.urlopen = cut
             saved_pause, net.pause = net.pause, lambda s: None
             try:
+                del asked[:]
                 data, how = net.fetch_bytes('https://example.org/x.json', 5, said.append,
-                                            windows=lambda url, timeout: b'{"ok": 2}')
-                self.assertEqual((data, how, len(tried)), (b'{"ok": 2}', 'windows', 3))
+                                            windows=answer(b'{"ok": 2}', asked))
+                self.assertEqual((data, how, len(tried), len(asked)), (b'{"ok": 2}', 'windows', 3, 1))
                 with self.assertRaises(urllib.error.URLError):   # both ways failed: Python's error
                     net.fetch_bytes('https://example.org/x.json', 5, said.append, windows=no_windows)
 
@@ -435,10 +446,10 @@ class CertFallbackTest(unittest.TestCase):
                     raise urllib.error.HTTPError('https://example.org/x.json', 404, 'Not Found', {}, None)
 
                 urllib.request.urlopen = missing
-                del tried[:]
+                del tried[:], asked[:]
                 with self.assertRaises(urllib.error.HTTPError):
-                    net.fetch_bytes('https://example.org/x.json', 5, said.append, windows=lambda url, timeout: b'')
-                self.assertEqual(len(tried), 1)
+                    net.fetch_bytes('https://example.org/x.json', 5, said.append, windows=answer(b'', asked))
+                self.assertEqual((len(tried), asked), (1, []))
             finally:
                 net.pause = saved_pause
         finally:
@@ -447,19 +458,167 @@ class CertFallbackTest(unittest.TestCase):
     @unittest.skipUnless(os.name == 'nt', "Windows' own TLS")
     def test_a_broken_certificate_store_still_gets_the_index(self):
         # Python with no root certificate at all against the real package index: its check fails, PowerShell's
-        # Invoke-WebRequest (SChannel, the Windows store) brings the file
-        import ssl
+        # HttpWebRequest (SChannel, the Windows store: net.windows_open) brings the file
         empty = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)   # verifies, trusts nothing
         said = []
         try:
             data, how = net.fetch_bytes(oot.ZBIC_INDEX, 20, said.append, context=empty)
         except OSError as e:
-            if not net.cert_failure(e) and 'could not fetch' in str(e):
+            if not isinstance(e, net.CertificateFailed):   # Python never reached the server's certificate
                 self.skipTest(f'no network: {e}')
             raise
         self.assertEqual(how, 'windows')
         self.assertIn('urls', json.loads(data))
         self.assertTrue(said)
+
+
+class CertEveryDownloadTest(Sandbox):
+    """Every download takes the second way on the same rule as fetch_bytes (net.open_url): a player's launcher stopped
+    on Python's certificate check at every optional library and at every Retry, because fetch_file and RemoteZip
+    never went through Windows. Python's way is refused here with the error that player had; Windows' way is a
+    stand-in that asks the local server with the same headers, so ranges and resumes go through it as they would."""
+    ranges = True
+
+    def setUp(self):
+        super().setUp()
+        self.windows_asked, self.said, self.real = [], [], urllib.request.urlopen
+
+        def windows(url, timeout, headers=None):
+            self.windows_asked.append((url, (headers or {}).get('Range')))
+            return self.real(urllib.request.Request(url, headers=headers or {}), timeout=timeout)
+
+        def refuse(*a, **k):
+            raise urllib.error.URLError(CERT_REFUSED)
+
+        for patch in (mock.patch.object(urllib.request, 'urlopen', refuse), mock.patch.object(net, 'windows_open', windows),
+                      mock.patch.object(net, 'pause', lambda s: None)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def zip_with(self, members):
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, 'w', zipfile.ZIP_DEFLATED) as z:
+            for name, body in members.items():
+                z.writestr(name, body)
+        return data.getvalue()
+
+    def test_fetch_file_goes_through_windows(self):
+        data = bytes(range(256)) * 4000
+        self.server.routes['/lib.dll'] = (200, {}, data)
+        url = self.server.url + '/lib.dll'
+        got = net.fetch_file(url, self.dir / 'lib.dll', len(data), hashlib.sha256(data).hexdigest(), log=self.said.append)
+        self.assertEqual(((self.dir / 'lib.dll').read_bytes(), got), (data, hashlib.sha256(data).hexdigest()))
+        self.assertEqual(self.windows_asked, [(url, None)])
+        self.assertIn("certificate check failed", self.said[0])
+        self.assertTrue(all(agent == net.user_agent() for agent in self.server.agents))   # the same header that way
+
+    def test_remote_zip_ranges_go_through_windows(self):
+        archive = self.zip_with({'readme.txt': 'x' * 5000, 'bin/x64/sl.one.dll': b'one' * 3000})
+        self.server.routes['/sdk.zip'] = (200, {}, archive)
+        remote = net.RemoteZip(self.server.url + '/sdk.zip', len(archive), log=self.said.append)
+        self.assertEqual(remote.read('bin/x64/sl.one.dll'), b'one' * 3000)
+        self.assertEqual(len(self.windows_asked), 2)                                  # the directory, the member
+        self.assertTrue(all(span and span.startswith('bytes=') for _, span in self.windows_asked))
+        self.assertEqual(len(self.said), 2)
+
+    def test_fetch_bytes_goes_through_the_same_windows_way(self):
+        self.server.routes['/x.json'] = (200, {}, b'{"ok": 3}')
+        data, how = net.fetch_bytes(self.server.url + '/x.json', 5, self.said.append)
+        self.assertEqual((data, how, len(self.windows_asked)), (b'{"ok": 3}', 'windows', 1))
+
+    def test_a_cut_download_resumes_through_windows(self):
+        data = bytes(range(256)) * 4000
+        asks = []
+
+        def cut_once(handler):
+            asks.append(handler.headers.get('Range'))
+            return 200, {}, (data[:300_000] if len(asks) == 1 else data)   # the server ends the file early once
+        self.server.routes['/lib.dll'] = cut_once
+        url = self.server.url + '/lib.dll'
+        seen = []
+        net.fetch_file(url, self.dir / 'lib.dll', len(data), hashlib.sha256(data).hexdigest(),
+                       progress=lambda d, t: seen.append((d, t)), sleep=lambda s: None)
+        self.assertEqual((self.dir / 'lib.dll').read_bytes(), data)
+        self.assertEqual(asks, [None, 'bytes=300000-'])                          # the second try asked only for the rest
+        self.assertEqual(self.windows_asked, [(url, None), (url, 'bytes=300000-')])
+        self.assertEqual(seen[-1], (len(data), len(data)))
+
+    def test_other_errors_do_not_go_through_windows(self):
+        data = b'library' * 1000
+        self.server.routes['/lib.dll'] = (200, {}, data)
+        self.server.routes['/sdk.zip'] = (200, {}, self.zip_with({'a.dll': b'a'}))
+        for error in (ConnectionResetError(10054, 'reset'), TimeoutError('timed out'), ssl.SSLError(1, 'WRONG_VERSION_NUMBER')):
+            def fail(*a, **k):
+                raise urllib.error.URLError(error)
+            with mock.patch.object(urllib.request, 'urlopen', fail):
+                with self.assertRaises(net.DownloadError) as e:
+                    net.fetch_file(self.server.url + '/lib.dll', self.dir / 'lib.dll', len(data), tries=2, sleep=lambda s: None)
+                self.assertFalse(net.untrusted(e.exception))
+                with self.assertRaises(net.DownloadError) as e:
+                    net.RemoteZip(self.server.url + '/sdk.zip', 100, tries=2, sleep=lambda s: None).directory()
+                self.assertFalse(net.untrusted(e.exception))
+        self.assertEqual(self.windows_asked, [])
+
+        def missing(*a, **k):   # an answer that will not change: no second try and no second way
+            raise urllib.error.HTTPError(self.server.url + '/lib.dll', 404, 'Not Found', {}, None)
+        with mock.patch.object(urllib.request, 'urlopen', missing):
+            with self.assertRaises(net.DownloadError):
+                net.fetch_file(self.server.url + '/lib.dll', self.dir / 'lib.dll', len(data), sleep=lambda s: None)
+        self.assertEqual(self.windows_asked, [])
+
+    def test_both_ways_failing_says_it_was_the_certificate(self):
+        def no_trust(url, timeout, headers=None):
+            self.windows_asked.append((url, (headers or {}).get('Range')))
+            raise OSError('The underlying connection was closed: Could not establish trust relationship for the '
+                          'SSL/TLS secure channel.')
+
+        with mock.patch.object(net, 'windows_open', no_trust):
+            with self.assertRaises(net.DownloadError) as e:
+                net.fetch_file(self.server.url + '/lib.dll', self.dir / 'lib.dll', 10, tries=2, sleep=lambda s: None)
+            self.assertTrue(net.untrusted(e.exception))
+            self.assertIn('certificate check failed', str(e.exception))
+            self.assertIn('unable to get local issuer certificate', str(e.exception))
+            self.assertIn('Could not establish trust relationship', str(e.exception))
+            with self.assertRaises(net.DownloadError) as e:
+                net.RemoteZip(self.server.url + '/sdk.zip', 100, tries=2, sleep=lambda s: None).directory()
+            self.assertTrue(net.untrusted(e.exception))
+            del self.windows_asked[:]
+            with self.assertRaises(net.CertificateFailed):
+                net.fetch_bytes(self.server.url + '/x.json', 5)
+            self.assertEqual(len(self.windows_asked), 1)                         # no third way, no retries of a refusal
+
+            files, _ = ComponentsInstallTest.table(self)
+            result = components.install(self.dir / 'game', None, self.dir / 't', files=files)
+        self.assertEqual((sorted(result['failed']), result['untrusted']), (['fsr.dll', 'sl.one.dll', 'sl.two.dll'],) * 2)
+        id, params = oot.components_failure(result['failed'], result['untrusted'])
+        self.assertEqual((id, params['files']), ('oot.components_certificate', 'fsr.dll, sl.one.dll, sl.two.dll'))
+        from .guilogic import Catalog
+        for lang in ('en', 'ru'):
+            text = Catalog(lang)(id, **params)
+            self.assertNotIn('{', text)
+            self.assertIn('Could not establish trust relationship', text)
+        self.assertIn('certificate', Catalog('en')(id, **params))
+
+    def test_a_failure_of_another_kind_keeps_its_own_text(self):
+        files = (components.File('lib.dll', 'fsr', 'fsr', self.server.url + '/lib.dll', 10, '0' * 64),)   # a 404
+        with mock.patch.object(urllib.request, 'urlopen', self.real):
+            result = components.install(self.dir / 'game', None, self.dir / 't', files=files)
+        self.assertEqual((list(result['failed']), result['untrusted'], self.windows_asked), (['lib.dll'], [], []))
+        self.assertEqual(oot.components_failure(result['failed'], result['untrusted'])[0], 'oot.components_failed')
+
+    def test_windows_response_reports_a_body_cut_short(self):
+        def response(body, length, code=0):
+            process = SimpleNamespace(stdout=io.BufferedReader(io.BytesIO(body)), wait=lambda timeout=None: code,
+                                      poll=lambda: code, kill=lambda: None)
+            return net.WindowsResponse(process, 'https://example.org/f', 200, 'OK', {'Content-Length': str(length)})
+        self.assertEqual(response(b'x' * 10, 10).read(), b'x' * 10)
+        r = response(b'x' * 10, 20)                                               # .NET ends a cut body quietly
+        self.assertEqual(r.read(8), b'x' * 8)
+        self.assertEqual(r.read(8), b'xx')
+        with self.assertRaises(ConnectionError):
+            r.read(8)
+        with self.assertRaises(ConnectionError):
+            response(b'x' * 10, 10, code=2).read()                                # PowerShell's copy failed
 
 
 class Ed25519Test(unittest.TestCase):

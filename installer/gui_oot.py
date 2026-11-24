@@ -2426,8 +2426,8 @@ class RekarinaApp(App):
             finally:
                 shutil.rmtree(temp, ignore_errors=True)
             if result['failed']:
-                raise JobFailed('oot.components_failed', files=', '.join(result['failed']),
-                                detail=next(iter(result['failed'].values()))[:300])
+                id, params = oot.components_failure(result['failed'], result.get('untrusted', []))
+                raise JobFailed(id, **params)
             emit({'type': 'step', 'step': step, 'state': 'done'})
             return card
 

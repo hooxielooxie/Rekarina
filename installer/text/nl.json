@@ -296,6 +296,7 @@
  "phase.oot_components.dlss": "NVIDIA DLSS 310.9.1 downloaden (NVIDIA RTX SDKs License, github.com/NVIDIA/DLSS)",
  "phase.oot_components.dlssg": "NVIDIA DLSS Frame Generation 310.9.16 en Streamline 2.14.16 downloaden (NVIDIA RTX SDKs License, MIT License; github.com/NVIDIA/DLSS, github.com/NVIDIA-RTX/Streamline)",
  "oot.components_failed": "Enkele optionele grafische bibliotheken konden niet worden gedownload ({files}): {detail} Het spel werkt ook zonder; met Opnieuw proberen in de launcher of bij de volgende installatie worden ze gedownload.",
+ "oot.components_certificate": "Enkele optionele grafische bibliotheken konden niet worden gedownload ({files}): de controle van het certificaat van de downloadserver is mislukt, in de launcher en ook via Windows: {detail} Het spel werkt ook zonder; met Opnieuw proberen in de launcher of bij de volgende installatie worden ze gedownload.",
  "step.update_download": "De update downloaden en controleren",
  "step.update_unpack": "De update uitpakken",
  "step.update_restart": "De launcher opnieuw starten",

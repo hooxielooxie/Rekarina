@@ -296,6 +296,7 @@
  "phase.oot_components.dlss": "NVIDIA DLSS 310.9.1을 다운로드하는 중 (NVIDIA RTX SDKs License, github.com/NVIDIA/DLSS)",
  "phase.oot_components.dlssg": "NVIDIA DLSS Frame Generation 310.9.16과 Streamline 2.14.16을 다운로드하는 중 (NVIDIA RTX SDKs License, MIT License; github.com/NVIDIA/DLSS, github.com/NVIDIA-RTX/Streamline)",
  "oot.components_failed": "일부 선택적 그래픽 라이브러리를 다운로드하지 못했습니다({files}): {detail} 게임은 이 라이브러리 없이도 실행됩니다. 런처의 다시 시도를 누르거나 다음에 설치 프로그램을 실행하면 다운로드합니다.",
+ "oot.components_certificate": "일부 선택적 그래픽 라이브러리를 다운로드하지 못했습니다({files}). 다운로드 서버의 인증서 확인이 런처에서도, Windows를 통해서도 실패했습니다: {detail} 게임은 이 라이브러리 없이도 실행됩니다. 런처의 다시 시도를 누르거나 다음에 설치 프로그램을 실행하면 다운로드합니다.",
  "step.update_download": "업데이트를 다운로드하고 확인하는 중",
  "step.update_unpack": "업데이트의 압축을 푸는 중",
  "step.update_restart": "런처를 다시 시작하는 중",

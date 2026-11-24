@@ -304,6 +304,7 @@
  "phase.oot_components.dlss": "下载 NVIDIA DLSS 310.9.1（NVIDIA RTX SDKs 许可，github.com/NVIDIA/DLSS）",
  "phase.oot_components.dlssg": "下载 NVIDIA DLSS Frame Generation 310.9.16 和 Streamline 2.14.16（NVIDIA RTX SDKs 许可、MIT 许可；github.com/NVIDIA/DLSS、github.com/NVIDIA-RTX/Streamline）",
  "oot.components_failed": "部分可选的图形库无法下载（{files}）：{detail} 游戏无需它们也能运行；在启动器中点击“重试”，或下次运行安装程序时会再次下载。",
+ "oot.components_certificate": "部分可选的图形库无法下载（{files}）：下载服务器的证书校验失败，启动器自身和通过 Windows 均未通过：{detail} 游戏无需它们也能运行；在启动器中点击“重试”，或下次运行安装程序时会再次下载。",
  "step.update_download": "下载并校验更新",
  "step.update_unpack": "解压更新",
  "step.update_restart": "重新启动启动器",

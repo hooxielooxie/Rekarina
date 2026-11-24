@@ -296,6 +296,7 @@
  "phase.oot_components.dlss": "下載 NVIDIA DLSS 310.9.1（NVIDIA RTX SDKs License，github.com/NVIDIA/DLSS）",
  "phase.oot_components.dlssg": "下載 NVIDIA DLSS Frame Generation 310.9.16 與 Streamline 2.14.16（NVIDIA RTX SDKs License、MIT License；github.com/NVIDIA/DLSS、github.com/NVIDIA-RTX/Streamline）",
  "oot.components_failed": "部分選用的圖形函式庫無法下載（{files}）：{detail} 遊戲沒有它們也能執行；在啟動器中按「重試」，或下次執行安裝程式時會再下載。",
+ "oot.components_certificate": "部分選用的圖形函式庫無法下載（{files}）：下載伺服器的憑證驗證失敗，啟動器本身與透過 Windows 皆未通過：{detail} 遊戲沒有它們也能執行；在啟動器中按「重試」，或下次執行安裝程式時會再下載。",
  "step.update_download": "下載並檢查更新",
  "step.update_unpack": "解壓縮更新",
  "step.update_restart": "重新啟動啟動器",

@@ -296,6 +296,7 @@
  "phase.oot_components.dlss": "A transferir o NVIDIA DLSS 310.9.1 (NVIDIA RTX SDKs License, github.com/NVIDIA/DLSS)",
  "phase.oot_components.dlssg": "A transferir o NVIDIA DLSS Frame Generation 310.9.16 e o Streamline 2.14.16 (NVIDIA RTX SDKs License, MIT License; github.com/NVIDIA/DLSS, github.com/NVIDIA-RTX/Streamline)",
  "oot.components_failed": "Não foi possível transferir algumas bibliotecas gráficas opcionais ({files}): {detail} O jogo funciona sem elas; Tentar de novo no launcher ou a próxima execução do instalador transfere-as.",
+ "oot.components_certificate": "Não foi possível transferir algumas bibliotecas gráficas opcionais ({files}): a verificação do certificado do servidor de transferência falhou, no launcher e também através do Windows: {detail} O jogo funciona sem elas; Tentar de novo no launcher ou a próxima execução do instalador transfere-as.",
  "step.update_download": "A transferir e a verificar a atualização",
  "step.update_unpack": "A descompactar a atualização",
  "step.update_restart": "A reiniciar o launcher",

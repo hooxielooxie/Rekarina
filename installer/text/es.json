@@ -296,6 +296,7 @@
  "phase.oot_components.dlss": "Descargando NVIDIA DLSS 310.9.1 (licencia NVIDIA RTX SDKs, github.com/NVIDIA/DLSS)",
  "phase.oot_components.dlssg": "Descargando NVIDIA DLSS Frame Generation 310.9.16 y Streamline 2.14.16 (licencia NVIDIA RTX SDKs, licencia MIT; github.com/NVIDIA/DLSS, github.com/NVIDIA-RTX/Streamline)",
  "oot.components_failed": "No se han podido descargar algunas bibliotecas gráficas opcionales ({files}): {detail} El juego funciona sin ellas; Reintentar en el launcher o la próxima ejecución del instalador las descargará.",
+ "oot.components_certificate": "No se han podido descargar algunas bibliotecas gráficas opcionales ({files}): la comprobación del certificado del servidor de descarga ha fallado, en el launcher y también a través de Windows: {detail} El juego funciona sin ellas; Reintentar en el launcher o la próxima ejecución del instalador las descargará.",
  "step.update_download": "Descargando y comprobando la actualización",
  "step.update_unpack": "Descomprimiendo la actualización",
  "step.update_restart": "Reiniciando el launcher",

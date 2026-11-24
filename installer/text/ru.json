@@ -296,6 +296,7 @@
  "phase.oot_components.dlss": "Загрузка NVIDIA DLSS 310.9.1 (NVIDIA RTX SDKs License, github.com/NVIDIA/DLSS)",
  "phase.oot_components.dlssg": "Загрузка NVIDIA DLSS Frame Generation 310.9.16 и Streamline 2.14.16 (NVIDIA RTX SDKs License, лицензия MIT; github.com/NVIDIA/DLSS, github.com/NVIDIA-RTX/Streamline)",
  "oot.components_failed": "Не удалось загрузить часть необязательных графических библиотек ({files}): {detail} Игра работает и без них; кнопка «Повторить» в лаунчере или следующий запуск установки загрузит их.",
+ "oot.components_certificate": "Не удалось загрузить часть необязательных графических библиотек ({files}): не прошла проверка сертификата сервера загрузки — ни в лаунчере, ни через Windows: {detail} Игра работает и без них; кнопка «Повторить» в лаунчере или следующий запуск установки загрузит их.",
  "step.update_download": "Загрузка и проверка обновления",
  "step.update_unpack": "Распаковка обновления",
  "step.update_restart": "Перезапуск лаунчера",

@@ -865,6 +865,16 @@ class Compile(Step):
         return {'exe_size': exe.stat().st_size}
 
 
+def components_failure(failed, untrusted=()):
+    """The text id and its parameters for optional libraries that did not arrive, {name: reason}: the reason shown is
+    the first one, and when that download stopped on the certificate check (Python's and then Windows' own,
+    components.install's 'untrusted') the text says so in the player's language. The setup's step and the launcher's
+    Retry say it alike."""
+    first = next(iter(failed))
+    return ('oot.components_certificate' if first in untrusted else 'oot.components_failed',
+            {'files': ', '.join(n for n in failed if n != '*') or '-', 'detail': failed[first][:300]})
+
+
 class Components(Step):
     """The upscaler libraries for this machine's graphics card, beside the game (components.py: which, from where,
     under which license). Never fails the setup: without them the game runs in its base mode, the record says what
@@ -890,7 +900,7 @@ class Components(Step):
         rep.progress(self.id, 'detect', force=True)
         rep.log(f'components: graphics card: {components.describe(gpu) or "not detected"}; '
                 f'groups: {", ".join(components.groups_for(gpu))}')
-        failed, files, ours = {}, [], []
+        failed, files, ours, untrusted = {}, [], [], []
         try:
             shim = ctx.layout.shim   # ours, bundled: frame generation loads Streamline through it
             if shim.is_file() and 'dlssg' in components.groups_for(gpu):
@@ -901,7 +911,7 @@ class Components(Step):
                 ours.append(RENHDRUM)
             result = components.install(ctx.dest, gpu, ctx.temp / 'components', log=rep.log,
                                         progress=lambda group, done, total: rep.progress(self.id, group, done, total, 'bytes'))
-            failed = result['failed']
+            failed, untrusted = result['failed'], result.get('untrusted', [])
             files = result['installed'] + result['present'] + result['kept'] + ours
             for name in result['kept']:
                 rep.log(f'components: {name} in the game folder is not the pinned version: kept as it is')
@@ -912,8 +922,8 @@ class Components(Step):
             failed = {'*': f'{type(e).__name__}: {e}'}
         shutil.rmtree(ctx.temp / 'components', ignore_errors=True)
         if failed:
-            rep.warning('oot.components_failed', files=', '.join(n for n in failed if n != '*') or '-',
-                        detail=next(iter(failed.values()))[:300])
+            id, params = components_failure(failed, untrusted)
+            rep.warning(id, **params)
         chosen = components.preset(gpu, components.usable(ctx.dest))
         return {'gpu': gpu.to_json() if gpu else None, 'groups': components.groups_for(gpu), 'files': files,
                 'failed': sorted(failed), 'preset': {'id': chosen['id'], 'tex': chosen['tex']}}

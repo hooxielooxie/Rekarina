@@ -430,12 +430,14 @@ def put(data, target, f):
     part.replace(target)
 
 
-def fetch_members(files, dest, temp, step, cancel=None, tries=net.TRIES):
+def fetch_members(files, dest, temp, step, cancel=None, tries=net.TRIES, log=None, untrusted=None):
     """Files that are members of one archive: each read out of it with range requests; when the server does not do
-    ranges, the whole archive once into temp. step(file) is called before each. Returns {name: reason} of failures."""
-    failed = {}
+    ranges, the whole archive once into temp. step(file) is called before each; log(text) is net.open_url's. Returns
+    {name: reason} of failures; the names of those that stopped on the certificate check (net.untrusted) are added to
+    the set untrusted."""
+    failed, untrusted = {}, set() if untrusted is None else untrusted
     first = files[0]
-    remote = net.RemoteZip(first.url, first.archive_size, tries=tries)
+    remote = net.RemoteZip(first.url, first.archive_size, tries=tries, log=log)
     try:
         for f in files:
             step(f)
@@ -445,23 +447,29 @@ def fetch_members(files, dest, temp, step, cancel=None, tries=net.TRIES):
                 put(remote.read(f.member), Path(dest) / f.name, f)
             except (net.DownloadError, *net.NET_ERRORS) as e:
                 failed[f.name] = str(e) or type(e).__name__
+                if net.untrusted(e):
+                    untrusted.add(f.name)
                 remote.tries = 1   # as install does for whole files: the rest gets one try each
         return failed
     except net.RemoteZip.RangeUnsupported:
         pass
     archive = Path(temp) / Path(first.url).name
     try:
-        net.fetch_file(first.url, archive, first.archive_size, first.archive_sha256, cancel=cancel, tries=tries)
+        net.fetch_file(first.url, archive, first.archive_size, first.archive_sha256, cancel=cancel, tries=tries, log=log)
         with zipfile.ZipFile(archive) as z:
             for f in files:
                 step(f)
                 try:
                     put(z.read(f.member), Path(dest) / f.name, f)
                     failed.pop(f.name, None)
+                    untrusted.discard(f.name)
                 except (net.DownloadError, KeyError, OSError, zipfile.BadZipFile) as e:
                     failed[f.name] = str(e) or type(e).__name__
     except (net.DownloadError, zipfile.BadZipFile, *net.NET_ERRORS) as e:
-        failed.update({f.name: str(e) or type(e).__name__ for f in files if not (Path(dest) / f.name).is_file()})
+        lost = [f.name for f in files if not (Path(dest) / f.name).is_file()]
+        failed.update({name: str(e) or type(e).__name__ for name in lost})
+        if net.untrusted(e):
+            untrusted.update(lost)
     finally:
         archive.unlink(missing_ok=True)
     return failed
@@ -473,10 +481,12 @@ def install(dest, gpu, temp, progress=None, log=None, cancel=None, files=FILES):
     is missing and why.
 
     progress(group, done bytes, total bytes); log(text). Returns {'groups', 'installed', 'present', 'kept',
-    'failed': {name: reason}}."""
+    'failed': {name: reason}, 'untrusted': [the failed names that stopped on the certificate check, Python's and
+    Windows' own]}."""
     dest, temp = Path(dest), Path(temp)
     log = log or (lambda text: None)
-    result = {'groups': groups_for(gpu), 'installed': [], 'present': [], 'kept': [], 'failed': {}}
+    result = {'groups': groups_for(gpu), 'installed': [], 'present': [], 'kept': [], 'failed': {}, 'untrusted': []}
+    untrusted = set()
     need = []
     for f in wanted(gpu, files):
         target = dest / f.name
@@ -512,18 +522,20 @@ def install(dest, gpu, temp, progress=None, log=None, cancel=None, files=FILES):
             continue
         if f.member:
             group = archives[f.url]
-            failed = fetch_members(group, dest, temp, announce, cancel, tries)
+            failed = fetch_members(group, dest, temp, announce, cancel, tries, log, untrusted)
             handled.update(g.name for g in group)
             got = [g for g in group if g.name not in failed]
         else:
             announce(f)
             base = done
             try:
-                net.fetch_file(f.url, dest / f.name, f.size, f.sha256, cancel=cancel, tries=tries,
+                net.fetch_file(f.url, dest / f.name, f.size, f.sha256, cancel=cancel, tries=tries, log=log,
                                progress=(lambda n, _t, base=base, f=f: progress(f.group, base + n, total)) if progress else None)
                 failed, got = {}, [f]
             except net.DownloadError as e:
                 failed, got = {f.name: str(e)}, []
+                if net.untrusted(e):
+                    untrusted.add(f.name)
         for g in got:
             result['installed'].append(g.name)
             done += g.size
@@ -533,6 +545,7 @@ def install(dest, gpu, temp, progress=None, log=None, cancel=None, files=FILES):
             tries = 1   # the network is down or the source is gone: the rest gets one try each, not four
         if progress:
             progress(f.group, done, total)
+    result['untrusted'] = sorted(untrusted & set(result['failed']))
     return result
 
 
