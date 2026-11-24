@@ -585,7 +585,42 @@ static void destroy_rec_now(VkCtx *c, PoolRec *r) {
 #define QUAR_ROUNDS 240
 #define QUAR_MIN_MS 2000
 #define QUAR_MAX_MS 20000
-typedef struct { PoolRec *r; uint32_t round; uint64_t ns; } Quar;
+// The import's grace (REKARINA_IMPORT_GRACE_S; 30 on AMD's and Intel's Windows drivers, 0 elsewhere): on those two
+// drivers an imported pool's host memory goes back to the driver only that long after the game freed the pool.
+// Another port of the same game (Longshot, gpu/vk/retired_give_back.h) lost the device "right after a give-back
+// there" (an Arc B390 entering the forest, an Ally X, an RX 6600) and kept such imports for the whole session until it
+// took this wait. Here the Radeon RDNA 4 reports lose the device seconds to tens of seconds after a map arrival,
+// which is when the old map's pools go back (the held pools above came due 240 submissions after the arrival), one of
+// them with the stopped pass's image in memory of its own, which the earlier pool-memory lead does not explain; no such
+// card is at hand, so the rule is taken on that port's word. An import costs no video memory, it is the game's own
+// pages, so only it waits: the pool's mirror goes at the pool's usual time (mirror_drop_now), and the held pool then
+// no longer counts against the small card's cap below.
+typedef struct { PoolRec *r; uint32_t round; uint64_t ns; uint8_t held; } Quar;   // held: its mirror is gone, its import waits
+static uint64_t import_grace_ms(void) {
+    static int64_t ms = -1;
+    if (ms < 0) {
+        const char *e = cfg_get("REKARINA_IMPORT_GRACE_S");
+        VkCtx *c = vk_ctx();
+        int intel_win = c && c->props.vendorID == 0x8086 && !vk_caps.mesa;
+        ms = e && *e ? atoll(e) * 1000 : (vk_caps.amd_prop || intel_win) ? 30000 : 0;
+        if (ms < 0) ms = 0;
+        if (ms) rt_log("vk: an imported pool's memory goes back to the driver %lld s after the game freed the pool (%s; "
+                       "REKARINA_IMPORT_GRACE_S=0: at the pools' usual time)", (long long)(ms / 1000),
+                       e && *e ? "REKARINA_IMPORT_GRACE_S" : vk_caps.amd_prop ? "AMD's Windows driver" : "Intel's Windows driver");
+    }
+    return (uint64_t)ms;
+}
+// A held pool's mirror alone (the free thread or quar_drain): the device-local copy goes, the import stays.
+static void mirror_drop_now(VkCtx *c, PoolRec *r) {
+    if (!r->mbuf) return;
+    if (r->da_of[1] && r->da_of[1] == r->mbuf) {
+        uint32_t i = __atomic_fetch_add(&ngone, 1, __ATOMIC_RELAXED) % GONE_N;
+        gone[i].a = r->da[1], gone[i].n = rec_span(r, 1), gone[i].lo = r->lo, gone[i].at_ns = plat_now_ns();
+        gone[i].which = 1, gone[i].kind = (uint8_t)r->kind;
+    }
+    vmaDestroyBuffer(c->vma, r->mbuf, r->malloc_);
+    r->mbuf = VK_NULL_HANDLE, r->malloc_ = NULL, r->da_of[1] = VK_NULL_HANDLE;
+}
 static Quar *quar;
 static int nquar, cquar, quar_closed;
 static uint64_t quar_bytes, quar_peak;
@@ -640,7 +675,8 @@ static void qf_main(void *arg) {
             if (qf_head != qf_tail) r = qf_ring[qf_head++ % QF_N], __atomic_store_n(&qf_busy, 1, __ATOMIC_RELEASE);
             plat_mutex_unlock(&qf_lock);
             if (!r) break;
-            destroy_rec_now(c, r);
+            if ((uintptr_t)r & 1) mirror_drop_now(c, (PoolRec *)((uintptr_t)r & ~(uintptr_t)1));   // a held import's mirror
+            else destroy_rec_now(c, r);
             __atomic_store_n(&qf_busy, 0, __ATOMIC_RELEASE);
         }
     }
@@ -673,7 +709,8 @@ static void qf_finish(VkCtx *c) {   // the end: what the thread has not taken is
         if (qf_head != qf_tail) r = qf_ring[qf_head++ % QF_N];
         plat_mutex_unlock(&qf_lock);
         if (!r) break;
-        destroy_rec_now(c, r);
+        if ((uintptr_t)r & 1) mirror_drop_now(c, (PoolRec *)((uintptr_t)r & ~(uintptr_t)1));
+        else destroy_rec_now(c, r);
     }
     while (__atomic_load_n(&qf_busy, __ATOMIC_ACQUIRE)) plat_sleep_ms(1);
 }
@@ -695,19 +732,34 @@ static void quar_drain(VkCtx *c, int all) {
     }
     uint32_t round = vk_texture_scene_rounds();
     uint64_t now = plat_now_ns(), frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
-    PoolRec *go[64];
-    int n = 0;
+    PoolRec *go[64], *early[64];
+    int n = 0, ne = 0;
+    uint64_t grace = all ? 0 : import_grace_ms();
     // On a small card the held pools give way first: over an eighth of the video memory budget (at least 256 MiB),
     // the oldest ones go at once.
     uint64_t used = 0, budget = 0, cap = ~0ull, freed = 0;
     int exact = 0, limited = !all && step > 0;
     if (!all && vk_mem_vram(&used, &budget, &exact) && budget) cap = budget / 8 > (256ull << 20) ? budget / 8 : 256ull << 20;
     plat_mutex_lock(&quar_lock);
-    for (int i = 0; i < nquar && n < 64;) {
+    for (int i = 0; i < nquar && n < 64 && ne < 64;) {
         uint64_t ms = (now - quar[i].ns) / 1000000;
+        if (quar[i].held) {   // its mirror went at its time: the import alone waits out the grace
+            if (!all && ms < grace) { i++; continue; }
+            go[n++] = quar[i].r;
+            memmove(quar + i, quar + i + 1, (size_t)(--nquar - i) * sizeof *quar);
+            continue;
+        }
         int over = quar_bytes > cap && i == 0;
         int due = all || ms >= QUAR_MAX_MS || (ms >= QUAR_MIN_MS && round - quar[i].round >= QUAR_ROUNDS);
         if (due && !over && limited && (frame == step_frame || freed >= (uint64_t)step)) due = 0;   // a later frame
+        if ((due || over) && ms < grace && quar[i].r->kind == POOL_IMPORT && quar[i].r->mem) {
+            early[ne++] = quar[i].r;   // the mirror now, the import after the grace
+            quar[i].held = 1;
+            freed += quar[i].r->size;
+            quar_bytes -= quar[i].r->size;
+            i++;
+            continue;
+        }
         if (due || over) {
             go[n++] = quar[i].r;
             freed += quar[i].r->size;
@@ -718,8 +770,10 @@ static void quar_drain(VkCtx *c, int all) {
         }
     }
     if (all) quar_closed = 1;
-    if (limited && n) step_frame = frame;
+    if (limited && (n || ne)) step_frame = frame;
     plat_mutex_unlock(&quar_lock);
+    for (int i = 0; i < ne; i++)
+        if (early[i]->mbuf && !qf_push(c, (PoolRec *)((uintptr_t)early[i] | 1))) mirror_drop_now(c, early[i]);
     uint64_t t0 = plat_now_ns(), imgs0 = ph_released_with_pools;
     if (all) qf_finish(c);
     for (int i = 0; i < n; i++)

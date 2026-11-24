@@ -1732,6 +1732,34 @@ out:
 static PlatCond work_cv = PLAT_COND_INIT, done_cv = PLAT_COND_INIT;
 #define LIB_BUCKETS 1024
 enum { LIB_VI, LIB_PR, LIB_FS, LIB_FO, LIB_PRM };   // LIB_PRM: the task and mesh stages' pre-rasterization library
+
+// REKARINA_MESH_OPT=auto|0|1: whether the driver's optimizer builds task and mesh stages. Without it they are built with
+// VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT (their stage library, their whole pipeline, their link); the fragment
+// stage and every other pipeline keep the optimizer. auto: without it on AMD's own Windows driver for RDNA 3 and 4
+// (its LLPC branch: vk_caps.amd_prop without amd_sc), with it elsewhere. Another port of the same game (Longshot, gpu/vk/vk_draw.cpp, the mesh_no_optimizer rule of its device
+// policy) found that on AMD's driver these programs, the foliage's culling, which follow pointers through the game's
+// tables, hang the GPU when the optimizer builds them, "a device lost minutes into the forest", and do not when it does
+// not; it builds them so on every AMD card but under RADV, where the unoptimized task programs ran long enough to reset
+// the GPU. Here the Radeon players' losses stand in a scene's first draws, six of seven of a handheld's right after the
+// first draw through a task shader (2026-11-21), and no RDNA 3 or 4 card is at hand: the rule is taken on that port's
+// word and the players' runs, not on a run of ours. RDNA 1 and 2 (the driver's other compiler) keep the optimizer:
+// those losses were reported on the LLPC branch, and on an integrated RDNA 2 the rule cost 6 to 10 % of the frame
+// rate (the meadow, 720p, 2026-11-24: 9.6 and 10.0 fps with the optimizer, 9.0 and 9.0 without). On the LLPC branch
+// the flag lowers the code generator's level only (AMD's published XGL and LLPC source: optimizationLevel 0, raised
+// to 1, the same IR passes), so its cost there should be smaller; it cannot be measured here.
+// 1: the optimizer everywhere, as before 2.0; 0: nowhere.
+static int mesh_noopt(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = cfg_get("REKARINA_MESH_OPT");
+        int set = e && *e && strcmp(e, "auto");
+        v = set ? atoi(e) == 0 : vk_caps.amd_prop && !vk_caps.amd_sc;
+        if (v)
+            rt_log("vk_pipeline: task and mesh stages are built without the driver's optimizer (%s; REKARINA_MESH_OPT=1: with it)",
+                   set ? "REKARINA_MESH_OPT=0" : "AMD's Windows driver for RDNA 3 and 4");
+    }
+    return v;
+}
 typedef struct Lib { struct Lib *next; uint64_t hash; VkPipeline pipe; uint32_t size; uint8_t pre, used, building, pad;
                      struct LibJob *job; uint8_t key[]; } Lib;
 // pre: built by the boot prebuild ("stage library prebuild" below); used: a draw's link found it; building: a thread
@@ -1807,6 +1835,7 @@ static VkPipeline lib_create(int kind, const VkPipeState *s, const GKey *k, VkPi
                                            .dynamicStateCount = P.n_dyn, .pDynamicStates = P.dyn};
     VkGraphicsPipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &ri,
                                        .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR, .pDynamicState = &dy};
+    if (kind == LIB_PRM && mesh_noopt()) pi.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
     VkShaderModule m = VK_NULL_HANDLE;
     VkPipelineShaderStageCreateInfo st = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pName = "main"};
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rq;
@@ -3056,6 +3085,7 @@ static VkPipeline stages_create(const VkPipeState *s, const GfxShader *const sh[
                                        .pDynamicState = &dy, .layout = l->layout};
     uint64_t p0 = perf_begin();
     if (pipestats_on()) pi.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;   // DEBUG-PIPESTATS
+    if (mesh == 1 && mesh_noopt()) pi.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
     VkResult r = vk_create_graphics(P.device, cache_take(), &pi, &pipe);
     cache_give();
     perf_end(PERF_PIPE, p0);
@@ -3418,6 +3448,7 @@ static Pipe *mesh_fast(Pipe *p, const VkPipeState *t, const GfxShader *const sh[
                                          .pLibraries = lib};
     VkGraphicsPipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &li,
                                        .layout = l->layout};
+    if (mesh_noopt()) pi.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;   // a mesh pipeline's link of stage libraries
     double t1 = now_ms();
     if (vk_create_graphics(P.device, VK_NULL_HANDLE, &pi, &f) != VK_SUCCESS) f = VK_NULL_HANDLE;
     double ms = now_ms() - t1;
