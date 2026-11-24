@@ -2694,10 +2694,37 @@ static int evictable(const Tex *e) {
 // one no handle table names. Made ahead as before, such textures were only uploaded to be evicted half a minute
 // later: in a tour of six maps the evictions came to 11.8 GiB while 4 GiB of what stayed had never been bound by a
 // draw. Nothing is noted for the slot: the pool asks again at its next turn and makes the image once there is room.
+//
+// A large depth target the GPU alone writes is held back always, room or not: a draw that binds it makes it. The game
+// initializes the render targets of the map it loads whether that map draws them or not, and registers them in its
+// descriptor pool; the pool's update then made each one's image. A 12288x12288 depth target of 288 MiB (the game's
+// render target heap is 305 MiB) came with every map change, and only the Market's was ever drawn into or sampled, by
+// its draws' own bindings: 5 of 8 in a run were made, cleared and let go unused (REKARINA_USE_WATCH_MP), each holding
+// 288 MiB until the age drop, two of them at once on the Market entry, where the 4 to 6 GB cards ran out of video memory
+// (2026-11-24). REKARINA_POOL_BIG_MB=<MiB> (default 64; 0: off): the guest storage size above which it is held back.
+static int pool_big_target(const tex_t *t, const TexVkFormat *f) {
+    static int64_t big = -1;
+    if (big < 0) {
+        const char *m = cfg_get("REKARINA_POOL_BIG_MB");
+        big = m && *m ? (int64_t)atoll(m) << 20 : (int64_t)64 << 20;
+        if (big < 0) big = 0;
+        if (big) rt_log("vk: depth targets above %lld MiB get their image from the first draw that binds them, not the "
+                        "texture pool (REKARINA_POOL_BIG_MB)", (long long)(big >> 20));
+    }
+    return big && (f->depth || f->stencil) && t->mem && nvn_gpu_only((uintptr_t)t->mem) && (int64_t)t->L.size > big;
+}
+
 static int pool_holds_back(const tex_t *t, int id) {
-    if (!pool_lookup || !room_short) return 0;
+    if (!pool_lookup) return 0;
     TexVkFormat f;
     if (!tex_vk_format(t->d.format, &f)) return 0;
+    if (pool_big_target(t, &f)) {
+        static uint64_t n_big;
+        if (!n_big++) rt_log("vk: the texture pool left a %ux%u depth target (%.0f MiB) to its first draw",
+                             t->d.width, t->d.height, t->L.size / 1048576.0);
+        return 1;
+    }
+    if (!room_short) return 0;
     if (fmt_astc(&f) && t->d.depth <= 1) return 1;
     if (evict_cls() < 3 || !ht_fresh()) return 0;   // what only a table can name is made ahead as ever (evictable)
     int named = 0;   // by the newest reading (ht_pub is replaced whole under ht_lock)
