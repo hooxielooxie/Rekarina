@@ -5475,3 +5475,53 @@ the card held by a second program (`scratch\o13\vhog.exe`, so that the game's bu
 images destroyed), the fourth report's route (the field, the Market, the castle, his Market spot, the castle) twice under
 5888 MiB held: no TABLE HAZARD, no ADDRESS CACHE, no image HAZARD, no device lost. The first report's log has no line of
 a refused table, so its write did not come from that path either; it is still not reproduced.
+
+## 2026-11-24: the second report's loss at DLSS's first feature; DLSS's creation and NGX's memory
+
+An RC1 player's RTX 3050 Laptop (4 GB; DLAA preset E, characters' mask 100, FSR 3.1 frame generation, Half) lost the
+device after DLSS's creation had failed four times and then worked; with the upscaler off the same save did not crash.
+On the RTX 5070 with 8 GiB of its memory held in the process (`REKARINA_VRAM_HOG_MB=8192`: the driver refuses
+device-local allocations, NGX's own creation fails for real) the loss came twice in about seventeen runs of those
+settings: once at the try right after a real refusal (bad00002, then made when a loading screen ended), once at the run's
+very first feature with no refusal at all. Both times DLSS's first evaluation of the run's first feature was the last
+work, the GPU breadcrumbs had passed the last pass mark before it, and the fault was "write invalid at 0" from
+instruction pointer 0x200518170: the same address both times, and the only fault address that low among all the fault
+reports in the lanes' logs (the game's shaders sit at 0x204... and above), so code loaded at NGX's start, DLSS's own
+kernel. Not the cause, by test: the commands of a refused creation (NGX records none when it refuses, below), frame
+generation (off in the second loss), the order of the creation's commands (in its own command buffer in the second
+loss). In six later runs with NGX's memory calls logged, all 60 creations (the first of a run allocates 32 MiB in 19
+calls, the later ones nothing) and every evaluation got every allocation, bind and address they asked for; those runs
+had no such loss, so whether a refused allocation inside NGX came before the two losses is not known. The cause is not
+found; what follows narrows the paths and takes Longshot's rules.
+
+- NGX gets its Vulkan functions through our getters (`vk_dlaa.c ngx_gipa`, `ngx_gdpa`; REKARINA_NGX_GETTERS=0: the
+  loader's): its allocations, binds, buffer and image view addresses and its kernels' modules are counted per creation
+  and evaluation with the driver's refusals and the addresses answered 0, logged for the first ones and every one with
+  a refusal. A creation NGX reports made after the driver refused one of those calls is released and counted as NGX's
+  out of memory (REKARINA_NGX_ALLOC_GUARD=0: used as before). `REKARINA_NGX_COUNT=1` (a test) also hands NGX counting
+  stand-ins for its commands: a made creation records 68 into the command buffer it gets (none of them kernels), a
+  refused one 0; an evaluation launches DLSS's kernels through `vkCmdCuLaunchKernelNVX`.
+- The creation is recorded in a command buffer of its own (`create_cb`; REKARINA_DLSS_OWN_CREATE=0: the frame's): a
+  refused creation's is dropped unsubmitted, a made one's is queued at once in queue order before the part being
+  recorded (`vk_sync.c vk_sync_submit_upload`), a full barrier in the frame's buffer after it.
+- The retry after a refused creation follows Longshot 3.2 (`refs/longshot-now`, its DLSS retry): only NGX's out of GPU
+  memory (0xBAD0000D) is tried again, and never within 600 presents of the refusal, a loading screen's end included; any
+  other answer leaves the game's own scaling until DLSS is switched again (REKARINA_DLSS_RETRY_SAFE=0: every answer
+  tried again after 1, 2, 4, 8, 16 and 30 s or at the next loading screen's end, as before). Longshot's other rules were
+  ours already: NGX after a drain of the recorder, a full barrier after its evaluation, old features released after a
+  wait for the device.
+- `early_full`'s second feature no longer takes the slot of the feature this frame uses: as the least recently used
+  entry `size_for` could free it after a device wait that does not cover the command buffer being recorded.
+- `REKARINA_DLSS_RELOAD` (a test) frees every feature at each loading screen so that the scene's first frame makes one
+  again: a creation under the pressure of a map's arrival at every map change instead of one a run (=2: a refused one
+  tried in the next frame, =3: the scene's creation 6 s into it).
+- A third kind of loss came in those runs (one of six on the last build): no fault information at all, 12.2 GiB in use
+  on the 11.9 GiB card (the 8 GiB held in the process counted), 20 s of 70-80 ms frames with 62 ms fence waits, then the
+  loss: the driver paging past the card's memory. The fourth, seventh and eighth reports (6 GB and 4 GB laptops, 1.0 to
+  1.5 GiB over the budget on entering the Market, one with a 497 ms bind into the 305 MiB render target heap, one with
+  the system's commit full) look like that class rather than a released image.
+
+The held memory: `REKARINA_VRAM_HOG_MB` counts as the game's own, so the game sees itself GiBs over its budget and evicts
+far harder than on a small card. `scratch\o13\vhog.exe <MiB> <seconds>` holds device memory in a second process instead
+(as a browser or another game would): the game's budget drops as on the smaller card (7936 MiB held: budget about 3,800
+MiB, the game 4.3 to 5.3 GiB in use). It cannot stand in for a laptop's system commit or shared GPU memory limits.

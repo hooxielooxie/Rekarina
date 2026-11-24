@@ -283,6 +283,217 @@ static int utf8_to_wide(const char *in, wchar_t *out, size_t cap) {
 
 static void dlss_init(void);
 
+// DEBUG-NGXCMDS: REKARINA_NGX_COUNT=1: NGX gets its Vulkan functions through ngx_gipa / ngx_gdpa, which hand it counting
+// stand-ins for the commands it records; each feature creation then logs how many commands NGX recorded into the command
+// buffer it was given (feature_make), a refused creation included, and the command functions NGX asked for that are not
+// counted are logged once. Off: NGX gets the loader's functions, as before.
+static VkCommandBuffer ngx_watch;   // the command buffer of the creation being made
+static int ngx_cmds, ngx_asked;
+static char ngx_uncounted[512];
+static void ngx_count(VkCommandBuffer cb) {
+    if (cb == ngx_watch) __atomic_fetch_add(&ngx_cmds, 1, __ATOMIC_RELAXED);
+}
+#define NGXC(fn, params, args)                                                                                          \
+    static PFN_vkVoidFunction ngxr_##fn;                                                                                \
+    static VKAPI_ATTR void VKAPI_CALL ngxw_##fn params {                                                                \
+        ngx_count(cb);                                                                                                  \
+        ((PFN_##fn)ngxr_##fn) args;                                                                                     \
+    }
+NGXC(vkCmdBindPipeline, (VkCommandBuffer cb, VkPipelineBindPoint a, VkPipeline b), (cb, a, b))
+NGXC(vkCmdBindDescriptorSets, (VkCommandBuffer cb, VkPipelineBindPoint a, VkPipelineLayout b, uint32_t c, uint32_t d,
+                               const VkDescriptorSet *e, uint32_t f, const uint32_t *g), (cb, a, b, c, d, e, f, g))
+NGXC(vkCmdPushConstants, (VkCommandBuffer cb, VkPipelineLayout a, VkShaderStageFlags b, uint32_t c, uint32_t d,
+                          const void *e), (cb, a, b, c, d, e))
+NGXC(vkCmdPushDescriptorSetKHR, (VkCommandBuffer cb, VkPipelineBindPoint a, VkPipelineLayout b, uint32_t c, uint32_t d,
+                                 const VkWriteDescriptorSet *e), (cb, a, b, c, d, e))
+NGXC(vkCmdDispatch, (VkCommandBuffer cb, uint32_t a, uint32_t b, uint32_t c), (cb, a, b, c))
+NGXC(vkCmdDispatchIndirect, (VkCommandBuffer cb, VkBuffer a, VkDeviceSize b), (cb, a, b))
+NGXC(vkCmdPipelineBarrier, (VkCommandBuffer cb, VkPipelineStageFlags a, VkPipelineStageFlags b, VkDependencyFlags c,
+                            uint32_t d, const VkMemoryBarrier *e, uint32_t f, const VkBufferMemoryBarrier *g, uint32_t h,
+                            const VkImageMemoryBarrier *i), (cb, a, b, c, d, e, f, g, h, i))
+NGXC(vkCmdPipelineBarrier2, (VkCommandBuffer cb, const VkDependencyInfo *a), (cb, a))
+NGXC(vkCmdCopyBuffer, (VkCommandBuffer cb, VkBuffer a, VkBuffer b, uint32_t c, const VkBufferCopy *d), (cb, a, b, c, d))
+NGXC(vkCmdCopyBufferToImage, (VkCommandBuffer cb, VkBuffer a, VkImage b, VkImageLayout c, uint32_t d,
+                              const VkBufferImageCopy *e), (cb, a, b, c, d, e))
+NGXC(vkCmdCopyImage, (VkCommandBuffer cb, VkImage a, VkImageLayout b, VkImage c, VkImageLayout d, uint32_t e,
+                      const VkImageCopy *f), (cb, a, b, c, d, e, f))
+NGXC(vkCmdCopyImageToBuffer, (VkCommandBuffer cb, VkImage a, VkImageLayout b, VkBuffer c, uint32_t d,
+                              const VkBufferImageCopy *e), (cb, a, b, c, d, e))
+NGXC(vkCmdFillBuffer, (VkCommandBuffer cb, VkBuffer a, VkDeviceSize b, VkDeviceSize c, uint32_t d), (cb, a, b, c, d))
+NGXC(vkCmdUpdateBuffer, (VkCommandBuffer cb, VkBuffer a, VkDeviceSize b, VkDeviceSize c, const void *d), (cb, a, b, c, d))
+NGXC(vkCmdClearColorImage, (VkCommandBuffer cb, VkImage a, VkImageLayout b, const VkClearColorValue *c, uint32_t d,
+                            const VkImageSubresourceRange *e), (cb, a, b, c, d, e))
+NGXC(vkCmdResetQueryPool, (VkCommandBuffer cb, VkQueryPool a, uint32_t b, uint32_t c), (cb, a, b, c))
+NGXC(vkCmdWriteTimestamp, (VkCommandBuffer cb, VkPipelineStageFlagBits a, VkQueryPool b, uint32_t c), (cb, a, b, c))
+static int ngx_kernels;   // of ngx_cmds: launches of DLSS's own kernels
+static PFN_vkVoidFunction ngxr_vkCmdCuLaunchKernelNVX;
+static VKAPI_ATTR void VKAPI_CALL ngxw_vkCmdCuLaunchKernelNVX(VkCommandBuffer cb, const VkCuLaunchInfoNVX *a) {
+    if (cb == ngx_watch) __atomic_fetch_add(&ngx_kernels, 1, __ATOMIC_RELAXED);
+    ngx_count(cb);
+    ((PFN_vkCmdCuLaunchKernelNVX)ngxr_vkCmdCuLaunchKernelNVX)(cb, a);
+}
+NGXC(vkCmdBeginDebugUtilsLabelEXT, (VkCommandBuffer cb, const VkDebugUtilsLabelEXT *a), (cb, a))
+NGXC(vkCmdEndDebugUtilsLabelEXT, (VkCommandBuffer cb), (cb))
+#undef NGXC
+#define NGXT(fn, name) {name, (PFN_vkVoidFunction)ngxw_##fn, &ngxr_##fn}
+static const struct { const char *name; PFN_vkVoidFunction w; PFN_vkVoidFunction *real; } ngx_tab[] = {
+    NGXT(vkCmdBindPipeline, "vkCmdBindPipeline"), NGXT(vkCmdBindDescriptorSets, "vkCmdBindDescriptorSets"),
+    NGXT(vkCmdPushConstants, "vkCmdPushConstants"), NGXT(vkCmdPushDescriptorSetKHR, "vkCmdPushDescriptorSetKHR"),
+    NGXT(vkCmdDispatch, "vkCmdDispatch"), NGXT(vkCmdDispatchIndirect, "vkCmdDispatchIndirect"),
+    NGXT(vkCmdPipelineBarrier, "vkCmdPipelineBarrier"), NGXT(vkCmdPipelineBarrier2, "vkCmdPipelineBarrier2"),
+    NGXT(vkCmdPipelineBarrier2, "vkCmdPipelineBarrier2KHR"), NGXT(vkCmdCopyBuffer, "vkCmdCopyBuffer"),
+    NGXT(vkCmdCopyBufferToImage, "vkCmdCopyBufferToImage"), NGXT(vkCmdCopyImage, "vkCmdCopyImage"),
+    NGXT(vkCmdCopyImageToBuffer, "vkCmdCopyImageToBuffer"), NGXT(vkCmdFillBuffer, "vkCmdFillBuffer"),
+    NGXT(vkCmdUpdateBuffer, "vkCmdUpdateBuffer"), NGXT(vkCmdClearColorImage, "vkCmdClearColorImage"),
+    NGXT(vkCmdResetQueryPool, "vkCmdResetQueryPool"), NGXT(vkCmdWriteTimestamp, "vkCmdWriteTimestamp"),
+    NGXT(vkCmdCuLaunchKernelNVX, "vkCmdCuLaunchKernelNVX"),
+    NGXT(vkCmdBeginDebugUtilsLabelEXT, "vkCmdBeginDebugUtilsLabelEXT"),
+    NGXT(vkCmdEndDebugUtilsLabelEXT, "vkCmdEndDebugUtilsLabelEXT"),
+};
+#undef NGXT
+// NGX's memory: its allocations, binds and buffer addresses go through these stand-ins (ngx_mem_tab), which count them
+// by the call of ours they came in (ngx_phase: 1 a feature's creation, 2 an evaluation) with the driver's refusals and
+// the buffer addresses it answered 0 for. A creation NGX reports as made after the driver refused one of its own
+// allocations is not used (feature_make, REKARINA_NGX_ALLOC_GUARD, default on).
+static int ngx_phase;
+static struct { int n, refused, zero; uint64_t bytes; VkResult first; char what[48]; } ngx_mem;
+static void ngx_mem_note(VkResult r, uint64_t bytes, const char *what) {
+    if (!ngx_phase) return;
+    ngx_mem.n++, ngx_mem.bytes += bytes;
+    if (r != VK_SUCCESS && !ngx_mem.refused++) ngx_mem.first = r, snprintf(ngx_mem.what, sizeof ngx_mem.what, "%s", what);
+}
+static PFN_vkVoidFunction ngxr_alloc, ngxr_cbuf, ngxr_cimg, ngxr_bbuf, ngxr_bimg, ngxr_bbuf2, ngxr_bimg2, ngxr_bda;
+static VKAPI_ATTR VkResult VKAPI_CALL ngxw_alloc(VkDevice d, const VkMemoryAllocateInfo *i, const VkAllocationCallbacks *a,
+                                                 VkDeviceMemory *m) {
+    VkResult r = ((PFN_vkAllocateMemory)ngxr_alloc)(d, i, a, m);
+    ngx_mem_note(r, i ? i->allocationSize : 0, "vkAllocateMemory");
+    return r;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL ngxw_cbuf(VkDevice d, const VkBufferCreateInfo *i, const VkAllocationCallbacks *a,
+                                                VkBuffer *b) {
+    VkResult r = ((PFN_vkCreateBuffer)ngxr_cbuf)(d, i, a, b);
+    ngx_mem_note(r, 0, "vkCreateBuffer");
+    return r;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL ngxw_cimg(VkDevice d, const VkImageCreateInfo *i, const VkAllocationCallbacks *a,
+                                                VkImage *im) {
+    VkResult r = ((PFN_vkCreateImage)ngxr_cimg)(d, i, a, im);
+    ngx_mem_note(r, 0, "vkCreateImage");
+    return r;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL ngxw_bbuf(VkDevice d, VkBuffer b, VkDeviceMemory m, VkDeviceSize o) {
+    VkResult r = ((PFN_vkBindBufferMemory)ngxr_bbuf)(d, b, m, o);
+    ngx_mem_note(r, 0, "vkBindBufferMemory");
+    return r;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL ngxw_bimg(VkDevice d, VkImage im, VkDeviceMemory m, VkDeviceSize o) {
+    VkResult r = ((PFN_vkBindImageMemory)ngxr_bimg)(d, im, m, o);
+    ngx_mem_note(r, 0, "vkBindImageMemory");
+    return r;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL ngxw_bbuf2(VkDevice d, uint32_t n, const VkBindBufferMemoryInfo *i) {
+    VkResult r = ((PFN_vkBindBufferMemory2)ngxr_bbuf2)(d, n, i);
+    ngx_mem_note(r, 0, "vkBindBufferMemory2");
+    return r;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL ngxw_bimg2(VkDevice d, uint32_t n, const VkBindImageMemoryInfo *i) {
+    VkResult r = ((PFN_vkBindImageMemory2)ngxr_bimg2)(d, n, i);
+    ngx_mem_note(r, 0, "vkBindImageMemory2");
+    return r;
+}
+static VKAPI_ATTR VkDeviceAddress VKAPI_CALL ngxw_bda(VkDevice d, const VkBufferDeviceAddressInfo *i) {
+    VkDeviceAddress a = ((PFN_vkGetBufferDeviceAddress)ngxr_bda)(d, i);
+    if (!a && ngx_phase) ngx_mem.zero++;
+    return a;
+}
+// The addresses and handles of image views DLSS's kernels read and write (VK_NVX_image_view_handle) and its kernels'
+// modules (VK_NVX_binary_import): a failure or a 0 there counts as a refused memory call.
+static PFN_vkVoidFunction ngxr_vaddr, ngxr_vh, ngxr_vh64, ngxr_cumod, ngxr_cufn;
+static VKAPI_ATTR VkResult VKAPI_CALL ngxw_vaddr(VkDevice d, VkImageView v, VkImageViewAddressPropertiesNVX *p) {
+    VkResult r = ((PFN_vkGetImageViewAddressNVX)ngxr_vaddr)(d, v, p);
+    ngx_mem_note(r, 0, "vkGetImageViewAddressNVX");
+    if (r == VK_SUCCESS && p && !p->deviceAddress && ngx_phase) ngx_mem.zero++;
+    return r;
+}
+static VKAPI_ATTR uint32_t VKAPI_CALL ngxw_vh(VkDevice d, const VkImageViewHandleInfoNVX *i) {
+    uint32_t h = ((PFN_vkGetImageViewHandleNVX)ngxr_vh)(d, i);
+    ngx_mem_note(VK_SUCCESS, 0, "vkGetImageViewHandleNVX");
+    if (!h && ngx_phase) ngx_mem.zero++;
+    return h;
+}
+static VKAPI_ATTR uint64_t VKAPI_CALL ngxw_vh64(VkDevice d, const VkImageViewHandleInfoNVX *i) {
+    uint64_t h = ((PFN_vkGetImageViewHandle64NVX)ngxr_vh64)(d, i);
+    ngx_mem_note(VK_SUCCESS, 0, "vkGetImageViewHandle64NVX");
+    if (!h && ngx_phase) ngx_mem.zero++;
+    return h;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL ngxw_cumod(VkDevice d, const VkCuModuleCreateInfoNVX *i, const VkAllocationCallbacks *a,
+                                                 VkCuModuleNVX *m) {
+    VkResult r = ((PFN_vkCreateCuModuleNVX)ngxr_cumod)(d, i, a, m);
+    ngx_mem_note(r, 0, "vkCreateCuModuleNVX");
+    return r;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL ngxw_cufn(VkDevice d, const VkCuFunctionCreateInfoNVX *i, const VkAllocationCallbacks *a,
+                                                VkCuFunctionNVX *f) {
+    VkResult r = ((PFN_vkCreateCuFunctionNVX)ngxr_cufn)(d, i, a, f);
+    ngx_mem_note(r, 0, "vkCreateCuFunctionNVX");
+    return r;
+}
+static const struct { const char *name; PFN_vkVoidFunction w; PFN_vkVoidFunction *real; } ngx_mem_tab[] = {
+    {"vkGetImageViewAddressNVX", (PFN_vkVoidFunction)ngxw_vaddr, &ngxr_vaddr},
+    {"vkGetImageViewHandleNVX", (PFN_vkVoidFunction)ngxw_vh, &ngxr_vh},
+    {"vkGetImageViewHandle64NVX", (PFN_vkVoidFunction)ngxw_vh64, &ngxr_vh64},
+    {"vkCreateCuModuleNVX", (PFN_vkVoidFunction)ngxw_cumod, &ngxr_cumod},
+    {"vkCreateCuFunctionNVX", (PFN_vkVoidFunction)ngxw_cufn, &ngxr_cufn},
+    {"vkAllocateMemory", (PFN_vkVoidFunction)ngxw_alloc, &ngxr_alloc},
+    {"vkCreateBuffer", (PFN_vkVoidFunction)ngxw_cbuf, &ngxr_cbuf},
+    {"vkCreateImage", (PFN_vkVoidFunction)ngxw_cimg, &ngxr_cimg},
+    {"vkBindBufferMemory", (PFN_vkVoidFunction)ngxw_bbuf, &ngxr_bbuf},
+    {"vkBindImageMemory", (PFN_vkVoidFunction)ngxw_bimg, &ngxr_bimg},
+    {"vkBindBufferMemory2", (PFN_vkVoidFunction)ngxw_bbuf2, &ngxr_bbuf2},
+    {"vkBindBufferMemory2KHR", (PFN_vkVoidFunction)ngxw_bbuf2, &ngxr_bbuf2},
+    {"vkBindImageMemory2", (PFN_vkVoidFunction)ngxw_bimg2, &ngxr_bimg2},
+    {"vkBindImageMemory2KHR", (PFN_vkVoidFunction)ngxw_bimg2, &ngxr_bimg2},
+    {"vkGetBufferDeviceAddress", (PFN_vkVoidFunction)ngxw_bda, &ngxr_bda},
+    {"vkGetBufferDeviceAddressKHR", (PFN_vkVoidFunction)ngxw_bda, &ngxr_bda},
+    {"vkGetBufferDeviceAddressEXT", (PFN_vkVoidFunction)ngxw_bda, &ngxr_bda},
+};
+static int ngx_count_on(void);
+static PFN_vkVoidFunction ngx_hook(const char *name, PFN_vkVoidFunction real) {
+    if (!real) return real;
+    for (size_t i = 0; i < sizeof ngx_mem_tab / sizeof ngx_mem_tab[0]; i++)
+        if (!strcmp(name, ngx_mem_tab[i].name)) {
+            if (!*ngx_mem_tab[i].real) *ngx_mem_tab[i].real = real;
+            return ngx_mem_tab[i].w;
+        }
+    if (strncmp(name, "vkCmd", 5) || !ngx_count_on()) return real;
+    __atomic_fetch_add(&ngx_asked, 1, __ATOMIC_RELAXED);
+    for (size_t i = 0; i < sizeof ngx_tab / sizeof ngx_tab[0]; i++)
+        if (!strcmp(name, ngx_tab[i].name)) {
+            if (!*ngx_tab[i].real) *ngx_tab[i].real = real;
+            return ngx_tab[i].w;
+        }
+    size_t n = strlen(ngx_uncounted), k = strlen(name);
+    if (!strstr(ngx_uncounted, name) && n + k + 2 < sizeof ngx_uncounted)
+        snprintf(ngx_uncounted + n, sizeof ngx_uncounted - n, "%s%s", n ? " " : "", name);
+    return real;
+}
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL ngx_gdpa(VkDevice d, const char *name) {
+    return ngx_hook(name, vkGetDeviceProcAddr(d, name));
+}
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL ngx_gipa(VkInstance i, const char *name) {
+    if (!strcmp(name, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)ngx_gdpa;
+    return ngx_hook(name, vkGetInstanceProcAddr(i, name));
+}
+static int ngx_count_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *v = cfg_get("REKARINA_NGX_COUNT");
+        on = v && atoi(v) > 0;
+    }
+    return on;
+}
+
 // taa = dlss on a card where DLSS cannot run (AMD, Intel, a GeForce GTX, an NVIDIA driver without NGX, a missing model
 // file): AMD FSR, which runs on any card, takes its place. Until 2026-11-15 the DLSS / DLAA switch then did nothing, and
 // the DLSS mode still made the scene smaller (frame_rate.c scene_share): a soft picture. The launcher writes
@@ -327,8 +538,11 @@ static void dlss_init(void) {
 #endif
     // 231313132: the application id NVIDIA's DLSS samples use for builds without an NVIDIA-issued id
     const VkCtx *c = vk_ctx();
-    NgxResult r = N.init(231313132ull, wdir, c->instance, c->phys, c->device, vkGetInstanceProcAddr,
-                         vkGetDeviceProcAddr, NGX_VERSION_API, NULL);
+    // NGX's Vulkan functions through ngx_gipa / ngx_gdpa (ngx_hook): its memory calls counted, its commands too with
+    // REKARINA_NGX_COUNT. REKARINA_NGX_GETTERS=0: the loader's, as before.
+    int wrap = rt_knob("NGX_GETTERS", "1") || ngx_count_on();
+    NgxResult r = N.init(231313132ull, wdir, c->instance, c->phys, c->device, wrap ? ngx_gipa : vkGetInstanceProcAddr,
+                         wrap ? ngx_gdpa : vkGetDeviceProcAddr, NGX_VERSION_API, NULL);
     if (!NGX_OK(r)) {
         rt_log("dlaa: NGX init failed (%08x): DLAA off", (unsigned)r);
         return;
@@ -414,6 +628,8 @@ static struct {
     int failed, reset;
     int paused, pause_load, fails;   // dl_pause: the game's own scaling until the next try; failures since one worked
     uint64_t pause_until_ns;
+    uint64_t pause_frame;            // gfx_counters.frames at the refusal (retry_safe: no try within RETRY_FRAMES)
+    int pause_final;                 // retry_safe: not NGX's out of memory: no try until a DLSS setting changes
     NgxResult feat_res;          // NGX's answer to the last feature creation (feature_make)
     int early_full;              // the pause screens' full-size feature was made
     uint64_t evals, frames_missed;
@@ -571,6 +787,33 @@ static void dl_fail(const char *what, NgxResult r) {
 // the next loading screen. Before a try the texture cache gives memory back (vk_mem_give_back). DLSS's first frames
 // after a pause are not jittered (D.hold), so a try that fails again shows no shake. REKARINA_DLSS_RETRY=0: dl_fail.
 #define DL_TRIES 12
+// DEBUG-DLSSRELOAD: REKARINA_DLSS_RELOAD=1: at each loading screen every DLSS feature and its images are freed
+// (vk_dlaa_frame), so the scene's first frame after it makes the feature again, under the pressure of a map's arrival:
+// one creation a map change instead of one a run (the second report's loss came at such a creation, the one right
+// after NGX had refused one). =2: also a refused creation is tried again in the next frame instead of after the pause.
+// =3: the scene's creation waits 6 s into the scene (the memory full), unless the last one was refused: then it is
+// tried in the scene's first frame, after the loading screen, as when the loss came.
+static int reload_mode(void) {
+    static int m = -1;
+    if (m < 0) {
+        const char *v = cfg_get("REKARINA_DLSS_RELOAD");
+        m = v ? atoi(v) : 0;
+    }
+    return m;
+}
+static int reload_quick;   // DEBUG-DLSSRELOAD =2: the next frame's try was given (until a creation is made)
+static int reload_refused;   // DEBUG-DLSSRELOAD =3: NGX refused the last creation
+// Longshot 3.2 (refs/longshot-now, its DLSS retry) tries a refused creation again only when NGX said out of GPU memory,
+// never at once (600 frames later), and leaves DLSS off for any other answer until a setting changes. Ours tried
+// any answer again, in the scene's first frame after a loading screen even when the refusal was a frame before it:
+// the second report's loss came at such a try (bad00002, then made at the loading screen's end, then "write
+// invalid at 0"). REKARINA_DLSS_RETRY_SAFE=1 (default) takes Longshot's rule for those two; =0 as before.
+#define RETRY_FRAMES 600
+static int retry_safe(void) {
+    static int on = -1;
+    if (on < 0) on = rt_knob("DLSS_RETRY_SAFE", "1");
+    return on;
+}
 static void dl_pause(const char *what, NgxResult r) {
     D.fails++;
     if (D.fails > DL_TRIES || !rt_knob("DLSS_RETRY", "1")) {
@@ -580,7 +823,15 @@ static void dl_pause(const char *what, NgxResult r) {
     int s = D.fails <= 5 ? 1 << (D.fails - 1) : 30;
     D.paused = 1, D.pause_load = 0;
     D.pause_until_ns = plat_now_ns() + (uint64_t)s * 1000000000ull;
+    if (reload_mode() == 2 && !reload_quick) D.pause_until_ns = plat_now_ns(), reload_quick = 1;   // DEBUG-DLSSRELOAD
     int oom = ((unsigned)r & 0xFFF00000u) == 0xBAD00000u && ((unsigned)r & 0xFFFFF) == 13;
+    D.pause_frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    D.pause_final = retry_safe() && !oom;
+    if (D.pause_final) {
+        rt_log("dlaa: %s failed (%08x, not NGX's out of GPU memory): the game's own scaling until a DLSS setting "
+               "changes", what, (unsigned)r);
+        return;
+    }
     vk_mem_give_back(oom ? "DLSS (NGX: out of GPU memory)" : "DLSS", 256ull << 20);
     rt_log("dlaa: %s failed (%08x%s): the game's own scaling until it is tried again in %d s or after the next loading "
            "screen (try %d of %d)", what, (unsigned)r, oom ? ", out of GPU memory" : "", s, D.fails + 1, DL_TRIES + 1);
@@ -589,6 +840,8 @@ static void dl_pause(const char *what, NgxResult r) {
 static void dl_resume_check(void) {   // vk_dlaa_frame, while paused
     int no_scene = perf_scene_frames_ago() >= 30;   // a loading screen (vk_texture.c)
     if (no_scene) D.pause_load = 1;
+    if (D.pause_final) return;   // retry_safe: until a DLSS setting changes (vk_dlaa_frame)
+    if (retry_safe() && __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) - D.pause_frame < RETRY_FRAMES) return;
     if (plat_now_ns() < D.pause_until_ns && !(D.pause_load && !no_scene)) return;
     D.paused = 0;
     rt_log("dlaa: DLSS is tried again (%s)", D.pause_load && !no_scene ? "a loading screen ended" : "its pause is over");
@@ -1762,6 +2015,88 @@ static int perf_quality(uint32_t w, uint32_t ow) {
 static void hudless(VkCommandBuffer cb, VkImage src, uint32_t w, uint32_t h);
 static void hudless_log(void);
 
+// The feature's creation in a command buffer of its own (REKARINA_DLSS_OWN_CREATE, default on). NGX records the new
+// feature's first commands into the command buffer it is given, and a creation that NGX refused could leave commands
+// recorded before it gave up (on a 4 GB card under memory pressure: bad00002, a Vulkan allocation refused inside NGX).
+// Recorded into the frame's command buffer, they went to the GPU with the frame. In its own command buffer a refused
+// creation's commands are dropped unsubmitted; a made one's are queued at once, in queue order before the part being
+// recorded (vk_sync.c vk_sync_submit_upload: through the submitter thread, behind every part queued before), and a full
+// barrier in the frame's command buffer puts the frame's DLSS work after them. The command buffers are freed once
+// their fence has signalled, looked at with the next creation; the CPU never waits for them. With all CR_N in flight
+// (several sizes made in a few frames) the creation takes the frame's command buffer, as before.
+// REKARINA_DLSS_OWN_CREATE=0: always the frame's command buffer, as before.
+#define CR_N 4
+static struct { VkCommandPool pool; VkCommandBuffer cb[CR_N]; VkFence fence[CR_N]; int slot; } CR;
+int vk_sync_submit_upload(VkCommandBuffer cb, VkFence vkfence);   // vk_sync.c
+
+static void create_reap(void) {
+    const VkCtx *c = vk_ctx();
+    for (int i = 0; i < CR_N; i++)
+        if (CR.fence[i] && vkGetFenceStatus(c->device, CR.fence[i]) == VK_SUCCESS) {
+            vkFreeCommandBuffers(c->device, CR.pool, 1, &CR.cb[i]);
+            vkDestroyFence(c->device, CR.fence[i], NULL);
+            CR.cb[i] = VK_NULL_HANDLE, CR.fence[i] = VK_NULL_HANDLE;
+        }
+}
+
+static VkCommandBuffer create_cb(void) {   // VK_NULL_HANDLE: take the frame's
+    static int on = -1;
+    if (on < 0) on = rt_knob("DLSS_OWN_CREATE", "1");
+    const VkCtx *c = vk_ctx();
+    if (!on) return VK_NULL_HANDLE;
+    if (!CR.pool) {
+        VkCommandPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                                      .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, .queueFamilyIndex = c->gfx_family};
+        if (vkCreateCommandPool(c->device, &pi, NULL, &CR.pool) != VK_SUCCESS) return CR.pool = VK_NULL_HANDLE, VK_NULL_HANDLE;
+    }
+    create_reap();
+    int i = 0;
+    while (i < CR_N && (CR.cb[i] || CR.fence[i])) i++;
+    if (i == CR_N) return VK_NULL_HANDLE;
+    VkCommandBufferAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = CR.pool,
+                                      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                   .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    if (vkAllocateCommandBuffers(c->device, &ai, &CR.cb[i]) != VK_SUCCESS) return CR.cb[i] = VK_NULL_HANDLE, VK_NULL_HANDLE;
+    if (vkBeginCommandBuffer(CR.cb[i], &bi) != VK_SUCCESS) {
+        vkFreeCommandBuffers(c->device, CR.pool, 1, &CR.cb[i]);
+        return CR.cb[i] = VK_NULL_HANDLE, VK_NULL_HANDLE;
+    }
+    CR.slot = i;
+    return CR.cb[i];
+}
+
+static void create_drop(VkCommandBuffer cb) {   // a refused creation's command buffer, never submitted
+    vkFreeCommandBuffers(vk_ctx()->device, CR.pool, 1, &cb);
+    CR.cb[CR.slot] = VK_NULL_HANDLE;
+    static int told;
+    if (told++ < 8) rt_log("dlaa: the refused creation's command buffer is dropped without being submitted");
+}
+
+static int create_submit(VkCommandBuffer cb) {   // 1: queued
+    const VkCtx *c = vk_ctx();
+    VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence f = VK_NULL_HANDLE;
+    if (vkEndCommandBuffer(cb) != VK_SUCCESS || vkCreateFence(c->device, &fi, NULL, &f) != VK_SUCCESS) {
+        create_drop(cb);
+        return 0;
+    }
+    if (!vk_sync_submit_upload(cb, f)) {   // no submitter thread: in queue order under the queue lock
+        VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
+        vk_queue_lock();
+        VkResult r = vkQueueSubmit(c->gfx_queue, 1, &si, f);
+        vk_queue_unlock();
+        if (r != VK_SUCCESS) {
+            vkDestroyFence(c->device, f, NULL);
+            create_drop(cb);
+            rt_log("dlaa: the DLSS creation's commands were refused by the queue (%d)", (int)r);
+            return 0;
+        }
+    }
+    CR.fence[CR.slot] = f;
+    return 1;
+}
+
 // Creates the DLSS feature of a size; 0 when NGX refuses. The parameter object is the frame's (evaluate).
 static int feature_make(VkCommandBuffer cb, NgxParam *p, struct Size *e, uint32_t w, uint32_t h, uint32_t ow, uint32_t oh,
                         VkFormat cf, VkFormat zf) {
@@ -1795,9 +2130,52 @@ static int feature_make(VkCommandBuffer cb, NgxParam *p, struct Size *e, uint32_
         D.feat_res = (NgxResult)0xBAD0000Du;
         return 0;
     }
-    NgxResult r = N.create(cb, NGX_FEATURE_SUPERSAMPLING, p, &e->feat);
+    VkCommandBuffer own = create_cb();
+    if (ngx_count_on()) ngx_watch = own ? own : cb, ngx_cmds = ngx_kernels = 0;   // DEBUG-NGXCMDS
+    memset(&ngx_mem, 0, sizeof ngx_mem);
+    ngx_phase = 1;
+    NgxResult r = N.create(own ? own : cb, NGX_FEATURE_SUPERSAMPLING, p, &e->feat);
+    ngx_phase = 0;
     D.feat_res = r;
-    if (!NGX_OK(r) || !e->feat) return 0;
+    {
+        static int told;
+        if (ngx_mem.refused || ngx_mem.zero || told++ < 4)
+            rt_log("dlaa: NGX's creation (%08x): %d memory calls, %.1f MiB allocated; the driver refused %d (the first: %s, "
+                   "%d), %d buffer addresses came back 0", (unsigned)r, ngx_mem.n, ngx_mem.bytes / 1048576.0,
+                   ngx_mem.refused, ngx_mem.refused ? ngx_mem.what : "-", (int)ngx_mem.first, ngx_mem.zero);
+    }
+    if (own && NGX_OK(r) && e->feat && (ngx_mem.refused || ngx_mem.zero) && rt_knob("NGX_ALLOC_GUARD", "1")) {
+        // made by NGX's account, but without memory the driver refused it: its first evaluation wrote through a null
+        // address (two lost devices on the RTX 5070 with 8 GiB held, "write invalid at 0" from DLSS's kernel): not used.
+        // Its first commands are in its own command buffer, dropped unsubmitted (create_drop below).
+        rt_log("dlaa: NGX reported the feature made although the driver refused %d of its memory calls: not used",
+               ngx_mem.refused + ngx_mem.zero);
+        N.release(e->feat);
+        e->feat = NULL;
+        r = (NgxResult)0xBAD0000Du;   // as NGX's own out of GPU memory (dl_pause)
+        D.feat_res = r;
+    }
+    if (ngx_count_on()) {   // DEBUG-NGXCMDS
+        ngx_watch = VK_NULL_HANDLE;
+        rt_log("dlaa: NGX's %screation (%08x) recorded %d commands, %d of them kernel launches, into the %s command "
+               "buffer (NGX asked for %d command functions; not counted: %s)", NGX_OK(r) && e->feat ? "" : "refused ",
+               (unsigned)r, ngx_cmds, ngx_kernels, own ? "creation's own" : "frame's", ngx_asked,
+               ngx_uncounted[0] ? ngx_uncounted : "none");
+    }
+    if (!NGX_OK(r) || !e->feat) {
+        if (own) create_drop(own);   // never submitted: whatever NGX recorded before it gave up does not reach the GPU
+        reload_refused = 1;          // DEBUG-DLSSRELOAD
+        return 0;
+    }
+    reload_refused = 0;
+    if (own && !create_submit(own)) {   // not submitted: the feature's first commands never ran, so it goes too
+        N.release(e->feat);
+        e->feat = NULL;
+        D.feat_res = (NgxResult)0xBAD00001u;
+        return 0;
+    }
+    if (own) full_barrier(cb);   // the frame's DLSS work after the creation's commands (earlier in queue order)
+    reload_quick = 0;            // DEBUG-DLSSRELOAD
     D.reset = 1;
     int q = perf_quality(w, ow), pr = q == 0 ? pm : q == 3 ? pl : pk;
     rt_log("dlaa: DLSS feature created at %ux%u -> %ux%u, quality value %d, preset %c (scene format %d, depth format "
@@ -1936,6 +2314,9 @@ static int evaluate(VkExec *ex, const VkExecTarget *dst) {   // 0: nothing writt
         // The game's pause screens draw the scene at the picture's full size (2560x1440 under a 1707x960 scene): that
         // feature is made now, in the scene's first frame behind the loading screen, not when the inventory first opens.
         D.early_full = 1;
+        // this frame's entry counts as used now: as the least recently used one size_for would free it (after a wait
+        // for the GPU that does not cover this command buffer, which already holds its motion pass and DLSS's work)
+        e->used = D.evals + 1;
         struct Size *full = size_for(cb, ow, oh, ow, oh);
         if (full && !full->feat) feature_make(cb, p, full, ow, oh, ow, oh, t->format, z->format);
     }
@@ -1976,8 +2357,18 @@ static int evaluate(VkExec *ex, const VkExecTarget *dst) {   // 0: nothing writt
     D.last_eval_ns = now;
     p_setf(p, "FrameTimeDeltaInMsec", dt > 0 && dt < 100 ? (float)dt : 16.67f);
     c0 = timed ? kern_now_ns() : 0;
+    memset(&ngx_mem, 0, sizeof ngx_mem);
+    ngx_phase = 2;
     NgxResult r = N.evaluate(cb, e->feat, p, NULL);
+    ngx_phase = 0;
     if (timed) T.cpu_ngx += kern_now_ns() - c0;
+    if (ngx_mem.n || ngx_mem.zero) {   // NGX allocates in an evaluation too (its first, a new size)
+        static int told;
+        if (ngx_mem.refused || ngx_mem.zero || told++ < 8)
+            rt_log("dlaa: NGX's evaluation (%08x): %d memory calls, %.1f MiB allocated; the driver refused %d (the first: %s, "
+                   "%d), %d buffer addresses came back 0", (unsigned)r, ngx_mem.n, ngx_mem.bytes / 1048576.0,
+                   ngx_mem.refused, ngx_mem.refused ? ngx_mem.what : "-", (int)ngx_mem.first, ngx_mem.zero);
+    }
     if (!NGX_OK(r)) return dl_pause("DLSS evaluation", r), 0;
 evaluated:
     if (timed) times_mark(cb, T_DL1);   // through the recorder, after NGX's own commands
@@ -2771,7 +3162,7 @@ void vk_dlaa_frame(void) {
         // either way the next DLAA frame starts a new history from an unjittered frame
         D.reset = 1, D.cam_prev_ok = 0, D.jit_ok = D.jit_used = D.armed = D.done = D.gbuf = D.ended = D.up = 0;
         D.hold = 0;
-        D.paused = 0, D.fails = 0;   // switched on again: tried at once (dl_pause)
+        D.paused = 0, D.fails = 0, D.pause_final = 0;   // switched on again: tried at once (dl_pause)
         D.past_wait = 0, D.past_seen = NULL, past_seen_img = NULL;
         return;
     }
@@ -2795,6 +3186,23 @@ void vk_dlaa_frame(void) {
         return;
     }
     if (!dl_active()) return;
+    if (__builtin_expect(reload_mode() > 0, 0)) {   // DEBUG-DLSSRELOAD
+        static int was;
+        int no_scene = perf_scene_frames_ago() >= 30;   // a loading screen (vk_texture.c)
+        if (no_scene && !was) {
+            int n = 0;
+            for (int i = 0; i < 5; i++)
+                if (D.sizes[i].out || D.sizes[i].feat) free_size(&D.sizes[i]), n++;   // waits for the GPU first
+            D.last = NULL, D.early_full = 0, D.fails = 0;
+            static int reloads;
+            rt_log("dlaa: DEBUG-DLSSRELOAD: a loading screen: %d sizes freed (reload %d)", n, ++reloads);
+        }
+        if (!no_scene && was && reload_mode() == 3 && !reload_refused) {   // =3: the scene's creation 6 s into it
+            D.paused = 1, D.pause_load = 0, D.pause_until_ns = plat_now_ns() + 6000000000ull;
+            rt_log("dlaa: DEBUG-DLSSRELOAD: the scene's DLSS is made 6 s into it");
+        }
+        was = no_scene;
+    }
     if (!D.done) D.frames_missed++;
     if (D.jit_used && !D.done) D.hold = 60, D.holds++;   // jittered but not resolved: that frame shook
     else if (D.hold) D.hold--;
