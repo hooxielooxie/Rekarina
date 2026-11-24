@@ -3971,8 +3971,13 @@ static void mirror_retire(void *arg) {
 }
 
 // Replay thread, the first access of this submission: queues the copies of the pages written since the last sync.
+// DEBUG-SYNCCLASS (REKARINA_TRACE=perf): where the mirror syncs' time goes: syncs that found no region stamped since
+// the pool's last one, those that read page stamps and queued nothing, and those that queued copies; logged with the
+// mirror statistics every 600 frames.
+static struct { uint64_t n[3], t[3], pages, regions; } SC;
 static void mirror_sync(PoolRec *r) {
     uint64_t t0 = qpc();
+    uint64_t sc_pages = 0, sc_pend0 = (uint64_t)npend;
     r->acc_sub = msub;
     uint64_t lo = r->import_lo, hi = r->import_hi;
     uint64_t r0 = lo >> SNAP_SHIFT, r1 = (hi - 1) >> SNAP_SHIFT;
@@ -3995,6 +4000,7 @@ static void mirror_sync(PoolRec *r) {
         if (b > hi) b = hi;
         const VkMemGen *ch = gen_chunk[a >> GEN_CHUNK_SHIFT];   // a 2 MiB region lies in one chunk
         if (!ch) continue;
+        sc_pages += (b - a) >> GEN_PAGE_SHIFT, SC.regions++;   // DEBUG-SYNCCLASS
         for (uint64_t x = a; x < b; x += 1ull << GEN_PAGE_SHIFT) {
             VkMemGen st = ch[(x >> GEN_PAGE_SHIFT) & (GEN_PER_CHUNK - 1)];
             // the mirror wrote these bytes, or holds the only copy of them (a cold page is closed: the CPU did not
@@ -4062,7 +4068,12 @@ static void mirror_sync(PoolRec *r) {
         }
     }
     mrep.syncs++;
-    mrep.sync_t += qpc() - t0;
+    {   // DEBUG-SYNCCLASS
+        uint64_t dt = qpc() - t0;
+        int cls = (uint64_t)npend > sc_pend0 ? 2 : sc_pages ? 1 : 0;
+        SC.n[cls]++, SC.t[cls] += dt, SC.pages += sc_pages;
+        mrep.sync_t += dt;
+    }
 }
 
 // REKARINA_TRACE=perf: buffer uses (vertex, index, uniform, storage, indirect) that stay on an imported pool's host
@@ -6558,6 +6569,18 @@ static void mirror_log(uint64_t frame) {
     host_bind_log(frame, f);
     cen_log(frame);   // DEBUG-MIRCENSUS
     sparse_log(frame);
+    {   // DEBUG-SYNCCLASS
+        static uint64_t last;
+        if ((rt_trace & RT_TRACE_PERF) && frame / 600 != last) {
+            last = frame / 600;
+            rt_log("mem: SYNCCLASS frame %llu: per sync, no region stamped %llu (%.0f ns each), stamps read and nothing queued %llu "
+                   "(%.0f ns each), copies queued %llu (%.0f ns each); %llu regions and %llu pages read", (unsigned long long)frame,
+                   (unsigned long long)SC.n[0], SC.n[0] ? (double)SC.t[0] / (double)SC.n[0] : 0.0, (unsigned long long)SC.n[1],
+                   SC.n[1] ? (double)SC.t[1] / (double)SC.n[1] : 0.0, (unsigned long long)SC.n[2],
+                   SC.n[2] ? (double)SC.t[2] / (double)SC.n[2] : 0.0, (unsigned long long)SC.regions, (unsigned long long)SC.pages);
+            memset(&SC, 0, sizeof SC);
+        }
+    }
     {
         uint64_t gr, gf, gw, gns;
         mem_copy_guard_stats(&gr, &gf, &gw, &gns);
