@@ -3870,6 +3870,28 @@ static void sim_mix_hit(int kind, uint64_t *t, uint64_t key) {
 static int stages_has(VkExec *ex, int st);
 static int prepare_stages(VkExec *ex, int mesh, int prim, int restart);
 
+// DEBUG-SHADOWCLAMP: REKARINA_SHADOW_CLAMP=0 (a test switch for Radeon RDNA 3 / 4, 2026-11-24): draws into the sun's
+// cascade array, a D16 depth target that is one layer of an image of several and has no colour target beside it, are
+// made with the depth clamp off whatever the game asks (BatzZie's own Vulkan layer did the same on an RX 7900 XTX: the
+// cascade layers 1-2, all 0 with the clamp and negativeOneToOne, came out filled, no flicker). Logged once.
+static int shadow_clamp_off(const VkExec *ex) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = cfg_env("REKARINA_SHADOW_CLAMP");
+        on = e && *e == '0';
+    }
+    if (!on) return 0;
+    const VkExecTarget *z = &ex->depth;
+    if (!z->image || z->format != VK_FORMAT_D16_UNORM || !z->img || z->img->layers < 2) return 0;
+    for (int i = 0; i < 8; i++)
+        if (ex->color[i].image) return 0;
+    static volatile int32_t told;
+    if (!__atomic_exchange_n(&told, 1, __ATOMIC_RELAXED))
+        rt_log("vk_exec: the depth clamp is off for draws into the sun's cascade array (%ux%u D16, %u layers) "
+               "(REKARINA_SHADOW_CLAMP=0)", z->width, z->height, z->img->layers);
+    return 1;
+}
+
 // DEBUG-SKIPSH: REKARINA_SKIP_SH=<hash>[,<hash>...]: draws with a shader whose SPIR-V FNV-1a hash (vk_dump.c shader_hash,
 // as the dump lists it) is one of these are skipped, to see what they draw.
 static int skip_sh(const GfxShader *s) {
@@ -4057,6 +4079,10 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     uint32_t fbl = feedback_prepare(ex, fs);
     VkPipeState s = ex->pipe;
     s.vs = vs, s.fs = fs;
+    // DEBUG-DEPTHNDC: REKARINA_DEPTH_NDC=shader: the vertex shader, last before the rasterizer here, converts the depth
+    // itself where its twin could be made (gfx_shader.c ndc_twin_make): the twin is drawn, without negativeOneToOne
+    const GfxShader *ndc = gfx_mesh_ndc_shader() ? gfx_shader_ndc_twin(vs) : NULL;
+    if (ndc) s.vs = ndc;
     if (gfx_shader_debug_mark(fs)) s.chmask.mask = 0xffffffffu, s.color.blend_en = 0;   // DEBUG-UVDEBUG: its colour lands
     {   // DEBUG-DRAWLIST: REKARINA_DRAWLIST=<frame>: every draw of that frame: pass, shader hashes (as the dump), c4, depth state
         static int on = -1;
@@ -4088,7 +4114,8 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     }
     s.feedback = (uint8_t)((fbl & 0xff ? 1 : 0) | (fbl & 0x100 ? 2 : 0));
     s.prim = (uint8_t)prim;
-    s.depth_minus_w = (uint8_t)(nvn_depth_minus_w() != 0);
+    s.depth_minus_w = (uint8_t)(nvn_depth_minus_w() != 0 && !ndc);   // DEBUG-DEPTHNDC: a twin converts it itself
+    if (shadow_clamp_off(ex)) s.depth_clamp = 0;                     // DEBUG-SHADOWCLAMP
     s.y_flip = 1;
     s.prim_restart = (uint8_t)(restart != 0);
     const VkPipeInfo *info = NULL;
@@ -5534,6 +5561,12 @@ static int prepare_stages(VkExec *ex, int mesh, int prim, int restart) {
     if (skip_sh(sh[0]) || skip_sh(sh[1]) || skip_sh(sh[2])) return 0;   // DEBUG-SKIPSH
     if (mesh == 1 && sh[0] && !mesh_task_draws()) return vk_exec_oq_draw_lost(ex), 0;
     task_draw = mesh == 1 && sh[0];
+    // DEBUG-DEPTHNDC: REKARINA_DEPTH_NDC=shader: the last stage before the rasterizer (the mesh shader; the geometry
+    // shader, else the vertex shader; the emulated mesh draw's vertex shader) converts the depth itself where its twin
+    // could be made (gfx_shader.c ndc_twin_make): the twin is drawn, without negativeOneToOne
+    int last = mesh == 1 || (mesh == 0 && sh[1]) ? 1 : 0;
+    const GfxShader *ndc = gfx_mesh_ndc_shader() ? gfx_shader_ndc_twin(sh[last]) : NULL;
+    if (ndc) sh[last] = ndc;
     VkPipeState s = ex->pipe;
     s.vs = mesh == 1 ? NULL : sh[0], s.fs = sh[2];
     if (mesh) foliage_shadow_cull(ex, &s);
@@ -5541,7 +5574,8 @@ static int prepare_stages(VkExec *ex, int mesh, int prim, int restart) {
     if (mesh != 2) vk_dlaa_ubodump(ex, sh[0], sh[1], sh[2], mesh);
     s.feedback = 0;
     s.prim = (uint8_t)prim;
-    s.depth_minus_w = (uint8_t)(nvn_depth_minus_w() != 0);
+    s.depth_minus_w = (uint8_t)(nvn_depth_minus_w() != 0 && !ndc);   // DEBUG-DEPTHNDC: a twin converts it itself
+    if (shadow_clamp_off(ex)) s.depth_clamp = 0;                     // DEBUG-SHADOWCLAMP
     s.y_flip = 1;
     s.prim_restart = (uint8_t)(restart != 0);
     const VkPipeInfo *info = NULL;

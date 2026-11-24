@@ -139,6 +139,13 @@ int gfx_shader_stage(const GfxShader *s);                   // GFX_STAGE_VS, GFX
 // generic attributes' locations in their order (*locs, up to 32); 0 for any other shader. gfx_shader_meshc_vs: the
 // vertex shader that reads those vertices back (made once, owned by the cache); NULL on failure.
 int gfx_shader_meshc(const GfxShader *s, uint32_t *vec4s, uint32_t *max_meshlets, const uint8_t **locs);
+// DEBUG-DEPTHNDC: REKARINA_DEPTH_NDC=shader (gfx_shader.c ndc_twin_make): the last stage before the rasterizer converts
+// the -w..w depth itself; gfx_shader_ndc_twin: a vertex, geometry or mesh shader's twin with the converted module (NULL:
+// none), taken by a draw where the stage is the last, whose pipeline then goes without negativeOneToOne;
+// gfx_shader_ndc_done: s is such a twin
+int gfx_mesh_ndc_shader(void);
+int gfx_shader_ndc_done(const GfxShader *s);
+const GfxShader *gfx_shader_ndc_twin(const GfxShader *s);
 const GfxShader *gfx_shader_meshc_vs(const GfxShader *s);
 int gfx_shader_resources(const GfxShader *s, int kind, const GfxShaderRes **res);   // count of GFX_RES_* kind; array in *res
 uint32_t gfx_shader_slot_mask(const GfxShader *s);                    // texture/image slots whose type its translation read

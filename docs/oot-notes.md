@@ -5119,6 +5119,48 @@ logs where a move of the hero's stick comes from: the keyboard and mouse, a scri
 left stick rests (another program that types keys for the controller shows there), or the gamepad's own left stick
 leaving its rest while its right stick is held (the controller or its driver), each with SDL's raw axes.
 ## 2026-11-23: the shadow mask filtered over time (a test switch)
+
+### 2026-11-24: the depth clamp with negativeOneToOne (two test switches for RDNA 3 / 4)
+
+BatzZie's next runs (RX 7900 XTX, 2.0 RC1) ruled the clear and the mesh path out: with REKARINA_MESH_EMULATE=1 (mesh
+draws through the compute emulation and an ordinary vertex pipeline) the far shadows still flicker, and his own Vulkan
+layer, which turned the depth clamp off for every draw into the cascade array, had all three layers filled at frame
+3060 (41,507 / 37,769 / 18,645 distinct values) and no flicker; his layer logged every shadow draw with viewport 0..1,
+no depth bias, LESS, test and write on and the depth clamp ON, the same for the good and the bad layers. The game draws
+in NVN's -w..w depth mode, which every pipeline here takes through VK_EXT_depth_clip_control's negativeOneToOne, and
+asks for the depth clamp on its shadow draws. The two other ports of the game never use negativeOneToOne: their vertex
+and mesh stages convert the depth themselves (eden's convert_depth_mode), and they keep the game's clamp; Longshot does
+not flicker on his card. So the pair, clamp with negativeOneToOne, is what RDNA 3's driver gets wrong.
+
+- REKARINA_DEPTH_NDC=shader (REKARINA_MESH_NDC=shader the same; gfx_shader.c ndc_twin_make / ndc_convert): each vertex,
+  tessellation evaluation, geometry and mesh shader gets a twin whose module writes z = (z + w) / 2 itself, with its own
+  key and input id (its own pipelines, pipeline libraries and no pipeline-file record); a draw takes the twin of its
+  LAST stage before the rasterizer only (vk_exec_draw.c prepare_draw and prepare_stages: the mesh shader; the geometry
+  shader, else the vertex shader; the emulated mesh draw's own vertex shader), and that pipeline is made without
+  negativeOneToOne (the key carries it). The clamp stays as the game asks. Where the conversion goes: a mesh shader's
+  stores to its output block's Position (a 2-index access chain; a store to another member chosen by a constant, the
+  point size, stays as it is); the vertex stages' Position (a variable of its own, or the member of the gl_PerVertex
+  block the translator declares) before each return of the entry point; a geometry shader's before each emit, its own
+  value stored back after it. A shader with any other use of its Position block gets no twin and keeps
+  negativeOneToOne; the log counts the shaders converted and left, the first 4 left with their key and reason.
+- REKARINA_SHADOW_CLAMP=0 (vk_exec_draw.c shadow_clamp_off): draws into a D16 depth target that is one layer of an
+  image of several, with no colour target (the sun's cascade array), are made with the clamp off, as BatzZie's layer
+  did; logged once.
+
+Checked on the RTX 5070 (1080p base mode, the game's 1600 map, the forest and the field's drawbridge at exact spots,
+every pass's depth target dumped at frame 2600, each place plain twice and once with the switch; targets paired by order
+within each size and format; the median share of pixels off by more than 2, two plain runs against plain and switch):
+the field's scene depth 0.894 / 0.804 %, its cascades 0.378 / 0.320 %, its far map 0.255 / 0.188 %, the forest's scene
+36.6 / 25.8 % and its cascades 2.889 / 3.193 % (the wind moves the forest between runs): the switch draws the same depth
+as negativeOneToOne, within the runs' own differences; every cascade pass's distinct values and shares at 1.0 and 0
+within the plain runs' spread. Coverage in the forest: 1,024 shaders converted in the first minutes, none left. No
+FATAL, no lost device in any run. REKARINA_SHADOW_CLAMP=0 is not neutral: in the field's cascade layer 0 the share at
+0 falls from 35.4 to 0.2 % and the share at 1.0 rises from 14.9 to 26.4 %, layer 2's from 70 to 94 %: what lies in
+front of a cascade's near plane (tall casters) is clipped instead of clamped onto it, and its shadow is lost. So
+DEPTH_NDC=shader is the candidate fix with no picture change; SHADOW_CLAMP=0 a fallback with that cost. A Radeon RDNA 3
+/ 4 player's dump decides it: with REKARINA_DEPTH_NDC=shader, cascade layers 1 and 2 drawn (thousands of distinct
+values, as layer 0) and no flicker in play.
+
 ## 2026-11-23: the shadow mask filtered over time (on by default since 2026-11-24)
 
 What still shimmers with the larger map is the far half of the picture, the sun's cascades 1 and 2 (10-160 m): they

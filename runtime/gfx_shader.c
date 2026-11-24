@@ -95,6 +95,10 @@ struct GfxShader {
     GfxShaderIo in[32], out[32];
     uint32_t local[3];
     uint32_t mvprev_banks;                                 // .res.json "mvprev_banks" (patch 0015), 0 none
+    // DEBUG-DEPTHNDC (REKARINA_DEPTH_NDC=shader, ndc_twin_make): ndc_done, this is a twin whose module converts the depth;
+    // ndc_twin, the twin of this shader, where its module could be converted
+    uint8_t ndc_done;
+    struct GfxShader *ndc_twin;
     // Arrays from the texture pool (gfx.h GFX_POOL_SET): their translator bindings and GFX_POOL_* kinds, which the
     // reflection leaves out of res[]; pool_mask: the kinds patch_pool_arrays moved to the pool set.
     uint16_t pool_bind[8];
@@ -843,10 +847,12 @@ static GfxShader *mem_find(const uint8_t key[32]) {
 
 static void shader_free(GfxShader *s) {
     for (int k = 0; k < GFX_RES_KINDS; k++) free(s->res[k]);
+    if (s->ndc_twin) free(s->ndc_twin->spirv), free(s->ndc_twin);   // (its reflection is s's)
     free(s->spirv), free(s->reflection), free(s);
 }
 
 static void reflect(GfxShader *s);
+static void ndc_twin_make(GfxShader *s);
 
 // Inserts s, or frees it and returns the entry another thread inserted first.
 static GfxShader *mem_insert(GfxShader *s) {
@@ -936,6 +942,7 @@ static GfxShader *shader_of(const uint8_t key[32], const uint8_t *iid, uint8_t *
     s->reflection_size = res_size;
     reflect(s);
     if (s->stage == GFX_STAGE_FS) vk_hdr_shader_swap(&s->spirv, &s->words);   // the in-memory copy; the cache keeps its own
+    ndc_twin_make(s);   // DEBUG-DEPTHNDC
     return s;
 }
 
@@ -955,6 +962,7 @@ const GfxShader *gfx_shader_own(const uint32_t *spirv, uint64_t words, const cha
     memcpy(s->spirv, spirv, words * 4), memcpy(s->reflection, res_json, rn + 1);
     s->words = words, s->reflection_size = rn;
     reflect(s);
+    ndc_twin_make(s);   // DEBUG-DEPTHNDC
     return s;
 }
 
@@ -1401,6 +1409,237 @@ static void patch_txd_transpose(GfxShader *s) {
 out:
     free(cc);
 }
+
+// DEBUG-DEPTHNDC: REKARINA_DEPTH_NDC=shader (REKARINA_MESH_NDC=shader the same; a test switch for Radeon RDNA 3 / 4,
+// 2026-11-24): the last stage before the rasterizer of a draw (vertex, tessellation evaluation, geometry or mesh) maps
+// the game's -w..w depth to Vulkan's 0..w itself, z = (z + w) / 2, and the draw's pipeline is made without
+// VK_EXT_depth_clip_control's negativeOneToOne (vk_exec_draw.c prepare_draw / prepare_stages: the converted shader's
+// twin is taken and the key carries depth_minus_w 0). Every pipeline here takes NVN's -w..w depth (NEAR_IS_MINUS_W, the
+// game's mode) through negativeOneToOne; the other ports of the game (Longshot, ReLink) never do: their stages convert the
+// depth themselves (eden's RuntimeInfo::convert_depth_mode) and keep the game's depth clamp. BatzZie's RX 7900 XTX draws
+// the sun's cascade layers 1-2 as all 0 with clamp plus negativeOneToOne, through the native and the emulated mesh path
+// alike, and fills them with the clamp off (his own Vulkan layer, 2026-11-24). Only for a game in the -w..w mode (OoT).
+int gfx_mesh_ndc_shader(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = cfg_env("REKARINA_DEPTH_NDC"), *m = cfg_env("REKARINA_MESH_NDC");
+        on = (e && !strcmp(e, "shader")) || (m && !strcmp(m, "shader"));
+        if (on) rt_log("gfx_shader: the last stage before the rasterizer converts the depth itself, its draws without negativeOneToOne (REKARINA_DEPTH_NDC=shader)");
+    }
+    return on;
+}
+
+// The conversion, on a copy of the module (the original stays for the draws where the stage is not the last):
+// - a mesh shader: each store to its output block's Position (OpStore through an OpAccessChain of two indices into the
+//   Output array of a struct whose member 0 is BuiltIn Position, as tools/xlate's mesh stage writes them:
+//   mesh_vertices[n].gl_Position = vec4) gets z = (z + w) * 0.5 before it; stores to another member chosen by a constant
+//   (the point size of patch 0040's point meshes) stay as they are; any other use of the block (a chain of another
+//   length or to a member chosen at run time, a chain on the chain, a load, OpCopyMemory, a call argument, a word that
+//   only looks like the id) and the module is left as it is.
+// - a vertex or tessellation evaluation shader: before each OpReturn of the entry point the Position is loaded, converted
+//   and stored back: an Output variable decorated BuiltIn Position (a vec4 of its own), or the member of an Output block
+//   (gl_PerVertex: a struct one of whose members is BuiltIn Position, as tools/xlate's vertex stage declares it), reached
+//   through an OpAccessChain (an int constant for the member and, where the module has none, an Output vec4 pointer type
+//   are added before the first function);
+// - a geometry shader: the same before each OpEmitVertex / OpEmitStreamVertex, and the unconverted value stored back
+//   after it (a shader that emits twice from one write is not converted twice).
+// One OpConstant 0.5 is added before the first function. NULL and *why when the module is not as expected.
+enum { MN_TYPE_FLOAT = 22, MN_TYPE_VECTOR = 23, MN_TYPE_ARRAY = 28, MN_TYPE_POINTER = 32, MN_CONSTANT = 43,
+       MN_FUNCTION = 54, MN_FUNCTION_END = 56, MN_VARIABLE = 59, MN_LOAD = 61, MN_STORE = 62, MN_ACCESS = 65,
+       MN_ACCESS_IB = 66, MN_DECORATE = 71, MN_MEMBER_DECORATE = 72, MN_EXTRACT = 81, MN_INSERT = 82, MN_FADD = 129,
+       MN_FMUL = 133, MN_EMIT = 218, MN_EMIT_STREAM = 220, MN_RETURN = 253, MN_ENTRY_POINT = 15, MN_SC_OUTPUT = 3,
+       MN_DEC_BUILTIN = 11, MN_BI_POSITION = 0 };
+
+// instructions whose words never use the block (debug, annotations, the module's header): not looked at
+static int mn_annotation(uint32_t op) {
+    return op == 3 || op == 4 || op == 5 || op == 6 || op == 7 || op == 8 || op == 10 || op == 11 || op == 14 ||
+           op == 15 || op == 16 || op == 17 || op == MN_DECORATE || op == MN_MEMBER_DECORATE || op == 317 || op == 331 ||
+           op == 332 || op == 5632 || op == 5633;
+}
+
+static volatile int32_t mn_converted, mn_left;
+
+static uint32_t *ndc_convert(const GfxShader *s, uint64_t *out_words, int *points, const char **why) {
+    const uint32_t *w = s->spirv;
+    uint64_t n = s->words;
+    int mesh = s->stage == GFX_STAGE_MS, gs = s->stage == GFX_STAGE_GS;
+    *why = NULL, *points = 0;
+    if (n < 5) return *why = "a module too short", NULL;
+    uint32_t bound = w[3] < (1u << 20) ? w[3] : (1u << 20);
+    uint8_t *kind = calloc(bound, 1);   // mesh: 1 the Position block struct, 2 its array, 3 a pointer to that, 4 the variable,
+                                        // 5 a chain of two indices into it to Position, 7 to another member;
+                                        // vertex: 6 an id decorated BuiltIn Position
+    uint32_t *pointee = calloc(bound, sizeof *pointee);   // an Output pointer type's pointee
+    uint32_t *acty = calloc(bound, sizeof *acty);         // a chain's result (pointer) type; a variable's pointer type
+    uint8_t *vec4f = calloc(bound, 1);                    // a vector of 4 floats of 32 bits
+    uint32_t *pmem = calloc(bound, sizeof *pmem);         // a struct with a member BuiltIn Position: that member + 1
+    uint32_t *smem = calloc(bound, sizeof *smem);         // such a struct: the type of that member
+    uint8_t *iscon = calloc(bound, 1);                    // an OpConstant of one word, and its value
+    uint32_t *cval = calloc(bound, sizeof *cval);
+    uint32_t *o = NULL;
+    uint32_t f32 = 0, i32 = 0, entry = 0, pos = 0, posvec = 0, block = 0, bstruct = 0, ptrv4 = 0;
+    uint64_t first_fn = 0;
+    int vars = 0, in_entry = 0;
+    if (!kind || !pointee || !acty || !vec4f || !pmem || !smem || !iscon || !cval) { *why = "out of memory"; goto out; }
+    for (uint64_t i = 5; i < n && !*why;) {   // definitions come before their uses in a module's order
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (!len || i + len > n) { *why = "a malformed instruction"; break; }
+        if (op == MN_ENTRY_POINT && len >= 3 && !entry) entry = w[i + 2];
+        if (op == MN_TYPE_FLOAT && len == 3 && w[i + 2] == 32 && !f32) f32 = w[i + 1];
+        if (op == MN_TYPE_VECTOR && len == 4 && w[i + 1] < bound && f32 && w[i + 2] == f32 && w[i + 3] == 4) vec4f[w[i + 1]] = 1;
+        if (op == MN_MEMBER_DECORATE && len >= 5 && w[i + 1] < bound && w[i + 3] == MN_DEC_BUILTIN && w[i + 4] == MN_BI_POSITION) {
+            if (w[i + 2] == 0) kind[w[i + 1]] = 1;
+            if (w[i + 2] < 64) pmem[w[i + 1]] = w[i + 2] + 1;
+        }
+        if (op == MN_DECORATE && len >= 4 && w[i + 1] < bound && w[i + 2] == MN_DEC_BUILTIN && w[i + 3] == MN_BI_POSITION)
+            kind[w[i + 1]] = 6;
+        if (op == 21 /* OpTypeInt */ && len == 4 && w[i + 2] == 32 && !i32) i32 = w[i + 1];
+        if (op == 30 /* OpTypeStruct */ && len >= 2 && w[i + 1] < bound && pmem[w[i + 1]] && len > 1 + pmem[w[i + 1]])
+            smem[w[i + 1]] = w[i + 1 + pmem[w[i + 1]]];
+        if (op == MN_TYPE_ARRAY && len == 4 && w[i + 1] < bound && w[i + 2] < bound && kind[w[i + 2]] == 1) kind[w[i + 1]] = 2;
+        if (op == MN_TYPE_POINTER && len == 4 && w[i + 1] < bound && w[i + 3] < bound) {
+            if (w[i + 2] == MN_SC_OUTPUT) pointee[w[i + 1]] = w[i + 3];
+            if (w[i + 2] == MN_SC_OUTPUT && kind[w[i + 3]] == 2) kind[w[i + 1]] = 3;
+            if (w[i + 2] == MN_SC_OUTPUT && vec4f[w[i + 3]] && !ptrv4) ptrv4 = w[i + 1];   // an Output vec4 pointer type
+        }
+        if (op == MN_FUNCTION && !first_fn) first_fn = i;
+        if (op == MN_FUNCTION && len >= 3) in_entry = w[i + 2] == entry;
+        uint64_t used_from = 1;   // the words of this instruction that are looked at for a use of the mesh block
+        if (!mesh || mn_annotation(op)) {
+            used_from = len;
+            if (!mesh && op == MN_VARIABLE && len >= 4 && w[i + 1] < bound && w[i + 2] < bound && w[i + 3] == MN_SC_OUTPUT &&
+                kind[w[i + 2]] == 6) {   // the vertex stages' Position variable: a vec4 of floats of its own
+                if (pos || block) { *why = "two Position variables"; break; }
+                if (!vec4f[pointee[w[i + 1]]]) { *why = "a Position that is no vec4 of floats"; break; }
+                pos = w[i + 2], posvec = pointee[w[i + 1]];
+            }
+            if (!mesh && op == MN_VARIABLE && len >= 4 && w[i + 1] < bound && w[i + 2] < bound && w[i + 3] == MN_SC_OUTPUT &&
+                pointee[w[i + 1]] < bound && pmem[pointee[w[i + 1]]]) {   // an Output block holding the Position
+                if (pos || block) { *why = "two Position variables"; break; }
+                bstruct = pointee[w[i + 1]];
+                if (smem[bstruct] >= bound || !vec4f[smem[bstruct]]) { *why = "a Position member that is no vec4 of floats"; break; }
+                block = w[i + 2], posvec = smem[bstruct];
+            }
+        } else if (op == MN_VARIABLE && len >= 4 && w[i + 1] < bound && w[i + 2] < bound && kind[w[i + 1]] == 3 &&
+                   w[i + 3] == MN_SC_OUTPUT) {
+            kind[w[i + 2]] = 4, vars++;
+            used_from = len;
+        } else if ((op == MN_ACCESS || op == MN_ACCESS_IB) && len >= 4 && w[i + 3] < bound && kind[w[i + 3]] == 4) {
+            if (len != 6 || w[i + 2] >= bound) { *why = "a chain into the block of another length"; break; }
+            // the member: Position (0), or another one (the point size of patch 0040's point meshes): stored as it is
+            if (w[i + 5] >= bound || !iscon[w[i + 5]]) { *why = "a chain to a member chosen at run time"; break; }
+            kind[w[i + 2]] = cval[w[i + 5]] == 0 ? 5 : 7, acty[w[i + 2]] = w[i + 1];
+            used_from = 4;   // the indices
+        } else if (op == MN_STORE && len == 3 && w[i + 1] < bound && (kind[w[i + 1]] == 5 || kind[w[i + 1]] == 7)) {
+            if (kind[w[i + 1]] == 5) (*points)++;
+            used_from = 2;   // the value
+        }
+        if (op == MN_CONSTANT && len == 4 && w[i + 2] < bound) iscon[w[i + 2]] = 1, cval[w[i + 2]] = w[i + 3];
+        for (uint64_t j = used_from; j < len && !*why; j++)
+            if (w[i + j] < bound && (kind[w[i + j]] == 4 || kind[w[i + j]] == 5 || kind[w[i + j]] == 7))
+                *why = "another use of the block";
+        if (!mesh && (gs ? op == MN_EMIT || op == MN_EMIT_STREAM : op == MN_RETURN && in_entry)) (*points)++;
+        i += len;
+    }
+    if (!*why && !f32) *why = "no float type";
+    if (!*why && !first_fn) *why = "no function";
+    if (!*why && mesh && !vars) *why = "no Position block";
+    if (!*why && !mesh && !pos && !block) *why = "no Position output";
+    if (!*why && block && !i32) *why = "no 32-bit int type";
+    if (!*why && !*points) *why = mesh ? "no store to the block" : gs ? "no vertex emitted" : "no return";
+    if (!*why && mesh)
+        for (uint32_t id = 0; id < bound && !*why; id++)
+            if (kind[id] == 5 && (acty[id] >= bound || !vec4f[pointee[acty[id]]])) *why = "a chain of an unknown type";
+    if (*why) goto out;
+    o = malloc((n + 16 + (uint64_t)*points * 48) * sizeof *o);
+    if (!o) { *why = "out of memory"; goto out; }
+    uint64_t k = 0;
+    uint32_t next = w[3], half = next++, cmem = block ? next++ : 0, newptr = block && !ptrv4 ? next++ : 0;
+    if (newptr) ptrv4 = newptr;
+    in_entry = 0;
+    for (uint64_t i = 0; i < 5; i++) o[k++] = w[i];
+    for (uint64_t i = 5; i < n;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (i == first_fn) {
+            o[k++] = 4u << 16 | MN_CONSTANT, o[k++] = f32, o[k++] = half, o[k++] = 0x3f000000u;   // 0.5f
+            if (cmem) o[k++] = 4u << 16 | MN_CONSTANT, o[k++] = i32, o[k++] = cmem, o[k++] = pmem[bstruct] - 1;   // the member
+            if (newptr) o[k++] = 4u << 16 | MN_TYPE_POINTER, o[k++] = newptr, o[k++] = MN_SC_OUTPUT, o[k++] = posvec;
+        }
+        if (op == MN_FUNCTION && len >= 3) in_entry = w[i + 2] == entry;
+        uint32_t vec4 = 0, val = 0, ptr = 0;
+        if (mesh && op == MN_STORE && len == 3 && w[i + 1] < bound && kind[w[i + 1]] == 5)
+            vec4 = pointee[acty[w[i + 1]]], val = w[i + 2], ptr = w[i + 1];
+        int emit = gs && (op == MN_EMIT || op == MN_EMIT_STREAM);
+        int epilogue = !mesh && (emit || (!gs && op == MN_RETURN && in_entry));
+        if (epilogue) {   // the vertex stages: the Position's value now (through a chain into the block, or the variable)
+            ptr = pos;
+            if (block) ptr = next++, o[k++] = 5u << 16 | MN_ACCESS, o[k++] = ptrv4, o[k++] = ptr, o[k++] = block, o[k++] = cmem;
+            vec4 = posvec, val = next++;
+            o[k++] = 4u << 16 | MN_LOAD, o[k++] = vec4, o[k++] = val, o[k++] = ptr;
+        }
+        if (vec4) {
+            uint32_t z = next++, ww = next++, sum = next++, h = next++, nv = next++;
+            o[k++] = 5u << 16 | MN_EXTRACT, o[k++] = f32, o[k++] = z, o[k++] = val, o[k++] = 2;
+            o[k++] = 5u << 16 | MN_EXTRACT, o[k++] = f32, o[k++] = ww, o[k++] = val, o[k++] = 3;
+            o[k++] = 5u << 16 | MN_FADD, o[k++] = f32, o[k++] = sum, o[k++] = z, o[k++] = ww;
+            o[k++] = 5u << 16 | MN_FMUL, o[k++] = f32, o[k++] = h, o[k++] = sum, o[k++] = half;
+            o[k++] = 6u << 16 | MN_INSERT, o[k++] = vec4, o[k++] = nv, o[k++] = h, o[k++] = val, o[k++] = 2;
+            o[k++] = 3u << 16 | MN_STORE, o[k++] = ptr, o[k++] = nv;
+        }
+        if (!vec4 || epilogue)   // a mesh store is replaced by the converted one; a return or an emit stays
+            for (uint32_t j = 0; j < len; j++) o[k++] = w[i + j];
+        if (emit) o[k++] = 3u << 16 | MN_STORE, o[k++] = ptr, o[k++] = val;   // the value as the shader left it
+        i += len;
+    }
+    o[3] = next;
+    *out_words = k;
+out:
+    free(kind), free(pointee), free(acty), free(vec4f), free(pmem), free(smem), free(iscon), free(cval);
+    if (*why) free(o), o = NULL;
+    return o;
+}
+
+// After a shader is loaded and reflected: with the switch on, the stages that can be last before the rasterizer get a
+// twin, the same shader with the converted module and its own key, which the draws take where the stage is the last
+// (gfx_shader_ndc_twin); the shaders left without one are counted, the first 4 logged with their reason.
+static void ndc_twin_make(GfxShader *s) {
+    static volatile int32_t n_logged, n_left_logged;
+    s->ndc_twin = NULL;
+    if (!gfx_mesh_ndc_shader() || (s->stage != GFX_STAGE_VS && s->stage != GFX_STAGE_TES && s->stage != GFX_STAGE_GS &&
+                                    s->stage != GFX_STAGE_MS))
+        return;
+    uint64_t words = 0;
+    int points = 0;
+    const char *why = NULL;
+    uint32_t *code = ndc_convert(s, &words, &points, &why);
+    GfxShader *t = code ? malloc(sizeof *t) : NULL;
+    if (!t) {
+        free(code);
+        plat_inc32(&mn_left);
+        if (plat_inc32(&n_left_logged) <= 4)
+            rt_log("gfx_shader: a %s shader (key %02x%02x%02x%02x%02x%02x%02x%02x) keeps its depth to negativeOneToOne: %s "
+                   "(REKARINA_DEPTH_NDC)", s->stage == GFX_STAGE_MS ? "mesh" : s->stage == GFX_STAGE_GS ? "geometry" : "vertex",
+                   s->key[0], s->key[1], s->key[2], s->key[3], s->key[4], s->key[5], s->key[6], s->key[7],
+                   why ? why : "out of memory");
+        return;
+    }
+    *t = *s;   // the reflection is shared: the twin is freed with s, its own module only (shader_free)
+    t->next = NULL, t->ndc_twin = NULL, t->ndc_done = 1;
+    t->spirv = code, t->words = words;
+    t->key[31] ^= 0x5a;   // its own pipelines and pipeline libraries
+    static const uint8_t none[32];
+    if (memcmp(t->iid, none, 32)) t->iid[31] ^= 0x5a;   // and no record of the pipeline files that a start would load
+                                                        // the original's module for (an own shader keeps its zero id)
+    s->ndc_twin = t;
+    int32_t done = plat_inc32(&mn_converted);
+    if (plat_inc32(&n_logged) <= 4 || !(done & 255))
+        rt_log("gfx_shader: a %s shader converts the depth at %d points; %d shaders so far, %d left to negativeOneToOne "
+               "(REKARINA_DEPTH_NDC)", s->stage == GFX_STAGE_MS ? "mesh" : s->stage == GFX_STAGE_GS ? "geometry" : "vertex",
+               points, (int)done, (int)__atomic_load_n(&mn_left, __ATOMIC_RELAXED));
+}
+
+int gfx_shader_ndc_done(const GfxShader *s) { return s && s->ndc_done; }
+const GfxShader *gfx_shader_ndc_twin(const GfxShader *s) { return s ? s->ndc_twin : NULL; }
 
 // ---- arrays over the texture pool (gfx.h GFX_POOL_SET)
 // The translator declares such an array with 32 elements in set 0 and clamps the index it takes from the handle:
