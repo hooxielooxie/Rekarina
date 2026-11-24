@@ -2763,6 +2763,15 @@ static VkDeviceAddress buffer_address(VkCtx *c, VkBuffer b) {
 static VkDeviceAddress rec_address(VkCtx *c, PoolRec *r, int which) {
     VkBuffer b = which ? r->mbuf : r->buf;
     if (r->da_of[which] != b) r->da_of[which] = b, r->da[which] = buffer_address(c, b);
+    else if (__builtin_expect(vk_uc_on_, 0) && b) {   // DEBUG-USECHECK: a handle the driver gave again to another buffer
+        VkDeviceAddress now = buffer_address(c, b);
+        static int said;
+        if (now != r->da[which] && said++ < 32)
+            rt_log("USE CHECK: ADDRESS CACHE: pool %#llx's %s answered %#llx before and %#llx now for the same handle: the "
+                   "table took the old one until now", (unsigned long long)r->lo, which ? "mirror" : "buffer",
+                   (unsigned long long)r->da[which], (unsigned long long)now);
+        r->da[which] = now;
+    }
     return r->da[which];
 }
 
@@ -2861,6 +2870,33 @@ static int gmem_table_ordered(VkMemGmemEnt *e, int cap, uint64_t *gen) {
             rt_log("vk: global memory pool table: %d ranges past its %d entries are not reached", over, cap - 1);
     }
     return n;
+}
+
+// DEBUG-USECHECK: the pool table's check (vk_exec_draw.c gmem_check, REKARINA_USE_CHECK). The pool buffers destroyed
+// since *cursor, one a call (gone[]; a slot being written while it is read can give a wrong range: a check, not a proof).
+int vk_mem_gone_next(uint32_t *cursor, uint64_t *a, uint64_t *n, uint64_t *at_ns) {
+    uint32_t end = __atomic_load_n(&ngone, __ATOMIC_ACQUIRE);
+    if (end - *cursor > GONE_N) *cursor = end - GONE_N;
+    if (*cursor == end) return 0;
+    uint32_t i = (*cursor)++ % GONE_N;
+    *a = gone[i].a, *n = gone[i].n, *at_ns = gone[i].at_ns;
+    return 1;
+}
+// 1: a live pool buffer, its device address asked from the driver now, holds all of [a, b)
+int vk_mem_live_covers(uint64_t a, uint64_t b) {
+    VkCtx *c = vk_ctx();
+    int hit = 0;
+    plat_mutex_lock_shared(&pool_lock);
+    for (int i = 0; i < pool_index.n && !hit; i++) {
+        PoolRec *r = pool_index.e[i].buf;
+        for (int w = 0; w < 2 && !hit; w++) {
+            VkBuffer bf = w ? r->mbuf : r->buf;
+            uint64_t da = bf ? buffer_address(c, bf) : 0, sp = rec_span(r, w);
+            if (da && da <= a && b <= da + sp) hit = 1;
+        }
+    }
+    plat_mutex_unlock_shared(&pool_lock);
+    return hit;
 }
 #endif
 
@@ -7418,6 +7454,11 @@ static void mirror_cold_release(void) {   // vk_mem_mirror_begin (replay thread)
             continue;
         }
         mirror_forget(r);   // out of mlist: i names the next one now
+        if (r->da_of[1] == r->mbuf && r->da[1]) {   // for the fault report and the pool table's check (gone[])
+            uint32_t gi = __atomic_fetch_add(&ngone, 1, __ATOMIC_RELAXED) % GONE_N;
+            gone[gi].a = r->da[1], gone[gi].n = n, gone[gi].lo = r->lo, gone[gi].at_ns = plat_now_ns();
+            gone[gi].which = 1, gone[gi].kind = (uint8_t)r->kind;
+        }
         bufs[nb] = r->mbuf, allocs[nb++] = r->malloc_;
         r->mbuf = VK_NULL_HANDLE, r->malloc_ = NULL;
         r->da_of[1] = VK_NULL_HANDLE, r->da[1] = 0;

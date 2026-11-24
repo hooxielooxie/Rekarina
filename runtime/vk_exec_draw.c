@@ -1802,6 +1802,7 @@ typedef struct GmemSnap {                // one table: its buffer, and its entri
     volatile int32_t refs;               // the current table's own reference, plus one per submission using it
     GmemBuf *gb;
     uint64_t tbytes;                     // the entries and the index
+    uint64_t built_ns;                   // DEBUG-USECHECK: when it was built (gmem_check)
     VkMemGmemEnt e[GMEM_ENTRIES];
 } GmemSnap;
 typedef struct { uint32_t slot; GmemSnap *snap; VkBuffer sbuf; VkDeviceSize soff; } GmemUse;
@@ -1867,7 +1868,40 @@ static GmemSnap *gmem_snapshot_build(uint64_t gen);
 static struct { uint64_t fence, mgen, refused; int on, unpin; } GP = {.on = -1};   // refused: no new table in that submission
 void vk_exec_gmem_unpin(void) { GP.unpin = 1; }
 
+// DEBUG-USECHECK: REKARINA_USE_CHECK: each pool buffer destroyed since the last look (vk_memory.c gone[]) against the
+// table a submission binds now: an entry that still sends guest addresses into such a buffer's device addresses is
+// logged, unless a live pool buffer has those addresses now (the driver gave them to a new one). Built before the
+// destruction: the table outlived its pools; built after: an address the table took from somewhere stale.
+int vk_mem_gone_next(uint32_t *cursor, uint64_t *a, uint64_t *n, uint64_t *at_ns);
+int vk_mem_live_covers(uint64_t a, uint64_t b);
+static void gmem_check(const GmemSnap *s, uint64_t fence) {
+    static uint32_t cursor;
+    static int said;
+    uint64_t a, n, at, now = plat_now_ns();
+    while (vk_mem_gone_next(&cursor, &a, &n, &at))
+        for (int k = 1; k < s->n; k++) {
+            uint64_t lo = s->e[k].lo + s->e[k].delta, hi = s->e[k].hi + s->e[k].delta;
+            if (lo >= a + n || hi <= a || !at) continue;
+            int before = s->built_ns < at;
+            if (!before && vk_mem_live_covers(lo, hi)) continue;
+            if (said++ < 64)
+                rt_log("USE CHECK: TABLE HAZARD: the pool table bound in submission %llu (built %.1f ms %s the buffer's end) "
+                       "sends guest %#llx-%#llx to %#llx-%#llx, inside a pool buffer destroyed %.1f ms ago (%#llx+%#llx)",
+                       (unsigned long long)fence, (before ? at - s->built_ns : s->built_ns - at) / 1e6,
+                       before ? "before" : "after", (unsigned long long)s->e[k].lo, (unsigned long long)s->e[k].hi,
+                       (unsigned long long)lo, (unsigned long long)hi, (now - at) / 1e6, (unsigned long long)a,
+                       (unsigned long long)n);
+        }
+}
+
+static GmemSnap *gmem_snapshot_(VkExec *ex);
 static GmemSnap *gmem_snapshot(VkExec *ex) {
+    GmemSnap *s = gmem_snapshot_(ex);
+    if (__builtin_expect(vk_uc_on_, 0) && s) gmem_check(s, ex->fence);
+    return s;
+}
+
+static GmemSnap *gmem_snapshot_(VkExec *ex) {
     uint64_t mg = vk_mem_gmem_mgen(), gen = vk_mem_gmem_gen();
     if (GP.on < 0) GP.on = rt_knob("GMEM_PIN",
 #ifdef GAME_OOT
@@ -1902,9 +1936,23 @@ static GmemSnap *gmem_snapshot(VkExec *ex) {
     }
 }
 static GmemSnap *gmem_snapshot_build(uint64_t gen) {
+    {   // DEBUG-GMEMREFUSE: REKARINA_GMEM_REFUSE_FRAMES=<n>: a new table is refused for n presents after each one made,
+        // as when its buffer cannot be allocated (the table before stays): that path on any PC, and the pool table
+        // check's positive control (gmem_check)
+        static int64_t nf = -1;
+        static uint64_t made_at;
+        if (nf < 0) {
+            const char *v = cfg_get("REKARINA_GMEM_REFUSE_FRAMES");
+            nf = v ? atoll(v) : 0;
+        }
+        uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+        if (nf > 0 && GM.cur && f - made_at < (uint64_t)nf) return NULL;
+        made_at = f;
+    }
     GmemSnap *s = calloc(1, sizeof *s);
     VkMemGmemEnt *raw = malloc(sizeof *raw * GMEM_ENTRIES);
     if (!s || !raw) rt_fatal("vk: out of memory (global memory pool table)");
+    s->built_ns = plat_now_ns();   // DEBUG-USECHECK (gmem_check)
     uint64_t gt0 = plat_now_ns();   // DEBUG-GMEMTIME
     int n = vk_mem_gmem_table(raw, GMEM_ENTRIES, &s->gen);
     uint64_t gt1 = plat_now_ns();

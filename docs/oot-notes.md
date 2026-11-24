@@ -5442,3 +5442,36 @@ run), and the second report's settings under the same hog: over 200,000 images d
 device lost by a released image. The self-test reported its own unfinished clear and stayed silent at its destruction.
 So in these runs no path of the runtime recorded a command into an image after its deferral's stamp; the first report's
 write is not reproduced and its cause is not known.
+
+## 2026-11-24: the pool table check, and where the first report's write went
+
+Read again, the first report's fault says more than its image label: the address (0x48e3ff000) lies in the device
+address range of an imported pool's buffer destroyed 234 s before the loss (the pool at guest 0x27aed6000, 288 MiB).
+The 128x38 image was only a later tenant of part of that range (bound 4.9 s and unbound 291 ms before the report), and
+the write landed far past its 4,864 bytes. So the writer most likely used a device address computed for that buffer
+minutes after it was gone. On NVIDIA the one path that turns guest addresses into device addresses at run time is the
+global memory pool table (`vk_memory.c vk_mem_gmem_table`, `vk_exec_draw.c gmem_snapshot`): shaders that load and store
+at addresses they read from memory go through it. The image use check above cannot see that.
+
+Two more parts of `REKARINA_USE_CHECK=1`:
+
+- The pool table check (`vk_exec_draw.c gmem_check`): every pool buffer destroyed (the `gone[]` record the fault report
+  uses, now with the mirrors the cold-mirror eviction gives back too) is looked up in the table the next submission
+  binds. An entry that still sends guest addresses into it, where no live pool buffer has those device addresses now,
+  is logged as `USE CHECK: TABLE HAZARD`, with whether the table was built before the buffer went (the table outlived its
+  pools) or after (an address taken from somewhere stale).
+- The address cache check (`vk_memory.c rec_address`): the device address the table took for a pool's buffer is cached
+  by the buffer's handle; with the check on it is asked from the driver again each time and a different answer for the
+  same handle (a handle the driver gave to a new buffer) is logged as `USE CHECK: ADDRESS CACHE`.
+
+`REKARINA_GMEM_REFUSE_FRAMES=<n>` (a test switch) refuses a new table for n presents after each one made, as when the
+table's buffer cannot be allocated (`gmem_snapshot_build`: the table before stays, which a 4 GB RTX 3050 met on
+2026-11-22). It is the check's positive control: on the RTX 5070 with 600 presents and four map changes it logged 64
+table hazards, all "built before the buffer's end" (5.5 to 6.4 s before), with no lost device in that run. So that path
+is a real hazard: a table that stays past a map change sends the new pools' guest addresses into buffers that are gone.
+
+Runs with the check on and no switch (lane O13, RTX 5070): the first report's route under DLSS balanced with 7936 MiB of
+the card held by a second program (`scratch\o13\vhog.exe`, so that the game's budget drops as on a 4 GB card: 518,980
+images destroyed), the fourth report's route (the field, the Market, the castle, his Market spot, the castle) twice under
+5888 MiB held: no TABLE HAZARD, no ADDRESS CACHE, no image HAZARD, no device lost. The first report's log has no line of
+a refused table, so its write did not come from that path either; it is still not reproduced.
