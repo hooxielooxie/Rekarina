@@ -81,6 +81,7 @@ static struct {
     InputVibration hd[2];
 } snap;
 static volatile int32_t pad_layout_stale;   // the gamepad changed: pad_layout_get picks the layout again
+static volatile int32_t pad_picture = -1;    // PAD_PIC_* of the gamepad read last (pad_adopt), -1 before the first
 
 // The device the button prompts follow under REKARINA_PROMPTS = auto (input_pad_in_use, input_prompts_wanted): the one the
 // player pressed something on last. Only new presses count, so nothing held or resting decides: a gamepad button that
@@ -128,8 +129,8 @@ static const SDL_GamepadButton pad_sdl[PAD_COUNT] = {
 // loading screen that followed the warp, so a test route starts at the same place and moment of its map whatever the
 // title and the load took (a route timed from the start ran a different path in each arm of a pair).
 // at, hold: ticks, or microseconds of the world clock when timed. stick: 1 the left stick, 2 the right, 3 the mouse,
-// 4 a SHOTS line (x pictures, one every y presents).
-typedef struct { uint64_t at, hold; int bit, stick, timed, rel; int32_t x, y; int logged; char text[48]; } ScriptEv;
+// 4 a SHOTS line (x pictures, one every y presents), 5 a SET line (text: "SET <setting> <value>").
+typedef struct { uint64_t at, hold; int bit, stick, timed, rel; int32_t x, y; int logged; char text[64]; } ScriptEv;
 static const struct { const char *name; int bit; } script_buttons[] = {
     {"A", B_A}, {"B", B_B}, {"X", B_X}, {"Y", B_Y}, {"LCLICK", B_STICK_L}, {"RCLICK", B_STICK_R}, {"L", B_L}, {"R", B_R},
     {"ZL", B_ZL}, {"ZR", B_ZR}, {"PLUS", B_PLUS}, {"MINUS", B_MINUS}, {"LEFT", B_LEFT}, {"UP", B_UP}, {"RIGHT", B_RIGHT}, {"DOWN", B_DOWN},
@@ -173,6 +174,11 @@ static void script_load(void) {
             if (n < 1 || a <= 0) { rt_log("input: script line %d: SHOTS needs a count", ln); continue; }
             e.stick = 4; e.x = (int32_t)a; e.y = n >= 2 && b > 0 ? (int32_t)b : 1; e.hold = 1;
             snprintf(e.text, sizeof e.text, "SHOTS %d every %d", e.x, e.y);
+        } else if (!strcmp(name, "SET")) {   // DEBUG-SCRIPTSET: SET <setting> [<value>]: the setting changed at the script's
+            char k[40] = "", v[20] = "";     // moment, as the menu changes it (cfg_set; a test of a live setting)
+            if (sscanf(line + off, "%39s %19s", k, v) < 1) { rt_log("input: script line %d: SET needs a setting", ln); continue; }
+            e.stick = 5; e.hold = 1;
+            snprintf(e.text, sizeof e.text, "SET %s %s", k, v);
         } else {
             for (size_t i = 0; i < sizeof script_buttons / sizeof *script_buttons; i++)
                 if (!strcmp(name, script_buttons[i].name)) e.bit = script_buttons[i].bit;
@@ -233,7 +239,10 @@ static void script_apply(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
             else rt_log("input: script frame %llu tick %llu: %s", (unsigned long long)fr, (unsigned long long)tick, e->text);
         }
         if (e->stick == 4) boot_shots_window(fr + 1, (uint64_t)e->x, (uint64_t)e->y);
-        else if (e->stick == 3) {
+        else if (e->stick == 5) {
+            char k[40] = "", v[20] = "";
+            if (sscanf(e->text + 4, "%39s %19s", k, v) >= 1) cfg_set(k, v);
+        } else if (e->stick == 3) {
             int64_t x = (int64_t)script_mouse[0] + e->x, y = (int64_t)script_mouse[1] + e->y;
             script_mouse[0] = (int32_t)(x < INT32_MIN ? INT32_MIN : x > INT32_MAX ? INT32_MAX : x);
             script_mouse[1] = (int32_t)(y < INT32_MIN ? INT32_MIN : y > INT32_MAX ? INT32_MAX : y);
@@ -795,6 +804,18 @@ static void pad_adopt(SDL_Gamepad *g) {
     rt_log("input: gamepad type %s, vendor %04x product %04x: %s labels", type && *type ? type : "unknown",
            SDL_GetGamepadVendor(pad), SDL_GetGamepadProduct(pad),
            family == PROMPTS_PS ? "PlayStation" : family == PROMPTS_NINTENDO ? "Nintendo" : "Xbox");
+#ifdef GAME_OOT
+    // The System page's picture (romfs.c, the pad pictures): Valve's controllers by their ids, the others by their
+    // labels, a PlayStation pad by its type (DualShock 3 and 4 alike, DualSense and Edge alike). It stays when the pad
+    // goes: the keyboard's prompts then show the pad last used.
+    int pic = input_pad_picture_of_ids(SDL_GetGamepadVendor(pad), SDL_GetGamepadProduct(pad));
+    if (pic < 0)
+        pic = family == PROMPTS_NINTENDO ? PAD_PIC_NINTENDO
+              : family == PROMPTS_PS ? (gt == SDL_GAMEPAD_TYPE_PS4 || gt == SDL_GAMEPAD_TYPE_PS3 ? PAD_PIC_PS4 : PAD_PIC_PS5)
+                                     : PAD_PIC_XBOX;
+    if (plat_xchg32(&pad_picture, pic) != pic)
+        rt_log("input: the System page's controller picture for this gamepad: %s", input_pad_picture_name(pic));
+#endif
     __atomic_store_n(&pad_layout_stale, 1, __ATOMIC_RELEASE);
     // A Switch Pro Controller or a Joy-Con with rumble gets the game's two bands per side (hd_send) until it refuses them.
     // Only Nintendo's own (vendor 057e: Joy-Con L 2006, R 2007, the pair SDL combines 2008, Pro Controller 2009,
@@ -857,7 +878,8 @@ static void binds_refresh(void) {
 
 // REKARINA_TEST_PAD=<lx>,<ly>,<rx>,<ry>[,<kind>] (test runs): an SDL virtual gamepad whose sticks rest at these raw SDL axis
 // values (-32768..32767, down is +y), attached before the first scan so it is the gamepad the game reads: drift and full
-// deflection go through the same mapping and dead zone as a real pad. kind (ps5, ps4, switch, xbox) gives it that
+// deflection go through the same mapping and dead zone as a real pad. kind (ps5, ps4, switch, xbox, and Valve's deck, sc
+// for the Steam Controller of 2026 and sc1 for the one of 2015) gives it that
 // controller's USB ids, so SDL reports its type and the automatic prompts follow it (a check of the prompt sets without
 // the pads). It takes rumble, trigger rumble and effect packets: each call is counted, and a line at most every 2 s says
 // what arrived (the calls, the strongest motor values, the Switch packets that were not at rest), so a run shows what a
@@ -944,6 +966,8 @@ static void test_pad_attach(void) {
     static const struct { const char *kind; Uint16 vendor, product; const char *name; } ids[] = {
         {"ps5", 0x054c, 0x0ce6, "DualSense Wireless Controller"}, {"ps4", 0x054c, 0x09cc, "PS4 Controller"},
         {"switch", 0x057e, 0x2009, "Pro Controller"}, {"xbox", 0x045e, 0x0b13, "Xbox Wireless Controller"},
+        {"deck", 0x28de, 0x1205, "Steam Deck"}, {"sc", 0x28de, 0x1302, "Steam Controller"},
+        {"sc1", 0x28de, 0x1102, "Steam Controller"},
     };
     for (size_t i = 0; i < sizeof ids / sizeof *ids; i++)
         if (!strcmp(kind, ids[i].kind)) d.vendor_id = ids[i].vendor, d.product_id = ids[i].product, d.name = ids[i].name;
@@ -1533,6 +1557,8 @@ int input_pad_label(int pad_id) {
 }
 
 int input_pad_family(void) { return (int)__atomic_load_n(&pad_family, __ATOMIC_RELAXED); }
+
+int input_pad_picture(void) { return (int)__atomic_load_n(&pad_picture, __ATOMIC_RELAXED); }
 
 int input_pad_in_use(void) {
     return input_pad_family() >= 0 && __atomic_load_n(&prompt_dev, __ATOMIC_RELAXED) != DEV_KBM;

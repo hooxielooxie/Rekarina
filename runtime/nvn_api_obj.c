@@ -961,7 +961,9 @@ NVN_API(nvnQueuePresentTexture) {
     res_fixed_present();   // frame_rate.c: the fixed scene scale
     {
         int romfs_prompts_live(void);   // romfs.c: a changed prompts setting, without a restart
+        void romfs_pads_live(void);     // romfs.c: and the System page's controller picture
         romfs_prompts_live();
+        romfs_pads_live();
     }
     NVN_BLOCKING();
     frame_start_present();   // frame_start.c: the presenting thread
