@@ -2392,6 +2392,7 @@ static void pipe_worker(void *arg) {
     int me = (int)(intptr_t)arg;
     plat_mutex_lock(&P.lock);
     for (;;) {
+        gfx_shader_code_release();   // between two jobs: no shader code pointer is held
         // With 3 or more workers one never takes low-queue work, so a waiting draw's library starts at once
         // (not with REKARINA_PIPE_WAIT=draw). While the entry step's builders own the low queue (K.pw), none takes it:
         // they note what they hand the driver in the entry step's journal (vk_pipeline_prewarm).
@@ -3111,7 +3112,7 @@ static void mesh_log_slow(const GfxShader *const sh[3], int mesh, double ms) {
         if (!sh[i]) continue;
         const uint8_t *k8 = gfx_shader_key(sh[i]);
         for (int j = 0; j < 8; j++) snprintf(hx[i] + 2 * j, 3, "%02x", k8[j]);
-        gfx_shader_spirv(sh[i], &w[i]);
+        w[i] = gfx_shader_words(sh[i]);
     }
     rt_log("vk_pipeline: %s pipeline took %.0f ms (shader keys %s %s %s, SPIR-V words %llu %llu %llu)",
            mesh ? "mesh" : "geometry", ms, hx[0], hx[1], hx[2], (unsigned long long)w[0], (unsigned long long)w[1],
@@ -3123,6 +3124,7 @@ static void mesh_worker(void *arg) {
     plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);   // the guest's six cores keep running while the driver compiles
     plat_mutex_lock(&P.lock);
     for (;;) {
+        gfx_shader_code_release();   // between two jobs
         while (!MJ.head) plat_cond_wait(&MJ.work, &P.lock);
         MeshJob *j = MJ.head;
         if (!(MJ.head = j->next)) MJ.tail = NULL;
@@ -3696,7 +3698,7 @@ static uint32_t mk_queue(const uint8_t (*ids)[32], size_t u, const GfxShader **s
             uint64_t w = 0;
             if (!f || !(e.s3[j] = sh[f - ids])) ok = 0;
             else if (skip_listed(r[i].sh[j])) skip = 1;
-            else gfx_shader_spirv(e.s3[j], &w), e.words += w;
+            else w = gfx_shader_words(e.s3[j]), e.words += w;
         }
         if (!ok || skip) {
             ++*(ok ? skipped : dropped);
@@ -4167,6 +4169,7 @@ static void cs_build_thread(void *arg) {
     if (delay < 0) { const char *e = cfg_get("REKARINA_CS_BUILD_DELAY_MS"); delay = e && atoi(e) > 0 ? atoi(e) : 0; }
     if (delay) plat_sleep_ns((uint64_t)delay * 1000000ull);
     VkPipeline pipe = compute_create(j->cs, j->l);
+    gfx_shader_code_release();   // this thread ends with its job
     double ms = now_ms() - j->t0;
     prep_note(PREP_CS, ms < CS_WAIT_MS ? ms : CS_WAIT_MS, ms);   // in play only (prep.c)
     plat_mutex_lock(&P.lock);
@@ -4592,6 +4595,7 @@ static void lb_worker(void *arg) {
     int me = (int)(intptr_t)arg;
     plat_thread_priority(LB_PRIO);
     for (;;) {
+        gfx_shader_code_release();   // between two jobs
         size_t i = (size_t)plat_inc64(&LB.next) - 1;
         if (i >= LB.n || LB.stop) break;
         if (skip_listed(LB.e[i].iid)) {
@@ -5170,6 +5174,7 @@ static void pw_builder(void *arg) {
     int me = (int)(intptr_t)arg;
     plat_mutex_lock(&P.lock);
     for (;;) {
+        gfx_shader_code_release();   // between two jobs
 #ifdef GAME_NS2
         if (MJ.head) {
             MeshJob *j = MJ.head;

@@ -97,7 +97,14 @@ size_t gfx_shader_warm_list(GfxWarmEnt **out);              // malloc'd; recorde
 // Disk-cache load the caller owns (*owned 1: release it), or the memory cache's entry (*owned 0). NULL if not cached.
 const GfxShader *gfx_shader_load_private(const uint8_t iid[32], int *owned);
 void gfx_shader_release_private(const GfxShader *s);
+// The shader's SPIR-V. A cached shader's words may be parked (gfx_shader.c "Shader code parked"): the call unpacks
+// them and pins them for the calling thread until its next gfx_shader_code_release, which a thread calls only when
+// it holds no pointer this function gave it (the pipeline builders, between two jobs). gfx_shader_park_start starts
+// the thread that parks what no one read for a while; before it nothing is parked.
 const uint32_t *gfx_shader_spirv(const GfxShader *s, uint64_t *words);
+void gfx_shader_code_release(void);
+void gfx_shader_park_start(void);
+uint64_t gfx_shader_words(const GfxShader *s);             // the SPIR-V's size in words, without unpacking it
 // A shader of the runtime's own (SPIR-V and a .res.json text as the translator writes them), outside the cache and
 // never freed; its key is the sha256 of both. NULL when the SPIR-V is malformed.
 const GfxShader *gfx_shader_own(const uint32_t *spirv, uint64_t words, const char *res_json);

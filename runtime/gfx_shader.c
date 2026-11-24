@@ -82,7 +82,12 @@ struct GfxShader {
     struct GfxShader *next;
     uint8_t key[32];
     uint8_t iid[32];                                       // input id (see the keys at the top)
-    uint32_t *spirv;
+    uint32_t *spirv;               // NULL while parked (gfx_shader_spirv unpacks zcode)
+    uint8_t *zcode;                // the words packed with zstd, made at the first parking and kept
+    uint32_t zsize;
+    volatile int32_t pins;         // readers of spirv (gfx_shader_spirv); PARK_BUSY while it is being parked
+    volatile uint32_t code_used;   // park_now_s of the last reader, 0 never
+    uint8_t parkable;              // in the memory cache (mem_insert): never freed in a game run
     uint8_t dbg;                   // DEBUG-UVDEBUG: the module was patched to write (u, v, alpha)
     uint64_t words;
     char *reflection;                                      // the service's .res.json text, parsed into the fields below
@@ -848,7 +853,7 @@ static GfxShader *mem_find(const uint8_t key[32]) {
 static void shader_free(GfxShader *s) {
     for (int k = 0; k < GFX_RES_KINDS; k++) free(s->res[k]);
     if (s->ndc_twin) free(s->ndc_twin->spirv), free(s->ndc_twin);   // (its reflection is s's)
-    free(s->spirv), free(s->reflection), free(s);
+    free(s->spirv), free(s->zcode), free(s->reflection), free(s);
 }
 
 static void reflect(GfxShader *s);
@@ -863,6 +868,7 @@ static GfxShader *mem_insert(GfxShader *s) {
         shader_free(s);
         s = r;
     } else {
+        s->parkable = 1;
         s->next = *head;
         *head = s;
         n_keys++;
@@ -3409,15 +3415,160 @@ void gfx_shader_prewarm(const uint8_t (*iids)[32], size_t n, const GfxShader **o
         uint64_t n = 0, spv = 0, refl = 0;
         plat_mutex_lock_shared(&cache_lock);
         for (int i = 0; i < BUCKETS; i++)
-            for (const GfxShader *s = buckets[i]; s; s = s->next) n++, spv += s->words * 4, refl += s->reflection_size;
+            for (const GfxShader *s = buckets[i]; s; s = s->next) n++, spv += s->spirv ? s->words * 4 : 0, refl += s->reflection_size;
         plat_mutex_unlock_shared(&cache_lock);
         rt_log("gfx_shader: memory cache after the prewarm: %llu shaders, %.1f MiB of SPIR-V, %.1f MiB of reflection text",
                (unsigned long long)n, spv / 1048576.0, refl / 1048576.0);
     }
 }
-const uint32_t *gfx_shader_spirv(const GfxShader *s, uint64_t *words) {
+// ---- Shader code parked (REKARINA_CODE_PARK, default 1)
+// The memory cache holds every shader the pipeline keys name, and until 2026-11-24 each kept its SPIR-V for the whole
+// run: 1,069 MiB on a player's 16 GB laptop ("memory cache after the prewarm"), all of it commit and most of it
+// working set, kept for pipeline builds that may come: a build reads the words for a moment and the driver keeps its
+// own copy. Now a cached shader whose words no one read for PARK_IDLE_S seconds is parked: the words are packed once
+// with zstd (level 1; the pack's own ratio for these modules is about 6:1), kept packed and freed; the next reader
+// unpacks them (a 100 KiB module in a fraction of a millisecond, beside a build of milliseconds to seconds).
+// - gfx_shader_spirv pins the shader for the calling thread and notes it in the thread's list; nothing parks a pinned
+//   shader. gfx_shader_code_release drops the calling thread's pins: the pipeline builders call it between two jobs,
+//   when no pointer is held. A thread that never calls it (a debug reader on the replay thread) keeps its shaders
+//   unpacked for good, as before; so does a thread whose list is full.
+// - The parking thread (gfx_shader_park_start, after the entry step) walks the cache, takes its lock only to collect
+//   candidates, and parks them outside it: a cached shader is never freed in a game run.
+// - Shaders outside the cache (private loads, the runtime's own, depth-conversion twins) are never parked.
+// REKARINA_CODE_PARK=0: every shader keeps its words, as before.
+#define PARK_BUSY (-1)
+#define PARK_IDLE_S 20u
+static int park_on_ = -1;
+static PlatMutex park_lock = PLAT_MUTEX_INIT;   // unpacking, one shader at a time
+static volatile int64_t park_n, park_raw, park_packed, park_unpacks, park_unpack_ns, park_made;
+static _Thread_local struct { GfxShader **s; int n, cap; } park_pins;   // the calling thread's pins (never freed: a thread's few KiB)
+static int park_on(void) {
+    if (park_on_ < 0) park_on_ = rt_knob("CODE_PARK", "1") != 0;
+    return park_on_;
+}
+static uint32_t park_now_s(void) { return (uint32_t)(plat_now_ms() / 1000u) + 1; }
+
+const uint32_t *gfx_shader_spirv(const GfxShader *cs, uint64_t *words) {
+    GfxShader *s = (GfxShader *)cs;
     if (words) *words = s->words;
-    return s->spirv;
+    if (!s->parkable || !park_on()) return s->spirv;
+    for (;;) {
+        int32_t p = __atomic_load_n(&s->pins, __ATOMIC_ACQUIRE);
+        if (p == PARK_BUSY) { plat_yield(); continue; }   // being parked: a fraction of a millisecond
+        if (__atomic_compare_exchange_n(&s->pins, &p, p + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
+    }
+    __atomic_store_n(&s->code_used, park_now_s(), __ATOMIC_RELAXED);
+    if (park_pins.n == park_pins.cap) {
+        int cap = park_pins.cap ? park_pins.cap * 2 : 64;
+        GfxShader **g = realloc(park_pins.s, sizeof *g * (size_t)cap);
+        if (g) park_pins.s = g, park_pins.cap = cap;
+    }
+    if (park_pins.n < park_pins.cap) park_pins.s[park_pins.n++] = s;   // no memory for the list: the pin stays for good
+    uint32_t *w = __atomic_load_n(&s->spirv, __ATOMIC_ACQUIRE);
+    if (!w) {
+        uint64_t t0 = plat_now_ns();
+        plat_mutex_lock(&park_lock);
+        if (!(w = s->spirv)) {
+            size_t bytes = (size_t)s->words * 4;
+            if (!(w = malloc(bytes))) rt_fatal("gfx_shader: out of memory (a parked shader's %zu bytes)", bytes);
+            size_t got = ZSTD_decompress(w, bytes, s->zcode, s->zsize);
+            if (ZSTD_isError(got) || got != bytes)
+                rt_fatal("gfx_shader: a parked shader does not unpack (%zu of %zu bytes)", ZSTD_isError(got) ? (size_t)0 : got, bytes);
+            __atomic_store_n(&s->spirv, w, __ATOMIC_RELEASE);
+            plat_add64(&park_n, -1), plat_add64(&park_raw, -(int64_t)bytes);
+            plat_add64(&park_unpacks, 1), plat_add64(&park_unpack_ns, (int64_t)(plat_now_ns() - t0));
+        }
+        plat_mutex_unlock(&park_lock);
+    }
+    return w;
+}
+
+uint64_t gfx_shader_words(const GfxShader *s) { return s->words; }   // the size alone: nothing is unpacked or pinned
+
+void gfx_shader_code_release(void) {
+    for (int i = 0; i < park_pins.n; i++) __atomic_sub_fetch(&park_pins.s[i]->pins, 1, __ATOMIC_RELEASE);
+    park_pins.n = 0;
+}
+
+static int park_one(GfxShader *s, uint32_t now) {   // the parking thread; 1 when it parked s
+    if (!s->spirv || __atomic_load_n(&s->pins, __ATOMIC_ACQUIRE) != 0 ||
+        now - __atomic_load_n(&s->code_used, __ATOMIC_RELAXED) < PARK_IDLE_S)
+        return 0;
+    int32_t free_ = 0;
+    if (!__atomic_compare_exchange_n(&s->pins, &free_, PARK_BUSY, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;
+    size_t bytes = (size_t)s->words * 4;
+    int ok = 1;
+    if (!s->zcode) {
+        size_t cap = ZSTD_compressBound(bytes);
+        uint8_t *z = malloc(cap);
+        size_t n = z ? ZSTD_compress(z, cap, s->spirv, bytes, 1) : 0;
+        if (!z || ZSTD_isError(n) || n >= bytes || n > UINT32_MAX) free(z), ok = 0;   // does not pack: it stays as it is
+        else {
+            uint8_t *fit = realloc(z, n);
+            s->zcode = fit ? fit : z, s->zsize = (uint32_t)n;
+            plat_add64(&park_packed, (int64_t)n), plat_add64(&park_made, 1);
+        }
+    }
+    if (ok) {
+        uint32_t *old = s->spirv;
+        __atomic_store_n(&s->spirv, NULL, __ATOMIC_RELEASE);
+        free(old);
+        plat_add64(&park_n, 1), plat_add64(&park_raw, (int64_t)bytes);
+    } else {
+        s->parkable = 0;
+    }
+    __atomic_store_n(&s->pins, 0, __ATOMIC_RELEASE);
+    return ok;
+}
+
+static void park_main(void *arg) {
+    (void)arg;   // at normal priority: a reader spins while a shader is being parked, so this thread must not be starved
+    int64_t said = -1;
+    uint32_t said_s = 0;
+    int sweep = 0;
+    {   // REKARINA_CODE_PARK_DELAY_S=<s> (a test): the first sweep waits that long, so that it runs in a scene at rest and
+        // the commit line around it shows what the parking gives back
+        const char *e = cfg_get("REKARINA_CODE_PARK_DELAY_S");
+        if (e && atoi(e) > 0) plat_sleep_ms((uint32_t)atoi(e) * 1000u);
+    }
+    for (;;) {
+        plat_sleep_ms(2000);
+        uint32_t now = park_now_s();
+        double proc0 = 0, proc1 = 0, used, limit;
+        int64_t raw0 = park_raw;
+        if (!sweep) plat_commit_info(&proc0, &used, &limit);
+        for (int b = 0; b < BUCKETS; b++) {
+            GfxShader *c[32];
+            int n = 0;
+            plat_mutex_lock_shared(&cache_lock);
+            for (GfxShader *s = buckets[b]; s && n < 32; s = s->next)
+                if (s->parkable && s->spirv && !s->pins && now - s->code_used >= PARK_IDLE_S) c[n++] = s;
+            plat_mutex_unlock_shared(&cache_lock);
+            int did = 0;
+            for (int i = 0; i < n; i++) did += park_one(c[i], now);
+            if (did) plat_sleep_ms(1);   // a few hundred microseconds of packing at a time, then the core goes back
+        }
+        if (!sweep++ && park_raw > raw0) {   // the first sweep takes what the entry step never read: the process's commit around it
+            plat_commit_info(&proc1, &used, &limit);
+            rt_log("gfx_shader: shader code parked, the first sweep: %.1f MiB of SPIR-V freed in %.1f s; the process's commit %.0f MB "
+                   "before it, %.0f MB after", (park_raw - raw0) / 1048576.0, (double)(park_now_s() - now), proc0, proc1);
+        }
+        int64_t pn = park_n;
+        if (pn != said && now - said_s >= 30) {
+            said = pn, said_s = now;
+            int64_t u = park_unpacks;
+            rt_log("gfx_shader: shader code parked: %lld shaders, %.1f MiB of SPIR-V freed, %.1f MiB kept packed for %lld "
+                   "shaders; unpacked again so far %lld times, %.3f ms each (REKARINA_CODE_PARK)", (long long)pn,
+                   park_raw / 1048576.0, park_packed / 1048576.0, (long long)park_made, (long long)u,
+                   u ? park_unpack_ns / 1e6 / (double)u : 0.0);
+        }
+    }
+}
+
+void gfx_shader_park_start(void) {
+    static int32_t started;
+    if (!park_on() || plat_xchg32(&started, 1)) return;
+    if (!plat_thread_spawn(park_main, NULL, "shader code park", 0)) rt_log("gfx_shader: the parking thread did not start: shader code stays unpacked");
 }
 
 int gfx_shader_stage(const GfxShader *s) { return s->stage; }

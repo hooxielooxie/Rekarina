@@ -416,6 +416,8 @@ static void prewarm_main(void *arg) {
     (void)arg;
     vk_pipeline_prewarm();
     vk_pipeline_cache_drop();
+    gfx_shader_code_release();   // what this thread read for the entry step
+    gfx_shader_park_start();     // the entry step is done: shader code no build reads is parked from now on
     const char *prep = cfg_get("REKARINA_TEST_PREPARE_SHADERS");   // Task 2.3 test hook; Task 2.6 builds the preparation
     if (prep && !strcmp(prep, "1")) {
         int cpus = (int)plat_cpu_usable();
@@ -504,7 +506,7 @@ void rt_boot(void) {
     hostfn_seal();
     uint64_t held = plat_now_ms();
     if (warm) prep_wait(warm);
-    else vk_pipeline_prewarm(), vk_pipeline_cache_drop();
+    else vk_pipeline_prewarm(), vk_pipeline_cache_drop(), gfx_shader_code_release(), gfx_shader_park_start();
     vk_dlaa_warm();   // after the prewarm, whose thread brings NGX up: the first DLSS feature's seconds leave the game
     if (boot_process_priority) plat_process_priority(boot_process_priority);
     held = plat_now_ms() - held;
