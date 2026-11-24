@@ -351,6 +351,7 @@ static const char *missing_required(VkPhysicalDevice pd) {
     return miss;
 }
 
+static int g_gfx_sparse;   // the graphics queue family takes vkQueueBindSparse
 // Graphics+compute family that can present to the window.
 static uint32_t find_gfx_family(VkPhysicalDevice pd, const VkQueueFamilyProperties *qp, uint32_t nq) {
     for (uint32_t i = 0; i < nq; i++)
@@ -444,6 +445,7 @@ again:
     vkGetPhysicalDeviceQueueFamilyProperties(g_vk.phys, &nq, qp);
     g_vk.gfx_family = find_gfx_family(g_vk.phys, qp, nq);
     g_gfx_queues = qp[g_vk.gfx_family].queueCount;
+    g_gfx_sparse = (qp[g_vk.gfx_family].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) != 0;
     g_vk.xfer_family = g_vk.gfx_family;
     g_vk.awb_family = UINT32_MAX;
     for (uint32_t i = 0; i < nq; i++)   // a compute-only family (async compute; the async write-back runs there)
@@ -776,6 +778,9 @@ static int create_device(void) {
     }
 #endif
     g_vk.has_buffer_device_address = c->f12.bufferDeviceAddress;
+    // sparse buffers with memory per piece (vk_memory.c "Partial mirrors"): the two features, enabled with every other
+    // the device reports, and a graphics queue that takes binds
+    g_vk.has_sparse_buffer = h->sparseBinding && h->sparseResidencyBuffer && g_gfx_sparse;
     g_vk.has_astc_ldr = h->textureCompressionASTC_LDR;
     {
         const char *e = cfg_get("REKARINA_FEEDBACK");

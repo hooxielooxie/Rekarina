@@ -34,7 +34,7 @@ typedef struct VkCtx {
     int validation;                         // layer active
     int has_custom_border_color, has_eds, has_eds2, has_eds3, has_vertex_input_dynamic_state,
         has_conditional_rendering, has_transform_feedback, has_provoking_vertex, has_device_fault, has_memory_budget,
-        has_robustness2, has_buffer_device_address, has_fragment_shader_interlock, has_buffer_marker,
+        has_robustness2, has_sparse_buffer, has_buffer_device_address, has_fragment_shader_interlock, has_buffer_marker,
         has_nv_checkpoints,                 // VK_NV_device_diagnostic_checkpoints (REKARINA_PASS_CRUMBS=1, vk_crumbs.c)
         has_astc_ldr,                       // textureCompressionASTC_LDR (enabled when reported)
         has_calibrated,                     // VK_KHR/EXT_calibrated_timestamps (GPU idle split in the perf line)
@@ -329,10 +329,15 @@ void vk_mem_pick(VkMemSpan *sp);
 #define VK_MEM_USE(sp) do { if (vk_mirror_on && (sp).pool) vk_mem_use(&(sp)); } while (0)
 // DEBUG-MIRCENSUS (REKARINA_MIRROR_CENSUS=1, vk_memory.c cen_log): the bytes a binding covers, and a texture's storage.
 extern int vk_mircen;
-void vk_mem_census_use(const VkMemSpan *sp, uint64_t n);
+void vk_mem_census_use(VkMemSpan *sp, uint64_t n);
 void vk_mem_census_tex(uint64_t addr, uint64_t size);
 void vk_mem_census_decl(uint64_t addr, uint64_t size);
 #define VK_MEM_CENSUS(sp, n) do { if (__builtin_expect(vk_mircen, 0) && (sp).pool) vk_mem_census_use(&(sp), (n)); } while (0)
+// The same call under the name its second job has: [sp.offset, sp.offset + n) of sp.buffer is about to be read or
+// written by the GPU. A partial mirror (vk_memory.c "Partial mirrors") gets memory under those pieces, or sp.buffer
+// becomes the import buffer when it cannot. After VK_MEM_USE / VK_MEM_PICK, before sp.buffer is used.
+#define VK_MEM_RANGE(sp, n) VK_MEM_CENSUS(sp, n)
+void vk_mem_sparse_flush(void);
 #define VK_MEM_PICK(sp) do { if (vk_mirror_on && (sp).pool) vk_mem_pick(&(sp)); } while (0)
 // Both return 1 when the write lands in a VRAM mirror and goes back to guest memory whole (a plain copy at the end of
 // the submission): the mirror then holds those bytes, and the fence's report is vk_gpu_written_mirror.

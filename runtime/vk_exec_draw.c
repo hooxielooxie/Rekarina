@@ -4485,8 +4485,9 @@ static uint32_t mo_vertex_buffers(VkExec *ex) {
         VkMemSpan sp;
         if (!r->address || !vk_mem_resolve(r->address, 1, &sp)) continue;
         VK_MEM_USE(sp);
-        v->b[b] = sp.buffer, v->o[b] = sp.offset, v->sz[b] = r->size && r->size < sp.avail ? r->size : sp.avail;
-        VK_MEM_CENSUS(sp, v->sz[b]);
+        v->sz[b] = r->size && r->size < sp.avail ? r->size : sp.avail;
+        VK_MEM_RANGE(sp, v->sz[b]);
+        v->b[b] = sp.buffer, v->o[b] = sp.offset;
     }
     memcpy(MQ.vin, ex->vbuf, sizeof MQ.vin);
     MQ.vgen = gen;
@@ -6483,6 +6484,7 @@ static void op_update_ub(VkExec *ex, const p_update_ub *u) {
     VkDeviceSize o;
     memcpy(scratch(ex, u->size, &b, &o), u->data, u->size);
     VK_MEM_PICK(sp);
+    VK_MEM_RANGE(sp, u->size);
     VkBufferCopy cp = {o, sp.offset, u->size};
     vkCmdCopyBuffer(ex->cb, b, sp.buffer, 1, &cp);
     // Chunks of a draw stretch may still be recording (vk_exec.c par_join_op: an update no longer waits for them): the
