@@ -96,6 +96,7 @@
  "cleanup.ini_failed": "{ini_file}를 쓸 수 없습니다: {detail}",
  "warn.lang_needs_fonts": "{lang} 텍스트에는 Switch 시스템 글꼴이 필요한데 제공되지 않았습니다. 글꼴을 추가하기 전에는 이 언어로 게임이 시작되지 않습니다. 펌웨어 폴더(Contents/registered)를 선택하거나 docs/installer.md의 \"Switch system fonts\"를 참고하세요.",
  "warn.npdm_differs": "main.npdm이 기준 {version} 덤프와 다릅니다. 코드 모듈만 사용합니다.",
+ "warn.disk_space_wine": "{path}: 여유 공간이 {free_gb} GB로 보고되지만 {need_gb} GB가 필요합니다. Wine이나 Proton에서는 이것이 폴더가 있는 디스크가 아니라 드라이브 전체의 여유 공간이므로(Z:는 Linux 파일 시스템의 루트) 설치를 계속합니다. 그 디스크에 공간이 충분한지 확인하세요.",
  "warn.cheats_skipped": "mods 폴더의 치트 중 게임 코드를 변경하는 치트를 빌드하지 못했습니다. 게임은 해당 치트 없이 설치됩니다. 자세한 내용: {log}",
  "warn.exefs_skipped": "MOD의 ExeFS 패치(.ips, .pchtxt)를 빌드하지 못했습니다. 게임은 해당 패치 없이 설치됩니다. 자세한 내용: {log}",
  "warn.xbox_prompts_failed": "Xbox 또는 PC 버튼 아이콘을 준비하지 못했습니다(종료 코드 {code}). 게임은 Switch 버튼 아이콘을 그대로 사용합니다. 자세한 내용: {log}",

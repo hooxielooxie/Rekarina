@@ -96,6 +96,7 @@
  "cleanup.ini_failed": "無法寫入 {ini_file}：{detail}",
  "warn.lang_needs_fonts": "{lang}的文字需要 Switch 系統字型，但尚未提供。在加入字型之前，遊戲無法以此語言啟動。請選擇韌體資料夾（Contents/registered），或參閱 docs/installer.md 中的「Switch system fonts」。",
  "warn.npdm_differs": "main.npdm 與參考的 {version} 傾印檔不同；只會使用程式碼模組。",
+ "warn.disk_space_wine": "{path}：回報可用 {free_gb} GB，需要 {need_gb} GB。在 Wine 或 Proton 下這是整個磁碟機的可用空間（Z: 是 Linux 檔案系統的根目錄），而不是該資料夾所在磁碟的，因此安裝會繼續；請確認該磁碟有足夠空間。",
  "warn.cheats_skipped": "mods 資料夾中會修改遊戲程式碼的金手指無法建置；遊戲安裝時將不包含它們。詳情：{log}",
  "warn.exefs_skipped": "模組的 ExeFS 補丁（.ips、.pchtxt）無法建置；遊戲安裝時將不包含它們。詳情：{log}",
  "warn.xbox_prompts_failed": "無法準備 Xbox 或 PC 按鍵提示（結束代碼 {code}）；遊戲將保留 Switch 的提示。詳情：{log}",

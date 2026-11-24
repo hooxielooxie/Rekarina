@@ -164,6 +164,28 @@ def run_tool(ctx, step, script, args, parse=None, cwd=None):
     return code, log
 
 
+def under_wine():
+    """True when this Windows Python runs under Wine or Proton (ntdll exports wine_get_version there)."""
+    if os.name != 'nt':
+        return False
+    try:
+        import ctypes
+        return hasattr(ctypes.WinDLL('ntdll'), 'wine_get_version')
+    except (OSError, AttributeError):
+        return False
+
+
+def short_of_space(rep, path, need, free):
+    """Stop the setup for want of room, except under Wine: there the free space a folder reports is its drive's, and the
+    Z: drive is the root of the Linux file system, so every folder under it reported the root partition's 15 GB on a
+    player's PC whose home was on a 1.5 TB disk. The setup then goes on with a warning; a disk that really fills fails
+    the write that does not fit."""
+    if under_wine():
+        rep.warning('warn.disk_space_wine', path=str(path), need_gb=round(need / 1e9, 1), free_gb=round(free / 1e9, 1))
+        return
+    raise InstallError('check.disk_space', path=str(path), need_gb=round(need / 1e9, 1), free_gb=round(free / 1e9, 1))
+
+
 def free_bytes(path):
     """Free bytes on the disk of path (its nearest existing parent) and that parent's device."""
     p = Path(path)
@@ -509,8 +531,7 @@ class Check(Step):
         rep.log(f'unpack: {", ".join(name for name, *_ in jobs)}: {need / GiB:.1f} GiB to write, '
                 f'{free / GiB:.1f} free')
         if need > free:
-            raise InstallError('check.disk_space', path=str(folder), need_gb=round(need / 1e9, 1),
-                               free_gb=round(free / 1e9, 1))
+            short_of_space(rep, folder, need, free)
         for name, path, size, tag in jobs:
             if name in done:
                 continue
@@ -596,8 +617,7 @@ class Check(Step):
                           temp_need=temp_need, temp_free=temp_free, same_disk=dest_dev == temp_dev)
         for path, need, free in ((ctx.dest, dest_need, dest_free), (ctx.temp, temp_need, temp_free)):
             if need > free:
-                raise InstallError('check.disk_space', path=str(path), need_gb=round(need / 1e9, 1),
-                                   free_gb=round(free / 1e9, 1))
+                short_of_space(ctx.reporter, path, need, free)
 
     def versions(self, ctx):
         """Extract both ExeFS into the temp folder (verifying every block) and identify the versions by hash."""

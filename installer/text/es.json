@@ -96,6 +96,7 @@
  "cleanup.ini_failed": "No se puede escribir {ini_file}: {detail}",
  "warn.lang_needs_fonts": "El texto del idioma elegido ({lang}) necesita las fuentes del sistema de Switch, y no se han proporcionado. El juego no arrancará en este idioma hasta que se añadan. Elige la carpeta de firmware (Contents/registered), o consulta «Switch system fonts» en docs/installer.md.",
  "warn.npdm_differs": "main.npdm difiere del volcado de referencia {version}; solo se usan los módulos de código.",
+ "warn.disk_space_wine": "{path}: se informan {free_gb} GB libres y hacen falta {need_gb} GB. Con Wine o Proton es el espacio libre de toda la unidad (Z: es la raíz del sistema de archivos de Linux), no el del disco de la carpeta, así que la instalación sigue; asegúrate de que ese disco tiene sitio.",
  "warn.cheats_skipped": "No se han podido compilar los trucos de la carpeta mods que cambian el código del juego; el juego se instala sin ellos. Detalles: {log}",
  "warn.exefs_skipped": "No se han podido compilar los parches ExeFS de los mods (.ips, .pchtxt); el juego se instala sin ellos. Detalles: {log}",
  "warn.xbox_prompts_failed": "No se han podido preparar los iconos de botones de Xbox o PC (código de salida {code}); el juego conserva los iconos de Switch. Detalles: {log}",

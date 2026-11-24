@@ -96,6 +96,7 @@
  "cleanup.ini_failed": "{ini_file} を書き込めません: {detail}",
  "warn.lang_needs_fonts": "{lang}のテキストにはSwitchのシステムフォントが必要ですが、指定されていません。追加するまで、ゲームはこの言語では起動しません。ファームウェアのフォルダー（Contents/registered）を選ぶか、docs/installer.md の「Switch system fonts」を参照してください。",
  "warn.npdm_differs": "main.npdm が、基準となる {version} のダンプと異なります。コードモジュールだけを使用します。",
+ "warn.disk_space_wine": "{path}: 空き {free_gb} GB と報告されていますが、{need_gb} GB 必要です。Wine や Proton ではこれはドライブ全体の空き容量（Z: は Linux のファイルシステムのルート）で、フォルダーのあるディスクのものではないため、セットアップは続行します。そのディスクに十分な空きがあることを確認してください。",
  "warn.cheats_skipped": "modsフォルダーにある、ゲームコードを変更するチートをビルドできませんでした。ゲームはそれらなしでインストールされます。詳細: {log}",
  "warn.exefs_skipped": "ModのExeFSパッチ（.ips、.pchtxt）をビルドできませんでした。ゲームはそれらなしでインストールされます。詳細: {log}",
  "warn.xbox_prompts_failed": "XboxまたはPCのボタン表示を準備できませんでした（終了コード {code}）。ゲームはSwitchのボタン表示のままになります。詳細: {log}",

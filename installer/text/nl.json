@@ -96,6 +96,7 @@
  "cleanup.ini_failed": "{ini_file} kan niet worden geschreven: {detail}",
  "warn.lang_needs_fonts": "Tekst in het {lang} heeft de systeemlettertypen van de Switch nodig, en die zijn niet opgegeven. Het spel start niet in deze taal totdat ze zijn toegevoegd. Kies de firmwaremap (Contents/registered), of zie \"Switch system fonts\" in docs/installer.md.",
  "warn.npdm_differs": "main.npdm wijkt af van de referentiedump {version}; alleen de codemodules worden gebruikt.",
+ "warn.disk_space_wine": "{path}: er wordt {free_gb} GB vrij gemeld terwijl {need_gb} GB nodig is. Onder Wine of Proton is dat de vrije ruimte van de hele schijfletter (Z: is de root van het Linux-bestandssysteem), niet van de schijf van de map, dus de installatie gaat door; zorg dat die schijf genoeg ruimte heeft.",
  "warn.cheats_skipped": "De cheats uit de modsmap die de code van het spel wijzigen, konden niet worden gebouwd; het spel wordt zonder die cheats geïnstalleerd. Details: {log}",
  "warn.exefs_skipped": "De ExeFS-patches van de mods (.ips, .pchtxt) konden niet worden gebouwd; het spel wordt zonder die patches geïnstalleerd. Details: {log}",
  "warn.xbox_prompts_failed": "De knopsymbolen voor Xbox of PC konden niet worden voorbereid (afsluitcode {code}); het spel houdt de Switch-symbolen. Details: {log}",
