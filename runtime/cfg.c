@@ -51,7 +51,7 @@ static const char *const known[] = {
     "FAST_TEXT", "FULLSCREEN", "FXAA", "GPL", "GPL_DRAW_BUILD", "GPU", "GPU_INDEX", "GPU_NAME", "HDR", "HDR_GAME_NITS", "HDR_HUE", "HDR_TONEMAP", "HEAP_COMMIT",
     "HDR_PEAK_NITS", "HDR_UI_NITS", "HIGHFPS_FIX", "INPUT", "INPUT_RECORD", "INPUT_SCRIPT", "LANG", "LIB_PREBUILD",
     "LIB_PREBUILD_KEEP", "LIB_PREBUILD_THREADS", "LOCALE", "LOD_GUARD", "LSTICK_DEADZONE", "MEMORY", "LINUX_GUEST_MEMORY", "SHADOW_PAGE_PRE", "SHADOW_GMEM_PRE", "MENU_LANG", "MENU_TEST", "MESH_ASYNC",
-    "MESH_GPL", "MESH_WAIT_MS", "MESH_KEYS_DROP", "MESH_LIB_PREPARE", "MESH_COLD", "MESH_ALT_ONLY", "MESH_FS_AHEAD",
+    "MESH_GPL", "MESH_EMULATE", "MESH_WAIT_MS", "MESH_KEYS_DROP", "MESH_LIB_PREPARE", "MESH_COLD", "MESH_ALT_ONLY", "MESH_FS_AHEAD",
     "MENU_CURSOR", "MENU_CURSOR_LOG", "MENU_TEST_DIR", "MENU_TEST_SET", "MINIMAL_LAYOUT", "MIRROR_GAP", "MODS_DIR", "MODS_DISABLED", "MODS_ORDER", "MODS_REBUILD", "MOTION", "GYRO_CALIBRATION", "GYRO_BIAS", "PAD_FOLLOW", "PAD_DRIVER", "CURSOR_HIDE", "BG_MUTE", "MENU_SCRIPT", "KBM_OFF", "MENU_GUIDE", "SCREENSHOT_KEY", "SCREENSHOT_OVERLAY", "TEST_FAULT", "TEST_RAM_MB", "TEST_RESIZE", "PIPE_AUTOSAVE", "REPORT_NO_OPEN", "NO_CRASH_BOX", "MOUSE_MODE", "MOUSE_DIRECT_PATCH", "MOUSE_SENS", "MOUSE_SENS_Y", "MOUSE_INVERT_Y", "MOUSE_RAW", "MOVIE_HOST", "MOVIE_PACE",
     "MVOBJ_ALL", "MVOBJ_BANKS", "MVOBJ_EQUAL", "MVOBJ_EXACT", "MVOBJ_EXEC", "MVOBJ_NOC4", "MVOBJ_ONLY", "MVOBJ_TIMES", "MVPREV_CHECK", "MVPREV_GROW", "MVPREV_SKIP", "MVPREV_TRUST", "MV_CHECK",
     "MV_SURVEY",
@@ -446,6 +446,15 @@ static const ProfileKey DECK[] = {
     {"VK_PRESENT", "fifo"}, {"FPS_LIMIT", "40"},
 #ifdef GAME_OOT
     {"OPERATION_MODE", "handheld"}, {"TEX_QUALITY", "quarter"},
+    // The forest on a Steam Deck (RADV, Mesa 24.3, 4 cores and 8 threads), 1.2.10, the scripted walk, the limiter off: 10.5
+    // fps with the keys above, 27 to 32 with these; neither the mesh emulation alone nor the other keys alone move it
+    // (10.6 and 10.7). The picture at 720 lines with the 3D scene at half of it scaled up by FSR 1, the frame's replay on
+    // its own thread so the GPU is not left waiting for the CPU, six recording threads (four by default; eight were
+    // slower), and the compute emulation of mesh draws: one mesh draw of the lighting pass cost a fixed 14 ms on RADV
+    // whatever its size, under 3 ms emulated. The cost: the emulation changes the forest's fog and light shafts (darker
+    // than the mesh draw's). It is on because 10 fps is not playable; mesh_emulate = 0 in rekarina.ini turns it off.
+    {"GAME_RES", "720"}, {"DLAA", "1"}, {"TAA", "fsr1"}, {"DLSS", "performance"}, {"REPLAY_ASYNC", "1"},
+    {"REPLAY_THREADS", "6"}, {"MESH_EMULATE", "1"},
 #endif
     {NULL, NULL},
 };
