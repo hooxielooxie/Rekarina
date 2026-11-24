@@ -945,8 +945,30 @@ static bool SDLCALL tp_effect(void *user, const void *data, int size) {
     tp_report();
     return true;
 }
+// REKARINA_TEST_PAD_GYRO=<x>,<y>,<z>[,<noise>] (with REKARINA_TEST_PAD): the test gamepad has a gyro and an
+// accelerometer; the gamepad thread sends them each poll (tp_sensors_send): the gyro at that rate (rad/s, SDL's axes)
+// plus up to <noise> either way (default 0.01), the accelerometer a pad lying face up. A run then calibrates the gyro
+// through the real path (the Controls tab's row, a menu script).
+static SDL_Joystick *tp_joy;   // kept open: a virtual joystick's axes are set through an open handle
+static float tp_gyro[4];
+static int tp_gyro_on;
+static bool SDLCALL tp_sensors(void *user, bool enabled) {
+    (void)user, (void)enabled;
+    return true;
+}
+static void tp_sensors_send(void) {
+    static uint32_t seed = 1;
+    float g[3], a[3] = {0, SDL_STANDARD_GRAVITY, 0};
+    for (int i = 0; i < 3; i++) {
+        seed = seed * 1103515245u + 12345u;
+        g[i] = tp_gyro[i] + ((float)(seed >> 16 & 0x7fff) / 32767.0f - 0.5f) * 2 * tp_gyro[3];
+    }
+    Uint64 ts = SDL_GetTicksNS();
+    SDL_SendJoystickVirtualSensorData(tp_joy, SDL_SENSOR_GYRO, ts, g, 3);
+    SDL_SendJoystickVirtualSensorData(tp_joy, SDL_SENSOR_ACCEL, ts, a, 3);
+}
 static void test_pad_attach(void) {
-    static SDL_Joystick *joy;   // kept open: a virtual joystick's axes are set through an open handle
+    SDL_Joystick *joy;
     const char *e = cfg_get("REKARINA_TEST_PAD");
     int v[4];
     if (!e || !*e) return;
@@ -963,6 +985,13 @@ static void test_pad_attach(void) {
     d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
     d.name = "TotK test gamepad";
     d.Rumble = tp_rumble, d.RumbleTriggers = tp_triggers, d.SendEffect = tp_effect;
+    static const SDL_VirtualJoystickSensorDesc sensors[2] = {{SDL_SENSOR_GYRO, 250.0f}, {SDL_SENSOR_ACCEL, 250.0f}};
+    const char *ge = cfg_get("REKARINA_TEST_PAD_GYRO");
+    tp_gyro[3] = 0.01f;
+    if (ge && *ge && sscanf(ge, "%f,%f,%f,%f", &tp_gyro[0], &tp_gyro[1], &tp_gyro[2], &tp_gyro[3]) >= 3) {
+        d.nsensors = 2, d.sensors = sensors, d.SetSensorsEnabled = tp_sensors;
+        tp_gyro_on = 1;
+    }
     static const struct { const char *kind; Uint16 vendor, product; const char *name; } ids[] = {
         {"ps5", 0x054c, 0x0ce6, "DualSense Wireless Controller"}, {"ps4", 0x054c, 0x09cc, "PS4 Controller"},
         {"switch", 0x057e, 0x2009, "Pro Controller"}, {"xbox", 0x045e, 0x0b13, "Xbox Wireless Controller"},
@@ -972,11 +1001,15 @@ static void test_pad_attach(void) {
     for (size_t i = 0; i < sizeof ids / sizeof *ids; i++)
         if (!strcmp(kind, ids[i].kind)) d.vendor_id = ids[i].vendor, d.product_id = ids[i].product, d.name = ids[i].name;
     SDL_JoystickID id = SDL_AttachVirtualJoystick(&d);
-    joy = id ? SDL_OpenJoystick(id) : NULL;
+    tp_joy = joy = id ? SDL_OpenJoystick(id) : NULL;
     if (!joy) {
         rt_log("input: test gamepad not attached (%s)", SDL_GetError());
+        tp_gyro_on = 0;
         return;
     }
+    if (tp_gyro_on)
+        rt_log("input: test gamepad gyro at %.4f %.4f %.4f rad/s (+-%.4f), lying face up", tp_gyro[0], tp_gyro[1],
+               tp_gyro[2], tp_gyro[3]);
     static const SDL_GamepadAxis axes[4] = {SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, SDL_GAMEPAD_AXIS_RIGHTX,
                                             SDL_GAMEPAD_AXIS_RIGHTY};
     for (int i = 0; i < 4; i++)
@@ -1691,6 +1724,71 @@ void input_motion_axes(const float a[3], const float g[3], double acc[3], double
     gyro[2] = g[1];
 }
 
+// The controller the gyro bias belongs to (motion_fusion.c, rekarina.ini gyro_bias): its USB ids and, where it has a
+// serial number, a hash of it, so two pads of one model keep their own ("054c:0ce6/1a2b3c4d"). Gamepad thread.
+static char calib_id[64], calib_name[64];   // under snap_lock: the gamepad whose sensors are set up, for the menu's row
+static int calib_ok;                        // ... and it has a gyro
+static void pad_identity(char *dst, size_t cap) {
+    const char *serial = SDL_GetGamepadSerial(pad);
+    int n = snprintf(dst, cap, "%04x:%04x", SDL_GetGamepadVendor(pad), SDL_GetGamepadProduct(pad));
+    if (serial && *serial && n > 0 && (size_t)n < cap) {
+        uint32_t h = 2166136261u;   // FNV-1a
+        for (const char *c = serial; *c; c++) h = (h ^ (uint8_t)*c) * 16777619u;
+        snprintf(dst + n, cap - (size_t)n, "/%08x", h);
+    }
+}
+
+// On the gamepad thread, for each gamepad the sensors are set up for: the previous controller's bias and any attempt
+// still collecting from it are dropped, and the bias rekarina.ini holds for this one is taken. It is taken with
+// gyro_calibration off too: the switch decides only whether motion_feed takes it off.
+static void pad_bias_select(int has_gyro) {
+    char id[64], name[64];
+    double b[3];
+    pad_identity(id, sizeof id);
+    snprintf(name, sizeof name, "%s", SDL_GetGamepadName(pad) ? SDL_GetGamepadName(pad) : "");
+    int found = has_gyro ? motion_bias_lookup(cfg_get("REKARINA_GYRO_BIAS"), id, b) : 0;
+    motion_bias_set(motion_global(), found > 0 ? b : NULL);
+    plat_mutex_lock(&snap_lock);
+    memcpy(calib_id, id, sizeof id), memcpy(calib_name, name, sizeof name), calib_ok = has_gyro;
+    plat_mutex_unlock(&snap_lock);
+    if (found > 0)
+        rt_log("input: gyro bias of %s (%s) from rekarina.ini: %.5f %.5f %.5f rad/s", name, id, b[0], b[1], b[2]);
+    else if (found < 0)
+        rt_log("input: the gyro_bias entry of %s (%s) in rekarina.ini is not three numbers: it starts uncalibrated", name, id);
+}
+
+void input_motion_calibrate(void) {
+    char id[64], name[64];
+    plat_mutex_lock(&snap_lock);
+    int ok = calib_ok;
+    memcpy(id, calib_id, sizeof id), memcpy(name, calib_name, sizeof name);
+    plat_mutex_unlock(&snap_lock);
+    if (!motion_calibration_enabled()) rt_log("input: calibrate gyro ignored: gyro_calibration is off");
+    else if (!ok || !input_motion_enabled() || !__atomic_load_n(&motion_on, __ATOMIC_RELAXED))
+        rt_log("input: calibrate gyro ignored: %s", !input_motion_enabled() ? "motion is off (REKARINA_MOTION=0)"
+                                                    : "no gamepad with a gyro");
+    else {
+        motion_calibrate_start(motion_global(), id, kern_now_ns());
+        rt_log("input: gyro calibration started on %s (%s): it lies still for a second and a half", name, id);
+    }
+}
+
+int input_motion_calib_ready(void) {
+    plat_mutex_lock(&snap_lock);
+    int ok = calib_ok && snap.on;
+    plat_mutex_unlock(&snap_lock);
+    return ok;
+}
+
+int input_motion_calib_state(char *pad_name, size_t cap) {
+    plat_mutex_lock(&snap_lock);
+    int ok = calib_ok;
+    if (pad_name && cap) snprintf(pad_name, cap, "%s", calib_name);
+    plat_mutex_unlock(&snap_lock);
+    return ok && __atomic_load_n(&motion_on, __ATOMIC_RELAXED) ? motion_calib_poll(motion_global(), kern_now_ns(), NULL)
+                                                               : MOTION_CALIB_NONE;
+}
+
 // On the gamepad thread: (re)enable the sensors when the open gamepad changed; 1 if it has both and they are on.
 static int sensors_ready(void) {
     SDL_JoystickID id = SDL_GetGamepadID(pad);
@@ -1706,6 +1804,7 @@ static int sensors_ready(void) {
                           (double)SDL_GetGamepadSensorDataRate(pad, SDL_SENSOR_ACCEL));
     else rt_log("input: \"%s\" has no gyro and accelerometer: the six-axis sensor reads a controller at rest",
                 SDL_GetGamepadName(pad));
+    pad_bias_select(sensor_ok);
     return sensor_ok;
 }
 
@@ -1730,6 +1829,7 @@ static void pad_main(void *arg) {
         plat_wait_ns(4000000);
         uint64_t now = plat_now_ns() / 1000000u;
         if (now >= next_scan) next_scan = now + RESCAN_MS, scan_pads();
+        if (tp_gyro_on) tp_sensors_send();   // DEBUG-TESTPADGYRO
         SDL_UpdateGamepads();
         pad_follow_press();
         int on = pad && SDL_GamepadConnected(pad);

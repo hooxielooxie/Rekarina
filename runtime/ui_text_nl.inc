@@ -227,6 +227,13 @@
     [UI_MENU_CHANNELS_AUTO] = "Automatisch", [UI_MENU_CHANNELS_STEREO] = "Stereo", [UI_MENU_CHANNELS_51] = "5.1 surround",
 
     [UI_MENU_MOTION] = "Bewegingsbesturing", [UI_MENU_MOTION_DESC] = "Richten met de gyroscoop van de controller.",
+    [UI_MENU_GYRO_CALIBRATE] = "Gyroscoop kalibreren",
+    [UI_MENU_GYRO_CALIBRATE_DESC] = "Verschuift het richten terwijl de controller stil ligt, dan leest de gyroscoop in rust een kleine draaiing. Leg de controller op tafel, kies dit en laat hem twee seconden liggen: de draaiing wordt gemeten en vanaf dan afgetrokken, opgeslagen voor deze controller.",
+    [UI_MENU_GYRO_CALIBRATE_NOTE] = "Vereist een controller met gyroscoop",
+    [UI_MENU_GYRO_CALIBRATE_WAIT] = "Meten, niet bewegen",
+    [UI_MENU_GYRO_CALIBRATED] = "%s, gekalibreerd",
+    [UI_MENU_GYRO_CALIBRATE_FAILED] = "Geen gyroscoopwaarden",
+    [UI_MENU_GYRO_CALIBRATE_MOVED] = "Hij bewoog, probeer opnieuw",
     [UI_MENU_VIBRATION] = "Trillen",
     [UI_MENU_VIBRATION_AUTO] = "Automatisch", [UI_MENU_VIBRATION_BASIC] = "Eenvoudig", [UI_MENU_VIBRATION_OFF] = "Uit",
     [UI_MENU_VIBRATION_DESC] = "Automatisch: de fijne trillingen van het spel waar de "

@@ -226,6 +226,13 @@
     [UI_MENU_CHANNELS_AUTO] = "Automatico", [UI_MENU_CHANNELS_STEREO] = "Stereo", [UI_MENU_CHANNELS_51] = "Surround 5.1",
 
     [UI_MENU_MOTION] = "Comandi di movimento", [UI_MENU_MOTION_DESC] = "Mira con il giroscopio del controller.",
+    [UI_MENU_GYRO_CALIBRATE] = "Calibra giroscopio",
+    [UI_MENU_GYRO_CALIBRATE_DESC] = "Se la mira si sposta con il controller fermo, il suo giroscopio legge una piccola rotazione a riposo. Appoggia il controller su un tavolo, seleziona questa voce e lascialo per due secondi: la rotazione viene misurata e da allora sottratta, salvata per questo controller.",
+    [UI_MENU_GYRO_CALIBRATE_NOTE] = "Serve un controller con giroscopio",
+    [UI_MENU_GYRO_CALIBRATE_WAIT] = "Misurazione, tienilo fermo",
+    [UI_MENU_GYRO_CALIBRATED] = "%s, calibrato",
+    [UI_MENU_GYRO_CALIBRATE_FAILED] = "Nessuna lettura del giroscopio",
+    [UI_MENU_GYRO_CALIBRATE_MOVED] = "Si è mosso, riprova",
     [UI_MENU_VIBRATION] = "Vibrazione",
     [UI_MENU_VIBRATION_AUTO] = "Automatica", [UI_MENU_VIBRATION_BASIC] = "Semplice", [UI_MENU_VIBRATION_OFF] = "Disattivata",
     [UI_MENU_VIBRATION_DESC] = "Automatica: la vibrazione dettagliata del gioco dove il "

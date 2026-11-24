@@ -266,6 +266,13 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_CHANNELS_AUTO] = "Automatic", [UI_MENU_CHANNELS_STEREO] = "Stereo", [UI_MENU_CHANNELS_51] = "5.1 surround",
 
     [UI_MENU_MOTION] = "Motion controls", [UI_MENU_MOTION_DESC] = "Aiming with the controller's gyroscope.",
+    [UI_MENU_GYRO_CALIBRATE] = "Calibrate gyro",
+    [UI_MENU_GYRO_CALIBRATE_DESC] = "If the aim drifts while the controller lies still, its gyro reads a small turn at rest. Put the controller on a table, select this and leave it for two seconds: the turn is measured and taken off from then on, saved for this controller.",
+    [UI_MENU_GYRO_CALIBRATE_NOTE] = "Needs a controller with a gyro",
+    [UI_MENU_GYRO_CALIBRATE_WAIT] = "Measuring, keep it still",
+    [UI_MENU_GYRO_CALIBRATED] = "%s, calibrated",
+    [UI_MENU_GYRO_CALIBRATE_FAILED] = "No gyro readings",
+    [UI_MENU_GYRO_CALIBRATE_MOVED] = "It moved, try again",
     [UI_MENU_VIBRATION] = "Vibration",
     [UI_MENU_VIBRATION_AUTO] = "Auto", [UI_MENU_VIBRATION_BASIC] = "Basic", [UI_MENU_VIBRATION_OFF] = "Off",
     [UI_MENU_VIBRATION_DESC] = "Auto: the game's fine vibration where the controller can "
@@ -889,6 +896,13 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
     [UI_MENU_CHANNELS_AUTO] = "Автоматически", [UI_MENU_CHANNELS_STEREO] = "Стерео", [UI_MENU_CHANNELS_51] = "Объёмный 5.1",
 
     [UI_MENU_MOTION] = "Управление движением", [UI_MENU_MOTION_DESC] = "Прицеливание гироскопом контроллера.",
+    [UI_MENU_GYRO_CALIBRATE] = "Калибровка гироскопа",
+    [UI_MENU_GYRO_CALIBRATE_DESC] = "Если прицел уплывает, когда контроллер лежит неподвижно, его гироскоп показывает небольшой поворот в покое. Положите контроллер на стол, выберите этот пункт и не трогайте две секунды: поворот будет измерен и с этого момента вычитается; значение сохраняется для этого контроллера.",
+    [UI_MENU_GYRO_CALIBRATE_NOTE] = "Нужен контроллер с гироскопом",
+    [UI_MENU_GYRO_CALIBRATE_WAIT] = "Измерение, не двигайте",
+    [UI_MENU_GYRO_CALIBRATED] = "%s, откалиброван",
+    [UI_MENU_GYRO_CALIBRATE_FAILED] = "Нет данных гироскопа",
+    [UI_MENU_GYRO_CALIBRATE_MOVED] = "Контроллер двигался, попробуйте ещё раз",
     [UI_MENU_VIBRATION] = "Вибрация",
     [UI_MENU_VIBRATION_AUTO] = "Авто", [UI_MENU_VIBRATION_BASIC] = "Простая", [UI_MENU_VIBRATION_OFF] = "Выкл.",
     [UI_MENU_VIBRATION_DESC] = "Авто: тонкая вибрация игры там, где контроллер её умеет "
@@ -1397,6 +1411,13 @@ static const char *const text_pt_br[UI_TEXT_COUNT] = {
     [UI_MENU_VOLUME] = "Volume", [UI_MENU_VOLUME_DESC] = "Volume geral do jogo.",
 
     [UI_MENU_MOTION] = "Controles de movimento", [UI_MENU_MOTION_DESC] = "Mirar com o giroscópio do controle.",
+    [UI_MENU_GYRO_CALIBRATE] = "Calibrar giroscópio",
+    [UI_MENU_GYRO_CALIBRATE_DESC] = "Se a mira se desloca com o controle parado, o giroscópio dele lê um pequeno giro em repouso. Coloque o controle sobre uma mesa, selecione isto e deixe-o por dois segundos: o giro é medido e descontado a partir de então, salvo para este controle.",
+    [UI_MENU_GYRO_CALIBRATE_NOTE] = "Requer um controle com giroscópio",
+    [UI_MENU_GYRO_CALIBRATE_WAIT] = "Medindo, não mexa",
+    [UI_MENU_GYRO_CALIBRATED] = "%s, calibrado",
+    [UI_MENU_GYRO_CALIBRATE_FAILED] = "Sem leituras do giroscópio",
+    [UI_MENU_GYRO_CALIBRATE_MOVED] = "Ele se moveu, tente de novo",
     [UI_MENU_VIBRATION] = "Vibração",
     [UI_MENU_VIBRATION_AUTO] = "Automática", [UI_MENU_VIBRATION_BASIC] = "Básica", [UI_MENU_VIBRATION_OFF] = "Desligada",
     [UI_MENU_VIBRATION_DESC] = "Automática: a vibração detalhada do jogo onde o controle "
@@ -2096,6 +2117,13 @@ static const char *const text_zh_hans[UI_TEXT_COUNT] = {
     [UI_MENU_VOLUME_DESC] = "游戏的主音量。",
     [UI_MENU_MOTION] = "体感操作",
     [UI_MENU_MOTION_DESC] = "用手柄的陀螺仪瞄准。",
+    [UI_MENU_GYRO_CALIBRATE] = "校准陀螺仪",
+    [UI_MENU_GYRO_CALIBRATE_DESC] = "如果手柄静止放置时准星仍在漂移，说明其陀螺仪在静止时读到了微小的转动。把手柄放在桌上，选择此项并静置两秒：这一转动会被测出并从此扣除，按手柄分别保存。",
+    [UI_MENU_GYRO_CALIBRATE_NOTE] = "需要带陀螺仪的手柄",
+    [UI_MENU_GYRO_CALIBRATE_WAIT] = "正在测量，请保持静止",
+    [UI_MENU_GYRO_CALIBRATED] = "%s，已校准",
+    [UI_MENU_GYRO_CALIBRATE_FAILED] = "没有陀螺仪数据",
+    [UI_MENU_GYRO_CALIBRATE_MOVED] = "手柄移动了，请重试",
     [UI_MENU_VIBRATION] = "振动",
     [UI_MENU_VIBRATION_AUTO] = "自动", [UI_MENU_VIBRATION_BASIC] = "基础", [UI_MENU_VIBRATION_OFF] = "关闭",
     [UI_MENU_VIBRATION_DESC] = "自动：在控制器支持时呈现游戏的细腻振动（DualSense 的触觉反馈、Xbox 控制器的四个马达、Switch "

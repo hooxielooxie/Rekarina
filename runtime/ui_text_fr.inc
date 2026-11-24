@@ -230,6 +230,13 @@
     [UI_MENU_CHANNELS_AUTO] = "Automatique", [UI_MENU_CHANNELS_STEREO] = "Stéréo", [UI_MENU_CHANNELS_51] = "Surround 5.1",
 
     [UI_MENU_MOTION] = "Commandes par mouvements", [UI_MENU_MOTION_DESC] = "Viser avec le gyroscope de la manette.",
+    [UI_MENU_GYRO_CALIBRATE] = "Calibrer le gyroscope",
+    [UI_MENU_GYRO_CALIBRATE_DESC] = "Si la visée dérive alors que la manette est posée, son gyroscope lit une petite rotation au repos. Posez la manette sur une table, choisissez ceci et laissez-la deux secondes : la rotation est mesurée puis retirée dès lors, enregistrée pour cette manette.",
+    [UI_MENU_GYRO_CALIBRATE_NOTE] = "Nécessite une manette avec gyroscope",
+    [UI_MENU_GYRO_CALIBRATE_WAIT] = "Mesure en cours, ne bougez pas",
+    [UI_MENU_GYRO_CALIBRATED] = "%s, calibrée",
+    [UI_MENU_GYRO_CALIBRATE_FAILED] = "Aucune mesure du gyroscope",
+    [UI_MENU_GYRO_CALIBRATE_MOVED] = "Elle a bougé, réessayez",
     [UI_MENU_VIBRATION] = "Vibrations",
     [UI_MENU_VIBRATION_AUTO] = "Auto", [UI_MENU_VIBRATION_BASIC] = "Basiques", [UI_MENU_VIBRATION_OFF] = "Désactivées",
     [UI_MENU_VIBRATION_DESC] = "Auto : les vibrations fines du jeu quand la manette sait les "

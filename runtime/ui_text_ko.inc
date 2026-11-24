@@ -222,6 +222,13 @@
     [UI_MENU_CHANNELS_AUTO] = "자동", [UI_MENU_CHANNELS_STEREO] = "스테레오", [UI_MENU_CHANNELS_51] = "5.1 서라운드",
 
     [UI_MENU_MOTION] = "자이로 조작", [UI_MENU_MOTION_DESC] = "컨트롤러의 자이로 센서로 조준합니다.",
+    [UI_MENU_GYRO_CALIBRATE] = "자이로 보정",
+    [UI_MENU_GYRO_CALIBRATE_DESC] = "컨트롤러를 가만히 두어도 조준이 흘러간다면, 자이로 센서가 정지 상태에서 작은 회전을 읽고 있는 것입니다. 컨트롤러를 책상에 놓고 이 항목을 선택한 뒤 2초 동안 그대로 두세요. 그 회전을 측정해 이후로 빼며, 이 컨트롤러용으로 저장됩니다.",
+    [UI_MENU_GYRO_CALIBRATE_NOTE] = "자이로가 있는 컨트롤러가 필요합니다",
+    [UI_MENU_GYRO_CALIBRATE_WAIT] = "측정 중, 움직이지 마세요",
+    [UI_MENU_GYRO_CALIBRATED] = "%s, 보정됨",
+    [UI_MENU_GYRO_CALIBRATE_FAILED] = "자이로 값이 없습니다",
+    [UI_MENU_GYRO_CALIBRATE_MOVED] = "움직였습니다. 다시 시도하세요",
     [UI_MENU_VIBRATION] = "진동",
     [UI_MENU_VIBRATION_AUTO] = "자동", [UI_MENU_VIBRATION_BASIC] = "기본", [UI_MENU_VIBRATION_OFF] = "끄기",
     [UI_MENU_VIBRATION_DESC] = "자동: 컨트롤러가 지원하면 게임의 섬세한 진동을 재현합니다 (DualSense 햅틱, Xbox 컨트롤러의 "

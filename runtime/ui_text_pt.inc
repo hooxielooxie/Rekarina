@@ -227,6 +227,13 @@
     [UI_MENU_CHANNELS_AUTO] = "Automático", [UI_MENU_CHANNELS_STEREO] = "Estéreo", [UI_MENU_CHANNELS_51] = "Surround 5.1",
 
     [UI_MENU_MOTION] = "Controlos de movimento", [UI_MENU_MOTION_DESC] = "Apontar com o giroscópio do comando.",
+    [UI_MENU_GYRO_CALIBRATE] = "Calibrar giroscópio",
+    [UI_MENU_GYRO_CALIBRATE_DESC] = "Se a mira desliza com o comando parado, o giroscópio lê uma pequena rotação em repouso. Pouse o comando numa mesa, escolha isto e deixe-o dois segundos: a rotação é medida e descontada a partir daí, guardada para este comando.",
+    [UI_MENU_GYRO_CALIBRATE_NOTE] = "Requer um comando com giroscópio",
+    [UI_MENU_GYRO_CALIBRATE_WAIT] = "A medir, não mexa",
+    [UI_MENU_GYRO_CALIBRATED] = "%s, calibrado",
+    [UI_MENU_GYRO_CALIBRATE_FAILED] = "Sem leituras do giroscópio",
+    [UI_MENU_GYRO_CALIBRATE_MOVED] = "Mexeu-se, tente de novo",
     [UI_MENU_VIBRATION] = "Vibração",
     [UI_MENU_VIBRATION_AUTO] = "Automática", [UI_MENU_VIBRATION_BASIC] = "Básica", [UI_MENU_VIBRATION_OFF] = "Desligada",
     [UI_MENU_VIBRATION_DESC] = "Automática: a vibração detalhada do jogo onde o comando a "

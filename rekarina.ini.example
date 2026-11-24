@@ -329,6 +329,13 @@
 [input]
 # Gamepad motion controls (0 = off) and vibration (0 = off).
 # motion = 1
+# The gyro's resting drift: a controller lying still whose aim still turns reads a small rate at rest. The Controls
+# tab's "Calibrate gyro" measures it (the controller on a table for two seconds) and takes it off every reading from
+# then on; 0 takes nothing off (changes while the game runs). The measured values are written by the game into
+# gyro_bias, one entry a controller ("<vendor>:<product>/<serial hash> <x> <y> <z>" in rad/s, separated by ";"): not
+# meant to be typed, and kept when gyro_calibration is 0.
+# gyro_calibration = 1
+# gyro_bias =
 # rumble = 1
 # How the vibration plays (changes while the game runs): auto, the game's fine vibration through RenHDrum
 # (renhdrum.dll beside the game) where it plays the controller: a DualSense's voice coils (on its cable or over

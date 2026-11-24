@@ -539,6 +539,54 @@ int probe_cfg(void) {
         for (int j = i + 1; cfg_meta_at(j); j++)
             if (!strcmp(cfg_meta_at(i)->key, cfg_meta_at(j)->key))
                 fprintf(stderr, "FAIL cfg: %s has two rows in the defaults table\n", cfg_meta_at(i)->key), fails++;
+    {   // the gyro's resting bias (motion_fusion.c), from a synthetic feed: a pad lying face up whose gyro reads a bias
+        // plus noise at 4 ms a sample (no scripted run has a real gyro)
+        MotionFusion *m = motion_new();
+        const double acc[3] = {0, 0, -1}, bias[3] = {0.031, -0.011, 0.141};
+        double g[3], got[3] = {0, 0, 0};
+        uint64_t t = 1000000000ull;
+        unsigned seed = 1;
+        motion_calibrate_start(m, "054c:0ce6/0000abcd", t);
+        for (int i = 0; i < 125 + 250 + 10; i++) {
+            for (int k = 0; k < 3; k++) {
+                seed = seed * 1103515245u + 12345u;
+                g[k] = bias[k] + ((seed >> 16 & 0x7fff) / 32767.0 - 0.5) * 0.02;   // +-0.01 rad/s of noise
+            }
+            motion_feed(m, acc, g, t += 4000000);
+        }
+        CHECK(motion_calib_poll(m, t, got) == MOTION_CALIB_DONE && fabs(got[0] - bias[0]) < 0.002 &&
+                  fabs(got[1] - bias[1]) < 0.002 && fabs(got[2] - bias[2]) < 0.002,
+              "gyro: a calibration measures the resting bias");
+        MotionState s[1];
+        motion_feed(m, acc, bias, t += 4000000);
+        CHECK(motion_read(m, s, 1, t) == 1 && fabs(s[0].gyro[0]) < 0.001 && fabs(s[0].gyro[1]) < 0.001 &&
+                  fabs(s[0].gyro[2]) < 0.001,
+              "gyro: the bias is taken off every sample");
+        motion_calibrate_start(m, "054c:0ce6/0000abcd", t);
+        for (int i = 0; i < 125 + 250 + 10; i++) {   // turned back and forth while measuring
+            for (int k = 0; k < 3; k++) g[k] = bias[k] + 0.3 * sin(i * 0.05 + k);
+            motion_feed(m, acc, g, t += 4000000);
+        }
+        CHECK(motion_calib_poll(m, t, got) == MOTION_CALIB_MOVED && fabs(got[2] - bias[2]) < 0.002,
+              "gyro: a calibration where the controller moved is rejected and the bias in effect stays");
+        motion_calibrate_start(m, "054c:0ce6/0000abcd", t);
+        CHECK(motion_calib_poll(m, t + 6000000000ull, NULL) == MOTION_CALIB_DONE,
+              "gyro: an attempt without samples ends after 5 s, the bias in effect still reported");
+        motion_bias_set(m, NULL);
+        motion_calibrate_start(m, "054c:0ce6/0000abcd", t);
+        CHECK(motion_calib_poll(m, t + 6000000000ull, NULL) == MOTION_CALIB_FAILED,
+              "gyro: ... and a controller without one shows the failure");
+        char out[256];
+        double b2[3];
+        motion_bias_store("057e:2009 -0.03 -0.01 -0.14; 054c:0ce6/0000abcd 1 2 3", "054c:0ce6/0000abcd", bias, out, sizeof out);
+        CHECK(!strncmp(out, "054c:0ce6/0000abcd 0.031000 -0.011000 0.141000; 057e:2009 -0.03 -0.01 -0.14", 75) &&
+                  !strstr(out, " 1 2 3"),
+              "gyro: a stored bias goes first and replaces the controller's older entry");
+        CHECK(motion_bias_lookup(out, "057e:2009", b2) == 1 && fabs(b2[2] + 0.14) < 1e-9 &&
+                  motion_bias_lookup(out, "054c:0ce6/0000abcd", b2) == 1 && fabs(b2[1] + 0.011) < 1e-9 &&
+                  motion_bias_lookup(out, "054c:0ce6", b2) == 0 && motion_bias_lookup("045e:0b13 x y", "045e:0b13", b2) == -1,
+              "gyro: a controller's bias found by its id, a damaged entry told apart");
+    }
     printf("probe-cfg: %s\n", fails ? "FAIL" : "ok");
     return fails ? 1 : 0;
 }

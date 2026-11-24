@@ -217,6 +217,13 @@
     [UI_MENU_CHANNELS_AUTO] = "自動", [UI_MENU_CHANNELS_STEREO] = "ステレオ", [UI_MENU_CHANNELS_51] = "5.1chサラウンド",
 
     [UI_MENU_MOTION] = "ジャイロ操作", [UI_MENU_MOTION_DESC] = "コントローラーのジャイロセンサーで狙いをつけます。",
+    [UI_MENU_GYRO_CALIBRATE] = "ジャイロを補正",
+    [UI_MENU_GYRO_CALIBRATE_DESC] = "コントローラーを置いたままでも狙いがずれていく場合、ジャイロセンサーが静止中にわずかな回転を読み取っています。コントローラーを机に置き、これを選んで2秒間そのままにしてください。その回転を測定して以後差し引き、このコントローラー用に保存します。",
+    [UI_MENU_GYRO_CALIBRATE_NOTE] = "ジャイロ付きのコントローラーが必要です",
+    [UI_MENU_GYRO_CALIBRATE_WAIT] = "測定中、動かさないでください",
+    [UI_MENU_GYRO_CALIBRATED] = "%s：補正済み",
+    [UI_MENU_GYRO_CALIBRATE_FAILED] = "ジャイロの値がありません",
+    [UI_MENU_GYRO_CALIBRATE_MOVED] = "動きました。もう一度お試しください",
     [UI_MENU_VIBRATION] = "振動",
     [UI_MENU_VIBRATION_AUTO] = "自動", [UI_MENU_VIBRATION_BASIC] = "ベーシック", [UI_MENU_VIBRATION_OFF] = "オフ",
     [UI_MENU_VIBRATION_DESC] = "自動：コントローラーが対応していれば、ゲームの細かな振動を再現します（DualSense のハプティクス、Xbox "

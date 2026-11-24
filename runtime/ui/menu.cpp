@@ -1640,6 +1640,18 @@ static void tab_controls(float scale) {
     opt_toggle("REKARINA_STICK_DASH", UI_MENU_STICK_DASH, UI_MENU_STICK_DASH_DESC);   // input.c dash_apply
     opt_toggle("REKARINA_MENU_GUIDE", UI_MENU_MENU_GUIDE, UI_MENU_MENU_GUIDE_DESC);
     opt_toggle("REKARINA_MOTION", UI_MENU_MOTION, UI_MENU_MOTION_DESC);
+    {   // the gyro's resting bias (motion_fusion.c): measured here, taken off while gyro_calibration (rekarina.ini) is on
+        char pad[64] = "", status[160] = "";
+        int st = input_motion_calib_state(pad, sizeof pad);
+        if (st == MOTION_CALIB_COLLECTING) snprintf(status, sizeof status, "%s", menu_text(UI_MENU_GYRO_CALIBRATE_WAIT));
+        else if (st == MOTION_CALIB_DONE) snprintf(status, sizeof status, menu_text(UI_MENU_GYRO_CALIBRATED), pad);
+        else if (st == MOTION_CALIB_FAILED) snprintf(status, sizeof status, "%s", menu_text(UI_MENU_GYRO_CALIBRATE_FAILED));
+        else if (st == MOTION_CALIB_MOVED) snprintf(status, sizeof status, "%s", menu_text(UI_MENU_GYRO_CALIBRATE_MOVED));
+        if (!input_motion_enabled() || !motion_calibration_enabled() || !input_motion_calib_ready())
+            opt_disable_next(UI_MENU_GYRO_CALIBRATE_NOTE);
+        if (opt_button("##gyro_calibrate", UI_MENU_GYRO_CALIBRATE, UI_MENU_GYRO_CALIBRATE_DESC, status))
+            input_motion_calibrate();
+    }
     {   // how the vibration plays (input.c input_vibration_mode): RenHDrum where it plays the pad, two motors, or none
         static const UiTextId vib[] = {UI_MENU_VIBRATION_AUTO, UI_MENU_VIBRATION_BASIC, UI_MENU_VIBRATION_OFF};
         opt_choice("REKARINA_VIBRATION", UI_MENU_VIBRATION, vib, 3, UI_MENU_VIBRATION_DESC);

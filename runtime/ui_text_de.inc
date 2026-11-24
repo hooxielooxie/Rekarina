@@ -229,6 +229,13 @@
     [UI_MENU_CHANNELS_AUTO] = "Automatisch", [UI_MENU_CHANNELS_STEREO] = "Stereo", [UI_MENU_CHANNELS_51] = "5.1-Surround",
 
     [UI_MENU_MOTION] = "Bewegungssteuerung", [UI_MENU_MOTION_DESC] = "Zielen mit dem Gyroskop des Controllers.",
+    [UI_MENU_GYRO_CALIBRATE] = "Gyroskop kalibrieren",
+    [UI_MENU_GYRO_CALIBRATE_DESC] = "Wandert das Zielen, während der Controller ruhig liegt, misst sein Gyroskop in Ruhe eine kleine Drehung. Lege den Controller auf einen Tisch, wähle dies und lass ihn zwei Sekunden liegen: Die Drehung wird gemessen und ab dann abgezogen, gespeichert für diesen Controller.",
+    [UI_MENU_GYRO_CALIBRATE_NOTE] = "Braucht einen Controller mit Gyroskop",
+    [UI_MENU_GYRO_CALIBRATE_WAIT] = "Messung läuft, nicht bewegen",
+    [UI_MENU_GYRO_CALIBRATED] = "%s, kalibriert",
+    [UI_MENU_GYRO_CALIBRATE_FAILED] = "Keine Gyroskop-Werte",
+    [UI_MENU_GYRO_CALIBRATE_MOVED] = "Bewegt, bitte erneut versuchen",
     [UI_MENU_VIBRATION] = "Vibration",
     [UI_MENU_VIBRATION_AUTO] = "Automatisch", [UI_MENU_VIBRATION_BASIC] = "Einfach", [UI_MENU_VIBRATION_OFF] = "Aus",
     [UI_MENU_VIBRATION_DESC] = "Automatisch: die feine Vibration des Spiels, wo der "

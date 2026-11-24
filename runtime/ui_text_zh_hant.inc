@@ -217,6 +217,13 @@
     [UI_MENU_CHANNELS_AUTO] = "自動", [UI_MENU_CHANNELS_STEREO] = "立體聲", [UI_MENU_CHANNELS_51] = "5.1 環繞聲",
 
     [UI_MENU_MOTION] = "體感操作", [UI_MENU_MOTION_DESC] = "用手把的陀螺儀瞄準。",
+    [UI_MENU_GYRO_CALIBRATE] = "校準陀螺儀",
+    [UI_MENU_GYRO_CALIBRATE_DESC] = "如果手把靜止放置時準星仍在漂移，代表其陀螺儀在靜止時讀到了微小的轉動。把手把放在桌上，選擇此項並靜置兩秒：這一轉動會被測出並從此扣除，按手把分別儲存。",
+    [UI_MENU_GYRO_CALIBRATE_NOTE] = "需要有陀螺儀的手把",
+    [UI_MENU_GYRO_CALIBRATE_WAIT] = "正在測量，請保持靜止",
+    [UI_MENU_GYRO_CALIBRATED] = "%s，已校準",
+    [UI_MENU_GYRO_CALIBRATE_FAILED] = "沒有陀螺儀數據",
+    [UI_MENU_GYRO_CALIBRATE_MOVED] = "手把移動了，請重試",
     [UI_MENU_VIBRATION] = "震動",
     [UI_MENU_VIBRATION_AUTO] = "自動", [UI_MENU_VIBRATION_BASIC] = "基本", [UI_MENU_VIBRATION_OFF] = "關閉",
     [UI_MENU_VIBRATION_DESC] = "自動：在控制器支援時呈現遊戲的細膩震動（DualSense 的觸覺回饋、Xbox 控制器的四個馬達、Switch "

@@ -228,6 +228,13 @@
     [UI_MENU_CHANNELS_AUTO] = "Automático", [UI_MENU_CHANNELS_STEREO] = "Estéreo", [UI_MENU_CHANNELS_51] = "Envolvente 5.1",
 
     [UI_MENU_MOTION] = "Control por movimiento", [UI_MENU_MOTION_DESC] = "Apuntar con el giroscopio del mando.",
+    [UI_MENU_GYRO_CALIBRATE] = "Calibrar giroscopio",
+    [UI_MENU_GYRO_CALIBRATE_DESC] = "Si la mira se desplaza con el mando quieto, su giroscopio lee un pequeño giro en reposo. Deja el mando sobre una mesa, elige esto y no lo toques durante dos segundos: el giro se mide y se descuenta desde entonces, guardado para este mando.",
+    [UI_MENU_GYRO_CALIBRATE_NOTE] = "Requiere un mando con giroscopio",
+    [UI_MENU_GYRO_CALIBRATE_WAIT] = "Midiendo, no lo muevas",
+    [UI_MENU_GYRO_CALIBRATED] = "%s, calibrado",
+    [UI_MENU_GYRO_CALIBRATE_FAILED] = "Sin lecturas del giroscopio",
+    [UI_MENU_GYRO_CALIBRATE_MOVED] = "Se movió, inténtalo de nuevo",
     [UI_MENU_VIBRATION] = "Vibración",
     [UI_MENU_VIBRATION_AUTO] = "Automática", [UI_MENU_VIBRATION_BASIC] = "Básica", [UI_MENU_VIBRATION_OFF] = "Desactivada",
     [UI_MENU_VIBRATION_DESC] = "Automática: la vibración detallada del juego donde el mando "
