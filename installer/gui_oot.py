@@ -2077,7 +2077,10 @@ class RekarinaApp(App):
         y = MODS_TOP + max(2, min(len(found), SAVES_ROWS)) * STEP_PITCH + 6
         current = (info or {}).get('current') or net.local_version(self.layout.root)
         c.coords(self.versions_total, 34, y)
-        c.itemconfigure(self.versions_now, text=self.cat('ui.versions_band', version=current))
+        built = self.built_older()   # the launcher is current's, the game in the folder is not: its rebuild did not run
+        band = (self.cat('ui.versions_band_unfinished', version=current, built=built) if built
+                else self.cat('ui.versions_band', version=current))
+        c.itemconfigure(self.versions_now, text=self.clip(band, 'RekBody', STAGE_W - 68 - 36))   # one line, in the band
         c.coords(self.versions_now, 34 + 18, y + 22)
         testing = update.channel() == 'test'
         line = self.cat('ui.versions_test_note') if testing else self.cat('ui.versions_note')
@@ -2089,9 +2092,9 @@ class RekarinaApp(App):
         # the version this folder runs: the button says so rather than only going grey (a tester read a grey
         # "Install 2.0.0-rc.1" as the build being unavailable)
         done = bool(chosen and chosen['installed'])
-        self.versions_install.configure(text=self.cat('ui.versions_install_done' if done else 'ui.versions_install',
-                                                      version=chosen['version'] if chosen else ''))
-        can = bool(chosen and not chosen['installed'] and chosen.get('asset') and chosen.get('can_apply')
+        label = 'ui.versions_install_finish' if done and built else 'ui.versions_install_done' if done else 'ui.versions_install'
+        self.versions_install.configure(text=self.cat(label, version=chosen['version'] if chosen else ''))
+        can = bool(chosen and (built if done else chosen.get('asset') and chosen.get('can_apply'))
                    and not self.job and not self.process)
         self.versions_install.state(['!disabled' if can else 'disabled'])
         self.versions_notes.state(['!disabled' if chosen and (chosen.get('page') or '').startswith('https://')
@@ -2152,6 +2155,8 @@ class RekarinaApp(App):
         if not found or self.job or self.process or self.forced_versions is not None:
             return 'break'
         chosen = found[self.version_at]
+        if chosen['installed'] and self.built_older():   # its rebuild did not run: "Finish" rebuilds the game
+            return self.finish_update()
         if chosen['installed'] or not chosen.get('asset') or not chosen.get('can_apply'):
             return 'break'
         entry, root = {**chosen, 'newest': chosen['version'] == found[0]['version']}, self.layout.root
@@ -2327,11 +2332,14 @@ class RekarinaApp(App):
         info, root = self.update_info, self.layout.root
         version = net.local_version(root)
         staged = update.staged_version(root) if self.args and update.can_apply(root) else ''
+        built = '' if staged else self.built_older()
         shown, news, notes = [], False, ''
         if staged:      # downloaded, but the swap has not happened: the launcher exe does it at its next start
             text, news, shown = self.cat('ui.oot_update_staged', version=staged), True, [self.update_restart]
         elif self.checking:
             text = self.cat('ui.oot_update_checking')
+        elif built and not (info and info['available']):   # the update's rebuild did not run: not up to date
+            text, news = self.cat('ui.oot_update_unfinished', version=version, built=built), True
         elif info and info['available']:
             news = True
             page = [self.update_page] if info['page'].startswith('https://') else []
@@ -2506,6 +2514,28 @@ class RekarinaApp(App):
         super().on_close()
 
     # ---- the setup run --------------------------------------------------------------------------------------------
+
+    def built_older(self):
+        """The release the game in this folder was built by when it is not the launcher's, else '': an update whose
+        rebuild did not run (the launcher swapped itself in, closed before its restart rebuilt the game), so the
+        game is the old one while the launcher is the new release. A tester's launcher then said up to date, its
+        Versions page showed the new release installed, and Play started the old game."""
+        if self.forced_built is not None:
+            return self.forced_built
+        if not self.game_exe().is_file():
+            return ''
+        built = (self.form().installed_state() or {}).get('release') or ''
+        return built if built != self.layout.release else ''
+
+    forced_built = None   # the self test's stand-in for built_older
+
+    def finish_update(self):
+        """Rebuilds the game in this folder for the launcher's release, as the restart after an update does."""
+        if self.job or self.process:
+            return 'break'
+        self.pending_title = ('ui.oot_after_update', {'version': net.local_version(self.layout.root)})
+        self.start()
+        return 'break'
 
     def start(self):
         self.shader_stop()
@@ -2990,6 +3020,15 @@ class RekarinaApp(App):
             if problem and problem[0] == 'ui.oot_dump_online' and not messagebox.askokcancel(
                     self.cat('ui.oot_title'), self.cat('ui.oot_dump_online_ask', path=problem[1]['path']), parent=self.root):
                 return
+            built = self.built_older()
+            if built:   # an update whose rebuild did not run: offer it, or play the old game as it is
+                answer = messagebox.askyesnocancel(self.cat('ui.oot_title'), self.cat(
+                    'ui.oot_play_rebuild_ask', built=built, version=self.layout.release), parent=self.root)
+                if answer is None:
+                    return
+                if answer:
+                    self.finish_update()
+                    return
             save_settings(game=self.extra['game'].get().strip(), dest=str(dest))
             pending = self.shader_wanted() and not (self.shader_job is not None and self.shader_job.paused)
             # Nothing of the preparation runs while the game does, and the game starts only once the background work
@@ -3083,9 +3122,9 @@ SAMPLE_NOTES = ('Rekarina 1.0.1\n\n- Shorter loading between areas.\n- The water
                 '- New button prompt set for PlayStation pads.\n- The setup downloads DLSS and FSR 3.1 by itself.\n\n'
                 'The update keeps your saves, settings and shader caches. After it the setup rebuilds the game from the '
                 'dump you already have; that takes a few minutes.')
-SCREENS = ('form', 'form-textures-help', 'form-space', 'home', 'home-update', 'home-update-test', 'home-shaders-running', 'home-shaders-waiting',
+SCREENS = ('form', 'form-textures-help', 'form-space', 'home', 'home-update', 'home-update-test', 'home-update-unfinished', 'home-shaders-running', 'home-shaders-waiting',
            'home-shaders-done', 'home-dump-missing', 'home-dump-online', 'home-exe-launcher', 'home-start-failed', 'mods', 'mods-empty', 'saves',
-           'saves-ask', 'saves-empty', 'versions', 'versions-installed', 'versions-test', 'uninstall', 'uninstall-ask', 'update', 'run', 'components', 'ok', 'failed')
+           'saves-ask', 'saves-empty', 'versions', 'versions-installed', 'versions-unfinished', 'versions-test', 'uninstall', 'uninstall-ask', 'update', 'run', 'components', 'ok', 'failed')
 
 
 def sample_uninstall():
@@ -3219,6 +3258,11 @@ def selftest(layout, shots=None):
                 os.environ.pop('REKARINA_UPDATE_CHANNEL', None)
             else:
                 os.environ['REKARINA_UPDATE_CHANNEL'] = saved_channel
+            app.update_info = sample_update('1.0.1', False)   # current, but the update's rebuild did not run
+            app.forced_built = '1.2.9'
+            app.refresh_home()
+            shot(f'oot-home-update-unfinished-{lang}')
+            app.forced_built = None
             app.update_info = sample_update('1.0.1', True)
             app.refresh_home()
             app.forced_versions = None
@@ -3271,6 +3315,10 @@ def selftest(layout, shots=None):
             shot(f'oot-versions-{lang}')
             app.step_version(-2)   # on 1.2.10, the version the folder runs: the button says it is installed
             shot(f'oot-versions-installed-{lang}')
+            app.forced_built = '1.2.9'   # the launcher is 1.2.10, the game still 1.2.9: the band and Finish say so
+            app.refresh_versions()
+            shot(f'oot-versions-unfinished-{lang}')
+            app.forced_built = None
             saved_channel = os.environ.get('REKARINA_UPDATE_CHANNEL')
             os.environ['REKARINA_UPDATE_CHANNEL'] = 'test'   # the switch on, the test builds listed
             app.forced_versions = sample_versions(test=True)
