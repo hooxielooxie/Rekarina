@@ -324,6 +324,19 @@ int report_make(char *path, size_t n) {
     zip_add_file(&z, RT_FILE_STEM "-install.json", p, 0);
     snprintf(p, sizeof p, "%s/memory-test.txt", dir);   // Linux: `--memory-test`'s last result (memtest.c), when run
     zip_add_file(&z, "memory-test.txt", p, 0);
+    // What this computer met beyond the release's seeds (vk_pipeline.c, prep.c): the pipelines and shader variants the
+    // next release can prepare for every player, so a first visit there waits for no compile. Lists of keys and
+    // answers, no game data; tens to hundreds of KiB. A file over 16 MiB is left out (the zip is stored, not packed).
+    static const char *const met[] = {"pipeline-keys.bin", "pipeline-keys-mesh.bin", "compute-used.bin",
+                                      "shader-answers.bin"};
+    for (size_t i = 0; i < sizeof met / sizeof *met; i++) {
+        snprintf(p, sizeof p, "%s/%s", dir, met[i]);
+        int64_t size = plat_file_size(p);
+        if (size > 0 && size <= (16 << 20)) {
+            snprintf(name, sizeof name, "met/%s", met[i]);
+            zip_add_file(&z, name, p, 0);
+        }
+    }
     zip_add_text(&z, "README.txt",
                  RT_PORT_NAME " problem report. Made on this computer and sent nowhere: attach it to your report.\n"
                  "system.txt   the computer (OS, CPU, memory, graphics card and driver), the build, where in the game "
@@ -331,6 +344,8 @@ int report_make(char *path, size_t n) {
                  "logs/        the logs of the last five runs (the newest is " RT_FILE_STEM ".log; a crash or a lost "
                  "graphics device is written at its end)\n"
                  RT_INI_FILE "  your settings file\n"
+                 "met/         the graphics pipelines and shader variants this computer met that the release did not "
+                 "bring (lists of keys), so a later release can prepare them for everyone\n"
                  "No save data and no game files are in it. Your user name and home folder in any path are replaced by "
                  "<user> and <home>.\n");
     zip_finish(&z);
