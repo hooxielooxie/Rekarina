@@ -169,6 +169,7 @@ static struct { uint64_t image, ns, frame; const void *site; uint32_t w, h, d, f
 static uint64_t n_notes, n_destroyed, n_checked, n_stale_uses, n_late, n_hz[3];
 static uint64_t sum_ns;
 static int n_logged, n_stale_logged, n_late_logged;
+static uint64_t watch_texels;   // DEBUG-USEWATCH (watch_note)
 
 void vk_uc_init(VkDevice d) {
     uc_dev = d;
@@ -182,6 +183,8 @@ void vk_uc_init(VkDevice d) {
     int ok = ut_e && vt_e && ct_e && ft_e && dfr && grave && birth;
     plat_mutex_unlock(&uc_lock);
     if (!ok) return;
+    const char *w = cfg_env("REKARINA_USE_WATCH_MP");
+    if (w && atof(w) > 0) watch_texels = (uint64_t)(atof(w) * 1e6), rt_log("vk: use watch: images of %s megatexels and more", w);
     __atomic_store_n(&vk_uc_on_, *e == '2' ? 2 : 1, __ATOMIC_RELEASE);
     rt_log("vk: use check on (REKARINA_USE_CHECK): an image destroyed while a command that names it is still to run "
            "is reported (code addresses as offsets from vk_defer_image)%s", *e == '2' ? "; with its self-test" : "");
@@ -197,8 +200,30 @@ static Use *use_slot(UEnt *u, uint64_t cb) {   // the slot for cb, the newest fi
     return &u->u[0];
 }
 
+// DEBUG-USEWATCH: REKARINA_USE_WATCH_MP=<megatexels> (with the check on): the uses of every image of at least that many
+// texels (width x height x layers), the first three of each kind of command per image, with the frame and the code
+// that recorded it; to tell what a huge image of the game is for (a 12288x12288 depth image of 288 MiB, nearly the size
+// of the game's render target heap, made at the start and again on the Market entry, 2026-11-24).
+static struct { uint64_t image; uint32_t w, h, layers, fmt; uint8_t n[UC_OPS]; } watched[8];
+static void watch_note(uint64_t image, int op, const void *site) {
+    const typeof(*birth) *b = &birth[hsh(image, DB)];
+    if (b->image != image || (uint64_t)b->w * b->h * (b->layers ? b->layers : 1) < watch_texels) return;
+    int k = -1;
+    for (int i = 0; i < 8 && k < 0; i++)
+        if (watched[i].image == image) k = i;
+    for (int i = 0; i < 8 && k < 0; i++)
+        if (!watched[i].image) k = i, watched[i].image = image, watched[i].w = b->w, watched[i].h = b->h,
+                               watched[i].layers = b->layers, watched[i].fmt = b->fmt;
+    if (k < 0 || watched[k].n[op] >= 3) return;
+    watched[k].n[op]++;
+    rt_log("USE WATCH: image %#llx (%ux%u, %u layers, format %u, made at frame %llu) %s at vk_defer_image%+lld, frame %llu",
+           (unsigned long long)image, b->w, b->h, b->layers, b->fmt, (unsigned long long)b->frame, op_name[op],
+           (long long)off_of(site), (unsigned long long)frame_now());
+}
+
 static void note_locked(VkCommandBuffer cb, uint64_t image, int op, const void *site, uint64_t now) {
     n_notes++;
+    if (watch_texels) watch_note(image, op, site);
     const typeof(*grave) *g = &grave[hsh(image, DB)];
     if (g->image == image) {   // a handle destroyed and not made again since: the command names freed memory
         n_stale_uses++;
@@ -389,6 +414,8 @@ static void born(uint64_t image, const VkImageCreateInfo *ci, const void *site) 
     ut_del(image);
     if (grave[hsh(image, DB)].image == image) grave[hsh(image, DB)].image = 0;
     if (dfr[hsh(image, DB)].image == image) dfr[hsh(image, DB)].image = 0;
+    for (int i = 0; i < 8; i++)   // a handle made again: a new image to watch
+        if (watched[i].image == image) memset(&watched[i], 0, sizeof watched[i]);
     birth[hsh(image, DB)] = (typeof(*birth)){image, now, frame_now(), site, ci->extent.width, ci->extent.height,
                                               ci->extent.depth, (uint32_t)ci->format, (uint32_t)ci->usage, ci->arrayLayers};
     plat_mutex_unlock(&uc_lock);
