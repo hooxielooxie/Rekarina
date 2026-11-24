@@ -105,6 +105,22 @@ static int mouse_raw(void) {
     }
     return (int)r;
 }
+// The mouse's report rate as the window thread sees it (one WM_INPUT a report, and a WM_MOUSEMOVE beside it): a mouse
+// polled at 4 or 8 kHz sends that many a second while it moves. A player saw 60 fps fall to 40 while moving a high-DPI
+// mouse; the log names each new highest rate (from 1,000 a second up, doubling), so his log says what his mouse sends.
+// Window thread only: no locking.
+static void mouse_rate_note(void) {
+    static ULONGLONG second;
+    static unsigned count, logged = 500;
+    ULONGLONG now = GetTickCount64();
+    if (now - second >= 1000) {
+        if (count >= logged * 2)
+            logged = count, rt_log("input: the mouse sent %u raw reports in a second (the window thread handles each)", count);
+        second = now, count = 0;
+    }
+    count++;
+}
+
 // Bits: CUR_REL, Esc or activation by a click on the title bar or border: until a client click; CUR_ESC, set with CUR_REL
 // by Esc (not when it was already set): closing the menu gives the capture back. One word, changed by one CAS.
 enum { CUR_REL = 1, CUR_ESC = 2 };
@@ -211,6 +227,7 @@ int input_window_msg(HWND h, UINT m, WPARAM w, LPARAM l, LRESULT *res) {
                 InterlockedAdd(&mouse_dx, x);
                 InterlockedAdd(&mouse_dy, y);
             }
+            mouse_rate_note();
         }
         break;   // DefWindowProc must see WM_INPUT for cleanup
     }
