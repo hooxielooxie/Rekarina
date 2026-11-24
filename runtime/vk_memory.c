@@ -3301,6 +3301,7 @@ static int mirror_fits(uint64_t n, uint64_t *used, uint64_t *room, uint64_t *sho
     return 0;
 }
 
+static PoolRec *code_pool;   // DEBUG-CODEPOOL (host_bind_note)
 // Replay thread: the pool's mirror on its first buffer use.
 static void mirror_create(PoolRec *r) {
     VkCtx *c = vk_ctx();
@@ -3316,6 +3317,16 @@ static void mirror_create(PoolRec *r) {
     plat_mutex_unlock_shared(&pool_lock);
     if (i < 0) return;   // finalized meanwhile
     if (!alone) return refuse(r, MR_OVERLAP, "it overlaps another pool");
+    {   // DEBUG-CODEPOOL: REKARINA_MIRROR_CODE=0: a pool of the shader-code kind over 32 MiB gets no mirror (it is read
+        // in place), and its bindings are counted (code_use_note). OoT's shader archive lies in one such pool
+        // of 244 MiB, mirrored whole at its first binding.
+        static int code = -1;
+        if (code < 0) code = rt_knob("MIRROR_CODE", "1");
+        if (!code && (r->flags & NVN_MEMORY_POOL_FLAGS_SHADER_CODE) && n > (32u << 20)) {
+            code_pool = r;
+            return refuse(r, MR_OVERLAP, "a shader-code pool (REKARINA_MIRROR_CODE=0)");
+        }
+    }
     uint64_t r0 = r->import_lo >> SNAP_SHIFT, r1 = (r->import_hi - 1) >> SNAP_SHIFT;
     if (r1 >= SNAP_REGIONS) return refuse(r, MR_UNTRACKED, "outside the write-watched address space");
     // The room test (mirror_fits) is for pools over 32 MiB. A smaller pool always gets its mirror: without one it is
@@ -3532,6 +3543,31 @@ static struct { const PoolRec *r; uint64_t lo, size; uint32_t uses; uint8_t why;
 static int nhb;
 static uint64_t hb_uses, hb_lost;
 static PlatMutex hb_lock = PLAT_MUTEX_INIT;   // the replay notes, vk_mem_census logs
+// DEBUG-CODEPOOL (REKARINA_MIRROR_CODE=0): where the bindings of the shader-code pool left without a mirror start: how
+// many, the lowest and highest offset, and how many distinct 64 KiB pieces, logged with the host-memory uses line; the
+// first twelve one by one (use_lock held).
+static PoolRec *code_pool;
+static struct { uint64_t n, lo, hi, pieces, said; uint64_t map[1 << 10]; } CU = {.lo = ~0ull};
+static void code_use_note(const VkMemSpan *sp) {
+    uint64_t k = sp->offset >> 16;
+    CU.n++;
+    if (sp->offset < CU.lo) CU.lo = sp->offset;
+    if (sp->offset > CU.hi) CU.hi = sp->offset;
+    if (k < 64 * (sizeof CU.map / sizeof CU.map[0]) && !(CU.map[k >> 6] >> (k & 63) & 1)) CU.map[k >> 6] |= 1ull << (k & 63), CU.pieces++;
+    if (CU.said < 12) {
+        CU.said++;
+        rt_log("mem: CODEPOOL binding %llu at offset %#llx (avail %#llx), frame %llu", (unsigned long long)CU.n,
+               (unsigned long long)sp->offset, (unsigned long long)sp->avail,
+               (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED));
+    }
+}
+static void code_use_log(uint64_t frame) {
+    if (!code_pool) return;
+    rt_log("mem: CODEPOOL frame %llu: %llu bindings so far, offsets %#llx..%#llx of %#llx, %llu distinct 64 KiB pieces (%.1f MiB)",
+           (unsigned long long)frame, (unsigned long long)CU.n, (unsigned long long)(CU.n ? CU.lo : 0), (unsigned long long)CU.hi,
+           (unsigned long long)code_pool->size, (unsigned long long)CU.pieces, CU.pieces / 16.0);
+}
+
 static void host_bind_note(const PoolRec *r) {   // replay thread
     plat_mutex_lock(&hb_lock);
     hb_uses++;
@@ -3558,6 +3594,7 @@ static void host_bind_log(uint64_t frame, double frames) {   // vk_mem_census (m
                                   hb[b].uses / frames);
         hb[b].uses = 0;
     }
+    code_use_log(frame);   // DEBUG-CODEPOOL
     rt_log("mem: host-memory buffer uses frame %llu: %.1f per frame over %d pools (+%llu uses not listed); top per frame:%s",
            (unsigned long long)frame, hb_uses / frames, nhb, (unsigned long long)hb_lost, o ? line : " none");
     nhb = 0, hb_uses = hb_lost = 0;
@@ -3620,6 +3657,7 @@ void vk_mem_use(VkMemSpan *sp) {
         sec_end(SEC_MIR_CREATE, sec0);
     }
     if (r->mstate != MS_ON) {
+        if (r == code_pool) code_use_note(sp);   // DEBUG-CODEPOOL
         vk_mem_host_read_note();   // the GPU reads the game's memory in place
         if (rt_trace & RT_TRACE_PERF) host_bind_note(r);
         plat_rmutex_unlock(&use_lock);
