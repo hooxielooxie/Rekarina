@@ -338,6 +338,7 @@ void vk_mem_census_decl(uint64_t addr, uint64_t size);
 // becomes the import buffer when it cannot. After VK_MEM_USE / VK_MEM_PICK, before sp.buffer is used.
 #define VK_MEM_RANGE(sp, n) VK_MEM_CENSUS(sp, n)
 void vk_mem_sparse_flush(void);
+int vk_mem_sparse_wait(VkSemaphoreSubmitInfo *out);   // the prologue's submission waits for the binds of its part
 #define VK_MEM_PICK(sp) do { if (vk_mirror_on && (sp).pool) vk_mem_pick(&(sp)); } while (0)
 // Both return 1 when the write lands in a VRAM mirror and goes back to guest memory whole (a plain copy at the end of
 // the submission): the mirror then holds those bytes, and the fence's report is vk_gpu_written_mirror.

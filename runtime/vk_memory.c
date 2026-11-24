@@ -3612,12 +3612,14 @@ static void cen_log(uint64_t frame) {
 static struct {
     int on;                    // -1 not asked yet
     VmaPool pool;
-    VkFence fence;
+    VkSemaphore sem;           // a timeline: each bind signals the next value
+    uint64_t sem_val, wait_val; // the last value a bind signals; the value the next prologue waits for (0 none)
+    int block;                 // REKARINA_SPARSE_WAIT=1: the replay waits for the bind itself
     PlatMutex lock;            // the pending binds (sparse_need on any recording thread, the flush on the replay)
     struct { PoolRec *r; uint64_t k, n; } *pend;   // an extent: n pieces from piece k
     int npend, cpend;
     volatile int64_t extents, bytes, all_bytes, pools, binds, refused, dropped_bytes;
-    uint64_t bind_ns, flushes;
+    uint64_t bind_ns, flushes, bind_max_ns;
 } SP = {.on = -1, .lock = PLAT_MUTEX_INIT};
 
 static int sparse_on(void) {
@@ -3665,8 +3667,11 @@ static int sparse_create(VkCtx *c, PoolRec *r, uint64_t n) {
             pi.memoryTypeIndex = type;
             if (vmaCreatePool(c->vma, &pi, &SP.pool) != VK_SUCCESS) SP.pool = NULL;
         }
-        VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        if (SP.pool && vkCreateFence(c->device, &fi, NULL, &SP.fence) != VK_SUCCESS) vmaDestroyPool(c->vma, SP.pool), SP.pool = NULL;
+        VkSemaphoreTypeCreateInfo st = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                                        .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE, .initialValue = 0};
+        VkSemaphoreCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &st};
+        if (SP.pool && vkCreateSemaphore(c->device, &fi, NULL, &SP.sem) != VK_SUCCESS) vmaDestroyPool(c->vma, SP.pool), SP.pool = NULL;
+        SP.block = rt_knob("SPARSE_WAIT", "0") != 0;
     }
     int ok = SP.pool != NULL;
     plat_mutex_unlock(&SP.lock);
@@ -3773,8 +3778,11 @@ static void sparse_clip(void) {
 }
 
 // Replay thread, with the part recorded and before its prologue is submitted: the extents made since the last call get
-// their memory. One vkQueueBindSparse for all of them, on the graphics queue under its lock, and the wait for its
-// fence: a binding is ordered against the submissions after it only through a fence or a semaphore.
+// their memory. One vkQueueBindSparse for all of them, on the graphics queue under its lock. A binding is ordered
+// against the submissions after it only through a fence or a semaphore: the bind signals the next value of a timeline
+// semaphore and the prologue's submission waits for it (vk_mem_sparse_wait, vk_sync.c), so the queue keeps the order
+// and the replay thread does not wait. Waiting here for the bind (REKARINA_SPARSE_WAIT=1, the first version) took 3.8 ms
+// a call: the GPU reaches a bind in queue order, after the work submitted before it.
 void vk_mem_sparse_flush(void) {
     if (SP.on <= 0 || !SP.npend) return;
     VkCtx *c = vk_ctx();
@@ -3795,18 +3803,37 @@ void vk_mem_sparse_flush(void) {
     }
     SP.npend = 0;
     plat_mutex_unlock(&SP.lock);
-    VkBindSparseInfo si = {.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, .bufferBindCount = nb, .pBufferBinds = bb};
+    uint64_t v = ++SP.sem_val;
+    VkTimelineSemaphoreSubmitInfo ts = {.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+                                        .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &v};
+    VkBindSparseInfo si = {.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, .pNext = &ts, .bufferBindCount = nb, .pBufferBinds = bb,
+                           .signalSemaphoreCount = 1, .pSignalSemaphores = &SP.sem};
     uint64_t t0 = plat_now_ns();
     vk_queue_lock();
-    VkResult res = vkQueueBindSparse(c->gfx_queue, 1, &si, SP.fence);
+    VkResult res = vkQueueBindSparse(c->gfx_queue, 1, &si, VK_NULL_HANDLE);
     vk_queue_unlock();
     if (res != VK_SUCCESS) rt_fatal("mem: vkQueueBindSparse of %d mirror extents failed (%d)", n, (int)res);
-    res = vkWaitForFences(c->device, 1, &SP.fence, VK_TRUE, 10000000000ull);
-    if (res != VK_SUCCESS) rt_fatal("mem: the binding of %d mirror extents did not complete (%d)", n, (int)res);
-    vkResetFences(c->device, 1, &SP.fence);
-    SP.bind_ns += plat_now_ns() - t0, SP.flushes++;
+    if (SP.block) {
+        VkSemaphoreWaitInfo wi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &SP.sem, .pValues = &v};
+        res = vkWaitSemaphores(c->device, &wi, 10000000000ull);
+        if (res != VK_SUCCESS) rt_fatal("mem: the binding of %d mirror extents did not complete (%d)", n, (int)res);
+    } else {
+        SP.wait_val = v;   // the prologue's submission waits for it
+    }
+    uint64_t dt = plat_now_ns() - t0;
+    SP.bind_ns += dt, SP.flushes++;
+    if (dt > SP.bind_max_ns) SP.bind_max_ns = dt;
     plat_add64(&SP.binds, n);
     free(mb), free(bb);
+}
+
+// The wait the next prologue's submission takes for the binds made since the last call; 0: none.
+int vk_mem_sparse_wait(VkSemaphoreSubmitInfo *out) {
+    if (!SP.wait_val) return 0;
+    *out = (VkSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = SP.sem, .value = SP.wait_val,
+                                   .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+    SP.wait_val = 0;
+    return 1;
 }
 
 static void sparse_log(uint64_t frame) {   // with the mirror statistics (mirror_log), every 600 frames
@@ -3814,10 +3841,11 @@ static void sparse_log(uint64_t frame) {   // with the mirror statistics (mirror
     if (SP.on <= 0 || frame / 600 == last) return;
     last = frame / 600;
     rt_log("mem: partial mirrors frame %llu: %lld pools of %.0f MiB in all, %.1f MiB resident in %lld extents; binds %lld "
-           "in %llu calls, %.3f ms each; uploads dropped for pieces without memory %.1f MiB; extents refused memory %lld",
+           "in %llu calls, %.3f ms each (%.3f at most); uploads dropped for pieces without memory %.1f MiB; extents refused memory %lld",
            (unsigned long long)frame, (long long)SP.pools, SP.all_bytes / 1048576.0, SP.bytes / 1048576.0,
            (long long)SP.extents, (long long)SP.binds, (unsigned long long)SP.flushes,
-           SP.flushes ? SP.bind_ns / 1e6 / (double)SP.flushes : 0.0, SP.dropped_bytes / 1048576.0, (long long)SP.refused);
+           SP.flushes ? SP.bind_ns / 1e6 / (double)SP.flushes : 0.0, SP.bind_max_ns / 1e6, SP.dropped_bytes / 1048576.0,
+           (long long)SP.refused);
 }
 
 // A partial mirror goes (destroy_rec_now): the buffer first, then its extents' memory.

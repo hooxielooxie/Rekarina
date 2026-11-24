@@ -1039,7 +1039,11 @@ VkCommandBuffer vk_sync_split(void) {
     if (send_res)   // the part that ends at the results point
         asg[nas++] = (VkSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = res_sem,
                                              .value = cur_fence, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
-    VkSubmitInfo2 si[2] = {{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = npw, .pWaitSemaphoreInfos = aw,
+    VkSemaphoreSubmitInfo pw[3];   // the prologue's waits: the part's, and the binds of mirror extents made for it
+    uint32_t nppw = npw;
+    memcpy(pw, aw, sizeof aw[0] * npw);
+    if (pro) nppw += (uint32_t)vk_mem_sparse_wait(&pw[nppw]);
+    VkSubmitInfo2 si[2] = {{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = nppw, .pWaitSemaphoreInfos = pw,
                             .commandBufferInfoCount = 1, .pCommandBufferInfos = cbi,
                             .signalSemaphoreInfoCount = pro_sem ? 1u : 0u, .pSignalSemaphoreInfos = &psig},
                            {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = naw, .pWaitSemaphoreInfos = aw,
@@ -1275,7 +1279,11 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
     if (res_sem && !cur_res_sent)   // no results point in this submission: its results are done with it
         sigs[nsig++] = (VkSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = res_sem,
                                                .value = fence, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
-    VkSubmitInfo2 si[2] = {{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = npw, .pWaitSemaphoreInfos = aw,
+    VkSemaphoreSubmitInfo pw[3];   // the prologue's waits: the part's, and the binds of mirror extents made for it
+    uint32_t nppw = npw;
+    memcpy(pw, aw, sizeof aw[0] * npw);
+    if (pro) nppw += (uint32_t)vk_mem_sparse_wait(&pw[nppw]);
+    VkSubmitInfo2 si[2] = {{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = nppw, .pWaitSemaphoreInfos = pw,
                             .commandBufferInfoCount = 1, .pCommandBufferInfos = cbi,
                             .signalSemaphoreInfoCount = pro_sem ? 1u : 0u, .pSignalSemaphoreInfos = &psig},
                            {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = naw, .pWaitSemaphoreInfos = aw,
