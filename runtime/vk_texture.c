@@ -2883,6 +2883,8 @@ static int left_on(void) {
     if (on < 0) on = rt_knob("TEX_LEFT", "1") != 0;
     return on;
 }
+// vk_memory.c mirror_cold_release: when the scene on screen began (0: none yet), for the mirrors of a left map.
+uint64_t vk_texture_scene_since(void) { return scene_since; }
 // e was not drawn since the scene on screen began, and that scene is COLD_SHORT presents old or more (evict_cold).
 static int tex_left(const Tex *e, uint64_t now) {
     return left_on() && scene_since && e->draw_frame < scene_since && now - scene_since >= COLD_SHORT;

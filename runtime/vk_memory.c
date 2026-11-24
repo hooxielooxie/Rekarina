@@ -8169,6 +8169,14 @@ static void hot_demote_pending(void) {   // vk_mem_mirror_begin (replay thread)
 // same frame rate, but textures took the room (1,967 MiB against 1,646) and the driver's total stayed where it was: the
 // freed pieces are holes in shared blocks, and the eviction keeps what is not cold. A lower total needs the textures'
 // line to move with it.
+// REKARINA_MIRROR_LEFT (default 1; 0: off): the same release, over the same line, for a mirror no binding named since
+// the scene on screen began (vk_texture.c scene_since: the first scene drawn after a loading screen), once that scene
+// is MIRROR_LEFT_SCENE presents old: the pools of the map the player left, which the game keeps loaded. With the
+// textures' own rule for a left map (vk_texture.c evict_cold, "left") the room no longer goes to textures, which is
+// why the frames rule alone gave nothing. A 4 GB card's budget, the market town and the field by turns: the mirrors
+// stood at 310 MiB at the first stay and at 740 from the second round trip on, both maps' together.
+#define MIRROR_LEFT_SCENE 600u
+uint64_t vk_texture_scene_since(void);   // vk_texture.c
 #define MIRROR_COLD_FRAMES 3600u
 #define MIRROR_COLD_LINE 90
 #define MIRROR_COLD_STEP (128ull << 20)
@@ -8183,13 +8191,15 @@ static int lz_has(const PoolRec *r) {
 }
 
 static void mirror_cold_release(void) {   // vk_mem_mirror_begin (replay thread), before the submission records
-    static int on = -1;
-    if (on < 0) on = rt_knob("MIRROR_COLD", "0") != 0;
-    if (!on || (msub & 63)) return;   // every 64 submissions, some ten frames
+    static int on = -1, left_on = -1;
+    if (on < 0) on = rt_knob("MIRROR_COLD", "0") != 0, left_on = rt_knob("MIRROR_LEFT", "1") != 0;
+    if ((!on && !left_on) || (msub & 63)) return;   // every 64 submissions, some ten frames
     uint64_t used = 0, budget = 0;
     int exact = 0;
     if (!vk_mem_vram(&used, &budget, &exact) || !budget || used <= budget / 100 * MIRROR_COLD_LINE) return;
     uint32_t now = (uint32_t)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    uint32_t since = (uint32_t)vk_texture_scene_since();
+    int left_ok = left_on && since && now - since >= MIRROR_LEFT_SCENE, nleft = 0;
     VkBuffer bufs[64];
     VmaAllocation allocs[64];
     int nb = 0;
@@ -8199,8 +8209,9 @@ static void mirror_cold_release(void) {   // vk_mem_mirror_begin (replay thread)
     for (int i = 0; i < nm && nb < 64 && freed < MIRROR_COLD_STEP;) {
         PoolRec *r = mlist[i];
         uint64_t n = r->import_hi - r->import_lo;
-        uint32_t idle = now - __atomic_load_n(&r->use_frame, __ATOMIC_RELAXED);
-        if (r->mstate != MS_ON || !r->mbuf || r->msparse || idle < MIRROR_COLD_FRAMES || r->shader_written || r->wb_sub || r->fl_n ||
+        uint32_t uf = __atomic_load_n(&r->use_frame, __ATOMIC_RELAXED), idle = now - uf;
+        int left = left_ok && (int32_t)(uf - since) < 0;   // not named since the scene on screen began
+        if (r->mstate != MS_ON || !r->mbuf || r->msparse || !(left || (on && idle >= MIRROR_COLD_FRAMES)) || r->shader_written || r->wb_sub || r->fl_n ||
             lz_has(r)) {
             i++;
             continue;
@@ -8218,6 +8229,7 @@ static void mirror_cold_release(void) {   // vk_mem_mirror_begin (replay thread)
         plat_inc64(&m_refused_n[MR_BUDGET]);
         plat_add64(&m_refused_bytes[MR_BUDGET], (int64_t)n);
         freed += n;
+        nleft += left;
     }
     plat_mutex_unlock(&pool_lock);
     plat_rmutex_unlock(&use_lock);
@@ -8230,7 +8242,8 @@ static void mirror_cold_release(void) {   // vk_mem_mirror_begin (replay thread)
     cold_n += (uint64_t)nb, cold_bytes += freed;
     static int lines;
     if (lines++ < 32 || !(lines % 64))
-        rt_log("mem: %d mirrors no binding named for %u frames gave their memory back (%.1f MiB; %llu, %.0f MiB so "
-               "far; %.0f of %.0f MiB in use)", nb, MIRROR_COLD_FRAMES, freed / 1048576.0, (unsigned long long)cold_n,
+        rt_log("mem: %d mirrors no binding named for %u frames or (%d of them) since the scene began gave their memory "
+               "back (%.1f MiB; %llu, %.0f MiB so far; %.0f of %.0f MiB in use)", nb, MIRROR_COLD_FRAMES, nleft,
+               freed / 1048576.0, (unsigned long long)cold_n,
                cold_bytes / 1048576.0, used / 1048576.0, budget / 1048576.0);
 }
