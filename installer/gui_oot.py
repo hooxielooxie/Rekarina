@@ -2086,8 +2086,11 @@ class RekarinaApp(App):
         c.itemconfigure(self.versions_line, text=line)
         c.coords(self.versions_line, 34, y + 44 + 12)
         chosen = found[at] if found else None
-        self.versions_install.configure(text=self.cat('ui.versions_install', version=chosen['version']) if chosen
-                                        else self.cat('ui.versions_install', version=''))
+        # the version this folder runs: the button says so rather than only going grey (a tester read a grey
+        # "Install 2.0.0-rc.1" as the build being unavailable)
+        done = bool(chosen and chosen['installed'])
+        self.versions_install.configure(text=self.cat('ui.versions_install_done' if done else 'ui.versions_install',
+                                                      version=chosen['version'] if chosen else ''))
         can = bool(chosen and not chosen['installed'] and chosen.get('asset') and chosen.get('can_apply')
                    and not self.job and not self.process)
         self.versions_install.state(['!disabled' if can else 'disabled'])
@@ -3082,7 +3085,7 @@ SAMPLE_NOTES = ('Rekarina 1.0.1\n\n- Shorter loading between areas.\n- The water
                 'dump you already have; that takes a few minutes.')
 SCREENS = ('form', 'form-textures-help', 'form-space', 'home', 'home-update', 'home-update-test', 'home-shaders-running', 'home-shaders-waiting',
            'home-shaders-done', 'home-dump-missing', 'home-dump-online', 'home-exe-launcher', 'home-start-failed', 'mods', 'mods-empty', 'saves',
-           'saves-ask', 'saves-empty', 'versions', 'versions-test', 'uninstall', 'uninstall-ask', 'update', 'run', 'components', 'ok', 'failed')
+           'saves-ask', 'saves-empty', 'versions', 'versions-installed', 'versions-test', 'uninstall', 'uninstall-ask', 'update', 'run', 'components', 'ok', 'failed')
 
 
 def sample_uninstall():
@@ -3266,6 +3269,8 @@ def selftest(layout, shots=None):
             app.open_versions()
             app.step_version(1)   # the cursor on 1.2.8, as the page's picture for the owner had it
             shot(f'oot-versions-{lang}')
+            app.step_version(-2)   # on 1.2.10, the version the folder runs: the button says it is installed
+            shot(f'oot-versions-installed-{lang}')
             saved_channel = os.environ.get('REKARINA_UPDATE_CHANNEL')
             os.environ['REKARINA_UPDATE_CHANNEL'] = 'test'   # the switch on, the test builds listed
             app.forced_versions = sample_versions(test=True)

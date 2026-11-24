@@ -419,6 +419,7 @@
  "ui.versions_note": "Una versión anterior se descarga y se comprueba como una actualización, y luego el juego se vuelve a compilar a partir de tu volcado. Si su traductor de shaders es otro, los shaders se preparan de nuevo: hasta una hora en un PC más lento. Mientras se conserve una versión anterior, el lanzador no ofrece actualizaciones; «Buscar actualizaciones» en la pantalla de inicio vuelve a ofrecer la más reciente.",
  "ui.versions_kept": "Se conserva la {version}: no se ofrecen actualizaciones hasta que pulses «Buscar actualizaciones».",
  "ui.versions_install": "Instalar {version}",
+ "ui.versions_install_done": "{version} está instalada",
  "ui.versions_notes": "Notas de la versión",
  "ui.versions_loading": "Pidiendo la lista de versiones...",
  "ui.versions_unknown": "No se pudo leer la lista de versiones ({reason}). Vuelve a intentarlo más tarde.",

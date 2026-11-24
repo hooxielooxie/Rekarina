@@ -419,6 +419,7 @@
  "ui.versions_note": "이전 버전은 업데이트처럼 다운로드하고 확인한 뒤, 덤프로 게임을 다시 빌드합니다. 셰이더 변환기가 다르면 셰이더를 다시 준비합니다(느린 PC에서는 최대 1시간). 이전 버전을 유지하는 동안 런처는 업데이트를 제안하지 않습니다. 홈 화면의 \"업데이트 확인\"을 누르면 다시 최신 버전을 제안합니다.",
  "ui.versions_kept": "{version}을(를) 유지합니다: \"업데이트 확인\"을 누를 때까지 업데이트를 제안하지 않습니다.",
  "ui.versions_install": "{version} 설치",
+ "ui.versions_install_done": "{version} 설치됨",
  "ui.versions_notes": "릴리스 노트",
  "ui.versions_loading": "버전 목록을 요청하는 중...",
  "ui.versions_unknown": "버전 목록을 읽지 못했습니다({reason}). 나중에 다시 시도하세요.",

@@ -427,6 +427,7 @@
  "ui.versions_note": "Uma versão anterior é baixada e verificada como uma atualização, depois o jogo é compilado de novo a partir do seu dump. Se o tradutor de shaders for outro, os shaders são preparados de novo: até uma hora em um PC mais lento. Enquanto uma versão anterior for mantida, o launcher não oferece atualizações; \"Verificar atualizações\" na tela inicial volta a oferecer a mais recente.",
  "ui.versions_kept": "A {version} está mantida: nenhuma atualização é oferecida até você apertar \"Verificar atualizações\".",
  "ui.versions_install": "Instalar a {version}",
+ "ui.versions_install_done": "A {version} está instalada",
  "ui.versions_notes": "Notas da versão",
  "ui.versions_loading": "Pedindo a lista de versões...",
  "ui.versions_unknown": "Não foi possível ler a lista de versões ({reason}). Tente mais tarde.",

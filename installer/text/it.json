@@ -419,6 +419,7 @@
  "ui.versions_note": "Una versione precedente viene scaricata e verificata come un aggiornamento, poi il gioco viene ricompilato dal tuo dump. Se il suo traduttore di shader è diverso, gli shader vengono preparati di nuovo: fino a un'ora su un PC più lento. Finché una versione precedente è mantenuta, il launcher non propone aggiornamenti; \"Cerca aggiornamenti\" nella schermata iniziale propone di nuovo la più recente.",
  "ui.versions_kept": "La {version} è mantenuta: nessun aggiornamento viene proposto finché non premi \"Cerca aggiornamenti\".",
  "ui.versions_install": "Installa {version}",
+ "ui.versions_install_done": "{version} è installata",
  "ui.versions_notes": "Note di rilascio",
  "ui.versions_loading": "Richiesta dell'elenco delle versioni...",
  "ui.versions_unknown": "Non è stato possibile leggere l'elenco delle versioni ({reason}). Riprova più tardi.",

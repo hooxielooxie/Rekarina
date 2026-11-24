@@ -419,6 +419,7 @@
  "ui.versions_note": "Eine frühere Version wird wie ein Update geladen und geprüft, dann wird das Spiel aus deinem Dump neu gebaut. Hat sie einen anderen Shader-Übersetzer, werden die Shader neu vorbereitet: bis zu einer Stunde auf einem langsameren PC. Solange eine frühere Version behalten wird, bietet der Launcher kein Update an; „Nach Updates suchen“ auf dem Startbildschirm bietet die neueste wieder an.",
  "ui.versions_kept": "{version} wird behalten: kein Update wird angeboten, bis du „Nach Updates suchen“ drückst.",
  "ui.versions_install": "{version} installieren",
+ "ui.versions_install_done": "{version} ist installiert",
  "ui.versions_notes": "Versionshinweise",
  "ui.versions_loading": "Liste der Versionen wird abgefragt...",
  "ui.versions_unknown": "Die Liste der Versionen konnte nicht gelesen werden ({reason}). Versuche es später noch einmal.",
