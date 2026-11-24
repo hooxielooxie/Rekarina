@@ -5173,9 +5173,10 @@ texture stream's ts_stage). It is taken only when each kept level has the tiles
 and the offset within its layer that the smaller descriptor's own layout gives it, as for a 2D texture. The copies:
 682 x 682 x 90 with 10 levels (56,364,480 bytes of BC3) and 341 x 341 x 90 with 9 (14,257,440).
 The texture stream now keys its jobs by the copy the replay makes (ts_made_of at ts_ask, vk_texture_register and
-vk_texture_stream_defer) and looks for cache files at Half and Quarter too: before, its jobs there were the full
-textures', which upload never asked for, and the replay read every cache file itself. The setup's preparation
-(tex_prepare.c shape_array) prepares the array copies where it prepares the 2D shapes, and
+vk_texture_stream_defer): before, its jobs at Half and Quarter were the full textures', whose hash and staged bytes
+upload never asked for. At Half and Quarter it looks for the files of the arrays' copies only (ts_cache_file; below,
+"what the stream's file reads cost"); the replay reads every other cache file at the texture's first use, as before.
+The setup's preparation (tex_prepare.c shape_array) prepares the array copies where it prepares the 2D shapes, and
 tools/oot_prepare_textures.py --estimate counts them; the cache's stamp is unchanged, so a cache prepared before gets
 the copies from play at their first use when the folder has room (or from the entry step's walk, --scan-textures,
 where that runs anyway: a stamp of a cache prepared without shapes, "shapes 0", with Half or Quarter in force).
@@ -5199,14 +5200,27 @@ Checked on the RTX 5070:
   opaque, and equal the colour halves of the full file's BC3 blocks). The preparation (rekarina.exe --prepare-textures,
   REKARINA_PREPARE_TEXTURES_LEVELS=all, fed the two arrays alone) writes the same four files under the same names, byte
   for byte, and its full files equal the cache's. The full files kept their bytes (sha-256 before and after).
+- The integrated Radeon (720p, Quarter forced: Automatic keeps full textures there, its heap being 31.8 GiB of shared
+  memory), the field's drawbridge and the village: both arrays made 341 x 341 from their level 2, the copies filled,
+  exit 0, no FATAL, no lost device, the ground as on the RTX.
 - Video memory, lane O5's 4 GB card emulation (REKARINA_VRAM_BUDGET_MB=3360, 1080p, Quarter, FSR 3.1 frame generation,
   the tour Market, field, castle, field, Market, field, 45 s each), the build before against this one, ABBA, the means
   of two runs, MiB the driver counts for the game at the end of each stay (the textures' share in brackets): Market
   4126 (904) / 4185 (903); field 4700 (1807) / 4294 (1244); castle 5193 (1905) / 4736 (1285); field 4986 (1966) / 4415
   (1268); Market 4654 (1326) / 4657 (1260); field 4960 (2075) / 4589 (1485). So 370 to 570 MiB less where the terrain
   is drawn, the Market as before; the game is still over the 3,360 MiB budget in every stay, as lane O5 found.
-- The texture stream over that tour, summed: before, it read no cache file at Quarter; now 5,646 / 6,765 files read
-  ahead, and 484 / 491 uploads took their file from it instead of reading it on the replay thread.
+- What the stream's file reads cost, the same tour on 2026-11-24 with the workers' time in the perf line and the
+  process's reads and CPU time sampled (memsamp.ps1), REKARINA_TS_TEXQ_FILES in the order 1 0 2 2 0 1, the two runs of
+  each arm: looking for every copy's file (1) read 5,918 / 6,024 files ahead (820 / 808 MiB, 3.8 / 3.7 s of the
+  workers' time), of which 482 / 477 were taken at a first use; the process read 20,191 / 20,237 MiB in all, against
+  19,594 / 19,572 with no file looked for (0) and 19,487 / 19,580 with the arrays' copies only (2). The replay's own
+  cache file reads came to 30 / 34 ms over the five minutes with 1, against 146 / 160 with 0 and 146 / 150 with 2; its
+  time a frame did not change (p50 7.07 / 7.01, 7.11 / 7.06, 6.95 / 6.85 ms; p99 11.92 / 12.09, 12.29 / 12.19, 12.01 /
+  11.59), nor did the frames whose replay took over 25 ms (33 / 38, 36 / 36, 36 / 38) or the long frames shown in each
+  stay (0 to 2 in every arm); the process's CPU time 1,231 / 1,236, 1,246 / 1,238, 1,215 / 1,197 s. So reading every
+  copy's file ahead costs about 630 MiB of reads in five minutes, most of them of textures never made, a load a slow
+  disk would feel, for 120 ms of the replay's time and no fewer long frames: the stream looks for the arrays' copies
+  only (2, the default); REKARINA_TS_TEXQ_FILES=1 / 0 are the other arms as test switches.
 
 Open. The setup filled the texture cache up to its limit (REKARINA_TEX_CACHE_MB, 14,336 MiB by default; 14,646 files
 here), so play writes no copy into a cache prepared before this change ("0 written to it"); whether a new preparation

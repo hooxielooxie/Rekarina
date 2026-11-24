@@ -3716,6 +3716,7 @@ static struct {
     uint64_t asked, dup, full, hashed, gone, files, nofile, capped, taken_hash, taken_file, stale, waited, wait_ns,
              wait_max_ns, timeout, stolen, missing, deferred, expired, mismatch, adopted, staged, taken_staged, reask, same, resident, bytes_expired, adoptable, nofile_skip, moved, lead_ns,
              lead_n;
+    uint64_t w_hash_ns, w_file_ns, w_file_bytes, w_stage_ns;   // the workers' time hashing, reading files and staging
 } TSS;
 
 static int ts_on(void) {
@@ -3864,8 +3865,7 @@ static void ts_shape(const tex_t *t, uint32_t *levels_out, uint32_t *layers_out)
 
 // The cache file upload would read for t's first upload when its storage hashes to hash, and its size; 0 when t would
 // not go through the cache (create_tex's levels and layers, upload's regions). Under texture quality t is the copy the
-// replay makes (ts_made_of), so the name is the one upload reads; until those jobs were keyed by the copy no file was
-// looked for at half or quarter, and the replay read every cache file itself there.
+// replay makes (ts_made_of), so the name is the one upload reads; there only the arrays' copies are looked for (below).
 static int ts_cache_file(const tex_t *t, uint64_t hash, char *path, size_t n, uint64_t *bytes) {
     const nvn_texdesc *d = &t->d;
     TexVkFormat f;
@@ -3873,6 +3873,20 @@ static int ts_cache_file(const tex_t *t, uint64_t hash, char *path, size_t n, ui
     if (!dir || d->samples > 1 || !tex_vk_format(d->format, &f) || !f.astc_bw || !f.astc_bc ||
         !vk_astc_gpu() || vk_astc_mode() == VK_ASTC_CHECK)
         return 0;
+    if (__atomic_load_n(&texq_mode, __ATOMIC_RELAXED) > 0) {
+        // Under texture quality Half or Quarter the stream looks for the files of the arrays' copies only (texq_array: two
+        // large files the replay would otherwise read during the start); every other copy's file is read by the replay
+        // at the texture's first use, as before 2026-11-23. Looking for every copy's file read about 6,000 files ahead
+        // on the 4 GB card emulation's five-minute tour (about 810 MiB, 3.7 s of the workers' time), of which about 480
+        // were used, to spare the replay about 120 ms of file reads, with no fewer long frames (docs/oot-notes.md).
+        // REKARINA_TS_TEXQ_FILES (a test switch): 1 every copy's file, 0 none, 2 the arrays' copies (the default).
+        static int mode = -1;
+        if (mode < 0) {
+            const char *e = cfg_env("REKARINA_TS_TEXQ_FILES");
+            mode = e && *e ? atoi(e) : 2;
+        }
+        if (!mode || (mode == 2 && !(t->pool_flags & TEXQ_STRIDED))) return 0;
+    }
     uint32_t levels, layers;
     ts_shape(t, &levels, &layers);
     int is3d = d->target == NVN_TEXTURE_TARGET_3D;
@@ -4255,6 +4269,7 @@ static void ts_main(void *arg) {
         int hashed = 0, file = 0, staged = 0;   // file: 1 read, -1 none of that name and size, -2 over the staging cap
         uint32_t nreg = 0;
         VkMemSpan m;
+        uint64_t w0 = plat_now_ns(), w_hash, w_file = 0, w_bytes = 0, w_stage = 0;
         plat_mutex_lock_shared(&ts_read);
         if (vk_mem_resolve(addr, size, &m)) {
             vk_mem_changed(addr, size, 0, &gen);   // before the read: a write after it carries a newer generation
@@ -4264,6 +4279,7 @@ static void ts_main(void *arg) {
             hashed = 1;
         }
         plat_mutex_unlock_shared(&ts_read);
+        w_hash = plat_now_ns() - w0;
         VmaAllocation pool = hashed ? m.alloc : NULL;
         char path[600];
         VkBuffer buf = VK_NULL_HANDLE;
@@ -4285,6 +4301,7 @@ static void ts_main(void *arg) {
             }
             plat_mutex_unlock(&ts_lock);
         }
+        uint64_t w1 = plat_now_ns();
         if (hashed && !adoptable && ts_cache_file(&t, chash, path, sizeof path, &bytes)) {
             file = plat_file_size(path) == (int64_t)bytes ? 1 : -1;
             if (file > 0) {
@@ -4311,6 +4328,7 @@ static void ts_main(void *arg) {
                     off += (uint64_t)got;
                 }
                 if (f) plat_file_close(f);
+                w_bytes = off;
                 if (off != bytes) {
                     vmaDestroyBuffer(vk_ctx()->vma, buf, alloc);
                     buf = VK_NULL_HANDLE, alloc = NULL, file = -1;
@@ -4320,7 +4338,10 @@ static void ts_main(void *arg) {
                 }
             }
         }
+        w_file = plat_now_ns() - w1;
+        uint64_t w2 = plat_now_ns();
         if (hashed && !adoptable && file <= 0) staged = ts_stage(&t, &buf, &alloc, &bytes, &nreg);   // what upload would stage instead
+        w_stage = plat_now_ns() - w2;
         plat_mutex_lock(&ts_lock);
         if (j->state == TS_BUSY && j->seq == seq) {
             j->gen = gen, j->cprint = cprint, j->chash = chash, j->hashed = (uint8_t)hashed, j->pool = pool;
@@ -4339,6 +4360,7 @@ static void ts_main(void *arg) {
             if (!hashed) ts_drop(j), TSS.gone++;
             else TSS.hashed++, TSS.same += j->had_prev && j->prev_chash == chash;
             TSS.files += file > 0, TSS.nofile += file == -1, TSS.capped += file == -2, TSS.staged += staged;
+            TSS.w_hash_ns += w_hash, TSS.w_file_ns += w_file, TSS.w_file_bytes += w_bytes, TSS.w_stage_ns += w_stage;
         } else if (buf) {   // dropped meanwhile (its storage went)
             vmaDestroyBuffer(vk_ctx()->vma, buf, alloc);
             ts_held -= bytes;
@@ -4685,7 +4707,8 @@ static void ts_tick(uint64_t frame, int log) {
                "cache files read %llu (none %llu, over the staging cap %llu), bytes staged %llu; at first use: hash taken %llu "
                "(%.1f ms after it was asked), file taken %llu, staged bytes taken %llu, written since %llu, waited %llu (%.2f ms, longest %.2f, ran out %llu), not "
                "ready %llu, no job %llu; pool slots left for later %llu, results dropped unused %llu, other file %llu, image adopted %llu; "
-               "made already at registration %llu, bytes dropped unused %llu, no bytes for an adoptable hash %llu, no file to look for %llu; %d jobs live, staging held %.1f MiB",
+               "made already at registration %llu, bytes dropped unused %llu, no bytes for an adoptable hash %llu, no file to look for %llu; %d jobs live, staging held %.1f MiB; "
+               "the workers: hashing %.1f ms, files %.1f ms (%.1f MiB read), staging %.1f ms",
                (unsigned long long)frame, (unsigned long long)TSS.asked, (unsigned long long)TSS.moved, (unsigned long long)TSS.dup,
                (unsigned long long)TSS.full, (unsigned long long)TSS.reask, (unsigned long long)TSS.same, (unsigned long long)TSS.hashed, (unsigned long long)TSS.gone,
                (unsigned long long)TSS.files, (unsigned long long)TSS.nofile, (unsigned long long)TSS.capped,
@@ -4695,7 +4718,8 @@ static void ts_tick(uint64_t frame, int log) {
                TSS.wait_ns / 1e6, TSS.wait_max_ns / 1e6, (unsigned long long)TSS.timeout, (unsigned long long)TSS.stolen,
                (unsigned long long)TSS.missing, (unsigned long long)TSS.deferred, (unsigned long long)TSS.expired,
                (unsigned long long)TSS.mismatch, (unsigned long long)TSS.adopted, (unsigned long long)TSS.resident,
-               (unsigned long long)TSS.bytes_expired, (unsigned long long)TSS.adoptable, (unsigned long long)TSS.nofile_skip, ts_live, ts_held / 1048576.0);
+               (unsigned long long)TSS.bytes_expired, (unsigned long long)TSS.adoptable, (unsigned long long)TSS.nofile_skip, ts_live, ts_held / 1048576.0,
+               TSS.w_hash_ns / 1e6, TSS.w_file_ns / 1e6, TSS.w_file_bytes / 1048576.0, TSS.w_stage_ns / 1e6);
     if (log) memset(&TSS, 0, sizeof TSS);
     plat_mutex_unlock(&ts_lock);
 }
