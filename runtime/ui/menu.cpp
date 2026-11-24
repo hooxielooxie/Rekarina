@@ -72,6 +72,8 @@ bool tab_cheats(float scale);        // ui/cheats_tab.cpp; true: restart into th
 const char *vk_dlssg_off_why(void);  // vk_dlssg.c: why DLSS Frame Generation asked at start is not running
 const char *vk_fg_off_why(void);     // vk_fg.cpp: the same for AMD FSR frame generation
 int vk_dlssg_offered(const char **why);   // vk_dlssg.c: DLSS Frame Generation can run here
+int vk_dlssg_active(void);                // vk_dlssg.c: it runs on the swapchain
+int vk_dlssg_mult_caps(void);             // vk_dlssg.c: the most frames shown per drawn one (0: not running)
 int vk_fg_offered(const char **why);      // vk_fg.cpp: AMD FSR frame generation can run here
 int vk_fg_instead(void);                  // vk_fg.cpp: AMD's runs in place of DLSS's
 int vk_fg_active(void);
@@ -1290,6 +1292,18 @@ static void rows_upscale(void) {
                 opt_save_soon();
             }
         }
+    }
+    {   // The multiplier (vk_dlssg.c REKARINA_FRAMEGEN_MULT, live): frames shown for each the game draws while DLSS
+        // generates. 3x and 4x only where the card runs them (RTX 50); AMD's generation shows two, and DLSS's that
+        // is not running yet (it starts with the game) lists 2x alone. No automatic choice: the player sets it.
+        int most = vk_dlssg_mult_caps();
+        const char *values[3], *names[3];
+        int n = 0;
+        values[n] = "2", names[n++] = "2\xc3\x97";
+        if (most >= 3) values[n] = "3", names[n++] = "3\xc3\x97";
+        if (most >= 4) values[n] = "4", names[n++] = "4\xc3\x97";
+        if (strcmp(fg_now, "dlss") || !vk_dlssg_active()) opt_disable_next(UI_MENU_FG_MULT_ONLY_DLSS);
+        opt_choice_list("REKARINA_FRAMEGEN_MULT", UI_MENU_FG_MULT, values, names, n, UI_MENU_FG_MULT_DESC);
     }
     {   // the mode: the scene's share for every upscaler; FSR 1 has nothing to scale at the full-size one
         static const UiTextId dlss_modes[] = {UI_MENU_DLSS_DLAA, UI_MENU_DLSS_QUALITY, UI_MENU_DLSS_BALANCED,

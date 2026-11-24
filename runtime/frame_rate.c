@@ -169,6 +169,7 @@ static void frame_limit_live(void) {
 }
 
 int vk_fg_generating(void);   // vk_fg.cpp
+int vk_dlssg_generating(void), vk_dlssg_divisor(void);   // vk_dlssg.c
 
 // REKARINA_MOVIE_FPS (default 60, 0 off): the frame rate while a movie plays. A movie's event script counts the game's updates
 // as 60 Hz frames whatever the step: above 60 fps its narration lines start early, over one another, and the closing
@@ -196,7 +197,11 @@ uint64_t frame_step_cap_ns(void) {
     if (hz > LIMIT_MAX_HZ) hz = LIMIT_MAX_HZ;
     int mhz = movie_cap_hz();
     if (mhz) hz = mhz;   // above or below: the movie's script keeps its own 60 Hz count (movie_cap_hz)
-    if (vk_fg_generating()) hz /= 2;   // frame generation shows two frames for each the game draws
+    // Frame generation shows two or more frames for each the game draws, so the limit counts the frames on the screen:
+    // AMD's two; DLSS's multiplier (vk_dlssg.c REKARINA_FRAMEGEN_MULT: 2, 3 or 4). Before 2.0 only AMD's was counted:
+    // with DLSS a limit of 165 had the game draw 165.
+    if (vk_fg_generating()) hz /= 2;
+    else if (vk_dlssg_generating()) hz /= vk_dlssg_divisor();
     return (uint64_t)(1e9 / hz + 0.5);
 }
 
