@@ -2216,7 +2216,8 @@ them made again. What is in it, in a scene:
 
 So the floor is 4.2 to 4.7 GiB where the card gives 3.4. The first thing to give back is the 0.8 GiB of compute
 pipelines built ahead, of which a scene uses a small part; then the mirrors (imported memory is slower but costs no
-video memory), the baked lighting's arrays (1365x1365x90 twice, 0.5 GiB, which "quarter" leaves whole) and the far
+video memory), the terrain's material arrays (1365x1365x90 twice, 0.5 GiB, which "quarter" left whole until
+2026-11-23) and the far
 shadow map (12288x12288 D16, 0.3 GiB).
 
 ## 2026-11-14, day: the device fault behind a map change, compute pipelines by use, what holds the memory, picture height 1080
@@ -2319,7 +2320,7 @@ textures, in a scene (the picture was 2560x1440 in these runs: the cap run set t
 | mirrors of the game's buffers (827 buffers and the 88 MiB pool) | 843 |
 | the game's BC textures above 2 MiB, each in memory of its own (87) | 667 |
 | the physical pool and its twin | 610 |
-| ASTC arrays as BC3 (the two 1365x1365x90 lightmap arrays are 526 of it) | 538 |
+| ASTC arrays as BC3 (the two 1365x1365x90 terrain material arrays are 526 of it) | 538 |
 | textures up to 2 MiB in the allocator's blocks (2,240) | 454 |
 | render targets (colour with storage 253, depth 96) | 349 |
 | outside the allocator (the driver's own) | 850 to 1,040 |
@@ -4866,8 +4867,9 @@ would back it, 561 MiB of physical pool against the small card's 305), the tour 
 field (45 s each, the camera turning): the driver counts 4.0-4.9 GB for the game at the ends of the stays against the
 3.36 GB budget. What holds it (VMA's map, REKARINA_VMA_DUMP, in the field): the physical pool 305 MiB
 and its twin 305; the mirrors 0.76-0.89 GB (they grow with each map and stay: 0.57 at the first Market, 0.89 after the
-castle); the field's two baked-lighting arrays (1365 x 1365 x 90) 526 MiB at full size, since texture quality takes
-plain 2D textures only (vk_texture.c texq_shape1); the far shadow map of the towns (12288 x 12288 D16) 288 MiB, read
+castle); the terrain's two material arrays (1365 x 1365 x 90) 526 MiB at full size, since texture quality took
+plain 2D textures only (vk_texture.c texq_shape1; arrays too since the section "texture quality Half and Quarter take
+the large arrays too" below); the far shadow map of the towns (12288 x 12288 D16) 288 MiB, read
 through its slot for as long as the map is on screen; CPU textures 0.8 GB; render targets 0.3-0.6 GB; 0.4-0.55 GB of
 holes in VMA's blocks (a block goes back only when empty); and outside VMA (pipelines, frame generation's resources,
 the driver's own) 0.6 GB after the entry step, 0.77-0.98 GB in play. What the game cannot let go of is past the
@@ -4891,9 +4893,9 @@ at the most. The frame rate in the
 emulation is 60 in every run and says nothing of a 4 GB card's.
 
 Not done, and why. Nothing here gets the game under a 4 GB card's budget: what it holds besides the textures of the
-view is past it. The leads, each a decision or a larger change: texture quality for arrays (the field's lighting arrays
-at Quarter would give ~400 MiB back, but Automatic is Quarter on every card under 7 GiB, so that lowers the default
-picture there); mirrors given back by use (REKARINA_MIRROR_COLD exists, off: in the 2026-11-20 test the freed room
+view is past it. The leads, each a decision or a larger change: texture quality for arrays (the terrain's material
+arrays at Quarter would give ~400 MiB back, but Automatic is Quarter on every card under 7 GiB, so that lowers the
+default picture there; the owner chose it on 2026-11-23, below); mirrors given back by use (REKARINA_MIRROR_COLD exists, off: in the 2026-11-20 test the freed room
 became holes the textures filled, so the textures' line has to move with it); holes in VMA's blocks (a compaction of
 the small textures out of the emptiest blocks); and the driver's own part, which grows from 0.6 to nearly 1.0 GB over
 the tour. The capped run on a 12 GB card cannot give a 4 GB card's frame rate (60 fps in every arm here: frame generation
@@ -5148,19 +5150,70 @@ the hero walking onto the drawbridge and past a tree: no trail of the hero's sha
 shadows on the stones as sharp as without it. Its frame rate is still to come (no frame rate could be read while
 another program used the GPU), so the filter stays off by default until then.
 
-## 2026-11-23: texture quality for the large arrays (a decision, the shots first)
+## 2026-11-23: texture quality Half and Quarter take the large arrays too
 
-Texture quality Half and Quarter take plain 2D textures only (vk_texture.c texq_shape1: a smaller descriptor whose
-storage is the tail of the full one, which an array's layer-by-layer layout is not), so the field's two large arrays
-(1365 x 1365 x 90, BC3 sRGB, 11 levels; 526 MiB together on a 4 GB card, lane O5's census) stay whole at Quarter.
-Applied to them, Half would keep about a quarter of that (about 395 MiB given back) and Quarter about a sixteenth
-(about 490 MiB). How the picture would change: REKARINA_ARRAY_LOD=1 / 2 (a test switch, vk_exec_draw.c
-sampled_view_setup) makes the sampled views of 2D arrays of 16 layers and more, 1024 texels and more, begin one or two
-levels later, which is what Half or Quarter would draw (the memory stays the same). At the field's drawbridge and in the
-village, 1080p base mode, the same frames of three runs: the ground in the distance and near the bridge looks the same
-at a glance; the runs differ by the hero's idle and the wind (6.2 / 4.8 of 255 mean difference to the full run for
-Half / Quarter, with 7.7 / 6.1 % of the pixels over 16). Giving them a smaller copy is a change of its own (each layer's
-levels read from the full layout into a smaller image); it is the owner's decision.
+Texture quality Half and Quarter took plain 2D textures only (vk_texture.c texq_shape1: a smaller descriptor whose
+storage is the tail of the full one), so the two large arrays stayed whole at Quarter: 526 MiB together on a 4 GB card
+in lane O5's census. They are the terrain's material arrays, not baked lighting as earlier notes here called them: the
+archives Tex/MaterialAlb (colour, ASTC 8x8 sRGB, format 0x8e) and Tex/MaterialCmb (a combined map, ASTC 8x8, 0x80),
+1365 x 1365 x 90 with 11 levels, packaged layout 0, 59,212,800 bytes of storage each, 224,792,640 bytes of BC3 each at
+full size. A first look (REKARINA_ARRAY_LOD, a test switch that sampled the full arrays from a later level) showed the
+ground at the field's drawbridge and in the village much as before at a glance, and the owner chose on 2026-11-23 that
+Half and Quarter give them real smaller copies. Automatic is unchanged: full from 9.5 GiB of video memory, Half from 7,
+Quarter below.
+
+How. An array's storage holds each layer's whole chain of levels, one layer after the other, so the smaller array is
+no tail of the full one. vk_texture.c texq_array makes the copy's descriptor from level 1 (ASTC at Half; at Quarter,
+ASTC under 1,024 texels and the game's own BC formats of 1,024 and more) or level 2 (ASTC of 1,024 texels and more at
+Quarter) on, as texq_shape does for a 2D texture, its storage from that level of layer 0 to the end of the full
+storage, and it reads every other layer at the full array's stride: the copy carries TEXQ_STRIDED in its pool flags
+(and in its key, make_key, so a texture registered at that address is never taken for it), and storage_deswizzle
+reads its layer n as layer 0 of its own descriptor at n times the full layer size from its start (upload, and the
+texture stream's ts_stage). It is taken only when each kept level has the tiles
+and the offset within its layer that the smaller descriptor's own layout gives it, as for a 2D texture. The copies:
+682 x 682 x 90 with 10 levels (56,364,480 bytes of BC3) and 341 x 341 x 90 with 9 (14,257,440).
+The texture stream now keys its jobs by the copy the replay makes (ts_made_of at ts_ask, vk_texture_register and
+vk_texture_stream_defer) and looks for cache files at Half and Quarter too: before, its jobs there were the full
+textures', which upload never asked for, and the replay read every cache file itself. The setup's preparation
+(tex_prepare.c shape_array) prepares the array copies where it prepares the 2D shapes, and
+tools/oot_prepare_textures.py --estimate counts them; the cache's stamp is unchanged, so a cache prepared before gets
+the copies from play at their first use when the folder has room (or from the entry step's walk, --scan-textures,
+where that runs anyway: a stamp of a cache prepared without shapes, "shapes 0", with Half or Quarter in force).
+REKARINA_ARRAY_LOD is gone.
+
+Checked on the RTX 5070:
+- The log at Half and at Quarter, the field and the village: "texture quality: array ... made 682x682 from its level 1:
+  682x682 image of 90 layers" (341x341 from level 2 at Quarter) for both arrays, each copy "filled from the stream's
+  bytes"; no FATAL, no lost device in any run.
+- The picture, 1080p base mode, the same frames (2600 and 2900) of runs at full, Half, Quarter, and Quarter with the
+  arrays whole (the build before): no wrong or swapped layer anywhere. The field's ground in the distance keeps its
+  detail (mean absolute Laplacian of the ground left of the drawbridge 30.1 full, 28.2 Half, 30.2 Quarter, 28.9 Quarter
+  with the arrays whole: the runs differ by the hero's idle and the wind more than by the arrays). In the village the
+  dirt between the stepping stones under the camera is visibly softer at Quarter with the copies: 48.9 full, 20.8 Half,
+  11.0 Quarter, 14.7 Quarter with the arrays whole (the stones are 2D textures and were already Quarter's).
+- The bytes. The arrays are made during the start (at frame 0), so play writes the copies' cache files
+  there when the folder has room. In a folder of hard links to the cache with REKARINA_TEX_CACHE_MB=16384 and the entry
+  step's walk off (REKARINA_ENTRY_TEXTURES=0, so a file can only come from upload's decode), a start at Half and one at
+  Quarter wrote all four copies, and each is byte for byte the full file's tail from level 1 or 2 (a cache file holds
+  the levels one after the other, each level's 90 layers in order; the combined map's copies are kept as BC1, all
+  opaque, and equal the colour halves of the full file's BC3 blocks). The preparation (rekarina.exe --prepare-textures,
+  REKARINA_PREPARE_TEXTURES_LEVELS=all, fed the two arrays alone) writes the same four files under the same names, byte
+  for byte, and its full files equal the cache's. The full files kept their bytes (sha-256 before and after).
+- Video memory, lane O5's 4 GB card emulation (REKARINA_VRAM_BUDGET_MB=3360, 1080p, Quarter, FSR 3.1 frame generation,
+  the tour Market, field, castle, field, Market, field, 45 s each), the build before against this one, ABBA, the means
+  of two runs, MiB the driver counts for the game at the end of each stay (the textures' share in brackets): Market
+  4126 (904) / 4185 (903); field 4700 (1807) / 4294 (1244); castle 5193 (1905) / 4736 (1285); field 4986 (1966) / 4415
+  (1268); Market 4654 (1326) / 4657 (1260); field 4960 (2075) / 4589 (1485). So 370 to 570 MiB less where the terrain
+  is drawn, the Market as before; the game is still over the 3,360 MiB budget in every stay, as lane O5 found.
+- The texture stream over that tour, summed: before, it read no cache file at Quarter; now 5,646 / 6,765 files read
+  ahead, and 484 / 491 uploads took their file from it instead of reading it on the replay thread.
+
+Open. The setup filled the texture cache up to its limit (REKARINA_TEX_CACHE_MB, 14,336 MiB by default; 14,646 files
+here), so play writes no copy into a cache prepared before this change ("0 written to it"); whether a new preparation
+reaches the arrays before the limit depends on the archives' order (not checked). Without their files the copies are
+decoded from the game's storage whenever they are made (at the start, and again after an eviction: the stream's worker
+reads and stages the ASTC blocks, the GPU decodes them), where the full arrays were read from their 2 x 214 MiB files.
+What that costs in frame time is not measured yet.
 
 ## 2026-11-23: the upscalers' own sharpness, before the HUD
 

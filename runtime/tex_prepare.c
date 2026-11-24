@@ -16,7 +16,9 @@
 // video memory free) loads an ASTC texture of 512 texels and more from its second level, of 1,024 and more at quarter
 // from its third: another storage range under another key. REKARINA_PREPARE_TEXTURES_LEVELS=all prepares those shapes
 // too (the same rules as texq_shape1: a 2D texture of two levels or more whose later levels keep their tiles and
-// offsets); the default prepares the full textures.
+// offsets; and as texq_array: an array of 16 layers and more, its layers read at the full array's stride); the default
+// prepares them where play could pick half or quarter (run_open). A cache prepared before the arrays were shaped
+// (2026-11-23) keeps its stamp: play writes the copies its quality loads at their first use.
 //
 // Since 1.2.8 the runtime reads the archives itself (rekarina.exe --scan-textures, bntx_walk: the reading of the tool):
 // the game's entry step runs it as a child beside its pipeline builds to fill what the cache lacks before play,
@@ -150,7 +152,37 @@ static int shape1(const nvn_texdesc *d, const uint8_t *mem, uint64_t size, nvn_t
     return 1;
 }
 
-static int one_desc(const nvn_texdesc *dd, const uint8_t *storage, uint64_t ssize, const char *dir, TxJob *j, int check_all);
+// An array of 16 layers and more as texture quality shapes it, drop levels smaller (vk_texture.c texq_array): the
+// descriptor from level drop on, the storage from that level of layer 0 to the end, every layer at the full array's
+// stride (*stride); 0 when the shape does not apply.
+static int shape_array(const nvn_texdesc *d, const uint8_t *mem, uint64_t size, unsigned drop, nvn_texdesc *d2,
+                       const uint8_t **mem2, uint64_t *size2, uint64_t *stride) {
+    if (d->target != NVN_TEXTURE_TARGET_2D_ARRAY || d->depth < 16 || d->levels <= drop || d->samples > 1 ||
+        (d->width < 512 && d->height < 512) || nvn_tex_is_linear(d))
+        return 0;
+    *d2 = *d;
+    d2->width = umax(d->width >> drop, 1), d2->height = umax(d->height >> drop, 1), d2->levels = d->levels - drop;
+    uint64_t off = nvn_tex_level_offset(d, drop);
+    if (!off) return 0;
+    for (unsigned l = 0; l <= d2->levels; l++) {
+        unsigned th, td, th2, td2;
+        if (l < d2->levels) {
+            nvn_tex_level_tiles(d, l + drop, &th, &td);
+            nvn_tex_level_tiles(d2, l, &th2, &td2);
+            if (th != th2 || td != td2) return 0;
+        }
+        if (nvn_tex_level_offset(d2, l) != nvn_tex_level_offset(d, l + drop) - off) return 0;
+    }
+    nvn_texlayout L, L2;
+    nvn_tex_layout(d, &L);
+    nvn_tex_layout(d2, &L2);
+    if (L2.layers != L.layers || off >= L.layer_size || L.size > size) return 0;
+    *mem2 = mem + off, *size2 = L.size - off, *stride = L.layer_size;
+    return 1;
+}
+
+static int one_desc(const nvn_texdesc *dd, const uint8_t *storage, uint64_t ssize, uint64_t stride, const char *dir,
+                    TxJob *j, int check_all);
 
 // One record: 1 queued into the batch, 0 left out (counted). *shapes: the reduced-quality forms to queue next.
 static int one(const TxRec *r, const uint8_t *storage, const char *dir, TxJob *j, int check_all) {
@@ -163,10 +195,12 @@ static int one(const TxRec *r, const uint8_t *storage, const char *dir, TxJob *j
     nvn_texlayout L;
     nvn_tex_layout(&d, &L);
     if (L.size != r->size) return S.size_mismatch++, 0;
-    return one_desc(&d, storage, r->size, dir, j, check_all);
+    return one_desc(&d, storage, r->size, 0, dir, j, check_all);
 }
 
-static int one_desc(const nvn_texdesc *dd, const uint8_t *storage, uint64_t ssize, const char *dir, TxJob *j, int check_all) {
+// stride: the layers' distance in the storage when it is not the descriptor's own (shape_array), else 0.
+static int one_desc(const nvn_texdesc *dd, const uint8_t *storage, uint64_t ssize, uint64_t stride, const char *dir,
+                    TxJob *j, int check_all) {
     nvn_texdesc d = *dd;
     TexVkFormat f;
     tex_vk_format(d.format, &f);
@@ -212,7 +246,9 @@ static int one_desc(const nvn_texdesc *dd, const uint8_t *storage, uint64_t ssiz
     }
     for (k = 0; k < n; k++) {
         uint32_t w = ar[k].w, rb = (w + (uint32_t)bw - 1) / (uint32_t)bw * (uint32_t)bpb;
-        if (nvn_deswizzle(&d, ar[k].level, ar[k].layer, storage, stg + ar[k].src, rb)) {
+        int bad = stride ? nvn_deswizzle(&d, ar[k].level, 0, storage + (uint64_t)ar[k].layer * stride, stg + ar[k].src, rb)
+                         : nvn_deswizzle(&d, ar[k].level, ar[k].layer, storage, stg + ar[k].src, rb);
+        if (bad) {
             free(ar);
             vmaDestroyBuffer(vk_ctx()->vma, j->sb, j->sa);
             return S.skipped++, 0;
@@ -298,17 +334,26 @@ static void run_feed(TxRun *x, const TxRec *r, const uint8_t *storage) {
         d.target = (int)r->target, d.format = (int)r->format, d.width = r->width, d.height = r->height;
         d.depth = umax(r->depth, 1), d.levels = umax(r->levels, 1), d.pkg_block_h = (int)r->layout0 + 1;
         const uint8_t *m2, *m4;
-        uint64_t s2, s4;
+        uint64_t s2, s4, stride;
         TexVkFormat f;
-        if (tex_vk_format(d.format, &f) && f.astc_bc && shape1(&d, storage, r->size, &d2, &m2, &s2)) {
+        int bc3 = tex_vk_format(d.format, &f) && f.astc_bc;
+        if (bc3 && shape1(&d, storage, r->size, &d2, &m2, &s2)) {
             if (x->nj == BATCH_JOBS || x->batch >= BATCH_BYTES) batch_finish(x->jobs, &x->nj), x->batch = 0;
             memset(&x->jobs[x->nj], 0, sizeof x->jobs[x->nj]);
-            if (one_desc(&d2, m2, s2, x->dir, &x->jobs[x->nj], x->check_all)) x->batch += x->jobs[x->nj].rsize, x->nj++;
+            if (one_desc(&d2, m2, s2, 0, x->dir, &x->jobs[x->nj], x->check_all)) x->batch += x->jobs[x->nj].rsize, x->nj++;
             if (shape1(&d2, m2, s2, &d4, &m4, &s4)) {
                 if (x->nj == BATCH_JOBS || x->batch >= BATCH_BYTES) batch_finish(x->jobs, &x->nj), x->batch = 0;
                 memset(&x->jobs[x->nj], 0, sizeof x->jobs[x->nj]);
-                if (one_desc(&d4, m4, s4, x->dir, &x->jobs[x->nj], x->check_all)) x->batch += x->jobs[x->nj].rsize, x->nj++;
+                if (one_desc(&d4, m4, s4, 0, x->dir, &x->jobs[x->nj], x->check_all)) x->batch += x->jobs[x->nj].rsize, x->nj++;
             }
+        }
+        // a large array: one level smaller (half), two at 1,024 texels and more (quarter), each from the full storage
+        for (unsigned drop = 1; drop <= 2 && bc3; drop++) {
+            if (drop == 2 && d.width < 1024 && d.height < 1024) break;
+            if (!shape_array(&d, storage, r->size, drop, &d2, &m2, &s2, &stride)) continue;
+            if (x->nj == BATCH_JOBS || x->batch >= BATCH_BYTES) batch_finish(x->jobs, &x->nj), x->batch = 0;
+            memset(&x->jobs[x->nj], 0, sizeof x->jobs[x->nj]);
+            if (one_desc(&d2, m2, s2, stride, x->dir, &x->jobs[x->nj], x->check_all)) x->batch += x->jobs[x->nj].rsize, x->nj++;
         }
     }
     // the batch's storage is copied to its staging buffers (one_desc): the caller's may go after this call

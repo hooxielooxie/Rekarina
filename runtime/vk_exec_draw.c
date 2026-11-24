@@ -745,21 +745,6 @@ static int sampled_view_setup(const VkTexImage *img, const view_t *v, int hv, ui
     uint32_t nl = hv && v->set_levels && v->nlevels ? v->nlevels : img->levels - l0;
     if (l0 + nl > img->levels) nl = img->levels - l0;
     if (storage) nl = 1;
-    {   // DEBUG-ARRAYLOD: REKARINA_ARRAY_LOD=<n> (1 or 2): the sampled views of large 2D arrays (16 layers and more, 1024
-        // texels and more: the field's and the towns' baked-lighting arrays) begin n levels later, so the picture shows
-        // what texture quality Half (1) or Quarter (2) applied to arrays would draw (vk_texture.c texq_shape1 takes plain
-        // 2D textures only); the memory stays the same
-        static int skip = -1;
-        if (skip < 0) { const char *e = cfg_env("REKARINA_ARRAY_LOD"); skip = e && *e ? atoi(e) : 0; }
-        if (skip > 0 && !storage && img->type == VK_IMAGE_TYPE_2D && img->layers >= 16 && img->width >= 1024 &&
-            (uint32_t)skip < nl) {
-            static int told;
-            if (told++ < 8)
-                rt_log("vk_exec: the array %ux%ux%u (format %d, %u levels) is sampled from its level %u (REKARINA_ARRAY_LOD)",
-                       img->width, img->height, img->layers, (int)img->format, img->levels, l0 + (uint32_t)skip);
-            l0 += (uint32_t)skip, nl -= (uint32_t)skip;
-        }
-    }
     uint32_t y0 = 0, ny = 1;
     if (vt != VK_IMAGE_VIEW_TYPE_3D) {
         y0 = hv && v->set_layers ? v->min_layer : 0;

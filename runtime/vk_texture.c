@@ -345,12 +345,25 @@ static volatile int64_t bc1_written, bc1_refilled;      // the reaper thread; BC
 static uint32_t umax(uint32_t a, uint32_t b) { return a > b ? a : b; }
 static uint32_t mip(uint32_t v, unsigned lv) { return umax(v >> lv, 1); }
 
+// A tex_t.pool_flags bit above the pool's own flags: a texture quality copy of an array (texq_array), whose layers keep
+// the full array's stride (L.layer_size), not its own layout's. It is part of the key (make_key), so a texture of that
+// descriptor registered at that address is never taken for the copy.
+#define TEXQ_STRIDED 0x8000u
+
 static void make_key(const tex_t *t, TexKey *k) {
     memset(k, 0, sizeof *k);
     k->addr = (uintptr_t)t->mem;
     k->d = t->d;
     k->has_layout = t->has_layout;
     memcpy(k->layout, t->layout, 8);
+    k->pad[0] = (t->pool_flags & TEXQ_STRIDED) != 0;
+}
+
+// nvn_deswizzle of level lv, layer ly of t's storage. A texture quality copy of an array (TEXQ_STRIDED) has layer ly at
+// mem + ly * L.layer_size, laid out as layer 0 of its own descriptor.
+static int storage_deswizzle(const tex_t *t, unsigned lv, unsigned ly, void *dst, size_t pitch) {
+    if (t->pool_flags & TEXQ_STRIDED) return nvn_deswizzle(&t->d, lv, 0, t->mem + (uint64_t)ly * t->L.layer_size, dst, pitch);
+    return nvn_deswizzle(&t->d, lv, ly, t->mem, dst, pitch);
 }
 
 static int texq_mode;                                   // "texture quality", above slot_resolve
@@ -3839,12 +3852,14 @@ static void ts_shape(const tex_t *t, uint32_t *levels_out, uint32_t *layers_out)
 }
 
 // The cache file upload would read for t's first upload when its storage hashes to hash, and its size; 0 when t would
-// not go through the cache (create_tex's levels and layers, upload's regions).
+// not go through the cache (create_tex's levels and layers, upload's regions). Under texture quality t is the copy the
+// replay makes (ts_made_of), so the name is the one upload reads; until those jobs were keyed by the copy no file was
+// looked for at half or quarter, and the replay read every cache file itself there.
 static int ts_cache_file(const tex_t *t, uint64_t hash, char *path, size_t n, uint64_t *bytes) {
     const nvn_texdesc *d = &t->d;
     TexVkFormat f;
     const char *dir = tex_cache_dir();
-    if (!dir || texq_mode > 0 || d->samples > 1 || !tex_vk_format(d->format, &f) || !f.astc_bw || !f.astc_bc ||
+    if (!dir || d->samples > 1 || !tex_vk_format(d->format, &f) || !f.astc_bw || !f.astc_bc ||
         !vk_astc_gpu() || vk_astc_mode() == VK_ASTC_CHECK)
         return 0;
     uint32_t levels, layers;
@@ -3986,7 +4001,7 @@ static int ts_stage(const tex_t *t, VkBuffer *buf, VmaAllocation *alloc, uint64_
             size_t raw = (size_t)rb * rows * sl;
             uint64_t texels = (uint64_t)w * h * sl, out = agpu ? raw : rgb ? texels * (uint64_t)bpb / 3 * 4 : raw;
             uint8_t *tmp = rgb ? malloc(raw) : NULL;
-            if ((rgb && !tmp) || nvn_deswizzle(d, lv, ly, t->mem, tmp ? tmp : stg + off, rb)) ok = 0;
+            if ((rgb && !tmp) || storage_deswizzle(t, lv, ly, tmp ? tmp : stg + off, rb)) ok = 0;
             else if (rgb) expand_rgb(d->format, tmp, stg + off, (size_t)w * h * sl);
             free(tmp);
             off += (out + 15) & ~15ull;
@@ -4373,7 +4388,16 @@ static int moved_adoptable(const tex_t *t, uint64_t src) {
     return found;
 }
 
-static void ts_ask(const tex_t *t) {
+// The texture the replay makes for registered texture t: under texture quality the smaller copy (texq_shape), whose
+// storage range keys the stream's job, since upload asks the stream for the copy's (q holds it then). The full
+// texture's job was never taken at half or quarter: its hash, bytes and file are another range's.
+static const tex_t *ts_made_of(const tex_t *t, tex_t *q) {
+    return __atomic_load_n(&texq_mode, __ATOMIC_RELAXED) > 0 && texq_shape(t, q) ? q : t;
+}
+
+static void ts_ask(const tex_t *reg) {
+    tex_t q;
+    const tex_t *t = ts_made_of(reg, &q);
     if (!t->mem || t->L.size < 4096 || !ts_on() || !tex_mirrored(t) || !vk_ctx()) return;
     if (!__atomic_load_n(&ts_started, __ATOMIC_ACQUIRE)) ts_start();
     if (__atomic_load_n(&ts_started, __ATOMIC_ACQUIRE) <= 0) return;
@@ -4620,7 +4644,8 @@ static void ts_range_gone(uint64_t lo, uint64_t size) {
 int vk_arrive_unshown(void);
 int vk_texture_stream_defer(int id) {
     if (__atomic_load_n(&ts_started, __ATOMIC_ACQUIRE) <= 0 || id < 0 || id >= ntslots || !tslots[id].used) return 0;
-    const tex_t *t = &tslots[id].t;
+    tex_t q;
+    const tex_t *t = ts_made_of(&tslots[id].t, &q);
     if (!t->mem) return 0;
     uint64_t now = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
     int unshown = vk_arrive_unshown();
@@ -4850,7 +4875,7 @@ static void upload(Tex *e) {
             rg[k].bufferOffset -= base;
             uint8_t *dst = stg + rg[k].bufferOffset, *tmp = (astc && !agpu) || rgb ? malloc(raw) : NULL;
             uint64_t sec1 = sec_begin();
-            int swz_bad = nvn_deswizzle(d, lv, ly, t->mem, tmp ? tmp : dst, rb);
+            int swz_bad = storage_deswizzle(t, lv, ly, tmp ? tmp : dst, rb);
             sec_end(raw < (64u << 10) ? SEC_DESW_S : raw < (1u << 20) ? SEC_DESW_M : raw < (4u << 20) ? SEC_DESW_L : SEC_DESW_XL, sec1);
             if (swz_bad) {
                 log_limited(&n_bad, "texture %#llx fmt %#x target %d: level %u layer %u has no CPU layout; uploaded as zeros",
@@ -4902,6 +4927,12 @@ static void upload(Tex *e) {
         }
         barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL_RW);
         vk_upload_end();
+    }
+    if ((t->pool_flags & TEXQ_STRIDED) && !skip && !starved) {
+        static volatile int32_t n_arr_up;
+        log_limited(&n_arr_up, "texture quality: array copy %#llx (%ux%ux%u, %u levels) filled %s", (unsigned long long)e->pub.addr,
+                    d->width, d->height, d->depth, levels, tc_done ? "from its cache file" : staged ? "from the stream's bytes" :
+                    "by the decoder from the storage");
     }
     if (tcj) {   // written once the GPU is past this batch; not kept when the decode failed or the game wrote meanwhile
         // staged by the stream: the bytes decoded are those its hash names (checked when they were taken)
@@ -5606,9 +5637,11 @@ void vk_texture_register(int id, const tex_t *t, const view_t *v) {
     }
     if (__atomic_load_n(&ts_started, __ATOMIC_ACQUIRE) > 0 && t->mem) {   // the texture stream: one made already needs nothing
         TexKey k;
-        make_key(t, &k);
+        tex_t q;
+        const tex_t *m = ts_made_of(t, &q);
+        make_key(m, &k);
         Tex *x = nvn_hm_get(&by_key, &k);
-        if (x && x->uploaded && !x->released && !x->pub.gone) ts_resident(t);
+        if (x && x->uploaded && !x->released && !x->pub.gone) ts_resident(m);
     }
     if (same && !s->ce->released) {
         n_same_regs++;
@@ -5737,6 +5770,10 @@ static Tex *newest_writer(const TexKey *k, Tex *own, int cpu_content) {
 // gets half.
 // quarter: the same from the third level on for textures of 1,024 texels and more (those of 512 lose one level), and
 // the game's own block-compressed textures (BC1 to BC7) of 1,024 and more lose their first level too.
+// Large 2D arrays (16 layers and more: the terrain's materials, two 1365x1365 ASTC arrays of 90 layers, colour and a
+// combined map, that are 526 MiB of BC3 at full size) take the same sizes by texq_array: an array's storage holds each
+// layer's whole chain of levels one layer after the other, so the smaller array is no tail of the full one; its copy
+// starts at the first level kept of layer 0 and reads every other layer at the full array's stride.
 // auto (the default) decides by the card's own size, its device-local memory: 9.5 GiB or more (cards of 10 GiB and up):
 // full; 7 GiB or more (8 GiB cards): half (about 1.1 GiB less than full at 1440p); less: quarter (about 1.5 GiB
 // less), as the setup's texture preparation assumes. It used to decide by what other programs left free at the first
@@ -5826,14 +5863,52 @@ static int texq_shape1(const tex_t *t, tex_t *out) {
     return 1;
 }
 
+// A 2D array of 16 layers and more without its first drop levels: the descriptor from level drop on, the storage from
+// that level of layer 0, every layer at the full array's stride (TEXQ_STRIDED: L.layer_size stays the full one's, and
+// L.size runs to the end of the full storage, the range that is hashed, write-tracked and read). Taken only when each
+// level kept has the tiles and the offset within its layer that the smaller descriptor's own layout gives it, as
+// texq_shape1 asks of a 2D texture.
+static int texq_array(const tex_t *t, unsigned drop, tex_t *out) {
+    const nvn_texdesc *d = &t->d;
+    if (d->target != NVN_TEXTURE_TARGET_2D_ARRAY || d->depth < 16 || d->levels <= drop || d->samples > 1) return 0;
+    if (!t->mem || nvn_gpu_only((uintptr_t)t->mem) || nvn_tex_is_linear(d) || (t->pool_flags & TEXQ_STRIDED)) return 0;
+    nvn_texdesc d2 = *d;
+    d2.width = umax(d->width >> drop, 1), d2.height = umax(d->height >> drop, 1), d2.levels = d->levels - drop;
+    uint64_t off = nvn_tex_level_offset(d, drop);
+    if (!off) return 0;
+    for (unsigned l = 0; l <= d2.levels; l++) {   // the last one: where the chain ends
+        unsigned th, td, th2, td2;
+        if (l < d2.levels) {
+            nvn_tex_level_tiles(d, l + drop, &th, &td);
+            nvn_tex_level_tiles(&d2, l, &th2, &td2);
+            if (th != th2 || td != td2) return 0;
+        }
+        if (nvn_tex_level_offset(&d2, l) != nvn_tex_level_offset(d, l + drop) - off) return 0;
+    }
+    *out = *t;
+    out->d = d2;
+    nvn_tex_layout(&out->d, &out->L);
+    if (out->L.layers != t->L.layers || off >= t->L.layer_size) return 0;
+    out->L.layer_size = t->L.layer_size, out->L.size = t->L.size - off;
+    out->mem = t->mem + off, out->off = t->off + (int64_t)off;
+    out->pool_flags |= TEXQ_STRIDED;
+    return 1;
+}
+
 // The descriptor the quality in force gives t; the levels dropped, 0 when t stays whole.
 static int texq_shape(const tex_t *t, tex_t *out) {
     TexVkFormat f;
     if (!tex_vk_format(t->d.format, &f)) return 0;
-    int astc = f.astc_bw != 0;
-    int bc = !astc && f.vk >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && f.vk <= VK_FORMAT_BC7_SRGB_BLOCK && texq_mode == 2 &&
-             (t->d.width >= 1024 || t->d.height >= 1024);
-    if ((!astc && !bc) || !texq_shape1(t, out)) return 0;
+    int astc = f.astc_bw != 0, big = t->d.width >= 1024 || t->d.height >= 1024;
+    int bc = !astc && f.vk >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && f.vk <= VK_FORMAT_BC7_SRGB_BLOCK && texq_mode == 2 && big;
+    if (!astc && !bc) return 0;
+    if (t->d.target == NVN_TEXTURE_TARGET_2D_ARRAY) {   // the sizes of a 2D texture's (texq_shape1 once or twice)
+        if (t->d.width < 512 && t->d.height < 512) return 0;
+        int drop = astc && texq_mode == 2 && big ? 2 : 1;
+        if (texq_array(t, (unsigned)drop, out)) return drop;
+        return drop == 2 && texq_array(t, 1, out) ? 1 : 0;
+    }
+    if (!texq_shape1(t, out)) return 0;
     tex_t two;
     if (astc && texq_mode == 2 && texq_shape1(out, &two)) {
         *out = two;
@@ -5924,7 +5999,16 @@ static Tex *slot_resolve(TexSlot *s, view_t *view, int *has_view) {
         if (!he || he->released) {
             he = entry_of(&half);
             if (he) {
-                texq_n++, texq_bytes += s->t.L.size - half.L.size;
+                nvn_texlayout own;   // an array's copy spans the full storage's layers: its own layout's size is what it holds
+                nvn_tex_layout(&half.d, &own);
+                texq_n++, texq_bytes += s->t.L.size - own.size;
+                if (half.pool_flags & TEXQ_STRIDED) {
+                    static volatile int32_t n_arr;
+                    log_limited(&n_arr, "texture quality: array %#llx (fmt %#x %ux%ux%u, %u levels) made %ux%u from its level "
+                                "%d: %ux%u image of %u layers", (unsigned long long)(uintptr_t)s->t.mem, s->t.d.format,
+                                s->t.d.width, s->t.d.height, s->t.d.depth, s->t.d.levels, half.d.width, half.d.height,
+                                drops, he->pub.width, he->pub.height, he->pub.layers);
+                }
                 if (!(texq_n & 1023))
                     rt_log("vk: texture quality: %llu textures made smaller so far, %.0f MiB of ASTC left out",
                            (unsigned long long)texq_n, texq_bytes / 1048576.0);
