@@ -3080,9 +3080,9 @@ SAMPLE_NOTES = ('Rekarina 1.0.1\n\n- Shorter loading between areas.\n- The water
                 '- New button prompt set for PlayStation pads.\n- The setup downloads DLSS and FSR 3.1 by itself.\n\n'
                 'The update keeps your saves, settings and shader caches. After it the setup rebuilds the game from the '
                 'dump you already have; that takes a few minutes.')
-SCREENS = ('form', 'form-textures-help', 'form-space', 'home', 'home-update', 'home-shaders-running', 'home-shaders-waiting', 'home-shaders-done',
-           'home-dump-missing', 'home-dump-online', 'home-exe-launcher', 'home-start-failed', 'mods', 'mods-empty', 'saves', 'saves-ask', 'saves-empty', 'versions',
-           'uninstall', 'uninstall-ask', 'update', 'run', 'components', 'ok', 'failed')
+SCREENS = ('form', 'form-textures-help', 'form-space', 'home', 'home-update', 'home-update-test', 'home-shaders-running', 'home-shaders-waiting',
+           'home-shaders-done', 'home-dump-missing', 'home-dump-online', 'home-exe-launcher', 'home-start-failed', 'mods', 'mods-empty', 'saves',
+           'saves-ask', 'saves-empty', 'versions', 'versions-test', 'uninstall', 'uninstall-ask', 'update', 'run', 'components', 'ok', 'failed')
 
 
 def sample_uninstall():
