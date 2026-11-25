@@ -5652,3 +5652,92 @@ keep their 16 MiB blocks); REKARINA_TEX_SUBALLOC_KB=256 and 64 (757 and 1,994 de
 holes fall from 593 to 491 and 459 MiB, the driver's use stays). Also still there: the partial mirrors' extents of a
 left map (292 MiB resident for both maps), the physical pool's twin (305 MiB, bound up to 172), 790 to 910 MiB outside
 VMA.
+
+## 2026-11-25: a left map goes behind its loading screen; the twin in pieces; the system's commit
+
+The tour of the section above (budget 3,370 MiB, Quarter textures, an 810-line scene, the Market and the field by turns;
+the save starts in the forest), the same exe run again as the baseline, then with the changes of this section. The
+driver's use at the stays, MiB:
+
+| stay | before | after |
+|---|---|---|
+| the Market, first | 3,815 | 3,645 |
+| the Market, later | 4,210 to 4,398 | 3,831 to 3,865 |
+| the field, first | 4,409 | 3,844 |
+| the field, later | 4,077 to 4,393 | 3,413 to 3,431 |
+
+Allocations 2.58 to 2.91 GiB before and 2.15 to 2.62 after, VMA's blocks 3.25 to 3.57 GiB and 2.56 to 3.02, the
+process's commit 15.3 to 15.9 GiB and 14.5 to 15.1; the frame rate per stay the same (115 to 131 fps on the RTX 5070,
+which has the memory), thirteen arrivals 6.4 to 8.1 s after their requests in both, 0 to 5 frames over 25 ms at an
+arrival in both, no FATAL, no loss, and a run with REKARINA_USE_CHECK=1 (421 million commands, 64,503 images
+destroyed) without a hazard. The field is at the budget now; the Market is 0.47 GiB over it, 0.28 of that at its
+first visit already.
+
+The twin in pieces (REKARINA_POOL_TWIN_CHUNK_MB, default 32; 0: whole). The physical pool's twin (vk_mem_phys_twin),
+made only while video memory is over 80 % of the budget, was one block of the texture heap's shipped size, 305 MiB.
+The game fills that heap from the bottom: in the tour images were bound into the first 67 MiB of the twin (and of the
+pool's own block: the census line gives both spans now). The twin's range is cut into granules; an image gets the
+piece that covers its granules, a new one over exactly those when none of them has a piece, and memory of its own
+when its granules lie in two pieces or partly in none (2,000 of 18,300 twin binds in the tour), as one past the twin's
+end always did. Three pieces, 96 MiB; the pool's allocations 610 to 401 MiB. The pool's own block carries the pool's
+buffer, whose device address is in the pool table: cutting it the same way needs a sparse buffer and is not done
+(about 200 MiB more at these settings).
+
+The map behind a loading screen goes whole (REKARINA_TEX_LOAD_ALL, default 1). Behind a loading screen the sweep (mode
+2) took what no draw named for 30 presents only until the room for new textures was back at its reserve (512 MiB on a
+small card), 128 textures per half second, and the "left" rules of the section above act ten seconds into the next
+scene. So at every arrival both maps were in video memory, VMA's blocks were made for the sum, and they stayed half
+empty through the stay: 3.1 to 3.3 GiB of allocations at the arrivals against 2.6 to 2.9 in the stays, and the default
+pool held 1,422 MiB of blocks for 792 MiB of allocations. Now, when the scene that ended was tight (the driver's use
+over 90 % of the budget at a sweep in its last 600 presents, or the system's commit short during it, below) and the
+game says it loads a map, every evictable texture no draw named for 30 presents that was made before this loading
+screen goes, a batch every 125 ms, and so does every whole mirror no binding named for 30 presents
+(mirror_cold_release). The game's own flag tells a map change from a pause screen or a movie, which draw no scene
+either and whose scene comes back as it was: `oot_map_loading` (oot_warp.c), the flag the test warps wait on, read ten
+times a second by the pad hook once a hero was seen. Left alone by the rule: the textures only a handle table brings
+back (no draw ever bound them, not ASTC); the tables name every loaded material behind the loading screen too, and the
+first version evicted some 700 of them per loading screen only for the pool to make each again at its next turn. After
+the rule the default pool held 966 MiB of blocks for 808 of allocations. A card that was not tight keeps everything.
+
+The system's commit (vk_mem_commit_tight; REKARINA_COMMIT_TIGHT_MB, default 4096: short while under that much of the
+commit limit is left, until half as much again is left; 0: never asked). Every rule that gives video memory back
+asked the video memory budget alone. A tester's log of 2.0.0-rc.3 on a card with 18.9 GiB of budget has the process's
+commit at 16.7 GB at the first arrival and 28.9 GB after nine more, the heap 4.2 to 4.9 GB of it throughout; the
+saved logs from PCs with 16 GB of memory end at 92 to 99 % of the commit limit, some at the limit itself ("commit
+physical memory ... failed") with room on the card. While the commit is short: a scene counts as tight for the rule
+above; released textures are dropped as over the pressure line; the mirrors' "left" rule runs as over its line; and
+with a scene on screen the sweep takes, a batch of 128 at a time, the textures made before this scene's loading
+screen that no draw named since the scene began, and nothing else when the card itself has room. Behind a pause
+screen nothing goes for the commit. Without the generation test in that last rule the batches, which come for as
+long as the commit is short and do not end it when other programs hold it, also took this map's textures the camera
+had not reached yet: the full-texture tour of seven stays with the commit called short throughout
+(REKARINA_COMMIT_TIGHT_MB=999999) evicted 23,307 textures against 11,467 with the rule off, 4,447 came back against
+1,368, and two stays ran at 99.7 and 107.2 fps against 114.2 and 111.9. With the test, the half-texture tour of seven stays on a card
+with 7.9 GiB of budget, the rule off against the commit called short throughout: the driver's use 6.2 to 7.0 GiB at
+the later stays against 5.1 to 5.8 (6.1 at most), the process's commit at the arrivals 17.4 to 18.3 GB against 15.9
+to 17.6, the frame rate per stay within 1 % (123.1 / 118.7 / 120.4 / 118.0 / 109.7 / 108.7 fps against 122.8 / 118.2
+/ 119.9 / 118.9 / 108.5 / 108.1); the full-texture tour again, 125.5 / 119.0 / 119.9 / 120.8 / 112.3 / 110.4 fps
+with the commit called short against 117.9 / 117.2 / 121.2 / 117.6 / 114.2 / 111.9 with the rule off.
+
+Partial mirrors. A partial mirror the "left" rule names is let go like a whole one now (REKARINA_MIRROR_LEFT_SPARSE,
+default 1): its sparse buffer, every extent's memory and its residence bitmap go in one deferred call past every
+submission handed out, the record reads as a pool without a mirror, and its next binding makes a new partial mirror.
+In the tour this takes the field's stays from about 580 MiB of mirrors to 360 to 377; the Market's stay at 512
+(25 pools of 639 MiB with 265 MiB resident there; the game makes and finalizes most of these pools with the map).
+Tried on top and taken back: every partial mirror starting anew behind the loading screen of a tight map change,
+bound lately or not. The same exe with and without it: the same mirrors and the same use at every stay.
+
+Looked at and left:
+- The entry step's pipelines. "mem: footprint after the entry step" has the driver at 635 MiB with 2 MiB of VMA
+  blocks: the 2,172 graphics, 130 mesh and 179 compute pipelines built ahead hold 633 MiB of video memory on NVIDIA,
+  a fifth of a 4 GB card's budget. Without the entry step (REKARINA_PIPE_PREBUILD=0) the tour built 1,363 pipelines in
+  play and skipped 4,092 draws while they built, and the driver's own part was about 705 MiB at the later stays
+  against 845: 140 MiB for a worse picture and builds in play. The two maps of the tour use most of what is recorded.
+- The textures read through the pool that a left map leaves. The census by map generation, the Market's later stays:
+  490 to 510 MiB of CPU textures made behind this loading screen and 440 to 470 MiB from earlier ones; textures no draw
+  ever bound 520 to 550 MiB against 234 at the Market's first stay. These are the left map's and they stay: the game
+  keeps a left map's resources loaded (its textures are never finalized when the map is left) and its material table
+  goes on naming them. A witness by memory pool does not exist ("mem: textures frame N: no draw ever bound, by their
+  memory pool"): the game keeps nearly all of them in one pool of 2,432 MiB. About 290 MiB at the Market; open.
+- Holes. After the rules above VMA's blocks hold about 400 MiB more than the allocations again (2,989 MiB of blocks for
+  2,619 at the Market's last stay): what goes at different moments now leaves pieces of blocks free. The compaction of textures out of nearly empty blocks (REKARINA_VRAM_COMPACT=1, off by default) does not close them here: in the tour, with the use check beside it, it moved 573 textures (34 MiB) and 341 of its 342 looks found no room, the blocks 256 to 390 MiB over the allocations against 302 to 384 without it. Open.
