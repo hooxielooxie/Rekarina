@@ -63,6 +63,8 @@ typedef struct PoolRec {
     VPage *pt;                         // POOL_VIRT: size / 64 KiB entries
     uint64_t npages;
     volatile int32_t used;                // resolved at least once: the GPU may still read it at finalize
+    uint8_t lazy;                      // POOL_IMPORT: imported at its first need of a buffer ("Imports on demand"); buf NULL until then
+    uint64_t import_fail_ns;           // lazy: when its import was last refused (asked again IMPORT_RETRY_NS later), 0 never
     // REKARINA_TRACE=perf dirty census (vk_mem_dirty_submit), replay thread under the submit lock only:
     uint32_t bound_sub;                // last submit that bound it as a buffer (dirty_sub), 0 never
     VkMemGen synced_gen;               // page generation its lazy-mirror count covers; DIRTY_UNSYNCED until scanned
@@ -260,6 +262,87 @@ static int import_pool(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size) {
     }
     plat_inc32(&n_imports);
     return 1;
+}
+
+// ---- Imports on demand (REKARINA_IMPORT_LAZY, default 1; 0: every CPU-visible pool is imported when it is made)
+// An import is a buffer and a driver allocation over the pool's pages, which the driver locks: on Windows shared
+// memory, counted in a heap of half the PC's RAM. The game's pools were all imported when they were made, 4.3 GiB on
+// the title and 5.0-5.4 GiB in play, and 16 GB PCs ran out: runs of refused imports in the players' logs (out of
+// device memory; 65 in a row at a save's load, with a lost device after them, 2026-11-25). Two thirds of those bytes
+// are pools that hold textures only: the census of 2026-11-25 found about 250 pools, 3.36 GiB, in which the game made
+// no buffer object and whose buffer address it never asked for. A texture's storage is read by the CPU (the upload
+// copies it into staging memory, vk_texture.c), so nothing ever used those pools' buffers.
+// Now a pool is imported at its first need of a buffer:
+// - when the game makes a buffer object in it or asks for its buffer address (nvn_pool_buffers_hook, from
+//   nvnBufferInitialize and nvnMemoryPoolGetBufferAddress): the only two ways the game learns a GPU address, so every
+//   pool a binding or a shader's load by address can name is imported before the game can name it;
+// - when anything asks for a range's buffer (vk_mem_resolve: the bindings, the copies, the events and counters).
+// vk_mem_live answers "all of the range lies in a live pool" without an import: the texture code's question.
+// A refused import is asked again at the next need, twice a second at most: before, a pool refused once had no GPU
+// buffer for the rest of its life.
+// The import runs with the pool lock shared (the pool cannot go meanwhile) and the import lock; the buffer is
+// published last, whole, and the pool generation moves after it, so a pool table built meanwhile is rebuilt.
+// Shadow storage and driver-backed pools (Linux) are made at once, as before.
+#define IMPORT_RETRY_NS 500000000ull
+static PlatMutex import_lock = PLAT_MUTEX_INIT;
+static int32_t n_lazy_made, n_lazy_imported, n_lazy_refused;
+static int import_lazy_on(void) {
+    static int on = -1;
+    if (on < 0) {
+#ifdef _WIN32
+        on = rt_knob("IMPORT_LAZY", "1") != 0;
+#else
+        on = 0;
+#endif
+        if (on) rt_log("vk: imports on demand: a CPU-visible pool is imported when it first needs a buffer "
+                       "(REKARINA_IMPORT_LAZY=0: when it is made)");
+    }
+    return on;
+}
+
+// The pool that holds addr, imported now if it waits for its first need. No lock held by the caller: the pages are
+// thawed first (the import needs write access to them), then the record is looked up again under the shared lock.
+static void import_on_demand(uint64_t addr, const pool_t *key) {
+    VkCtx *c = vk_ctx();
+    if (!c) return;
+    uint64_t lo = 0, size = 0;
+    plat_mutex_lock_shared(&pool_lock);
+    const pidx_ent *e = pidx_find(&pool_index, (uintptr_t)addr, 1);
+    PoolRec *r = e ? e->buf : NULL;
+    if (r && r->kind == POOL_IMPORT && r->lazy && !r->buf && (!key || r->key == key)) lo = r->lo, size = r->size;
+    plat_mutex_unlock_shared(&pool_lock);
+    if (!size) return;
+    mem_thaw(lo, size);
+    plat_mutex_lock_shared(&pool_lock);
+    e = pidx_find(&pool_index, (uintptr_t)addr, 1);
+    r = e ? e->buf : NULL;
+    if (r && r->kind == POOL_IMPORT && r->lazy && r->lo == lo && r->size == size && (!key || r->key == key)) {
+        plat_mutex_lock(&import_lock);
+        uint64_t now = plat_now_ns();
+        if (!r->buf && (!r->import_fail_ns || now - r->import_fail_ns >= IMPORT_RETRY_NS)) {
+            PoolRec t = *r;   // made aside: another thread reads r->buf under the shared lock
+            if (import_pool(c, &t, lo, size)) {
+                r->mem = t.mem, r->import_lo = t.import_lo, r->import_hi = t.import_hi, r->import_fail_ns = 0;
+                __atomic_store_n(&r->buf, t.buf, __ATOMIC_RELEASE);
+                __atomic_add_fetch(&pool_gen, 1, __ATOMIC_RELEASE);   // the pool table takes it in
+                plat_inc32(&n_lazy_imported);
+            } else {
+                r->import_fail_ns = now ? now : 1;
+                long n = plat_inc32(&n_import_failures);
+                plat_inc32(&n_lazy_refused);
+                if (n <= 8) rt_log("vk: pool %p (flags %#x, %#llx bytes) has no GPU buffer (%ld so far); asked again at "
+                                   "its next need", (void *)(uintptr_t)lo, r->flags, (unsigned long long)size, n);
+            }
+        }
+        plat_mutex_unlock(&import_lock);
+    }
+    plat_mutex_unlock_shared(&pool_lock);
+}
+
+// nvn_api_core.c: the game made a buffer object in the pool or asked for its buffer address.
+static void pool_buffers_hook(const pool_t *p) {
+    if (p && p->mem && !(p->flags & (NVN_MEMORY_POOL_FLAGS_VIRTUAL | NVN_MEMORY_POOL_FLAGS_PHYSICAL)))
+        import_on_demand((uintptr_t)p->mem, p);
 }
 
 #ifndef _WIN32
@@ -1019,8 +1102,22 @@ int vk_pool_init(pool_t *p) {
         ok = alloc_physical(c, r);
     } else {
         r->kind = POOL_IMPORT;
-        mem_thaw((uintptr_t)p->mem, p->size);   // the import may need write access to the pages
-        ok = import_pool(c, r, (uintptr_t)p->mem, p->size);
+        int lazy = import_lazy_on() && !shadow_on;
+#ifndef _WIN32
+        if (driver_mem) lazy = 0;
+#endif
+        if (lazy) {   // imported at its first need of a buffer (import_on_demand); the range as import_pool sets it
+            uint64_t al = c->min_imported_host_alignment ? c->min_imported_host_alignment : 0x1000;
+            r->import_lo = (uintptr_t)p->mem & ~(al - 1);
+            r->import_hi = ((uintptr_t)p->mem + p->size + al - 1) & ~(al - 1);
+            r->lazy = 1;
+            plat_inc32(&n_lazy_made);
+            nvn_pool_buffers_hook = pool_buffers_hook;
+            ok = 1;
+        } else {
+            mem_thaw((uintptr_t)p->mem, p->size);   // the import may need write access to the pages
+            ok = import_pool(c, r, (uintptr_t)p->mem, p->size);
+        }
         if (!ok) {
             // Not fatal for the game: the pool works for the CPU, and vk_mem_resolve reports its addresses as unbacked.
             long n = plat_inc32(&n_import_failures);
@@ -1169,6 +1266,17 @@ void *vk_mem_pool_at(uint64_t addr, uint64_t *size) {
     return p;
 }
 
+// vk_mem_live: 1 when all of [addr, addr+size) lies in a live pool, as vk_mem_resolve answers, without asking for the
+// range's buffer: a pool that waits for its first need of one ("Imports on demand") stays as it is, and out->buffer
+// is NULL for it. For callers that read the bytes on the CPU (the texture code).
+static _Thread_local int resolve_live_only;
+int vk_mem_live(uint64_t addr, uint64_t size, VkMemSpan *out) {
+    resolve_live_only = 1;
+    int ok = vk_mem_resolve(addr, size, out);
+    resolve_live_only = 0;
+    return ok;
+}
+
 int vk_mem_resolve(uint64_t addr, uint64_t size, VkMemSpan *out) {
     memset(out, 0, sizeof *out);
     uint64_t g = __atomic_load_n(&pool_gen, __ATOMIC_ACQUIRE), end = addr + size;
@@ -1179,7 +1287,7 @@ int vk_mem_resolve(uint64_t addr, uint64_t size, VkMemSpan *out) {
                 *h = rmru[i];
                 break;
             }
-    if (end >= addr && h->gen == g && addr >= h->lo && end <= h->hi) {
+    if (end >= addr && h->gen == g && addr >= h->lo && end <= h->hi && (h->buf || resolve_live_only)) {
         out->buffer = h->buf;
         out->offset = addr - h->base;
         out->avail = h->end - addr;
@@ -1200,6 +1308,8 @@ int vk_mem_resolve(uint64_t addr, uint64_t size, VkMemSpan *out) {
 
 // The pool index lookup under the lock; a non-overlapped import or physical pool goes into the address's cache slot.
 static int resolve_locked(uint64_t addr, uint64_t size, VkMemSpan *out) {
+    int asked = 0;
+again:
     memset(out, 0, sizeof *out);
     if (!__builtin_expect(sec_on, 0)) {
         plat_mutex_lock_shared(&pool_lock);
@@ -1211,6 +1321,30 @@ static int resolve_locked(uint64_t addr, uint64_t size, VkMemSpan *out) {
     const pidx_ent *e = pidx_find(&pool_index, (uintptr_t)addr, size);
     PoolRec *r = e ? e->buf : NULL;
     int ok = 0;
+    if (r && r->kind == POOL_IMPORT && r->lazy && !r->buf) {   // "Imports on demand"
+        if (resolve_live_only) {   // the range is the pool's: no buffer asked for
+            out->cls = rec_class(r);
+            out->pool = r;
+            out->offset = addr - r->import_lo;
+            out->avail = r->import_hi - addr;
+            int i = (int)(e - pool_index.e);   // into the address cache with no buffer: only such callers take the hit
+            if ((i == 0 || pool_index.maxhi[i - 1] <= e->lo) && (i + 1 == pool_index.n || pool_index.e[i + 1].lo >= e->hi)) {
+                ResolveHit *h = rhit_slot(addr);
+                h->gen = __atomic_load_n(&pool_gen, __ATOMIC_RELAXED);
+                h->lo = e->lo, h->hi = e->hi, h->buf = VK_NULL_HANDLE, h->cls = rec_class(r);
+                h->base = r->import_lo, h->end = r->import_hi, h->alloc = NULL, h->pool = r;
+                rmru[rmru_next++ % RMRU_N] = *h;
+            }
+            plat_mutex_unlock_shared(&pool_lock);
+            return 1;
+        }
+        if (!asked) {   // its first need of a buffer: imported with the lock let go, then looked up again
+            plat_mutex_unlock_shared(&pool_lock);
+            import_on_demand(addr, NULL);
+            asked = 1;
+            goto again;
+        }
+    }
     if (r && (r->kind == POOL_IMPORT ? r->buf != VK_NULL_HANDLE : r->kind == POOL_PHYS)) {
         int i = (int)(e - pool_index.e);
         if ((i == 0 || pool_index.maxhi[i - 1] <= e->lo) && (i + 1 == pool_index.n || pool_index.e[i + 1].lo >= e->hi)) {
@@ -1336,6 +1470,7 @@ void vk_mem_census(uint64_t frame) {
     Group g[64];
     int ng = 0;
     uint64_t total[4] = {0}, count[4] = {0}, idle_n = 0, idle_bytes = 0, bare_n = 0, bare_bytes = 0, odd_n = 0;
+    uint64_t wait_n = 0, wait_bytes = 0;
     plat_mutex_lock_shared(&pool_lock);
     for (int i = 0; i < pool_index.n; i++) {
         const PoolRec *r = pool_index.e[i].buf;
@@ -1357,6 +1492,7 @@ void vk_mem_census(uint64_t frame) {
             if (j < ng) g[j].bare++, g[j].bare_bytes += r->size;
             if (r->used) odd_n++;
         }
+        if (r->kind == POOL_IMPORT && r->lazy && !r->buf) wait_n++, wait_bytes += r->size;
         total[r->kind] += r->size, count[r->kind]++;
     }
     plat_mutex_unlock_shared(&pool_lock);
@@ -1365,6 +1501,10 @@ void vk_mem_census(uint64_t frame) {
            (unsigned long long)frame, (unsigned long long)count[POOL_IMPORT], total[POOL_IMPORT] / 1048576.0,
            n_import_failures, (unsigned long long)count[POOL_PHYS], total[POOL_PHYS] / 1048576.0,
            (unsigned long long)count[POOL_VIRT], total[POOL_VIRT] / 1048576.0);
+    if (n_lazy_made)
+        rt_log("mem: census at frame %llu: imports on demand: %llu pools (%.1f MiB) wait for their first need of a buffer; "
+               "%d pools made that way so far, %d imported since, %d refusals", (unsigned long long)frame,
+               (unsigned long long)wait_n, wait_bytes / 1048576.0, (int)n_lazy_made, (int)n_lazy_imported, (int)n_lazy_refused);
     {   // the host heaps (shared memory on Windows: the imports and every host-visible allocation count there)
         uint64_t hu = 0, hb = 0, hs = 0;
         host_heaps(vk_ctx(), &hu, &hb, &hs);

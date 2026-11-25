@@ -511,6 +511,7 @@ uint64_t vk_sync_results_done(void);
 int vk_sync_results_wait(uint64_t value, uint64_t timeout_ns);
 void vk_mem_reap_drain(void);   // returns once every object handed to the reaper thread is destroyed
 int vk_mem_resolve(uint64_t addr, uint64_t size, VkMemSpan *out);   // 1 when all of [addr, addr+size) is backed
+int vk_mem_live(uint64_t addr, uint64_t size, VkMemSpan *out);      // the same without asking for the range's buffer
 // Changes whenever vk_mem_resolve plus VK_MEM_USE may give another span for an address: a pool added, finalized or
 // mapped, a mirror created, refused or forgotten, a submission started.
 uint64_t vk_mem_gen(void);

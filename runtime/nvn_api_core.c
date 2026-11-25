@@ -545,9 +545,10 @@ NVN_API(nvnMemoryPoolMapVirtual) {
     ret_x(c, 1);
 }
 // NVNbufferAddress nvnMemoryPoolGetBufferAddress(const NVNmemoryPool *p)
+static void pool_has_buffers(pool_t *p);   // below, at nvnBufferInitialize
 NVN_API(nvnMemoryPoolGetBufferAddress) {
     pool_t *p = arg_p(c, 0);
-    if (!(p->flags & NVN_POOL_HAS_BUFFERS)) __atomic_or_fetch(&p->flags, NVN_POOL_HAS_BUFFERS, __ATOMIC_RELAXED);
+    pool_has_buffers(p);
     ret_x(c, (uintptr_t)p->mem);
 }
 
@@ -569,6 +570,12 @@ NVN_API(nvnBufferBuilderSetStorage) {
     b->size = arg_x(c, 3);
 }
 void (*nvn_buffer_decl_hook)(uint64_t addr, uint64_t size);   // DEBUG-MIRCENSUS (nvn_api.h)
+void (*nvn_pool_buffers_hook)(const pool_t *p);               // vk_memory.c "Imports on demand" (nvn_api.h)
+static void pool_has_buffers(pool_t *p) {
+    if (p->flags & NVN_POOL_HAS_BUFFERS) return;
+    __atomic_or_fetch(&p->flags, NVN_POOL_HAS_BUFFERS, __ATOMIC_RELAXED);
+    if (nvn_pool_buffers_hook) nvn_pool_buffers_hook(p);
+}
 // NVNboolean nvnBufferInitialize(NVNbuffer *b, const NVNbufferBuilder *builder)
 NVN_API(nvnBufferInitialize) {
     buf_t *o = arg_p(c, 0);
@@ -579,7 +586,7 @@ NVN_API(nvnBufferInitialize) {
         return;
     }
     *o = (buf_t){BUF_MAGIC, s->pool, s->off, s->size};
-    if (!(s->pool->flags & NVN_POOL_HAS_BUFFERS)) __atomic_or_fetch(&s->pool->flags, NVN_POOL_HAS_BUFFERS, __ATOMIC_RELAXED);
+    pool_has_buffers(s->pool);
     if (nvn_buffer_decl_hook && s->pool->mem) nvn_buffer_decl_hook((uintptr_t)s->pool->mem + (uint64_t)s->off, s->size);
     ret_x(c, 1);
 }

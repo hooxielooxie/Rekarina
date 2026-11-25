@@ -645,7 +645,7 @@ static int bind_pool_memory(VkCtx *c, Tex *e, VkImage img, uint64_t guest_size) 
     VkMemSpan sp;
     if (!req.size) return 0;   // an image the device could not lay out (image_size)
     sec1 = pm_thread ? 0 : sec_begin();
-    int resolved = vk_mem_resolve(e->pub.addr, req.size, &sp);
+    int resolved = vk_mem_live(e->pub.addr, req.size, &sp);
     ic_end(ICS_RESOLVE, SEC_IC_RESOLVE, sec1);
     if (!resolved || !sp.alloc) { ALIAS_WHY(2); return 0; }
     VkDeviceSize at = sp.alloc_offset;
@@ -1004,7 +1004,7 @@ static VkImage pm_take(VkCtx *c, Tex *e, const VkImageCreateInfo *ci, int *noali
         plat_mutex_unlock(&pm_lock);
         if (got.img) {
             VkMemSpan sp;
-            if (vk_mem_resolve(addr, got.res_size, &sp) && sp.alloc == got.res_alloc && sp.alloc_offset == got.res_at) {
+            if (vk_mem_live(addr, got.res_size, &sp) && sp.alloc == got.res_alloc && sp.alloc_offset == got.res_at) {
                 e->bound_to = got.bound_to;
                 PMS.taken++;
                 if (pm_va_taken.image) vk_exec_views_ahead_drop(&pm_va_taken);   // one create_tex did not reach its end with
@@ -2096,7 +2096,7 @@ static int moved_away(const Tex *e) {
     if (moved_on < 0) { const char *v = cfg_env("REKARINA_TEX_MOVED"); moved_on = !v || *v != '0'; }
     uint64_t dst;
     VkMemSpan m;
-    if (!moved_on || !moved_to(e->key.addr, e->t.L.size, &dst) || !vk_mem_resolve(dst, e->t.L.size, &m)) return 0;
+    if (!moved_on || !moved_to(e->key.addr, e->t.L.size, &dst) || !vk_mem_live(dst, e->t.L.size, &m)) return 0;
     return content_print((const uint8_t *)(uintptr_t)dst, e->t.L.size) == e->cprint;
 }
 
@@ -4423,7 +4423,7 @@ static int ts_stage(const tex_t *t, VkBuffer *buf, VmaAllocation *alloc, uint64_
     int ok = 1;
     uint64_t off = 0;
     plat_mutex_lock_shared(&ts_read);
-    ok = vk_mem_resolve((uintptr_t)t->mem, t->L.size, &m);
+    ok = vk_mem_live((uintptr_t)t->mem, t->L.size, &m);
     for (uint32_t lv = 0; lv < levels && ok; lv++)
         for (uint32_t ly = 0; ly < layers && ok; ly++) {
             uint32_t w = mip(d->width, lv), h = one_d ? 1 : mip(d->height, lv), sl = is3d ? mip(d->depth, lv) : 1;
@@ -4676,7 +4676,7 @@ static void ts_main(void *arg) {
         VkMemSpan m;
         uint64_t w0 = plat_now_ns(), w_hash, w_file = 0, w_bytes = 0, w_stage = 0;
         plat_mutex_lock_shared(&ts_read);
-        if (vk_mem_resolve(addr, size, &m)) {
+        if (vk_mem_live(addr, size, &m)) {
             vk_mem_changed(addr, size, 0, &gen);   // before the read: a write after it carries a newer generation
             edge = ts_edge_take(addr, size);          // and the shared pages' bytes, for a write there after this
             cprint = content_print((const uint8_t *)(uintptr_t)addr, size);
@@ -4873,7 +4873,7 @@ static void ts_ask(const tex_t *reg) {
         if (!reuse && q->state == TS_DONE) reuse = q;
     }
     VkMemSpan m;
-    if (j && j->state == TS_DONE && j->used && !(vk_mem_resolve(addr, size, &m) && m.alloc == j->pool)) j->used = 0;   // another pool now
+    if (j && j->state == TS_DONE && j->used && !(vk_mem_live(addr, size, &m) && m.alloc == j->pool)) j->used = 0;   // another pool now
     if (j && (j->state != TS_DONE || j->used || now - j->ask_frame < TS_REASK_FRAMES)) {
         TSS.dup++;
         if (j->state != TS_DONE) j->t = *t;   // (the same storage: the newest descriptor names the cache file)
@@ -6637,7 +6637,7 @@ static void up_main(void *arg) {
         if ((int)id < ntslots && tslots[id].used && sinfo && (uint32_t)(sinfo[id] >> 16) == serial) {
             TexSlot *s = &tslots[id];
             VkMemSpan m;
-            if (tex_mirrored(&s->t) && vk_mem_resolve((uintptr_t)s->t.mem, s->t.L.size ? s->t.L.size : 1, &m)) {
+            if (tex_mirrored(&s->t) && vk_mem_live((uintptr_t)s->t.mem, s->t.L.size ? s->t.L.size : 1, &m)) {
                 // the storage's hash, which a new entry needs, with the lock released (as upload's fill)
                 TexKey k;
                 make_key(&s->t, &k);
@@ -6654,7 +6654,7 @@ static void up_main(void *arg) {
                 }
                 // (the slot table may have moved and the slot been registered again meanwhile)
                 if ((int)id < ntslots && tslots[id].used && (uint32_t)(sinfo[id] >> 16) == serial &&
-                    vk_mem_resolve((uintptr_t)tslots[id].t.mem, tslots[id].t.L.size ? tslots[id].t.L.size : 1, &m)) {
+                    vk_mem_live((uintptr_t)tslots[id].t.mem, tslots[id].t.L.size ? tslots[id].t.L.size : 1, &m)) {
                     view_t v;
                     int hv;
                     Tex *e = slot_resolve(&tslots[id], &v, &hv);
@@ -6719,7 +6719,7 @@ static const VkTexImage *pool_slot_locked(int id, view_t *view, int *has_view) {
     const tex_t *t = &tslots[id].t;
     if (!t->mem) return NULL;
     VkMemSpan m;
-    if (!nvn_gpu_only((uintptr_t)t->mem) && !vk_mem_resolve((uintptr_t)t->mem, t->L.size ? t->L.size : 1, &m)) return NULL;
+    if (!nvn_gpu_only((uintptr_t)t->mem) && !vk_mem_live((uintptr_t)t->mem, t->L.size ? t->L.size : 1, &m)) return NULL;
     // REKARINA_TPOOL_NO_GPU=0 turns this off. A slot of a GPU-only target with no live image gets a stand-in. The pool otherwise makes
     // a new image for every registered slot, so targets dropped or recycled came back as permanent live images and memory never fell.
     static int no_gpu = -1;
