@@ -5879,3 +5879,51 @@ Decided: auto stays 0 (no clamp) on AMD's Windows driver for RDNA 3 and 4. It is
 place there; its price is the shadow of what stands in front of a near plane (the gate at the drawbridge). Not tried:
 the hold in cascade layer 0 alone, which is orthographic and was never the lost layer on that card, with nothing in
 layers 1 and 2; whether the lake's dark spot lies in layer 0 decides that, and only a card of that family can show it.
+
+## 2026-11-25, evening: the frame rate of the test builds, the BC7 stamp, the imports, what the loss reports lack
+
+**The frame rate against 1.2.10 (a tester: the forest village fell from 60 into the 50s on the test builds; RTX 3080 Ti,
+4K, DLSS Quality).** The village by the woods' entrance and the front of the tree, both reached by map changes every
+version knows (scratch\t7\forest_ab3.sh, forest_4k.sh), T's turns, 150 s, order A B C C B A on the RTX 5070; A 1.2.10,
+B 2.0.0-rc.5, C the 2.0 branch at cb2c845. Frames a second, village / tree:
+- 1440p, no DLSS (video memory at its ease): A 91.1 / 87.2 and 91.4 / 94.8; B 92.9 / 87.5 and 87.9 / 95.7; C 81.3 / 92.5
+  and 90.8 / 96.6. No difference beyond the runs' spread; C's first village is the BC7 stamp below.
+- 4K output, DLSS Quality (6.9-7.0 GiB held of a 7.7-7.9 GiB budget, other programs holding 2.3-2.5 GiB of the card):
+  A 79.0 / 77.9 and 79.2 / 79.2; B 81.6 / 76.1 and 76.5 / 73.9; C 77.2 / 74.5 and 77.8 / 77.2. At the tree B is 4.6 %
+  under A and C 3.4 %. The replay's time there: A 7.31 and 7.11 ms a frame, B 8.16 and 8.79, C 7.45 and 7.33. So rc.5
+  records a frame 1.0 to 1.5 ms slower than 1.2.10 (0.6 ms slower at 1440p too), which under a 60 limit is the
+  tester's "60 before, 50s now" where the card had a few percent to spare; the 2.0 branch records as fast as 1.2.10
+  again, and what is left of the difference is within the spread. Which commit after rc.5 gave the replay's time back
+  was not looked for (same lift, same profile, same flags for the runtime). The process's commit: 20.4-21.5 GiB on
+  1.2.10, 16.2-17.4 on the other two.
+
+**The texture cache's stamp did not name the block format.** A cache prepared as BC3 kept its stamp
+(tex_prepare.c stamp_of), so on a card that encodes to BC7 (7 GiB and more, since 3b79ad2) the entry step walked
+nothing and play encoded each ASTC texture at its first use: C's first run above wrote 92 textures in the village's 55 s
+at 81 fps, its second 4 at 91. The BC7 stamp now ends in "|bc7" (the BC3 stamp's text is unchanged), and a BC7 walk
+drops the folder's .bc3 and .bc1 files before it writes (REKARINA_TEX_CACHE_KEEP_OLD=1 keeps them). Checked on a
+folder of six .bc3 files with the old stamp: the walk started, deleted the six, wrote 3,312 textures (3.43 GiB) in
+22 s, and its stop left the old stamp. A whole walk is 9.6 GB of archives. The test runs' shared folder
+(scratch\k\play\tex-cache) holds both sets: scratch\t7\prun.sh sets the keep switch and REKARINA_ENTRY_TEXTURES=0.
+
+**The imports are shared memory.** Two 16 GB players' logs have runs of refused host memory imports (out of device
+memory; 65 one-page pools in a row at a save's load after 21 minutes on the title's movie loop, then a lost device in
+that submission's write-back copies with no fault address). On Windows an import counts in the host heap (half the
+PC's RAM as its size, 7.9 GiB there; the budget is less), and the game's imports are 4.3 GiB on the title and
+5.0-5.4 GiB in play, with about 1.2 GiB of the runtime's own host-visible memory beside them (the census on the dev
+PC: 6,225 MiB in use). The census now counts the imports no address of which was ever resolved for the GPU: in the
+forest 3,329 of 4,104 pools, 894 MiB (2,440 of 2,955 CPU_CACHED|GPU_CACHED pools, 667 MiB; 709 of 800 CPU_UNCACHED,
+44 MiB; 162 of 179 SHADER_CODE, 19 MiB). Not importing them until their first resolve would take four fifths of the
+entries out of the pool table (its rebuilds are 1.7-2.8 ms each on the players' CPUs, 5-7 ms in a streaming frame) and
+those pools' creations and ends out of its generation. NOT done: a shader's load at an address it read from memory
+(gmem_map, 2,130 shaders) goes through the table with no binding the replay sees, so a pool reached only that way
+would read zeros; nothing here says which pools those are. A table without the unresolved pools as a test switch, with
+shots over a tour, is the next step; a refused import now logs the host heaps' state and the PC's memory.
+
+**What the loss reports lacked.** A 4 GB card's invalid read (rc.5, the village) lay where the newest object, a
+pool-bound depth target, had gone 72 s before the report and about 20 s of play before the freeze. The earlier
+lane's use check found no command of ours that names a destroyed image in 800,000 destructions, and nothing new was
+found by reading. Two things the report could not say are added: the live objects next to the address (an access
+past a live object's end faults where nothing lies and reads the same in the log), and on NVIDIA the draws'
+top-of-pipe marks in the run after a loss (the last draw reached and the five before it, with shaders and textures;
+4-8 % of the frame rate in that run at 1440p: 86.9 / 91.2 fps against 94.0 / 94.8).
