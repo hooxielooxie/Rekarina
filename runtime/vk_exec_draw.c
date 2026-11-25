@@ -6594,7 +6594,9 @@ static void pool_rebase(VkExec *ex, const p_bind_handles *b, uint64_t *row, int 
 // report carries), so one player's log is enough to read the shader that hung. Why: on AMD's drivers a hang reports no
 // fault address ("No fault detected"), and the pass marks say only the pass and the part of up to 60 draws (three
 // RX 6600 logs of a crash looking at the mountain from the village, 2026-11-25, named no draw).
-// REKARINA_DRAW_CRUMBS=1 always, 0 never; unset: the run after a lost device on AMD (vk_crumbs.c vk_draw_marks_default).
+// REKARINA_DRAW_CRUMBS=1 always, with both marks; top always, the top-of-pipe mark alone (the report then names the last
+// draw the GPU reached and the ones before it); 0 never; unset: the run after a lost device, both marks on AMD and the
+// top one alone elsewhere (vk_crumbs.c vk_draw_marks_default).
 #define DC_N (1u << 16)
 typedef struct {
     uint32_t n, op, prev, mark;          // prev: the draw recorded before it into the same command buffer (0 none);
@@ -6615,13 +6617,17 @@ static _Thread_local VkCommandBuffer dc_last_cb;
 static int draw_marks_on(void) {
     if (dc_on >= 0) return dc_on;
     const char *e = cfg_get("REKARINA_DRAW_CRUMBS");
-    int vk_draw_marks_default(void), vk_draw_marks_possible(void);
+    int vk_draw_marks_default(void), vk_draw_marks_possible(void), vk_draw_marks_default_top(void);
+    void vk_draw_marks_top_only(int on);
     int on = e && *e ? *e != '0' : vk_draw_marks_default();
+    int top = e && *e ? !strcmp(e, "top") : vk_draw_marks_default_top();
     if (on && !vk_draw_marks_possible()) on = 0;
     if (on && !(dc_ring = calloc(DC_N, sizeof *dc_ring))) on = 0;
+    if (on) vk_draw_marks_top_only(top);
     if (on || (e && *e))
-        rt_log("vk: draw marks %s (%s): a lost graphics device names the draw the GPU could not finish", on ? "on" : "off",
-               e && *e ? "REKARINA_DRAW_CRUMBS" : "the last run lost the graphics device, AMD's buffer marks");
+        rt_log("vk: draw marks %s (%s%s): a lost graphics device names the draw the GPU %s", on ? "on" : "off",
+               e && *e ? "REKARINA_DRAW_CRUMBS" : "the last run lost the graphics device, the buffer marks",
+               on && top ? "; top-of-pipe marks alone" : "", on && top ? "had reached" : "could not finish");
     __atomic_store_n(&dc_on, on, __ATOMIC_RELEASE);
     return on;
 }
@@ -6820,6 +6826,24 @@ void vk_exec_draw_marks_report(uint32_t reached, uint32_t finished) {
     if (dc_on <= 0 || !dc_ring) return;
     if (!reached && !finished) {
         rt_log("vk: draw marks: the GPU reached no marked draw");
+        return;
+    }
+    int vk_draw_marks_is_top_only(void);
+    if (vk_draw_marks_is_top_only()) {   // no end-of-pipe marks: the last draw reached and the ones recorded before it
+        static char tt[4096];
+        uint32_t tl[8];
+        int ntl = 0;
+        rt_log("vk: draw marks: the GPU last reached draw %u (top-of-pipe marks alone: that draw or one of the few before "
+               "it, still in the pipe, is the one that failed)", reached);
+        for (uint32_t x = reached; x && ntl < 6;) {
+            const DrawCrumb *d = &dc_ring[x & (DC_N - 1)];
+            if (d->n != x) break;
+            vk_exec_draw_crumb_describe(x, tt, sizeof tt);
+            rt_log("vk:   %s %s", ntl ? "before it:" : "LAST REACHED", tt);
+            tl[ntl++] = x;
+            x = d->prev;
+        }
+        dc_write_shaders(tl, ntl);
         return;
     }
     rt_log("vk: draw marks: the GPU last reached draw %u; everything before the mark of draw %u had finished, so the GPU "
