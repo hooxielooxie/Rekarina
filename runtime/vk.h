@@ -288,8 +288,8 @@ void vk_guest_written(uint64_t addr, uint64_t size);   // a host write write-wat
 // cls: the pool class of the backing (VK_MCLS_*), for the traffic census.
 #define VK_MEM_TWIN_SHIFT 512
 // vk_memory.c: the piece of a physical pool's second block that takes [at, at + size) of the twin's range, *base its
-// start there; NULL when there is none
-VmaAllocation vk_mem_phys_twin(VmaAllocation main, VkDeviceSize at, VkDeviceSize size, VkDeviceSize *base);
+// start there; NULL when there is none. span: the highest end an image was bound at in the pool's own block so far.
+VmaAllocation vk_mem_phys_twin(VmaAllocation main, VkDeviceSize at, VkDeviceSize size, VkDeviceSize span, VkDeviceSize *base);
 void vk_mem_phys_twin_stats(uint64_t *pieces, uint64_t *bytes, uint64_t *mixed);
 typedef struct {
     VkBuffer buffer;

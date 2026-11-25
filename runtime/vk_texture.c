@@ -671,7 +671,7 @@ static int bind_pool_memory(VkCtx *c, Tex *e, VkImage img, uint64_t guest_size) 
         }
         VkDeviceSize tw_base = 0;
         VmaAllocation tw = use && at % req.alignment == VK_MEM_TWIN_SHIFT
-                               ? vk_mem_phys_twin(sp.alloc, at - VK_MEM_TWIN_SHIFT, req.size, &tw_base) : NULL;
+                               ? vk_mem_phys_twin(sp.alloc, at - VK_MEM_TWIN_SHIFT, req.size, main_hi, &tw_base) : NULL;
         if (!tw) { ALIAS_WHY(3); return 0; }
         sp.alloc = tw, at -= VK_MEM_TWIN_SHIFT;
         {   // DEBUG-TWINSPAN: the part of the twin images were bound into so far (texture census line)

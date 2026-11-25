@@ -812,14 +812,21 @@ static void quar_drain(VkCtx *c, int all) {
 // Images in the twin share bytes with each other as images in the pool do, not with the pool's buffer; an image with
 // memory of its own shared with nothing either. NULL when it cannot be made.
 //
-// The twin comes in pieces (REKARINA_POOL_TWIN_CHUNK_MB, default 32; 0: one block of the whole size, as before). The
-// game's targets fill its texture heap from the bottom: on a 4 GB card's settings (Quarter, an 810-line scene) images
-// were bound into the first 67 MiB of the twin's 305 only, and the twin exists exactly where video memory is short
-// (bind_pool_memory makes it over 80 % of the budget). The twin's range is cut into granules of that size; the image
-// at [at, at + size) of the twin's range gets the piece that covers its granules: the one there, or a new one over
-// exactly its granules when none of them has a piece yet. An image whose granules lie in two pieces, or partly in
-// none, gets NULL and takes memory of its own, as one past the twin's end does. *base: where the piece starts in the
-// twin's range (the image binds at at - *base).
+// The twin comes in pieces (REKARINA_POOL_TWIN_CHUNK_MB, default 32, the granule; 0: one block of the whole size, as
+// before). The game's targets fill its texture heap from the bottom: on a 4 GB card's settings (Quarter, an 810-line
+// scene) images were bound into the first 67 MiB of the twin's 305 only, and the twin exists exactly where video
+// memory is short (bind_pool_memory makes it over 80 % of the budget). So the first piece runs from the heap's bottom
+// to a quarter past what is in use by then: the end of the image asked for, or `span`, the highest end an image was
+// bound at in the pool's own block so far, whichever is higher. An image past the pieces there are gets the next
+// piece, from the end of the one below to the twin's end (or the piece above), so the pieces lie end to end and a
+// scene that needs the whole heap has it in two. An image across the line between two pieces gets NULL and takes
+// memory of its own, as one past the twin's end does. *base: where the piece starts in the twin's range (the image
+// binds at at - *base).
+// The first version cut the range into pieces of one granule each wherever an image was first bound. At a 1440-line
+// scene, where one target is 29 to 54 MiB, nearly every image lay across two of them: 14,118 images across pieces
+// against 1,236 bound in a tour of two maps, each with memory of its own, and the field held 0.65 GiB more video
+// memory than with the whole twin (7.15 against 6.49 GiB). There the pool's own block is in use up to 546 MiB and
+// the first piece is now the whole twin.
 static uint64_t tw_mixed;   // images whose granules lay in more than one piece
 void vk_mem_phys_twin_stats(uint64_t *pieces, uint64_t *bytes, uint64_t *mixed) {
     uint64_t n = 0, b = 0;
@@ -828,7 +835,7 @@ void vk_mem_phys_twin_stats(uint64_t *pieces, uint64_t *bytes, uint64_t *mixed) 
     plat_mutex_unlock(&pool_lock);
     *pieces = n, *bytes = b, *mixed = __atomic_load_n(&tw_mixed, __ATOMIC_RELAXED);
 }
-VmaAllocation vk_mem_phys_twin(VmaAllocation main, VkDeviceSize at, VkDeviceSize size, VkDeviceSize *base) {
+VmaAllocation vk_mem_phys_twin(VmaAllocation main, VkDeviceSize at, VkDeviceSize size, VkDeviceSize span, VkDeviceSize *base) {
     VkCtx *c = vk_ctx();
     VmaAllocation tw = NULL;
     static int64_t gran = -1;
@@ -878,6 +885,18 @@ VmaAllocation vk_mem_phys_twin(VmaAllocation main, VkDeviceSize at, VkDeviceSize
         } else if (any) {
             __atomic_add_fetch(&tw_mixed, 1, __ATOMIC_RELAXED);
         } else if (!r->tw_fail_ns || plat_now_ns() - r->tw_fail_ns > 1000000000ull) {
+            uint32_t ng = (uint32_t)((tw_size + (VkDeviceSize)gran - 1) / (VkDeviceSize)gran), gs = g0, ge = ng;
+            while (gs > 0 && !r->tw_g[gs - 1]) gs--;   // from the end of the piece below (the bottom: none)
+            if (!r->tw_pieces) {   // the first: to a quarter past what is in use
+                VkDeviceSize end = at + size > span ? at + size : span;
+                end += end / 4;
+                ge = (uint32_t)((end + (VkDeviceSize)gran - 1) / (VkDeviceSize)gran);
+                if (ge > ng) ge = ng;
+            }
+            for (uint32_t g = g1 + 1; g < ge; g++)   // not into a piece above
+                if (r->tw_g[g]) { ge = g; break; }
+            if (ge <= g1) ge = g1 + 1;
+            g0 = gs, g1 = ge - 1;
             VkDeviceSize lo = (VkDeviceSize)g0 * (VkDeviceSize)gran, hi = (VkDeviceSize)(g1 + 1) * (VkDeviceSize)gran;
             if (hi > tw_size) hi = tw_size;
             VkMemoryRequirements req = {.size = hi - lo, .alignment = 65536, .memoryTypeBits = 1u << info.memoryType};
