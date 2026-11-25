@@ -89,6 +89,8 @@ typedef struct Tex {
     uint8_t bc1_redo;             // a BC1 image whose content cannot come from its cache file: made again (bc1_redo)
     uint16_t born_gen;            // map_gen when it was made (census: what survives a map change)
     uint64_t follow_frame;        // REKARINA_TEX_FOLLOW: 1 + the frame follow_away last moved it in; 0 never
+    uint8_t sq_own;               // a square depth target whose memory is in REKARINA_SQ_MEM's pool (sq_make)
+    uint8_t sq_pending;           // in sq_pend: released beside a live entry, waiting SQ_LET_GO frames (release_key)
     const char *img_how;          // DEBUG-IMGWATCH: how it got its present image (NULL: made for it) and at which frame
     uint64_t img_frame;
 } Tex;
@@ -1308,6 +1310,118 @@ static _Thread_local uint64_t cs_plan, cs_made, cs_tail;   // DEBUG-TEXLEAD: cre
 static int lead_on(void);
 static VkImage ma_take(const tex_t *t, const VkImageCreateInfo *ci, VmaAllocation *alloc, int *sub);
 
+// ---- REKARINA_SQ_MEM (default 1; 0: as before): the memory of square depth targets
+// The sun's shadow maps are square depth targets the game makes anew, at another size, almost every frame (900x900 to
+// 938x938 in the village; 1536x1536 and 2400x2400 among others), mostly at the address of the one before. Each took a
+// dedicated allocation from the driver (vmaCreateImage): on the integrated Radeon 192 in four minutes in the village,
+// 3.5 ms each, the slowest 109 ms (2026-11-23, lane O2); 320 in four minutes, 740 ms in all, 168 ms the slowest
+// (2026-11-25). A store of such blocks handed back by the GPU (tried the same day) cut the slowest to 13-21 ms in two
+// runs and left 101 ms in a third: new sizes still went to the driver.
+// Now a square of up to SQ_MAX_BYTES takes its memory from a pool of SQ_BLOCK blocks (vmaAllocateMemoryForImage with
+// a VmaPool): a new map is placed in a block the pool already holds, and the driver is asked only when the pool grows.
+// Its entry frees it into the pool as any image's (destroy_tex, vk_defer_image once the GPU is past it). A device
+// whose square images want a memory type the pool lacks takes the old way.
+#define SQ_MAX_BYTES (32ull << 20)    // 2896x2896 at 4 bytes; the far map (12288x12288, 288 MiB) and 4096x4096 stay out
+#define SQ_BLOCK (64ull << 20)
+static struct {
+    VmaPool pool;
+    uint32_t type;
+    int failed;
+    uint64_t pooled, other, ns, max_ns;   // under the texture lock (sq_make)
+} SQ;
+static uint64_t sq_rel_live, sq_rel_alone;   // squares released beside a live entry at their address, or not (release_key)
+static uint64_t sq_let_go;                    // of those, gone after SQ_LET_GO frames untouched (sq_pend_sweep)
+// Squares released beside a live entry at their address, waiting SQ_LET_GO frames for a lookup to take them back
+// (release_key). An entry here has sq_pending set; destroy_tex takes it out, so no pointer outlives its entry.
+#define SQ_LET_GO 3
+#define SQ_PEND 256
+static struct { Tex *e; uint64_t rel_frame; } sq_pend[SQ_PEND];
+static int sq_np;
+static void destroy_tex(Tex *e);
+static int released_in_use(const struct Tex *e, uint64_t now);
+static void sq_pend_drop(int i) {
+    sq_pend[i].e->sq_pending = 0;
+    sq_pend[i] = sq_pend[--sq_np];
+}
+static void sq_pend_add(Tex *e) {   // tex lock held
+    if (e->sq_pending) return;
+    if (sq_np == SQ_PEND) {   // full: the oldest goes now
+        int old = 0;
+        for (int i = 1; i < sq_np; i++) if (sq_pend[i].rel_frame < sq_pend[old].rel_frame) old = i;
+        Tex *o = sq_pend[old].e;
+        sq_pend_drop(old);
+        if (o->released && !released_in_use(o, __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED))) sq_let_go++, destroy_tex(o);
+    }
+    e->sq_pending = 1;
+    sq_pend[sq_np].e = e, sq_pend[sq_np].rel_frame = e->rel_frame, sq_np++;
+}
+static void sq_pend_sweep(void) {   // tex lock held
+    uint64_t now = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    for (int i = 0; i < sq_np;) {
+        Tex *e = sq_pend[i].e;
+        if (!e->released || e->rel_frame != sq_pend[i].rel_frame) { sq_pend_drop(i); continue; }   // taken back
+        if (now - e->rel_frame < SQ_LET_GO || e->use_frame > e->rel_frame) { i++; continue; }        // young, or read
+        sq_pend_drop(i);
+        sq_let_go++;
+        destroy_tex(e);
+    }
+}
+static int sq_on(void) {
+    static int on = -1;
+    if (on < 0) on = rt_knob("SQ_MEM", "1") != 0;
+    return on;
+}
+static int sq_kind(const VkImageCreateInfo *ci) {   // a square depth target with one sample
+    return sq_on() && (ci->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) && ci->samples == VK_SAMPLE_COUNT_1_BIT &&
+           ci->extent.width == ci->extent.height && ci->extent.depth == 1 && ci->imageType == VK_IMAGE_TYPE_2D &&
+           ci->mipLevels == 1 && ci->arrayLayers == 1;
+}
+static VkImage sq_make(VkCtx *c, const VkImageCreateInfo *ci, VmaAllocation *out) {   // create_tex
+    uint64_t t0 = plat_now_ns();
+    if (!SQ.pool && !SQ.failed) {   // the pool, at the first square: the memory type such an image takes here
+        VmaAllocationCreateInfo want = {.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT};
+        VmaPoolCreateInfo pi = {.blockSize = SQ_BLOCK};
+        SQ.failed = vmaFindMemoryTypeIndexForImageInfo(c->vma, ci, &want, &SQ.type) != VK_SUCCESS ||
+                    (pi.memoryTypeIndex = SQ.type, vmaCreatePool(c->vma, &pi, &SQ.pool)) != VK_SUCCESS;
+        rt_log("vk: square depth targets take their memory from a pool of %llu MiB blocks%s (REKARINA_SQ_MEM)",
+               (unsigned long long)(SQ_BLOCK >> 20), SQ.failed ? ": NOT made, the old way" : "");
+    }
+    if (SQ.failed) return VK_NULL_HANDLE;
+    VkImage img = VK_NULL_HANDLE;
+    if (vkCreateImage(c->device, ci, NULL, &img) != VK_SUCCESS) return VK_NULL_HANDLE;
+    VkMemoryRequirements mr;
+    vkGetImageMemoryRequirements(c->device, img, &mr);
+    VmaAllocationCreateInfo ai = {.pool = SQ.pool};
+    if (mr.size > SQ_MAX_BYTES || !(mr.memoryTypeBits >> SQ.type & 1) ||
+        vmaAllocateMemoryForImage(c->vma, img, &ai, out, NULL) != VK_SUCCESS) {
+        vkDestroyImage(c->device, img, NULL);
+        *out = NULL;
+        SQ.other++;
+        return VK_NULL_HANDLE;   // create_tex goes on as before (vmaCreateImage, with its give-back on refusal)
+    }
+    if (vmaBindImageMemory(c->vma, *out, img) != VK_SUCCESS) {
+        vmaFreeMemory(c->vma, *out);
+        vkDestroyImage(c->device, img, NULL);
+        *out = NULL;
+        SQ.other++;
+        return VK_NULL_HANDLE;
+    }
+    SQ.pooled++;
+    uint64_t ns = plat_now_ns() - t0;
+    SQ.ns += ns;
+    if (ns > SQ.max_ns) SQ.max_ns = ns;
+    if (!(SQ.pooled & 63)) {
+        VmaDetailedStatistics st;
+        vmaCalculatePoolStatistics(c->vma, SQ.pool, &st);
+        rt_log("vk: square depth targets: %llu from the pool, %llu the old way; %.1f ms in all, %.2f ms the slowest; the "
+               "pool %u blocks, %.1f MiB used; released beside a live one %llu (%llu of them gone after %d frames "
+               "untouched), alone %llu (REKARINA_SQ_MEM)", (unsigned long long)SQ.pooled, (unsigned long long)SQ.other,
+               SQ.ns / 1e6, SQ.max_ns / 1e6, st.statistics.blockCount, st.statistics.allocationBytes / 1048576.0,
+               (unsigned long long)sq_rel_live, (unsigned long long)sq_let_go, SQ_LET_GO, (unsigned long long)sq_rel_alone);
+    }
+    return img;
+}
+
 static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
     static volatile int32_t n_failed, n_unbound;
     VkCtx *c = vk_ctx();
@@ -1498,6 +1612,10 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
         }
     }
     if (!img && !tex_mirrored(t)) img = recycle_take(&ci, &e->alloc);
+    if (!img && !tex_mirrored(t) && sq_kind(&ci)) {   // REKARINA_SQ_MEM: a shadow map's memory, taken or its own
+        img = sq_make(c, &ci, &e->alloc);
+        e->sq_own = img != VK_NULL_HANDLE;
+    }
     if (spk_alias && !tex_mirrored(t) && pm_own_on()) {   // a pool target with memory of its own (REKARINA_TEX_PREMAKE_OWN)
         pm_own_note(!img);
         if (!img) img = pm_take_own(e, &ci, &e->alloc);
@@ -1693,6 +1811,9 @@ static struct { uint64_t image, addr, ns, frame, rel_frame, use_frame, draw_fram
 static uint32_t dt_next;
 
 static __attribute__((noinline)) void destroy_tex(Tex *e) {
+    if (e->sq_pending)   // REKARINA_SQ_MEM: out of the squares waiting to go (sq_pend), before the entry is freed
+        for (int i = 0; i < sq_np; i++)
+            if (sq_pend[i].e == e) { sq_pend_drop(i); break; }
     if (e->pub.image && (dt_ring || (dt_ring = calloc(DT_N, sizeof *dt_ring)))) {   // DEBUG-WHONAMES
         dt_ring[dt_next++ % DT_N] = (typeof(*dt_ring)){
             (uint64_t)(uintptr_t)e->pub.image, e->key.addr, plat_now_ns(), __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED),
@@ -5829,6 +5950,20 @@ static void release_key(const TexKey *k) {   // tex lock held
         nreleased++;
         rel_append(e);
         tex_gen_bump_entry(k->addr, e->texq_base);
+        // REKARINA_SQ_MEM: the game makes the next shadow map at the address before it lets go of the one before, so
+        // entry_of's rule (released entries of another descriptor at an address go when a new one is made there) never
+        // met it and it waited among the released with its memory. A square released while a live entry of another
+        // descriptor is at its address goes once SQ_LET_GO frames passed with no lookup reaching it (sq_pend_sweep);
+        // its memory goes back to the pool once the GPU is past it (destroy_tex). The game takes many of them back
+        // within a frame or two with their content (gone at once, 960 more squares were made in four minutes).
+        if (e->sq_own) {
+            Tex *live = NULL;
+            for (Tex *p = nvn_hm_get(&by_addr, &k->addr); p && !live; p = p->next_at)
+                if (p != e && !p->released) live = p;
+            if (live) sq_rel_live++, sq_pend_add(e);
+            else sq_rel_alone++;
+        }
+        sq_pend_sweep();
         sweep_released();
     }
 }
