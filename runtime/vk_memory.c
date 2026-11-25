@@ -102,6 +102,7 @@ typedef struct PoolRec {
     uint8_t *mhead;                    // msparse: 1 at the first piece of an extent (its allocation is freed once)
     uint64_t sp_size, sp_align;        // msparse: the buffer's size (the pool's, rounded up) and its memory alignment
     uint64_t sp_resident;              // msparse: bytes with memory
+    uint32_t sp_fail;                  // msparse: the frame an extent was last refused memory (sparse_need holds back), 0 none
     uint32_t sp_types;                 // msparse: the buffer's memory types
 } PoolRec;
 
@@ -3817,6 +3818,7 @@ static void cen_log(uint64_t frame) {
 #define SP_PIECE (1ull << SP_SHIFT)
 #define SP_POOL_BLOCK (16ull << 20)
 #define SP_BIG (4ull << 20)
+#define SP_FAIL_FRAMES 30u
 static struct {
     int on;                    // -1 not asked yet
     VmaPool pool;
@@ -3826,7 +3828,7 @@ static struct {
     PlatMutex lock;            // the pending binds (sparse_need on any recording thread, the flush on the replay)
     struct { PoolRec *r; uint64_t k, n; } *pend;   // an extent: n pieces from piece k
     int npend, cpend;
-    volatile int64_t extents, bytes, all_bytes, pools, binds, refused, dropped_bytes;
+    volatile int64_t extents, bytes, all_bytes, pools, binds, refused, held_back, dropped_bytes;
     uint64_t bind_ns, flushes, bind_max_ns;
 } SP = {.on = -1, .lock = PLAT_MUTEX_INIT};
 
@@ -3918,6 +3920,15 @@ static int sparse_need(PoolRec *r, uint64_t off, uint64_t len) {
     VkCtx *c = vk_ctx();
     int ok = 1, fresh = 0;
     plat_rmutex_lock(&use_lock);
+    // After a refusal the pool asks for no extent for SP_FAIL_FRAMES frames: its bindings read the game's pages, as
+    // they do after the refusal itself. A player's 4 GB card (2.0.0-rc.3, 5.0 GiB in use against a budget of 3.4):
+    // 66,691 extents refused by frame 1800, some fifty failed allocations a frame, each a call into the driver.
+    uint32_t nowf = (uint32_t)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    if (r->sp_fail && nowf - r->sp_fail < SP_FAIL_FRAMES) {
+        plat_add64(&SP.held_back, 1);
+        plat_rmutex_unlock(&use_lock);
+        return 0;
+    }
     while (k <= k1) {
         if (sp_bit(b, k)) { k++; continue; }
         uint64_t a = k;
@@ -3932,8 +3943,10 @@ static int sparse_need(PoolRec *r, uint64_t off, uint64_t len) {
                 rt_log("mem: partial mirrors: no memory for %.2f MiB of pool %#llx (+%#llx): its bindings read the game's "
                        "pages meanwhile", bytes / 1048576.0, (unsigned long long)r->lo, (unsigned long long)(a << SP_SHIFT));
             ok = 0;
+            r->sp_fail = nowf ? nowf : 1;
             break;
         }
+        r->sp_fail = 0;
         vk_vma_name(al, "mirror:extent");   // DEBUG-VMANAME
         for (uint64_t j = a; j < k; j++) r->mpiece[j] = al;
         r->mhead[a] = 1;
@@ -4088,11 +4101,12 @@ static void sparse_log(uint64_t frame) {   // with the mirror statistics (mirror
     if (SP.on <= 0 || frame / 600 == last) return;
     last = frame / 600;
     rt_log("mem: partial mirrors frame %llu: %lld pools of %.0f MiB in all, %.1f MiB resident in %lld extents; binds %lld "
-           "in %llu calls, %.3f ms each (%.3f at most); uploads dropped for pieces without memory %.1f MiB; extents refused memory %lld",
+           "in %llu calls, %.3f ms each (%.3f at most); uploads dropped for pieces without memory %.1f MiB; extents refused memory %lld, "
+           "requests held back after a refusal %lld",
            (unsigned long long)frame, (long long)SP.pools, SP.all_bytes / 1048576.0, SP.bytes / 1048576.0,
            (long long)SP.extents, (long long)SP.binds, (unsigned long long)SP.flushes,
            SP.flushes ? SP.bind_ns / 1e6 / (double)SP.flushes : 0.0, SP.bind_max_ns / 1e6, SP.dropped_bytes / 1048576.0,
-           (long long)SP.refused);
+           (long long)SP.refused, (long long)SP.held_back);
 }
 
 // A partial mirror goes (destroy_rec_now): the buffer first, then its extents' memory.
