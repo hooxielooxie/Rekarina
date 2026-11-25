@@ -55,6 +55,10 @@
 # Build known pipelines ahead of time: before the game starts, every shader and pipeline the earlier sessions and the
 # release recorded is built (seconds when the caches have them; longer after an install or a driver update).
 # pipe_prebuild = 1
+# Of the pipelines the release recorded, which are built at the start: all, used (only those this PC has drawn; the
+# others are built at their first draw), or auto (used when the card has less than 7 GB of video memory or the PC less
+# than 20 GB of RAM, all otherwise).
+# seed_prebuild = auto
 # The picture with the count while that takes longer than about a second; 0 keeps the window closed until then.
 # prep_screen = 1
 # Threads that translate known shaders at start (1 to 64; default: half the CPU threads, at most 16).

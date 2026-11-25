@@ -2243,6 +2243,7 @@ static struct {
     uint32_t pend_n, pend_cap;
     uint8_t *file;                     // the file as read at boot, until the prewarm is done with it
     size_t file_n;                     // records in it
+    size_t own_n;                      // the first own_n of them are this machine's, the seed's follow (keys_seed)
     PlatMutex io;                        // one writer
     // prebuild progress (under P.lock)
     int loading;                       // the prewarm still queues records
@@ -2281,6 +2282,13 @@ static int seen_add(uint64_t h) {
     K.seen[j] = h;
     K.seen_n++;
     return 1;
+}
+
+// 1 if h is in the set; it is not added. Caller holds P.lock.
+static int seen_has(uint64_t h) {
+    for (uint32_t j = (uint32_t)h & (K.seen_cap - 1); K.seen_cap && K.seen[j]; j = (j + 1) & (K.seen_cap - 1))
+        if (K.seen[j] == h) return 1;
+    return 0;
 }
 
 static void rec_fill(KeyRec *r, const VkPipeState *s) {
@@ -2336,11 +2344,64 @@ static void keys_flush(void) {
 }
 
 // A release's own records (pipeline-keys-seed.bin beside the key file; tools/package_oot.py puts it there): the
-// pipelines its makers' play met, so a player's first run finds them built instead of building each at its first
-// draw (the first 50 s at a place without them: 660 stage libraries built in play and 7 draws that waited; none
-// with them). Records the player's own file holds are left out; the others join K.file for the prewarm and stay in
-// the seed file only. A record whose shaders this machine cannot load is dropped by the prewarm, as any other.
+// pipelines its makers' and players' play met, so a player's first run finds them built instead of building each at
+// its first draw (the first 50 s at a place without them: 660 stage libraries built in play and 7 draws that waited;
+// none with them). Records the player's own file holds are left out (they are the PC's own); the others join K.file
+// after the PC's records (K.own_n says where) and stay in the seed file only. A record whose shaders this machine
+// cannot load is dropped by the prewarm, as any other.
+//
+// Which of the seed's records the entry step builds: REKARINA_SEED_PREBUILD (read at the start; no menu row).
+// - all: every one, as before.
+// - used: only those this PC has drawn, which are the ones its own key files hold: a seed record that is also in
+//   pipeline-keys.bin (pipeline-keys-mesh.bin for the mesh and geometry records, mk_read) is built as one of the PC's
+//   own; the others are left to their first draw, the path of every pipeline not built ahead (graphics: a background
+//   job, the draw meanwhile on a fast-linked stand-in from stage libraries or skipped as REKARINA_PIPE_SKIP says; mesh
+//   and geometry: the mesh threads, a mesh draw on its stand-in from task and mesh libraries or left out). Their mesh
+//   stage libraries are not queued ahead either (mk_queue). Such a record stays out of the hash set, so the pipeline
+//   play builds for it is appended to the PC's own file as any new one is (keys_note, mk_note), and the next start
+//   builds it ahead. The left records still feed the vertex output unions and the library state (vk_pipeline_prewarm,
+//   records_hist): those decide the vertex modules and the pre-rasterization libraries, which have to stay the ones
+//   the launcher's background build (--warm-libraries) put into the driver's disk cache and pipeline-cache.bin holds,
+//   whichever mode a start took. So the graphics records' shaders are still loaded; the left mesh records' are not.
+// - auto (the default): used where memory is tight, all elsewhere. Tight: the card's own video memory under 7 GiB
+//   (vk_mem_card_gib, as Texture quality's Automatic takes it; an integrated GPU counts as 0) or the PC's RAM under
+//   20 GiB (plat_mem_info, as the snapshot ring is sized). REKARINA_VRAM_BUDGET_MB and REKARINA_TEST_RAM_MB, the test
+//   stand-ins for a smaller card and PC, make a start tight too.
+// Why: NVIDIA's driver holds video memory and host memory for every pipeline built, for the whole run (destroying one
+// does not give it back: vk_pipeline_compute_trim). A 16 GB PC with a 6 GB card (2.0.0-rc.4) built 14,744 pipelines at
+// its start, 8,603 graphics and 688 mesh records of them from the seed, and the step added about 1.2 GiB of video
+// memory (the developer's 2,500 hold 633 MiB, and the driver's compiler arenas there about 1.6 GB of commit), for
+// pipelines most of which one PC's play never draws; such PCs ran out (video memory 1 to 1.5 GB over a 3.4 GB budget,
+// the process at 21 GB of commit).
+// The price falls on a tight PC's first start after an install (its own files empty: nothing of the seed is built
+// ahead) and on each place it meets for the first time: those pipelines build in play, as before releases carried a
+// seed. Optimised builds run on the background workers (cold in the driver's cache 0.6 s of a thread on average, a
+// mesh pipeline up to 11 s), the draws take stand-ins or are skipped for frames meanwhile (the developer's tour without
+// any entry step: 1,363 pipelines built in play, 4,092 draws skipped), and the driver's disk cache fills as it goes;
+// from the next start they are the PC's own and built ahead. A PC that ran with the whole seed before has the same
+// first session once: a seed pipeline built ahead was never noted when drawn, so its own file names none of them. The
+// data offers no cheaper middle way: a record does not say where it was met, so the seed cannot be cut to the save's
+// places. The compute shaders of the release's list (compute-used-seed.bin, cu_load) are built either way: a compute
+// pipeline not built ahead is built on the replay thread at its first dispatch, with no stand-in. --warm-shaders and
+// the launcher's --warm-libraries take every record (vk_pipeline_warm_shaders): their process ends right after, and
+// what they build is for the game's starts.
+static int seed_used = -1;              // seed_mode's answer: 1 used, 0 all; -1 not decided yet
+static double seed_card_gib, seed_ram_gib;   // what it read, for the entry step's line
+
+// Caller holds P.lock (keys_open, from ensure_init: the device is there).
+static int seed_mode(void) {
+    if (seed_used >= 0) return seed_used;
+    float ram_used, ram_mb, proc;
+    plat_mem_info(&ram_used, &ram_mb, &proc);
+    seed_card_gib = vk_mem_card_gib(), seed_ram_gib = ram_mb > 0 ? ram_mb / 1024.0 : -1;
+    int tight = (seed_card_gib >= 0 && seed_card_gib < 7.0) || (ram_mb > 0 && ram_mb < 20480);
+    const char *e = cfg_value("REKARINA_SEED_PREBUILD");
+    seed_used = !strcmp(e, "used") ? 1 : !strcmp(e, "all") ? 0 : tight;
+    return seed_used;
+}
+
 static void keys_seed(void) {
+    K.own_n = K.file_n;
     char p[sizeof K.path];
     snprintf(p, sizeof p, "%s", K.path);
     char *dot = strrchr(p, '.');
@@ -2350,12 +2411,14 @@ static void keys_seed(void) {
     if (!f) return;
     KeysHeader h;
     size_t n = 0, added = 0, cap = K.file_n;
+    int used = seed_mode();
     if (fread(&h, sizeof h, 1, f) == 1 && !memcmp(h.magic, "TOTKPKEY", 8) && h.version == KEYS_VERSION &&
         h.rec_size == sizeof(KeyRec)) {
         KeyRec r;
         while (fread(&r, sizeof r, 1, f) == 1) {
             n++;
-            if (!seen_add(rec_hash(&r))) continue;
+            // (used: a record the PC has not drawn stays out of the set, so play's build of it is noted as new)
+            if (used ? seen_has(rec_hash(&r)) : !seen_add(rec_hash(&r))) continue;
             if (K.file_n == cap) {
                 size_t c = cap ? cap * 2 : 1024;
                 uint8_t *t = realloc(K.file, c * sizeof(KeyRec));
@@ -3561,7 +3624,7 @@ static struct {
     int header_ok;
     MeshKeyRec *pend, *file;           // records not written yet; the file (and seed) as read at boot
     uint32_t pend_n, pend_cap;
-    size_t file_n;
+    size_t file_n, own_n;              // own_n: the first of them are this machine's, the seed's follow
 } MK;
 
 static uint64_t mk_hash(const MeshKeyRec *r) {
@@ -3632,10 +3695,11 @@ static long mk_read(const char *path, int own) {
         h.rec_size == sizeof(MeshKeyRec)) {
         MeshKeyRec r;
         size_t cap = MK.file_n;
+        int used = !own && seed_mode();   // the seed by use: its records stay out of the set (keys_seed)
         n = 0;
         while (fread(&r, sizeof r, 1, f) == 1) {
             n++;
-            if (!seen_add(mk_hash(&r))) continue;
+            if (used ? seen_has(mk_hash(&r)) : !seen_add(mk_hash(&r))) continue;
             if (MK.file_n == cap) {
                 size_t c = cap ? cap * 2 : 256;
                 MeshKeyRec *t = realloc(MK.file, c * sizeof *t);
@@ -3663,7 +3727,7 @@ static void mk_open(void) {
     }
     strcpy(dot, "-mesh.bin");
     long own = mk_read(MK.path, 1);
-    size_t mine = MK.file_n;
+    size_t mine = MK.own_n = MK.file_n;
     char seed[sizeof MK.path];
     snprintf(seed, sizeof seed, "%.*s-mesh-seed.bin", (int)(dot - MK.path), MK.path);
     long n = mk_read(seed, 0);
@@ -3674,21 +3738,26 @@ static void mk_open(void) {
 
 // The mesh and geometry records read at boot (the player's and the release's), handed to the entry step: mk_take moves
 // them out of MK (P.lock held), mk_ids lists their input ids, mk_queue enters and queues their pipelines, mk_drop frees
-// them unused.
-static struct { MeshKeyRec *r; size_t n; } MKT;
+// them unused. With the seed by use (keys_seed) the release's records past MKT.own are left to their first draw, and
+// their shaders are not loaded for them (they feed no vertex output union).
+static struct { MeshKeyRec *r; size_t n, own; } MKT;
 
 static size_t mk_take(void) {
     free(MKT.r);
-    MKT.r = MK.file, MKT.n = MK.file_n;
+    MKT.r = MK.file, MKT.n = MK.file_n, MKT.own = MK.own_n;
     MK.file = NULL, MK.file_n = 0;
     return MKT.n;
 }
 
+static int mk_left(size_t i) { return i >= MKT.own && seed_used == 1; }
+
 static size_t mk_ids(uint8_t (*out)[32]) {
     size_t m = 0;
-    for (size_t i = 0; i < MKT.n; i++)
+    for (size_t i = 0; i < MKT.n; i++) {
+        if (mk_left(i)) continue;
         for (int j = 0; j < 3; j++)
             if (MKT.r[i].has & 1u << j) memcpy(out[m++], MKT.r[i].sh[j], 32);
+    }
     return m;
 }
 
@@ -3704,7 +3773,7 @@ static int mk_ord_cmp(const void *a, const void *b) {
 // entry step's builders take the queue (pw_builder). One progress step for each record not queued. The mesh threads are
 // not started for this: a draw starts them (mesh_async_on).
 static uint32_t mk_queue(const uint8_t (*ids)[32], size_t u, const GfxShader **sh, uint32_t *known, uint32_t *dropped,
-                         uint32_t *skipped) {
+                         uint32_t *skipped, uint32_t *left) {
     MeshKeyRec *r = MKT.r;
     size_t n = MKT.n, no = 0;
     MKT.r = NULL, MKT.n = 0;
@@ -3716,6 +3785,11 @@ static uint32_t mk_queue(const uint8_t (*ids)[32], size_t u, const GfxShader **s
     const char *de = cfg_get("REKARINA_MESH_KEYS_DROP");
     uint32_t drop = de && *de ? (uint32_t)atoi(de) : 0;
     for (size_t i = 0; o && i < n; i++) {
+        if (mk_left(i)) {   // the release's, not drawn on this PC (keys_seed): neither the pipeline nor its libraries
+            ++*left;
+            prep_progress_step(1);
+            continue;
+        }
         if (drop && mk_hash(&r[i]) % 100 < drop) {
             cut++, ++*dropped;
             prep_progress_step(1);
@@ -3777,8 +3851,8 @@ static size_t mk_take(void) { return 0; }
 static size_t mk_ids(uint8_t (*out)[32]) { (void)out; return 0; }
 static void mk_drop(void) {}
 static uint32_t mk_queue(const uint8_t (*ids)[32], size_t u, const GfxShader **sh, uint32_t *known, uint32_t *dropped,
-                         uint32_t *skipped) {
-    (void)ids, (void)u, (void)sh, (void)known, (void)dropped, (void)skipped;
+                         uint32_t *skipped, uint32_t *left) {
+    (void)ids, (void)u, (void)sh, (void)known, (void)dropped, (void)skipped, (void)left;
     return 0;
 }
 #endif
@@ -5104,6 +5178,7 @@ int vk_pipeline_warm_shaders(void) {
         vk_pipeline_async_enable();                      // only, and prebuild_start must leave them to the entry step
         K.warm = 1;
     }
+    seed_used = 0;   // every record of the release's seed, whatever the PC (keys_seed): this process ends after it
     if (!ensure_init()) {
         fprintf(stderr, "warm-shaders: no Vulkan device\n");
         return 1;
@@ -5145,7 +5220,8 @@ int vk_pipeline_warm_shaders(void) {
 }
 
 // ---- the entry step (vk_pipeline_prewarm, rt_boot, before the guest runs)
-// Every record the player's key files and the release's seeds hold is built before the guest starts, while boot.c
+// Every record the player's key files and the release's seeds hold is built before the guest starts (of the seeds'
+// graphics, mesh and geometry records only those this PC has drawn where memory is tight: keys_seed), while boot.c
 // shows its progress (prep.h): the shaders they name are loaded, or translated from their stored inputs
 // (gfx_shader_prewarm), then their graphics, mesh and geometry pipelines and the compute pipelines a dispatch asked for
 // (compute-used.bin with the release's compute-used-seed.bin) are built on every logical processor, the mesh ones with
@@ -5339,7 +5415,8 @@ void vk_pipeline_prewarm(void) {
     // the records: graphics keys (K.file), mesh and geometry keys (MK.file), the compute shaders dispatched (CU)
     plat_mutex_lock(&P.lock);
     const KeyRec *r = (const KeyRec *)K.file;
-    size_t n = K.file_n, mn = mk_take();
+    size_t n = K.file_n, own = K.own_n, mn = mk_take();
+    int seed_by_use = seed_used == 1;   // the release's records past own are left to their first draw (keys_seed)
     cu_load();
     size_t cn = CU.n;
     static const char *ck;
@@ -5405,11 +5482,12 @@ void vk_pipeline_prewarm(void) {
         rt_log("vk_pipeline: vertex output unions: %u vertex shaders, %.2f locations each; %llu pairs read %.2f each",
                VO.n, VO.n ? (double)uni / VO.n : 0.0, (unsigned long long)pairs, pairs ? (double)pair / pairs : 0.0);
     }
-    uint32_t queued = 0, dropped = 0, known = 0, skipped = 0;
+    uint32_t queued = 0, dropped = 0, known = 0, skipped = 0, seed_left = 0;
     plat_mutex_lock(&P.lock);
     K.t0 = t1;
     K.loading = 1;
     K.pw = 1;   // pipe_worker leaves the low queue to the builders below
+    // (a record left to its first draw still counts in the library state, as it does in records_hist)
     for (size_t i = 0; i < n; i++) {
         const uint8_t (*v)[32] = bsearch(r[i].vs, ids, u, 32, id_cmp);
         const uint8_t (*f)[32] = r[i].has_fs ? bsearch(r[i].fs, ids, u, 32, id_cmp) : NULL;
@@ -5428,16 +5506,17 @@ void vk_pipeline_prewarm(void) {
             fs_hist[k.samples >= 8 ? 3 : k.samples >= 4 ? 2 : k.samples >= 2 ? 1 : 0]++;
             uint64_t h = key_hash(&k, sizeof k);
             if (pipe_find(&k, sizeof k, h)) known++;
+            else if (i >= own && seed_by_use) seed_left++;
             else if (!pw_libs_only) pipe_miss(&s, &k, h, 2, &q), queued += (uint32_t)q;
         }
         if (!q) prep_progress_step(1);
     }
     K.loading = 0;
     plat_mutex_unlock(&P.lock);
-    uint32_t mk_known = 0, mk_dropped = 0, mk_skipped = 0;
+    uint32_t mk_known = 0, mk_dropped = 0, mk_skipped = 0, mk_left_n = 0;
     uint32_t mk_queued = 0;
     if (pw_libs_only) mk_drop();
-    else mk_queued = mk_queue((const uint8_t(*)[32])ids, u, sh, &mk_known, &mk_dropped, &mk_skipped);
+    else mk_queued = mk_queue((const uint8_t(*)[32])ids, u, sh, &mk_known, &mk_dropped, &mk_skipped, &mk_left_n);
     // the compute shaders: one progress step each now for those not built here
     PW.ncs = 0, PW.cs_next = 0;
     PW.cs = cn && !pw_libs_only ? calloc(cn, sizeof *PW.cs) : NULL;
@@ -5495,6 +5574,15 @@ void vk_pipeline_prewarm(void) {
            "threads, total %.0f ms", n, K.path, K.built, K.failed, known, dropped, skipped, mn, mk_queued, PW.mesh_built,
            PW.mesh_failed, mk_known, mk_dropped, mk_skipped, cn, PW.ncs, cs_dropped, t1 - t0, now_ms() - t2, nt,
            now_ms() - t0);
+    if (!pw_no_lb && (n > own || mk_left_n)) {   // which of the release's records were built, and why (keys_seed)
+        const char *e = cfg_value("REKARINA_SEED_PREBUILD");
+        const char *why = !strcmp(e, "used") || !strcmp(e, "all") ? "set"
+                          : seed_card_gib >= 0 && seed_card_gib < 7.0 ? "the card's video memory under 7 GiB"
+                          : seed_by_use ? "RAM under 20 GiB" : "the card 7 GiB or more, RAM 20 GiB or more";
+        rt_log("vk_pipeline: entry step: the release's seed %s (REKARINA_SEED_PREBUILD=%s: %s; the card %.1f GiB, RAM "
+               "%.1f GiB): %u graphics and %u mesh and geometry records this PC has not drawn left to their first draw",
+               seed_by_use ? "by use" : "whole", e, why, seed_card_gib, seed_ram_gib, seed_left, mk_left_n);
+    }
     static const char *const kn[3] = {"mesh and geometry", "graphics", "compute"};
     for (int k = 0; k < 3; k++)
         if (PW.end[k])
