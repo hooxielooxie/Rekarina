@@ -5927,3 +5927,28 @@ found by reading. Two things the report could not say are added: the live object
 past a live object's end faults where nothing lies and reads the same in the log), and on NVIDIA the draws'
 top-of-pipe marks in the run after a loss (the last draw reached and the five before it, with shaders and textures;
 4-8 % of the frame rate in that run at 1440p: 86.9 / 91.2 fps against 94.0 / 94.8).
+
+## 2026-11-25, late: BC7 and exact alpha; imports on demand
+
+**BC7 and exact alpha (3c764c6).** The owner saw grey plates with straight edges around the corner map and under the
+life meter on the 2.0 branch. BC3 and 2.0.0-rc.5 have none (the life meter's plate reads 5.4 beside 7.2 there, 20.1
+with BC7; the same without the texture cache). The cache holds both forms of thousands of textures, and decoded side
+by side (scratch\t7\bccmp.py, bcui.py) the interface's sheets differ by +0.93 in mean alpha: their transparent texels
+are white, mode 6 shares each end's low bit between colour and alpha, and the colours' error picked the bit, so alpha 0
+came out as 1 of 255. The corner map is a dozen 600 x 600 sheets over each other. The encoder now keeps alpha exact
+where a block has one alpha, and alpha 0 (mode 6) or 0 and 255 (mode 5) at the line's ends with their texels on those
+ends. After it the plate reads 5.4 and the map has none. Seen in the same comparison, not changed: mode 5 gives a
+texture of two data channels (the normal maps: colour and alpha) four alpha steps where BC3 had eight (their alpha
+differs from BC3's by 7-9 of 255 on average); BC5 with the view's swizzle would hold both channels at eight steps.
+
+**Imports on demand (05e7190, d78bbe1).** The census with the pool object's own bit (a buffer object made in it, or
+its buffer address asked for) found 244-264 imported pools, 3.36 GiB of the 5.0 GiB, with neither: texture storage.
+With REKARINA_IMPORT_LAZY (default 1 on Windows) those are never imported. On the RTX 5070: the host heaps hold
+3.06-3.07 GiB where they held 6.4-6.8, 238-252 pools wait for a need that does not come, no refusal; the process's
+working set at its peak 9.7-9.8 GiB against 10.9, its commit 15.9-16.1 GiB against 17.0-17.1; pictures of the forest
+village, the Market, the village, the field's bridge and the castle road whole on both builds; the use check over
+five maps at 1440p and over the 4 GB budget's route (the Market, the field, the Market, the castle, the village,
+quarter textures): 0 hazards in 146 million commands; the frame rate in the forest 95.3 / 91.6 and 91.8 / 93.4 fps
+against 93.9 / 95.9 and 98.8 / 95.1, with the replay's sections equal to the hundredth of a millisecond in the first
+pair (the second differs in every section alike: the machine, not the change). The integrated Radeon's village reads
+the same mean brightness on both builds in three pictures. Not run: a 16 GB PC, where the refusals were.
