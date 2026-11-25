@@ -5989,3 +5989,32 @@ the field 97.7 / 96.2 against 98.1 / 97.7, the GPU's busy time equal to 0.02 ms.
 small, where the textures in use and the targets compete with nothing idle beside them. Next in this line, not
 started: lowering a texture's priority when nothing has drawn with it for a while (vkSetDeviceMemoryPriorityEXT of
 VK_EXT_pageable_device_local_memory), so that the stale go first by name and not by the system's guess.
+
+## 2026-11-26, night: a 16 GB PC: what the tester's clips show, and cold memory given back (opt-in)
+
+**The clips** (a 16 GB laptop, RTX 3050 4 GB, 2.0.0-rc.5; the overlay read frame by frame). The title: 30 s of
+frames of 190 to 567 ms with the CPU at 2 to 13 % and the GPU at 0 to 42 %, the PC's memory at 14.4 to 15.3 of
+15.4 GB, the title's music ahead of its picture. In play: 7 to 14 fps with "GPU frame prep" 27 to 122 ms and the GPU
+busy 25 to 39 ms a frame at 8 to 40 % load, memory 15.0 to 15.1 of 15.4 GB, video memory 3.6 to 3.7 of 4.0 GB. His
+log: the process's commit 13.3 GB at the first arrival and 18.7 GB later, the system's 31 to 36 of 48.5 GB, 4.75 GiB
+of imported pools (pinned; 3.4 GiB of those are no longer imported since "imports on demand"). The PC is out of
+memory, and what the card cannot hold goes to that same memory. The log said none of it: now a line says when the
+PC's memory is nearly full (vk_memory.c, with the commit line).
+
+**How much of the game's memory is in use.** As a 16 GB PC with a 4 GB card would run it (REKARINA_TEST_RAM_MB=15789,
+budget 3,300 MiB, 1080p), standing in the Market after the field: the working set 9,789 MiB. Emptied whole from
+outside (scratch\t7\wscold.py, K32EmptyWorkingSet), 538 MiB were back after 1 s, 706 after 10 s, 747 after 40 s, and
+no frame showed it (the longest frames of the seconds around it 14 to 34 ms, as before it). By kind (vmcensus): the
+heap 3,723 MiB resident before, 235 after; the alias region 1,911, then 39.
+
+**Cold memory given back** (memory.c, REKARINA_COLD_TRIM; off unless asked for). The first form took every resident
+2 MiB piece of the heap and the alias region out of the working set, 256 MiB every 2 s, with a doubling pause for a
+piece that came back: resident 10.0 GiB became 3.7, and the tour lost 5 to 9 % of its frame rate with 16 / 13 / 27
+frames over 25 ms against 3 / 2 / 16. The second form takes, in play, only the pools whose bytes the texture code
+alone reads (vk_mem_cold_pools: no buffer object, never imported, quiet for 3 s), and everything else once when a
+loading screen comes up; a piece seen back within 20 s sits out the next 8, 16, 32, 64 sweeps. As a 16 GB PC: the
+working set 4.4 to 4.9 GiB against 9.8, 2,650 MiB of texture storage taken in play (19 pools came back), and the
+last pair of tours 80.3 / 90.1 / 79.2 fps with 5 / 9 / 27 frames over 25 ms against 80.1 / 84.2 / 82.2 with 10 / 9 /
+27 (the Market, the field, the Market; two runs without it differed by 10 fps that hour, so the pair says "no cost
+seen", not "none"). What it gains needs a PC that is really out of memory: a run here cannot stand in for one
+without the whole PC paging. It waits for a tester with 16 GB (`set "REKARINA_COLD_TRIM=auto"`).
