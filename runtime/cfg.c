@@ -62,7 +62,7 @@ static const char *const known[] = {
     "REPLAY_CHECK", "RESOLVE_CHECK", "RESTART_WAIT", "ROMFS", "ROMFS_INDEX", "ROMFS_MMAP", "ROMFS_MODS", "ROMFS_PATCHES",
     "REPLAY_THREADS", "ROMFS_PROOF_DIR", "ROMFS_VERIFY", "RSTICK_DEADZONE", "RUMBLE", "RUMBLE_CURVE", "RUMBLE_GAP_MS", "RUMBLE_STRENGTH", "RUMBLE_TRIGGERS", "VIBRATION", "DUALSENSE_EXTRAS", "RH_TEST", "SECTIONS", "SHADER_CACHE",
     "SHADER_MEMO", "SHADOW_RANGE", "SHADOW_RES", "SHADOW_SCALE", "SHARED_FONTS", "SHARPNESS", "SHOTS", "SHOTS_DIR",
-    "SHOTS_FULL", "MASK_SERIES", "SUNFIT_DUMP", "SUNFIT_PATCH", "SUN_SHADOW", "SUN_STEADY", "HEAP_USE_LOG", "MASK_FILTER", "DEPTH_CLEAR", "CLEAR_LOG", "SPEED_PROBE", "SPIN", "SPIN_HANDOFF_US", "TEX_OVER", "TS_TEXQ_FILES", "FOLD_MAP", "FOLD_SUBMIT_SLOT", "FOLD_SLEEP", "FOLD_AP_SPIN", "AP_SPIN_US", "SUBMIT_PRIO", "SPLIT_DRAWS", "SPLIT_IN_PASS", "SPLIT_US", "STICK_DEADZONE", "STICK_SENS",
+    "SHOTS_FULL", "MASK_SERIES", "SUNFIT_DUMP", "SUNFIT_PATCH", "SUN_SHADOW", "SUN_STEADY", "FAR_SHADOW", "FAR_SHADOW_PATCH", "HEAP_USE_LOG", "MASK_FILTER", "DEPTH_CLEAR", "CLEAR_LOG", "SPEED_PROBE", "SPIN", "SPIN_HANDOFF_US", "TEX_OVER", "TS_TEXQ_FILES", "FOLD_MAP", "FOLD_SUBMIT_SLOT", "FOLD_SLEEP", "FOLD_AP_SPIN", "AP_SPIN_US", "SUBMIT_PRIO", "SPLIT_DRAWS", "SPLIT_IN_PASS", "SPLIT_US", "STICK_DEADZONE", "STICK_SENS",
     "TEXT_SPEED", "TEXT_SPEED_PATCH", "CAMERA_SPEED_PATCH",   // OoT: oot_options.c
     "VOICE_OPTION_FOLLOW",                                    // OoT: the patch set voiceopt
     "GEN_SEED",                                               // vk_memory.c gen_next (a test switch)
@@ -87,7 +87,7 @@ static const struct { const char *key, *section; } sections[] = {
     {"COLOR_PRESET", "display"},
     {"COLOR_BRIGHTNESS", "display"}, {"COLOR_CONTRAST", "display"}, {"COLOR_SATURATION", "display"},
     {"COLOR_GAMMA", "display"}, {"HDR", "display"}, {"HDR_PEAK_NITS", "display"}, {"HDR_GAME_NITS", "display"},
-    {"HDR_UI_NITS", "display"}, {"HDR_HUE", "display"}, {"HDR_TONEMAP", "display"}, {"SHADOW_RES", "display"}, {"SUN_SHADOW", "display"},
+    {"HDR_UI_NITS", "display"}, {"HDR_HUE", "display"}, {"HDR_TONEMAP", "display"}, {"SHADOW_RES", "display"}, {"SUN_SHADOW", "display"}, {"FAR_SHADOW", "display"},
     {"DLAA", "display"}, {"DLSS", "display"}, {"DLSS_PRESET", "display"}, {"FSR_VERSION", "display"}, {"DLSS_CHAR_MASK", "display"}, {"FXAA", "display"},
     {"TAA", "display"}, {"FRAMEGEN", "display"}, {"FRAMEGEN_MULT", "display"}, {"REFLEX", "display"}, {"GAME_ASPECT", "display"}, {"GAME_RES", "display"},
     {"DEVICE_PROFILE", "display"}, {"ASSUME_FOCUS", "display"},
@@ -161,6 +161,9 @@ static const CfgMeta metas[] = {
     {"SHADOW_RES", "game", "game|256|512|768|1024|1536|2048", RESTART},
 #ifdef GAME_OOT   // the sun cascades' map, set sunfit (oot_sunfit.c sun_wanted): read again on each settings change
     {"SUN_SHADOW", "auto", "auto|game|2200|3072", LIVE},
+    // the towns' far shadow map, set farshadow (oot_farshadow.c far_pick): read at each map's setup, so a change reaches
+    // the next map, never the one on screen (RESTART: no row says when that is)
+    {"FAR_SHADOW", "auto", "auto|game|6144|4096", RESTART},
 #endif
     {"SHADOW_SCALE", "1", "1..4", RESTART},
     {"SHADOW_RANGE", "100", "50..400", RESTART}, {"CONTACT_SHADOWS", "0", "0..100", RESTART},

@@ -497,3 +497,26 @@ set sunfit REKARINA_SUNFIT_PATCH 1
 site sunfit main 4729f0 121d7117 121d7117 9528b8e4   # and w23, w8, #0xfffffff8 -> the same; bl page+0xd80
 site sunfit main 71318c 1e204120 1e204120 951e3701   # fmov s0, s9 -> the same; bl page+0xd90
 site sunfit main 713efc 2d401aa7 2d401aa7 951e33a9   # ldp s7, s6, [x21] -> the same; bl page+0xda0
+
+set farshadow REKARINA_FAR_SHADOW_PATCH 1
+
+# The far shadow map of the towns (runtime/oot_farshadow.c, REKARINA_FAR_SHADOW). The renderer's local depth shadow
+# object (renderer +0xba8, vtable main+0x4b8a3e8; its shader programs static_local_depth_shadow, local_depth_shadow and
+# local_depth_shadow_analyze) is set up by main+0xc30870 (the object in x20), which the renderer's setup calls at
+# main+0xdbb6b0 with w5 = 1, the static maps on (main+0xdb940c sets up a second object without them). For the static
+# maps it fills two texture descriptions with main+0x9c9140 (w1 1, w2 the format 0x5a, w3 the width, w4 the height, w5
+# the depth 1, w6 the levels 1): the fine map 12288 x 12288 from immediates (mov w3, #0x3000 at main+0xc30c24, mov w4,
+# #0x3000 at main+0xc30c2c) and the coarse map 4096 x 4096 (main+0xc30d10, main+0xc30d20). The description gives the
+# map's memory (main+0x5021a0) and, through its width, the render target's size (the object +0x4f0, the target at +8,
+# main+0xc2f790), from which the target's texture and the viewport its bind sets (main+0x2440a0, from the target's own
+# size) follow; at a map's arrival main+0x643ad8 draws the scene's static depth into both maps (main+0xf56a20). The
+# readers' filter radius is the object's radius in texels (+0xb88, from 1 to 5) times 1 / 12288, a constant at
+# main+0x3e40944 loaded at main+0x478530 (the renderer's frame setup, the object in x8) and main+0x31c5ba4 (the pass
+# that binds the fine map, x3 its target, the object in x21); no other constant in main derives from 12288. The first
+# site keeps its instruction and calls the patch page (+0xdc0), where the host puts the size REKARINA_FAR_SHADOW
+# chooses in w3 and w4; the other two keep their load and call +0xdd0 / +0xde0, where the host puts 1 / the size in
+# s1 / s0 for an object whose fine map it made smaller. Nothing is written to the game's memory, and the coarse map
+# keeps its size. All three functions saved x30 in their prologue.
+site farshadow main c30c2c 52860004 52860004 9509c065    # mov w4, #0x3000 -> the same; bl page+0xdc0
+site farshadow main 478530 bd494521 bd494521 9528a228    # ldr s1, [x9, #0x944] -> the same; bl page+0xdd0
+site farshadow main 31c5ba4 bd494500 bd494500 94736c8f   # ldr s0, [x8, #0x944] -> the same; bl page+0xde0

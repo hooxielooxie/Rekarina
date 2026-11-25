@@ -5784,3 +5784,34 @@ parameters of the background draw and of the dim are constant over those frames 
 between two consecutive frames of the rise, so the rise comes from an image's content: in every bar frame the game
 filters an environment cube again down its mip chain (85 small passes). Whether the step from 25 to 15 or the rise
 to 22 is the game's own cannot be told without a reference picture of the console.
+
+## 2026-11-25: the far shadow map's size (set `farshadow`)
+
+The far shadows of the towns (buildings, terrain and trunks) come from two static depth maps of the renderer's local
+depth shadow object (renderer +0xba8, vtable main+0x4b8a3e8): a fine one of 12288 x 12288 D16, 288 MiB, and a coarse
+one of 4096 x 4096. They are made when a map's renderer is set up (main+0xc30870, from main+0xdbb6b0), drawn once at the
+map's arrival (main+0x643ad8, twice main+0xf56a20) and read for as long as the map is on screen. On a 4 GB card one
+map is past the budget already, and three rc.3 crashes and an rc.4 device loss came at this 288 MiB request.
+
+Where the size comes from: two immediates, mov w3 / w4, #0x3000 at main+0xc30c24 / c30c2c, the width and height of
+the texture description main+0x9c9140 fills (format 0x5a, depth 1, one level); the coarse map's are main+0xc30d10 /
+c30d20. Not a parameter: the render configuration's StaticSdwWidth (its +0x548, serialized by main+0x35667c4) is not
+read here, and no other constant in main derives from 12288 except 1 / 12288 (main+0x3e40944). What follows
+from the description: the map's memory (main+0x5021a0), the render target's size (object +0x4f0, the target at +8,
+main+0xc2f790, square from the width) and through it the texture and the viewport its bind sets (main+0x2440a0, from
+the target's size). The readers' filter radius is the object's radius in texels (+0xb88, from 1 to 5) times that
+1 / 12288, loaded at main+0x478530 (the renderer's frame setup) and main+0x31c5ba4 (the pass that binds the fine map).
+
+The set `farshadow` (recomp/patches-oot-v111.txt, three sites, runtime/oot_farshadow.c) puts the size
+REKARINA_FAR_SHADOW chooses into w3 and w4 after the second immediate, and 1 / that size in place of the constant at
+the two loads for an object whose fine map it made smaller, so the radius keeps its number of texels and the far
+shadows come out a little softer. auto (the default): 6144 (72 MiB) under 7 GiB of the card's own video memory
+(vk_memory.c vk_mem_card_gib: cards of 4 and 6 GB) and on an integrated GPU, the game's 12288 on the others; game;
+6144; 4096. The setting is read at each map's setup, so a change reaches the next map. The coarse map keeps its size.
+Lines in the log: "farshadow: the far shadow map at <n> texels a side, <MiB> MiB ..." at a setup whose choice
+differs from the last, and "farshadow: the readers' filter radius follows the <n> map (...)" once per load site.
+
+Not run yet: lift, build, the Market (REKARINA_WARP_AT=25:market) at REKARINA_FAR_SHADOW=game and 6144, the image's
+size (the line "vk: the texture pool left a 6144x6144 depth target (72 MiB) to its first draw"), the picture compared.
+Not known: whether a shader has the map's texel size of its own (the readers' radius is the one uniform found that
+carries it), and what the analysis program (local_depth_shadow_analyze) does with the map.
