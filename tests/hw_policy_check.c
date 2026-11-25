@@ -62,7 +62,7 @@ int main(void) {
         CHECK(pc, gpl, 0); CHECK(pc, coop_khr_allowed, 0); CHECK(pc, fsr4_exts, 1); CHECK(pc, feedback_layout, 1);
         CHECK(pc, nonuniform, 0); CHECK(pc, mesh_whole, 1); CHECK(pc, gather_bias, 8); CHECK(pc, async_compute, 0);
         CHECK(pc, dyn_vertex, 1); CHECK(pc, dyn_a2c, 0); CHECK(pc, mesh_noopt, 0); CHECK(pc, mesh_gpl, 1);
-        CHECK(pc, cache_fresh, 0); CHECK(pc, warm_no_app_cache, 0); CHECK(pc, cache_reset_mb, 768); CHECK(pc, pred_wait, 1);
+        CHECK(pc, cache_fresh, 0); CHECK(pc, warm_no_app_cache, 0); CHECK(pc, cache_reset_mb, 768); CHECK(pc, pred_wait, 0);
         CHECK(pc, foliage_shadow_off, 0); CHECK(pc, shadow_noclamp, 0); CHECK(pc, mesh_task_cond, 0);
         CHECK(pc, color_tail_refused, 1); CHECK(pc, mirror_sparse, 0); CHECK(pc, import_grace_s, 30);
     }
@@ -83,7 +83,7 @@ int main(void) {
         CHECK(pc, amd, 1); CHECK(pc, amd_prop, 0); CHECK(pc, amd_sc, 0); CHECK(pc, mesa, 1); CHECK(pc, gpl, 1);
         CHECK(pc, mesh_gpl, 0); CHECK(pc, mesh_noopt, 0); CHECK(pc, shadow_noclamp, 0); CHECK(pc, mesh_task_cond, 1);
         CHECK(pc, color_tail_refused, 0); CHECK(pc, import_grace_s, 0); CHECK(pc, mirror_sparse, 0); CHECK(pc, fsr4_exts, 1);
-        CHECK(pc, feedback_layout, 1); CHECK(pc, mesh_whole, 1); CHECK(pc, pred_wait, 1); CHECK(pc, cache_reset_mb, 768);
+        CHECK(pc, feedback_layout, 1); CHECK(pc, mesh_whole, 1); CHECK(pc, pred_wait, 0); CHECK(pc, cache_reset_mb, 768);
     }
     {   // Intel's Windows driver on Arc
         const char *pc = "Arc B570";

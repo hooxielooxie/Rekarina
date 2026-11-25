@@ -1146,7 +1146,12 @@ static void pred_flush(VkExec *ex) {
     // the others. On the RTX 5070 the queries are there either way: the 1440p tour of the field and the Market, wait /
     // no wait / no wait / wait: 95.0 and 96.6 fps against 96.8 and 96.6 in the field, 98.2 and 100.2 against 98.2
     // and 99.1 in the Market, the GPU's time a frame 9.53 and 9.55 ms against 9.46 and 9.50, 7.42 and 7.51 against
-    // 7.48 and 7.36 (more draws would show there). Other drivers keep the wait until it is measured on them.
+    // 7.48 and 7.36 (more draws would show there). Since 2026-11-25 no driver waits: an RX 6600 player lost the device
+    // every time the camera turned to the mountain from the village, on 1.2.10 and rc.5, with the same picture as those
+    // NVIDIA losses (AMD's "No fault detected"; the last pass started, its end mark never written: this copy sits
+    // between the two, vk_exec.c vk_exec_pass_end), right after draws the replay left out or held for pipelines being
+    // built. The full barrier after the fill orders every query of the pass before the copy, so a query that ended is
+    // available to it without the wait.
     static int pred_wait = -1;
     if (pred_wait < 0) {
         const char *pw = cfg_get("REKARINA_PRED_WAIT");

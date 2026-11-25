@@ -47,7 +47,8 @@ void hw_policy_decide(const HwFacts *f, HwPolicy *p) {
     p->cache_reset_mb = p->amd ? 768 : 0;      // vk_pipeline.c: AMD's driver stops at about 850 MiB of cache file
 
     // draws, memory, textures
-    p->pred_wait = !p->nvidia;                 // vk_exec_xfer.c: an unavailable query counts as visible on NVIDIA
+    p->pred_wait = 0;                          // vk_exec_xfer.c pred_flush: an unavailable query counts as visible, on
+                                               // every driver (the wait could hang the GPU without end on AMD too)
     p->foliage_shadow_off = p->nvidia;         // vk_exec_draw.c foliage_shadow_default: no frame time bought there
     p->shadow_noclamp = p->amd_llpc;           // vk_exec_draw.c shadow_clamp_mode: the device clamp warps cascades
     p->mesh_task_cond = !p->amd_prop;          // vk_exec_draw.c mesh_task_cond: lost devices under a condition
