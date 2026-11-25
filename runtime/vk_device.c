@@ -599,10 +599,39 @@ static VKAPI_ATTR VkResult VKAPI_CALL timed_alloc(VkDevice d, const VkMemoryAllo
 // default, 0.5. The sums by class (bytes ever allocated, not what is held) go to the log at every further 2 GiB.
 static VKAPI_ATTR VkResult VKAPI_CALL timed_alloc(VkDevice d, const VkMemoryAllocateInfo *i, const VkAllocationCallbacks *a,
                                                   VkDeviceMemory *m);
+// A refusal remembered (REKARINA_ALLOC_MEMO=0: every request goes to the driver). The allocator does not know a heap
+// is full: a request that fits no block asks the driver for a new one, and after a refusal for one of half the size,
+// a quarter and an eighth, before it takes another memory type. On an RX 5600 XT's small host-visible heap (1 GiB,
+// 128 MiB blocks), full, two requests a frame did that: eight refused calls a frame of 0.13 to 2.3 ms each on the
+// replay thread (2.0.0-rc.5, 2026-11-25). So a memory type that refused a size refuses that size and larger ones here,
+// with no call, for 250 ms or until memory goes back to the driver (memo_free), or a request as large succeeds.
+// DEBUG: REKARINA_ALLOC_TEST_REFUSE_TYPE=<type> refuses every request of that memory type as a full heap would.
+static struct { uint64_t until_ns, size; } alloc_no[VK_MAX_MEMORY_TYPES];
+static uint64_t alloc_no_n;
+static int alloc_memo_on = -1;
+static VKAPI_ATTR void VKAPI_CALL memo_free(VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *a) {
+    for (uint32_t h = 0; h < VK_MAX_MEMORY_TYPES; h++) __atomic_store_n(&alloc_no[h].until_ns, 0, __ATOMIC_RELAXED);
+    vkFreeMemory(d, m, a);
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL prio_alloc(VkDevice d, const VkMemoryAllocateInfo *i, const VkAllocationCallbacks *a,
                                                  VkDeviceMemory *m) {
     static uint64_t sum[3], said;   // frame, geometry, the default (textures with it)
-    for (VkBaseOutStructure *s = (VkBaseOutStructure *)i->pNext; s; s = s->pNext) {
+    if (alloc_memo_on < 0) alloc_memo_on = rt_knob("ALLOC_MEMO", "1") != 0;
+    uint32_t heap = i->memoryTypeIndex < VK_MAX_MEMORY_TYPES ? i->memoryTypeIndex : 0;   // (the memo's key: the memory type)
+    static int test_type = -2;
+    if (test_type == -2) { const char *e = cfg_get("REKARINA_ALLOC_TEST_REFUSE_TYPE"); test_type = e && *e ? atoi(e) : -1; }
+    if (alloc_memo_on) {
+        uint64_t u = __atomic_load_n(&alloc_no[heap].until_ns, __ATOMIC_RELAXED);
+        if (u && plat_now_ns() < u && i->allocationSize >= __atomic_load_n(&alloc_no[heap].size, __ATOMIC_RELAXED)) {
+            uint64_t n = __atomic_add_fetch(&alloc_no_n, 1, __ATOMIC_RELAXED);
+            if (n == 1 || n % 20000 == 0)
+                rt_log("vk: %llu memory requests answered from a memory type's last refusal without a call (type %u, %llu MiB "
+                       "asked; REKARINA_ALLOC_MEMO)", (unsigned long long)n, heap, (unsigned long long)(i->allocationSize >> 20));
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+    }
+    for (VkBaseOutStructure *s = (VkBaseOutStructure *)i->pNext; s && g_vk.has_memory_priority; s = s->pNext) {
         if (s->sType != VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT) continue;
         VkMemoryPriorityAllocateInfoEXT *p = (VkMemoryPriorityAllocateInfoEXT *)s;
         if (p->priority <= 0.0f) p->priority = 0.5f;
@@ -616,7 +645,21 @@ static VKAPI_ATTR VkResult VKAPI_CALL prio_alloc(VkDevice d, const VkMemoryAlloc
     if (all >> 31 > was && __atomic_compare_exchange_n(&said, &was, all >> 31, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
         rt_log("vk: memory allocated so far by priority: frame %llu, geometry %llu, default %llu MiB",
                (unsigned long long)(v[0] >> 20), (unsigned long long)(v[1] >> 20), (unsigned long long)(v[2] >> 20));
-    return sec_on ? timed_alloc(d, i, a, m) : vkAllocateMemory(d, i, a, m);
+    VkResult r = (int)i->memoryTypeIndex == test_type ? VK_ERROR_OUT_OF_DEVICE_MEMORY
+                 : sec_on ? timed_alloc(d, i, a, m) : vkAllocateMemory(d, i, a, m);
+    static uint64_t refused_n;
+    if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY && (int)i->memoryTypeIndex == test_type) {
+        uint64_t n = __atomic_add_fetch(&refused_n, 1, __ATOMIC_RELAXED);
+        if (n == 1 || n % 1000 == 0) rt_log("vk: DEBUG test refusal %llu of memory type %d", (unsigned long long)n, test_type);
+    }
+    if (alloc_memo_on) {
+        if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY) {
+            __atomic_store_n(&alloc_no[heap].size, i->allocationSize, __ATOMIC_RELAXED);
+            __atomic_store_n(&alloc_no[heap].until_ns, plat_now_ns() + 250000000ull, __ATOMIC_RELAXED);
+        } else if (r == VK_SUCCESS && i->allocationSize >= __atomic_load_n(&alloc_no[heap].size, __ATOMIC_RELAXED))
+            __atomic_store_n(&alloc_no[heap].until_ns, 0, __ATOMIC_RELAXED);
+    }
+    return r;
 }
 
 static int create_device(void) {
@@ -1008,7 +1051,8 @@ static int create_device(void) {
 
     sec_init();
     static VmaVulkanFunctions vma_fn;
-    vma_fn.vkAllocateMemory = g_vk.has_memory_priority ? prio_alloc : sec_on ? timed_alloc : NULL;   // REKARINA_SECTIONS: VMA's vkAllocateMemory is timed
+    vma_fn.vkAllocateMemory = prio_alloc;   // priorities, the refusal memo, and REKARINA_SECTIONS' timing inside it
+    vma_fn.vkFreeMemory = memo_free;
     // Blocks of 16 MiB (REKARINA_VMA_BLOCK_MB; the allocator's own default is 256): a block goes back to the system only
     // when nothing is left in it, and the textures of a map the player left (vk_texture.c evict_cold) were made
     // together, so they empty small blocks whole where they left a quarter-gigabyte block a tenth full: after four

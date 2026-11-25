@@ -2385,6 +2385,13 @@ static void keys_flush(void) {
 // pipeline not built ahead is built on the replay thread at its first dispatch, with no stand-in. --warm-shaders and
 // the launcher's --warm-libraries take every record (vk_pipeline_warm_shaders): their process ends right after, and
 // what they build is for the game's starts.
+// Only where a draw has a stand-in for a pipeline that is building (the graphics pipeline library on, P.gpl). Without
+// it a draw waits for its pipeline or is skipped, and a one-shot draw always waits: an RX 5600 XT (the library is off on
+// that driver branch, and the launcher's --warm-libraries builds nothing there) with 16 GB ran 2.0.0-rc.5 by use and
+// its draws waited 67 s in four minutes of play, fifteen times over a second, frames of 4, 6 and 23 s where the forest
+// and the woods were met; the same PC on 2.0.0-rc.2, the whole seed built at the start, 16.6 s over a longer session.
+// What the whole seed cost that card: 320 MiB of the driver's memory (454 MiB after the entry step against 134) and
+// 463 s of the first start after the update, then 26 s a start from the pipeline cache.
 static int seed_used = -1;              // seed_mode's answer: 1 used, 0 all; -1 not decided yet
 static double seed_card_gib, seed_ram_gib;   // what it read, for the entry step's line
 
@@ -2396,7 +2403,7 @@ static int seed_mode(void) {
     seed_card_gib = vk_mem_card_gib(), seed_ram_gib = ram_mb > 0 ? ram_mb / 1024.0 : -1;
     int tight = (seed_card_gib >= 0 && seed_card_gib < 7.0) || (ram_mb > 0 && ram_mb < 20480);
     const char *e = cfg_value("REKARINA_SEED_PREBUILD");
-    seed_used = !strcmp(e, "used") ? 1 : !strcmp(e, "all") ? 0 : tight;
+    seed_used = !strcmp(e, "used") ? 1 : !strcmp(e, "all") ? 0 : tight && P.gpl;
     return seed_used;
 }
 
@@ -5576,6 +5583,7 @@ void vk_pipeline_prewarm(void) {
     if (!pw_no_lb && (n > own || mk_left_n)) {   // which of the release's records were built, and why (keys_seed)
         const char *e = cfg_value("REKARINA_SEED_PREBUILD");
         const char *why = !strcmp(e, "used") || !strcmp(e, "all") ? "set"
+                          : !seed_by_use && !P.gpl ? "no stand-in for a building pipeline on this driver"
                           : seed_card_gib >= 0 && seed_card_gib < 7.0 ? "the card's video memory under 7 GiB"
                           : seed_by_use ? "RAM under 20 GiB" : "the card 7 GiB or more, RAM 20 GiB or more";
         rt_log("vk_pipeline: entry step: the release's seed %s (REKARINA_SEED_PREBUILD=%s: %s; the card %.1f GiB, RAM "
