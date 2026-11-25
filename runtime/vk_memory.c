@@ -34,6 +34,9 @@ static double qpc_ms(uint64_t ticks) { return (double)ticks / 1e6; }
 // ---------------------------------------------------------------- pools
 enum { POOL_IMPORT = 1, POOL_PHYS, POOL_VIRT };
 enum { MS_NONE, MS_ON, MS_REFUSED };
+#define TW_GRAN_MAX 64                 // granules of a physical pool's twin made in pieces (vk_mem_phys_twin)
+// every piece of r's twin, once (a: a VmaAllocation variable)
+#define TW_EACH(r, a) for (int g_ = 0; g_ < TW_GRAN_MAX; g_++) if (((a) = (r)->tw_g[g_]) != NULL && (r)->tw_first[g_] == g_)
 
 typedef struct { struct PoolRec *phys; uint64_t off; } VPage;   // virtual page -> physical pool and offset
 
@@ -51,7 +54,11 @@ typedef struct PoolRec {
     VmaAllocation alloc;               // POOL_PHYS
     uint64_t backed;                   // POOL_PHYS: the bytes from lo alloc and buf cover (size, or less: phys_backed)
     VmaAllocation alloc_tw;            // POOL_PHYS: a second block of the same size for images whose offset the first cannot
-                                       // take (vk_mem_phys_twin)
+                                       // take (vk_mem_phys_twin), made whole (REKARINA_POOL_TWIN_CHUNK_MB=0), or
+    VmaAllocation tw_g[TW_GRAN_MAX];   // in pieces: per granule of the twin's range the piece that covers it (NULL: none
+    uint8_t tw_first[TW_GRAN_MAX];     // yet) and that piece's first granule
+    uint32_t tw_pieces;                // pieces made
+    uint64_t tw_bytes, tw_fail_ns;     // their bytes; when a piece could not be allocated last
     VPage *pt;                         // POOL_VIRT: size / 64 KiB entries
     uint64_t npages;
     volatile int32_t used;                // resolved at least once: the GPU may still read it at finalize
@@ -553,6 +560,8 @@ static void ph_release(VmaAllocation mem) {
 static void destroy_rec_now(VkCtx *c, PoolRec *r) {
     if (r->alloc) ph_release(r->alloc);         // held images bound into this memory go before it
     if (r->alloc_tw) ph_release(r->alloc_tw);
+    VmaAllocation twp;
+    TW_EACH(r, twp) ph_release(twp);
     for (int w = 0; w < 2; w++)
         if (r->da_of[w] && r->da_of[w] == (w ? r->mbuf : r->buf)) {
             uint32_t i = __atomic_fetch_add(&ngone, 1, __ATOMIC_RELAXED) % GONE_N;   // the free thread too (qf_main)
@@ -566,6 +575,7 @@ static void destroy_rec_now(VkCtx *c, PoolRec *r) {
     if (r->mem) vkFreeMemory(c->device, r->mem, NULL);
     if (r->alloc) vmaFreeMemory(c->vma, r->alloc);
     if (r->alloc_tw) vmaFreeMemory(c->vma, r->alloc_tw);
+    TW_EACH(r, twp) vmaFreeMemory(c->vma, twp);
     free(r->pt);
     free(r->cen);   // DEBUG-MIRCENSUS
     free(r->res);   // DEBUG-PIECES
@@ -635,7 +645,7 @@ static int quar_on(void) {
 }
 
 static void destroy_rec(VkCtx *c, PoolRec *r) {
-    if (!quar_on() || !(r->alloc || r->mem || r->alloc_tw || r->mbuf)) {
+    if (!quar_on() || !(r->alloc || r->mem || r->alloc_tw || r->tw_pieces || r->mbuf)) {
         destroy_rec_now(c, r);
         return;
     }
@@ -801,33 +811,90 @@ static void quar_drain(VkCtx *c, int all) {
 // camera, which with frame generation crossed the VRAM budget every few seconds (frames of 26-56 ms while it did).
 // Images in the twin share bytes with each other as images in the pool do, not with the pool's buffer; an image with
 // memory of its own shared with nothing either. NULL when it cannot be made.
-VmaAllocation vk_mem_phys_twin(VmaAllocation main) {
+//
+// The twin comes in pieces (REKARINA_POOL_TWIN_CHUNK_MB, default 32; 0: one block of the whole size, as before). The
+// game's targets fill its texture heap from the bottom: on a 4 GB card's settings (Quarter, an 810-line scene) images
+// were bound into the first 67 MiB of the twin's 305 only, and the twin exists exactly where video memory is short
+// (bind_pool_memory makes it over 80 % of the budget). The twin's range is cut into granules of that size; the image
+// at [at, at + size) of the twin's range gets the piece that covers its granules: the one there, or a new one over
+// exactly its granules when none of them has a piece yet. An image whose granules lie in two pieces, or partly in
+// none, gets NULL and takes memory of its own, as one past the twin's end does. *base: where the piece starts in the
+// twin's range (the image binds at at - *base).
+static uint64_t tw_mixed;   // images whose granules lay in more than one piece
+void vk_mem_phys_twin_stats(uint64_t *pieces, uint64_t *bytes, uint64_t *mixed) {
+    uint64_t n = 0, b = 0;
+    plat_mutex_lock(&pool_lock);
+    for (int i = 0; i < nphys; i++) n += phys_list[i]->tw_pieces, b += phys_list[i]->tw_bytes;
+    plat_mutex_unlock(&pool_lock);
+    *pieces = n, *bytes = b, *mixed = __atomic_load_n(&tw_mixed, __ATOMIC_RELAXED);
+}
+VmaAllocation vk_mem_phys_twin(VmaAllocation main, VkDeviceSize at, VkDeviceSize size, VkDeviceSize *base) {
     VkCtx *c = vk_ctx();
     VmaAllocation tw = NULL;
+    static int64_t gran = -1;
+    if (gran < 0) {
+        const char *e = cfg_get("REKARINA_POOL_TWIN_CHUNK_MB");
+        long long mb = e && *e ? atoll(e) : 32;
+        gran = mb > 0 ? (mb < 4 ? 4 : mb > 1024 ? 1024 : mb) << 20 : 0;
+    }
+    *base = 0;
     plat_mutex_lock(&pool_lock);
     for (int i = 0; i < nphys; i++) {
         PoolRec *r = phys_list[i];
         if (r->alloc != main) continue;
-        if (!r->alloc_tw) {
-            VmaAllocationInfo info;
-            vmaGetAllocationInfo(c->vma, main, &info);
-            VkDeviceSize tw_size = info.size;   // the pool's backed part (phys_backed)
+        VmaAllocationInfo info;
+        vmaGetAllocationInfo(c->vma, main, &info);
+        VkDeviceSize tw_size = info.size;   // the pool's backed part (phys_backed)
 #ifdef GAME_OOT
-            // and of the game's grown texture heap only the shipped part, where every frame's targets lie, also where
-            // the growth has device memory: a target in the growth at an odd offset takes memory of its own
-            // (bind_pool_memory finds it past the twin's end), so under VRAM pressure the growth is not paid twice
-            uint64_t grown = res_heap_extra_kib() << 10, shipped = wide_heap_base_kib() << 10;
-            if (grown && r->size == shipped + grown && tw_size > shipped) tw_size = shipped;
+        // and of the game's grown texture heap only the shipped part, where every frame's targets lie, also where
+        // the growth has device memory: a target in the growth at an odd offset takes memory of its own
+        // (bind_pool_memory finds it past the twin's end), so under VRAM pressure the growth is not paid twice
+        uint64_t grown = res_heap_extra_kib() << 10, shipped = wide_heap_base_kib() << 10;
+        if (grown && r->size == shipped + grown && tw_size > shipped) tw_size = shipped;
 #endif
-            VkMemoryRequirements req = {.size = tw_size, .alignment = 65536, .memoryTypeBits = 1u << info.memoryType};
-            VmaAllocationCreateInfo ai = {.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT,
-                                          .memoryTypeBits = 1u << info.memoryType};
-            if (vmaAllocateMemory(c->vma, &req, &ai, &r->alloc_tw, NULL) != VK_SUCCESS) r->alloc_tw = NULL;
-            vk_vma_name(r->alloc_tw, "pool:twin");   // DEBUG-VMANAME
-            rt_log("vk: physical pool %#llx: a twin block of %llu MiB for images at odd offsets%s", (unsigned long long)r->lo,
-                   (unsigned long long)(tw_size >> 20), r->alloc_tw ? "" : " could not be allocated");
+        VmaAllocationCreateInfo ai = {.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT,
+                                      .memoryTypeBits = 1u << info.memoryType};
+        if (!gran || r->alloc_tw || tw_size > (VkDeviceSize)gran * TW_GRAN_MAX) {   // whole
+            if (!r->alloc_tw) {
+                VkMemoryRequirements req = {.size = tw_size, .alignment = 65536, .memoryTypeBits = 1u << info.memoryType};
+                if (vmaAllocateMemory(c->vma, &req, &ai, &r->alloc_tw, NULL) != VK_SUCCESS) r->alloc_tw = NULL;
+                vk_vma_name(r->alloc_tw, "pool:twin");   // DEBUG-VMANAME
+                rt_log("vk: physical pool %#llx: a twin block of %llu MiB for images at odd offsets%s", (unsigned long long)r->lo,
+                       (unsigned long long)(tw_size >> 20), r->alloc_tw ? "" : " could not be allocated");
+            }
+            tw = r->alloc_tw;
+            break;
         }
-        tw = r->alloc_tw;
+        if (!size || at >= tw_size || size > tw_size - at) break;   // past the twin's end
+        uint32_t g0 = (uint32_t)(at / (VkDeviceSize)gran), g1 = (uint32_t)((at + size - 1) / (VkDeviceSize)gran);
+        VmaAllocation a = r->tw_g[g0];
+        int same = 1, any = a != NULL;
+        for (uint32_t g = g0 + 1; g <= g1; g++) {
+            if (r->tw_g[g] != a) same = 0;
+            if (r->tw_g[g]) any = 1;
+        }
+        if (a && same) {
+            tw = a, *base = (VkDeviceSize)r->tw_first[g0] * (VkDeviceSize)gran;
+        } else if (any) {
+            __atomic_add_fetch(&tw_mixed, 1, __ATOMIC_RELAXED);
+        } else if (!r->tw_fail_ns || plat_now_ns() - r->tw_fail_ns > 1000000000ull) {
+            VkDeviceSize lo = (VkDeviceSize)g0 * (VkDeviceSize)gran, hi = (VkDeviceSize)(g1 + 1) * (VkDeviceSize)gran;
+            if (hi > tw_size) hi = tw_size;
+            VkMemoryRequirements req = {.size = hi - lo, .alignment = 65536, .memoryTypeBits = 1u << info.memoryType};
+            if (vmaAllocateMemory(c->vma, &req, &ai, &a, NULL) != VK_SUCCESS) a = NULL;
+            if (a) {
+                vk_vma_name(a, "pool:twin");   // DEBUG-VMANAME
+                for (uint32_t g = g0; g <= g1; g++) r->tw_g[g] = a, r->tw_first[g] = (uint8_t)g0;
+                r->tw_pieces++, r->tw_bytes += hi - lo, r->tw_fail_ns = 0;
+                tw = a, *base = lo;
+            } else {
+                r->tw_fail_ns = plat_now_ns();
+            }
+            rt_log("vk: physical pool %#llx: a piece of its twin, %llu MiB at %llu MiB of %llu, for images at odd offsets%s "
+                   "(%u pieces, %llu MiB so far)", (unsigned long long)r->lo, (unsigned long long)((hi - lo) >> 20),
+                   (unsigned long long)(lo >> 20), (unsigned long long)(tw_size >> 20), a ? "" : " could not be allocated",
+                   r->tw_pieces, (unsigned long long)(r->tw_bytes >> 20));
+        }
         break;
     }
     plat_mutex_unlock(&pool_lock);
@@ -960,6 +1027,10 @@ void vk_pool_fini(pool_t *p) {
     // guest gets the storage back when this returns.
     vk_texture_range_gone(r->lo, r->size, r->alloc);
     if (r->alloc_tw) vk_texture_range_gone(0, 0, r->alloc_tw);
+    {
+        VmaAllocation twp;
+        TW_EACH(r, twp) vk_texture_range_gone(0, 0, twp);
+    }
     if (r->used && r->kind != POOL_VIRT) {
         vk_upload_flush(1);
         vk_queue_lock();

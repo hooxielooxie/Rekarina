@@ -620,6 +620,7 @@ static uint64_t rep_hash(const TexKey *k) {
 static _Thread_local struct { VmaAllocation alloc; VkDeviceSize at, size; } bind_res;
 
 static uint64_t twin_lo, twin_hi, twin_binds;   // DEBUG-TWINSPAN (twin_lo is the offset + 1; 0: none yet)
+static uint64_t main_lo, main_hi, main_binds;   // DEBUG-TWINSPAN: the same for the pool's own block
 static _Thread_local int bind_why;   // bind_pool_memory's last answer: ALIAS_WHY's kinds (0 bound, 1 depth too large,
                                      // 2 not resolved, 3 misaligned, 4 memory type); -1 other
 static int bind_pool_memory(VkCtx *c, Tex *e, VkImage img, uint64_t guest_size) {
@@ -668,7 +669,9 @@ static int bind_pool_memory(VkCtx *c, Tex *e, VkImage img, uint64_t guest_size) 
             int exact = 0;
             use = vk_mem_vram(&used, &budget, &exact) && budget && used > budget / 5 * 4;
         }
-        VmaAllocation tw = use && at % req.alignment == VK_MEM_TWIN_SHIFT ? vk_mem_phys_twin(sp.alloc) : NULL;
+        VkDeviceSize tw_base = 0;
+        VmaAllocation tw = use && at % req.alignment == VK_MEM_TWIN_SHIFT
+                               ? vk_mem_phys_twin(sp.alloc, at - VK_MEM_TWIN_SHIFT, req.size, &tw_base) : NULL;
         if (!tw) { ALIAS_WHY(3); return 0; }
         sp.alloc = tw, at -= VK_MEM_TWIN_SHIFT;
         {   // DEBUG-TWINSPAN: the part of the twin images were bound into so far (texture census line)
@@ -676,6 +679,11 @@ static int bind_pool_memory(VkCtx *c, Tex *e, VkImage img, uint64_t guest_size) 
             if (at + req.size > twin_hi) twin_hi = at + req.size;
             twin_binds++;
         }
+        at -= tw_base;   // the twin's piece starts there (the whole twin: 0)
+    } else {   // DEBUG-TWINSPAN: and the part of the pool's own block
+        if (!main_lo || at < main_lo - 1) main_lo = at + 1;
+        if (at + req.size > main_hi) main_hi = at + req.size;
+        main_binds++;
     }
     VmaAllocationInfo info;
     vmaGetAllocationInfo(c->vma, sp.alloc, &info);
@@ -3070,6 +3078,13 @@ static void texture_census(uint64_t frame) {   // tex_lock held
                   (unsigned long long)dn[1], dt[1] / 1e6, dt[1] * 0.19 / M);
     o += snprintf(line + o, sizeof line - (size_t)o, "; twin bound %llu times, span %.1f..%.1f MiB",
                   (unsigned long long)twin_binds, twin_lo ? (twin_lo - 1) / M : 0.0, twin_hi / M);
+    {
+        uint64_t tp = 0, tb = 0, tm = 0;
+        vk_mem_phys_twin_stats(&tp, &tb, &tm);
+        o += snprintf(line + o, sizeof line - (size_t)o, " (%llu pieces %.0f MiB, %llu images across pieces); pool block bound "
+                      "%llu times, span %.1f..%.1f MiB", (unsigned long long)tp, tb / M, (unsigned long long)tm,
+                      (unsigned long long)main_binds, main_lo ? (main_lo - 1) / M : 0.0, main_hi / M);
+    }
     {   // live CPU-provided texture memory by the loading screen it was made after (now: map_gen)
         uint64_t gb[8] = {0};
         for (uint32_t i = 0; i < by_key.cap; i++) {
