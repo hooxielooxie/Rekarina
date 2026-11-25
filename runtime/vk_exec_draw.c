@@ -6595,8 +6595,8 @@ static void pool_rebase(VkExec *ex, const p_bind_handles *b, uint64_t *row, int 
 // fault address ("No fault detected"), and the pass marks say only the pass and the part of up to 60 draws (three
 // RX 6600 logs of a crash looking at the mountain from the village, 2026-11-25, named no draw).
 // REKARINA_DRAW_CRUMBS=1 always, with both marks; top always, the top-of-pipe mark alone (the report then names the last
-// draw the GPU reached and the ones before it); 0 never; unset: the run after a lost device, both marks on AMD and the
-// top one alone elsewhere (vk_crumbs.c vk_draw_marks_default).
+// draw the GPU reached and the ones before it; what to ask of a player whose NVIDIA card lost the device with a fault
+// address and no draw); 0 never; unset: the run after a lost device on AMD (vk_crumbs.c vk_draw_marks_default).
 #define DC_N (1u << 16)
 typedef struct {
     uint32_t n, op, prev, mark;          // prev: the draw recorded before it into the same command buffer (0 none);

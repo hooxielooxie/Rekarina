@@ -140,14 +140,15 @@ void vk_crumbs_report(void) {
 }
 
 // The draw marks' default (vk_exec_draw.c draw_marks_on): the run after a lost graphics device, where the buffer marks
-// exist. On AMD the end-of-pipe write is an event the hardware signals as work retires, with no wait, and a lost
-// device on AMD's drivers reports no fault address ("No fault detected": a hang, not a bad read), so both marks are
-// written and the report names the draw that did not finish. On NVIDIA such a write waits for the GPU to drain (the
-// pass marks' tenth of a frame, pass_marks_init below), so there a draw gets its top-of-pipe mark alone
-// (vk_draw_marks_default_top): the report then names the last draw the GPU had reached, which a fault address by itself
-// never did (a 4 GB card's invalid read of 2026-11-25 lay where no object was, and nothing said which draw read it).
+// exist, on AMD. There the end-of-pipe write is an event the hardware signals as work retires, with no wait, and a
+// lost device on AMD's drivers reports no fault address ("No fault detected": a hang, not a bad read), so the marks
+// are the only way to name the draw. Off AMD the marks are never on by themselves: the end-of-pipe write waits for
+// the GPU to drain there (the pass marks' tenth of a frame, pass_marks_init below), and the top-of-pipe mark alone
+// (REKARINA_DRAW_CRUMBS=top, vk_draw_marks_default_top) still took 4 to 8 % of the frame rate on an RTX 5070 at 1440p
+// (86.9 / 91.2 fps against 94.0 / 94.8, 2026-11-25), which a player's run does not pay unasked: a player with such a
+// loss is asked to set the switch for a run.
 static int marks_after_loss(void);
-int vk_draw_marks_default(void) { return write_marker && words && marks_after_loss(); }
+int vk_draw_marks_default(void) { return write_marker && words && hw_pol.amd && marks_after_loss(); }
 int vk_draw_marks_default_top(void) { return !hw_pol.amd; }
 void vk_draw_marks_top_only(int on) { draw_top_only = on; }
 int vk_draw_marks_is_top_only(void) { return draw_top_only; }
