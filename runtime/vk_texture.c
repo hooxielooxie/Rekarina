@@ -3330,6 +3330,7 @@ static void sweep_pressure_(int no_scene) {   // tex_lock held
     }
     // "The map behind a loading screen goes whole" (above evict_cold)
     int ctight = tex_evict && vk_mem_commit_tight();
+    if (ctight && !full) park_trim(1ull << 62);   // and the image cache keeps nothing, as at a full budget
     if (!no_scene && ((exact && budget && used > budget / 100 * LOAD_ALL_LINE) || ctight))
         __atomic_store_n(&tight_frame, __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
     int leaving = no_scene && tex_evict && vk_texture_map_leaving();
@@ -4090,7 +4091,9 @@ static int ts_valid(const TsJob *j, VkMemGen *now) {
 // results nobody took yet go first (their hash stays). A result asked at a registration is used within a frame or a
 // few if at all, so the newest are worth more than the oldest. 1: there is room now.
 static int ts_room(uint64_t need) {
-    while (ts_held + need > ts_cap) {
+    // the system's commit short (vk_memory.c vk_mem_commit_tight): a quarter of the cap; host staging is commit
+    uint64_t cap = vk_mem_commit_tight() ? ts_cap / 4 : ts_cap;
+    while (ts_held + need > cap) {
         TsJob *old = NULL;
         for (uint32_t i = 0; i < TS_N; i++)
             if (ts[i].state == TS_READY && ts[i].buf && (!old || ts[i].seq < old->seq)) old = &ts[i];

@@ -7694,7 +7694,9 @@ static int stg_pool_tried;
 // is tight (the staging heap's usage past 85 % of its budget, or the system's memory commit within STG_COMMIT_ROOM_MB of
 // its limit: 16 GB PCs end there) an idle block stays STG_KEEP_TIGHT_S only, enough to carry an arrival's uploads from
 // one frame to the next, and STG_KEPT_IDLE_TIGHT at most; elsewhere STG_KEPT_IDLE_MAX at most stay idle, and no more
-// than a quarter of what the commit has left past STG_COMMIT_ROOM_MB.
+// than a quarter of what the commit has left past STG_COMMIT_ROOM_MB. Within STG_COMMIT_ROOM_MB of the limit the idle
+// blocks are a quarter of what is left past STG_COMMIT_LAST_MB (8 at 3 GB left, 4 at 2 GB, none from 1 GB down): there
+// a block made and freed again each frame of an arrival costs less than the run.
 // A buffer allocated from a kept block is an ordinary VMA allocation: its owner frees it with vmaDestroyBuffer as before.
 // REKARINA_STAGING_KEEP=0: the pool alone, VMA making and freeing its blocks, as before.
 #define STG_KEPT_MAX 96          // kept blocks at most (6 GiB): past it the default pool takes the request
@@ -7703,6 +7705,7 @@ static int stg_pool_tried;
 #define STG_KEEP_S 30
 #define STG_KEEP_TIGHT_S 2
 #define STG_COMMIT_ROOM_MB 3072
+#define STG_COMMIT_LAST_MB 1024   // of the commit's last room nothing is kept idle
 static struct { VmaPool pool; uint64_t idle_ns; } stg_kept[STG_KEPT_MAX];
 static PlatMutex stg_kept_lock = PLAT_MUTEX_INIT;   // shared: allocating from a kept block; exclusive: adding or taking one
 static int stg_keep_on = -1;
@@ -7795,6 +7798,13 @@ static void stg_kept_tick(VkCtx *c) {
         tight = (h->budget && h->usage > h->budget / 100 * 85) || room < 0 || stg_keep_on == 2;
         if (room < 1e9 && room / 4 / (STG_BLOCK >> 20) < spare) spare = (int)(room / 4 / (STG_BLOCK >> 20));   // a quarter
         if (tight || spare < STG_KEPT_IDLE_TIGHT) spare = STG_KEPT_IDLE_TIGHT;
+        // within STG_COMMIT_ROOM_MB of the commit limit: a quarter of what is left past STG_COMMIT_LAST_MB, down to none
+        // (a 16 GB PC's run ended at an arrival with 6 MB of commit left while idle blocks were kept)
+        if (room < 0) {
+            double last = room + STG_COMMIT_ROOM_MB - STG_COMMIT_LAST_MB;
+            int n = last > 0 ? (int)(last / 4 / (STG_BLOCK >> 20)) : 0;
+            if (n < spare) spare = n;
+        }
     }
     uint64_t keep_ns = (tight ? STG_KEEP_TIGHT_S : STG_KEEP_S) * 1000000000ull;
     VmaPool gone[STG_KEPT_MAX];
