@@ -110,6 +110,17 @@ SDL3_DLLS = [UCRT / 'SDL3.dll', UCRT / 'libiconv-2.dll', UCRT / 'libopus-0.dll']
 GEN_FLAGS = ['-O1', '-fno-strict-aliasing', '-Wno-return-type', '-Wno-unused-label', '-fvisibility=hidden',
              '-march=x86-64-v3']
 RT_FLAGS = ['-O2', '-g', '-Wall', '-fno-strict-aliasing', '-march=x86-64-v3']
+# The lifted C's compile time (REKARINA_FAST_COMPILE, default 1; 0: as before). ReLink, a recompilation of another game
+# on the same lifter, found where clang spends it in goto-dense giant functions (relink nx2/build.py, its flags for
+# lifted code): LoopRotate copying loop headers (-rotation-max-header-size=0 caps it) and capture tracking stopping at
+# LLVM's 100 uses (raised so that it does not fall back to the slow path); and for a chunk whose function is a megabyte
+# of C or more, the machine-level loop-invariant code motion, which with the live intervals after it took 549 s for one
+# such function there (-disable-machine-licm on those chunks only; the IR's own LICM still runs). They report -76 % for
+# a full build.
+FAST_COMPILE = os.environ.get('REKARINA_FAST_COMPILE', '1') != '0'
+if FAST_COMPILE:
+    GEN_FLAGS += ['-mllvm', '-rotation-max-header-size=0', '-mllvm', '-capture-tracking-max-uses-to-explore=5000']
+GIANT_EXTRA = ['-mllvm', '-disable-machine-licm'] if FAST_COMPILE else []
 
 
 def set_cpu(cpu):
@@ -514,9 +525,12 @@ def ninja_file(gen, out, mods, pool_depth, skip=(), prebuilt=False, runtime_lib=
                     el.append(f'  genflags = {hot_flags}')
                 elif cold:   # REKARINA_COLD_OBJS
                     el.append(f'  genflags = {cold_flags}')
+                giant_x = ' ' + ' '.join(GIANT_EXTRA) if GIANT_EXTRA and f in giants else ''
+                if giant_x:   # REKARINA_FAST_COMPILE: a giant chunk without the machine LICM pass
+                    el.append(f'  genflags = {(hot_flags if hot else cold_flags if cold else " ".join(GEN_FLAGS) + " " + inc) + giant_x}')
                 el.append('  pool = gen_giant' if f in giants else '  pool = gen')
                 gen_lines[f] = el
-                flags = hot_flags if hot else cold_flags if cold else ' '.join(GEN_FLAGS) + ' ' + inc
+                flags = (hot_flags if hot else cold_flags if cold else ' '.join(GEN_FLAGS) + ' ' + inc) + giant_x
                 edges[o] = (f'{cache}{cmd_arg(CLANG.as_posix())} {flags}',
                             [f] + ([gen_pgo] if gen_pgo else []))
             objs[mod].append(o)
