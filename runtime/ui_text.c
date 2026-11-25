@@ -209,7 +209,7 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_FPS_LIMIT] = "Frame rate limit",
     [UI_MENU_FPS_LIMIT_DESC] = "The most frames per second the game draws. Above 60 is experimental and needs Game speed "
                                "follows the clock. "
-                               "With AMD frame generation it counts the frames you see, so the game itself draws half as many; DLSS frame generation adds its frames on top of this rate.",
+                               "With AMD frame generation it counts the frames you see, so the game itself draws half as many; with DLSS frame generation it counts them too, so the game draws a half, a third or a quarter as many at 2x, 3x or 4x.",
     [UI_MENU_FPS_30] = "30 FPS", [UI_MENU_FPS_40] = "40 FPS", [UI_MENU_FPS_45] = "45 FPS",
     [UI_MENU_FPS_60] = "60 FPS", [UI_MENU_FPS_90] = "90 FPS", [UI_MENU_FPS_120] = "120 FPS", [UI_MENU_FPS_144] = "144 FPS",
     // the monitor's refresh rate; printf format with the rate in Hz when it is known
@@ -846,7 +846,7 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
     [UI_MENU_FPS_LIMIT] = "Ограничение частоты кадров",
     [UI_MENU_FPS_LIMIT_DESC] = "Наибольшее число кадров в секунду. Выше 60 — экспериментальный режим, нужна «Скорость "
                                "игры по часам». "
-                               "С генерацией кадров AMD считаются кадры на экране, и сама игра рисует вдвое меньше; генерация кадров DLSS добавляет свои кадры сверх этого числа.",
+                               "С генерацией кадров AMD считаются кадры на экране, и сама игра рисует вдвое меньше; с генерацией кадров DLSS тоже считаются кадры на экране, и игра рисует в 2, 3 или 4 раза меньше по множителю.",
     [UI_MENU_FPS_30] = "30 FPS", [UI_MENU_FPS_40] = "40 FPS", [UI_MENU_FPS_45] = "45 FPS",
     [UI_MENU_FPS_60] = "60 FPS", [UI_MENU_FPS_90] = "90 FPS", [UI_MENU_FPS_120] = "120 FPS", [UI_MENU_FPS_144] = "144 FPS",
     [UI_MENU_FPS_DISPLAY] = "Как у монитора", [UI_MENU_FPS_DISPLAY_HZ] = "Как у монитора (%.0f Гц)",
@@ -1395,7 +1395,7 @@ static const char *const text_pt_br[UI_TEXT_COUNT] = {
     [UI_MENU_FPS_LIMIT] = "Limite de quadros",
     [UI_MENU_FPS_LIMIT_DESC] = "O máximo de quadros por segundo que o jogo desenha. Acima de 60 é experimental e "
                                "precisa de Velocidade do jogo pelo relógio. "
-                               "Com a geração de quadros da AMD, conta os quadros que você vê, e o próprio jogo desenha a metade; a geração de quadros DLSS soma os quadros dela a este valor.",
+                               "Com a geração de quadros da AMD, conta os quadros que você vê, e o próprio jogo desenha a metade; com a geração de quadros DLSS também conta os quadros que você vê, e o jogo desenha a metade, um terço ou um quarto em 2x, 3x ou 4x.",
     [UI_MENU_FPS_30] = "30 FPS", [UI_MENU_FPS_40] = "40 FPS", [UI_MENU_FPS_45] = "45 FPS",
     [UI_MENU_FPS_60] = "60 FPS", [UI_MENU_FPS_90] = "90 FPS", [UI_MENU_FPS_120] = "120 FPS", [UI_MENU_FPS_144] = "144 FPS",
     [UI_MENU_ASSUME_FOCUS] = "Continuar rodando fora de foco",
@@ -2096,7 +2096,7 @@ static const char *const text_zh_hans[UI_TEXT_COUNT] = {
     [UI_MENU_FPS_LIMIT] = "帧率上限",
     [UI_MENU_FPS_LIMIT_DESC] = "游戏每秒绘制的最高帧数。高于 60 帧为实验性功能，"
                                "需要开启“游戏速度跟随时钟”。 "
-                               "使用 AMD 帧生成时，此值按屏幕上看到的帧计算，游戏本身只绘制一半；DLSS 帧生成则在此帧率之上再加入生成帧。",
+                               "使用 AMD 帧生成时，此值按屏幕上看到的帧计算，游戏本身只绘制一半；DLSS 帧生成同样按屏幕上看到的帧计算，游戏在 2x、3x、4x 下分别只绘制二分之一、三分之一、四分之一。",
     [UI_MENU_FPS_30] = "30 FPS",
     [UI_MENU_FPS_40] = "40 FPS",
     [UI_MENU_FPS_45] = "45 FPS",
