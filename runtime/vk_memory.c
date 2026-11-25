@@ -173,6 +173,19 @@ static int backed_pool(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size);
 static void backed_release(VkCtx *c, PoolRec *r);   // vk_pool_fini: the guest pages are plain memory again
 #endif
 
+// The heaps that are not device-local, as VK_EXT_memory_budget gives them: on Windows the shared memory, where the
+// imports and every host-visible allocation count (half the PC's RAM as its size, less as its budget).
+static void host_heaps(VkCtx *c, uint64_t *used, uint64_t *budget, uint64_t *size) {
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT b = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = &b};
+    *used = *budget = *size = 0;
+    if (!c) return;
+    vkGetPhysicalDeviceMemoryProperties2(c->phys, &p2);
+    for (uint32_t h = 0; h < p2.memoryProperties.memoryHeapCount && h < VK_MAX_MEMORY_HEAPS; h++)
+        if (!(p2.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT))
+            *used += b.heapUsage[h], *budget += b.heapBudget[h], *size += p2.memoryProperties.memoryHeaps[h].size;
+}
+
 // CPU-visible storage: the guest pages themselves become the buffer's memory (VK_EXT_external_memory_host).
 static int import_pool(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size) {
     if (shadow_on) return shadow_pool(c, r, addr, size);
@@ -226,6 +239,19 @@ static int import_pool(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size) {
     if ((res = vkAllocateMemory(c->device, &ai, NULL, &r->mem)) != VK_SUCCESS ||
         (res = vkBindBufferMemory(c->device, r->buf, r->mem, 0)) != VK_SUCCESS) {
         rt_log("vk: pool %#llx+%#llx: host memory import failed (%d)", (unsigned long long)addr, (unsigned long long)size, (int)res);
+        {   // what the refusal was short of: the first ones and every 64th say the host heaps' state and the imports alive
+            static int32_t said;
+            int32_t k = plat_inc32(&said);
+            if (k <= 4 || !(k & 63)) {
+                uint64_t hu, hb, hs;
+                host_heaps(c, &hu, &hb, &hs);
+                float ram_used = -1, ram_total = -1, ram_proc = -1;
+                plat_mem_info(&ram_used, &ram_total, &ram_proc);
+                rt_log("vk: a refused import: the host heaps hold %.0f MiB of a budget of %.0f (size %.0f); %d imports made so "
+                       "far; the PC's memory %.0f of %.0f MiB in use, this process %.0f", hu / 1048576.0, hb / 1048576.0,
+                       hs / 1048576.0, (int)n_imports, (double)ram_used, (double)ram_total, (double)ram_proc);
+            }
+        }
         if (r->mem) vkFreeMemory(c->device, r->mem, NULL);
         vkDestroyBuffer(c->device, r->buf, NULL);
         r->buf = VK_NULL_HANDLE;
@@ -1332,16 +1358,8 @@ void vk_mem_census(uint64_t frame) {
            n_import_failures, (unsigned long long)count[POOL_PHYS], total[POOL_PHYS] / 1048576.0,
            (unsigned long long)count[POOL_VIRT], total[POOL_VIRT] / 1048576.0);
     {   // the host heaps (shared memory on Windows: the imports and every host-visible allocation count there)
-        VkCtx *vc = vk_ctx();
-        VkPhysicalDeviceMemoryBudgetPropertiesEXT b = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-        VkPhysicalDeviceMemoryProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = &b};
         uint64_t hu = 0, hb = 0, hs = 0;
-        if (vc) {
-            vkGetPhysicalDeviceMemoryProperties2(vc->phys, &p2);
-            for (uint32_t h = 0; h < p2.memoryProperties.memoryHeapCount && h < VK_MAX_MEMORY_HEAPS; h++)
-                if (!(p2.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT))
-                    hu += b.heapUsage[h], hb += b.heapBudget[h], hs += p2.memoryProperties.memoryHeaps[h].size;
-        }
+        host_heaps(vk_ctx(), &hu, &hb, &hs);
         rt_log("mem: census at frame %llu: %llu imported pools (%.1f MiB) were never named to the GPU; the host heaps: "
                "%.0f MiB in use of a budget of %.0f (size %.0f)", (unsigned long long)frame, (unsigned long long)idle_n,
                idle_bytes / 1048576.0, hu / 1048576.0, hb / 1048576.0, hs / 1048576.0);
