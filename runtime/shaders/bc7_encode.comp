@@ -101,20 +101,34 @@ float mode6(vec4 lo, vec4 hi, vec4 mean, out uvec4 b) {
     }
     vec4 e0 = clamp(mean + ax * tmin, 0.0, 255.0), e1 = clamp(mean + ax * tmax, 0.0, 255.0);
     fit_line(vec4(1.0), 16u, e0, e1);
+    // Alpha that the block holds exactly stays exact (see main): one alpha for the whole block is both ends' alpha, low
+    // bit and all, so the p-bits are that alpha's; alpha 0 somewhere in a block of varying alpha is the lower end's
+    // alpha with its p-bit 0, and the texels of alpha 0 take that end.
+    bool flat_a = hi.a == lo.a, zero_a = !flat_a && lo.a == 0.0, low0 = e0.a <= e1.a;
+    uint a_all = uint(lo.a + 0.5);
     float best = 3.4e38;
     uvec4 bq0 = uvec4(0u), bq1 = uvec4(0u);
     uint bp0 = 0u, bp1 = 0u;
     uint bidx[16];
     for (uint p = 0u; p < 4u; p++) {
         uint p0 = p & 1u, p1 = p >> 1;
+        if (flat_a && (p0 != (a_all & 1u) || p1 != p0)) continue;
+        if (zero_a && (low0 ? p0 : p1) != 0u) continue;
         uvec4 q0 = uvec4(clamp(round((e0 - float(p0)) * 0.5), 0.0, 127.0));
         uvec4 q1 = uvec4(clamp(round((e1 - float(p1)) * 0.5), 0.0, 127.0));
+        if (flat_a) q0.a = q1.a = a_all >> 1;
+        if (zero_a) { if (low0) q0.a = 0u; else q1.a = 0u; }
         uvec4 E0 = q0 * 2u + p0, E1 = q1 * 2u + p1;
         float err = 0.0;
         uint idx[16];
         for (uint i = 0u; i < 16u; i++) {
             float be = 3.4e38;
             uint bk = 0u;
+            if (zero_a && t[i].a == 0.0) {   // the end whose alpha is 0, whatever its colour
+                bk = low0 ? 0u : 15u;
+                vec4 c = vec4(low0 ? E0 : E1) - t[i];
+                be = dot(c, c);
+            } else
             for (uint k = 0u; k < 16u; k++) {
                 vec4 c = vec4(lerp8(E0, E1, W4[k])) - t[i];
                 float e = dot(c, c);
@@ -155,6 +169,11 @@ float mode5(vec4 lo, vec4 hi, vec4 mean, out uvec4 b) {
     e0.a = lo.a, e1.a = hi.a;
     fit_line(cm, 4u, e0, e1);
     fit_line(am, 4u, e0, e1);
+    // alpha 0 and alpha 255 that the block holds stay exact (see main): they are the alpha line's ends, which the
+    // refit may have moved, and their texels take those ends
+    bool low0 = e0.a <= e1.a, zero_a = lo.a == 0.0, full_a = hi.a == 255.0;
+    if (zero_a) { if (low0) e0.a = 0.0; else e1.a = 0.0; }
+    if (full_a) { if (low0) e1.a = 255.0; else e0.a = 255.0; }
     uvec3 q0 = uvec3(clamp(round(e0.rgb * (127.0 / 255.0)), 0.0, 127.0));
     uvec3 q1 = uvec3(clamp(round(e1.rgb * (127.0 / 255.0)), 0.0, 127.0));
     uint a0 = uint(clamp(round(e0.a), 0.0, 255.0)), a1 = uint(clamp(round(e1.a), 0.0, 255.0));
@@ -171,6 +190,8 @@ float mode5(vec4 lo, vec4 hi, vec4 mean, out uvec4 b) {
             if (ec < bc) bc = ec, kc = k;
             if (ea < ba) ba = ea, ka = k;
         }
+        if (zero_a && t[i].a == 0.0) ka = low0 ? 0u : 3u, ba = 0.0;
+        if (full_a && t[i].a == 255.0) ka = low0 ? 3u : 0u, ba = 0.0;
         ci[i] = kc, ai[i] = ka, err += bc + ba;
     }
     if (ci[0] >= 2u) {
@@ -204,6 +225,13 @@ void main() {
         lo = min(lo, t[i]), hi = max(hi, t[i]), mean += t[i];
     }
     mean /= 16.0;
+    lo = round(lo), hi = round(hi);   // whole numbers: the tests for alpha 0 and 255 below compare them exactly
+    for (uint i = 0u; i < 16u; i++) t[i] = round(t[i]);
+    // Exact alpha where the block has it: one alpha in the whole block, alpha 0, alpha 255 (mode6, mode5). Mode 6's
+    // alpha shares its low bit with the colours, so a transparent block of white texels came out as alpha 1 where the
+    // error of the colours picked the p-bit; a dozen such layers drawn over each other (the corner map's 600 x 600
+    // sheets, the life meter's) showed as grey plates with straight edges (2026-11-25). BC3 kept alpha in a block of
+    // its own, exact at both ends.
     uvec4 b6, b5;
     float e6 = mode6(lo, hi, mean, b6);
     uvec4 outb = b6;
