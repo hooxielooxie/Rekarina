@@ -1306,17 +1306,23 @@ void vk_mem_census(uint64_t frame) {
     }
     // Frame 600 as well: runs on slow machines end before 1800.
     if (frame != 600 && (frame % 1800 || !(frame == 1800 || (rt_trace & RT_TRACE_PERF)))) return;
-    typedef struct { int kind; uint32_t flags; uint64_t n, bytes; } Group;
+    typedef struct { int kind; uint32_t flags; uint64_t n, bytes, idle, idle_bytes; } Group;
     Group g[64];
     int ng = 0;
-    uint64_t total[4] = {0}, count[4] = {0};
+    uint64_t total[4] = {0}, count[4] = {0}, idle_n = 0, idle_bytes = 0;
     plat_mutex_lock_shared(&pool_lock);
     for (int i = 0; i < pool_index.n; i++) {
         const PoolRec *r = pool_index.e[i].buf;
         int j = 0;
         while (j < ng && (g[j].kind != r->kind || g[j].flags != r->flags)) j++;
-        if (j == ng && ng < 64) g[ng++] = (Group){r->kind, r->flags, 0, 0};
+        if (j == ng && ng < 64) g[ng++] = (Group){r->kind, r->flags, 0, 0, 0, 0};
         if (j < ng) g[j].n++, g[j].bytes += r->size;
+        // an import no address of which was ever resolved for the GPU (vk_mem_resolve sets used): pages pinned and a
+        // driver allocation held for a pool only the CPU reads
+        if (r->kind == POOL_IMPORT && r->buf && !r->used) {
+            idle_n++, idle_bytes += r->size;
+            if (j < ng) g[j].idle++, g[j].idle_bytes += r->size;
+        }
         total[r->kind] += r->size, count[r->kind]++;
     }
     plat_mutex_unlock_shared(&pool_lock);
@@ -1325,12 +1331,28 @@ void vk_mem_census(uint64_t frame) {
            (unsigned long long)frame, (unsigned long long)count[POOL_IMPORT], total[POOL_IMPORT] / 1048576.0,
            n_import_failures, (unsigned long long)count[POOL_PHYS], total[POOL_PHYS] / 1048576.0,
            (unsigned long long)count[POOL_VIRT], total[POOL_VIRT] / 1048576.0);
+    {   // the host heaps (shared memory on Windows: the imports and every host-visible allocation count there)
+        VkCtx *vc = vk_ctx();
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT b = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+        VkPhysicalDeviceMemoryProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = &b};
+        uint64_t hu = 0, hb = 0, hs = 0;
+        if (vc) {
+            vkGetPhysicalDeviceMemoryProperties2(vc->phys, &p2);
+            for (uint32_t h = 0; h < p2.memoryProperties.memoryHeapCount && h < VK_MAX_MEMORY_HEAPS; h++)
+                if (!(p2.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT))
+                    hu += b.heapUsage[h], hb += b.heapBudget[h], hs += p2.memoryProperties.memoryHeaps[h].size;
+        }
+        rt_log("mem: census at frame %llu: %llu imported pools (%.1f MiB) were never named to the GPU; the host heaps: "
+               "%.0f MiB in use of a budget of %.0f (size %.0f)", (unsigned long long)frame, (unsigned long long)idle_n,
+               idle_bytes / 1048576.0, hu / 1048576.0, hb / 1048576.0, hs / 1048576.0);
+    }
     static const char *const kinds[] = {"", "import", "physical", "virtual"};
     for (int j = 0; j < ng; j++) {
         char f[160];
         flag_names(g[j].flags, f, sizeof f);
-        rt_log("mem:   %s %#x %s: %llu pools, %.1f MiB", kinds[g[j].kind], g[j].flags, f, (unsigned long long)g[j].n,
-               g[j].bytes / 1048576.0);
+        rt_log("mem:   %s %#x %s: %llu pools, %.1f MiB; never named to the GPU: %llu pools, %.1f MiB", kinds[g[j].kind],
+               g[j].flags, f, (unsigned long long)g[j].n, g[j].bytes / 1048576.0, (unsigned long long)g[j].idle,
+               g[j].idle_bytes / 1048576.0);
     }
     uint64_t frames = window_start && frame > window_start ? frame - window_start : frame;
     static const char *const cls[] = {"", "host CPU_NO_ACCESS", "host CPU_UNCACHED", "host CPU_CACHED", "device", "scratch"};
