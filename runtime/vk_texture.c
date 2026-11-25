@@ -2919,7 +2919,8 @@ __attribute__((weak)) int oot_map_loading(void) { return -1; }   // oot_warp.c; 
 static uint64_t tight_frame;        // gfx_counters.frames at the last sweep with a scene on screen that found it tight
 static int load_all_now;            // sweep_pressure_ for evict_cold: this mode 2 batch is of that kind
 static int commit_now;              // sweep_pressure_ for evict_cold: the system's commit is short (vk_mem_commit_tight):
-                                    // a mode 0 batch takes the left map's textures as modes 1 and 3 do
+                                    // a mode 0 batch takes the left map's textures as modes 1 and 3 do; 2: the batch
+                                    // is for the commit alone (the card has room) and takes nothing else
 static uint64_t n_load_all, n_load_all_bytes, n_load_all_screens;   // textures that went so, their bytes, loading screens
 static int load_all_on(void) {
     static int on = -1;
@@ -2957,6 +2958,13 @@ static uint64_t evict_cold(uint64_t want, uint64_t used, uint64_t budget, int mo
         // textures of both maps stayed, 1.4 to 1.85 GiB of them against 1.15 at the first stay.
         // REKARINA_TEX_LEFT=0: as before.
         int left = (mode == 1 || mode == 3 || (mode == 0 && commit_now)) && tex_left(e, now);
+        // For the commit alone: only a texture made before this scene's loading screen that no draw named since the
+        // scene began. Without the generation test the batches (one every half second for as long as the commit is
+        // short, which freeing does not end when other programs hold it) took this map's textures that the camera had
+        // not reached yet and its long cold ones: the full-texture tour of seven stays with the commit called short
+        // throughout evicted 23,307 textures against 11,467, 4,447 came back against 1,368, and two stays ran at
+        // 99.7 and 107.2 fps against 114.2 and 111.9.
+        if (mode == 0 && commit_now == 2 && !(left && e->born_gen != map_gen)) continue;
         if (mode == 2 ? now - e->draw_frame < COLD_LOAD : !left && !cold(e, now, min_age)) continue;
         if (mode == 2 && load_all_now && e->born_gen == map_gen) continue;   // made behind this loading screen: the next map's
         // nor one that only a handle table brings back (no draw ever bound it, not ASTC: cold_put's COLD_TAB below): the
@@ -3391,7 +3399,8 @@ static void sweep_pressure_(int no_scene) {   // tex_lock held
         // The system's commit short while the card has room: the long cold and the left map's textures go, a batch
         // at a time, with a scene on screen (behind a pause screen nothing goes for it: its scene comes back).
         int for_commit = ctight && !no_scene;
-        if (room + freed < reserve || ask || full || leaving || for_commit) {
+        int for_card = room + freed < reserve || ask || full || leaving;
+        if (for_card || for_commit) {
             int over = exact && used > budget && over_budget_on();
             int mode = no_scene ? 2 : over ? 3 : ask || full || room < reserve / 3 || used > budget ? 1 : 0;
             if (over && !n_over_sweeps++)
@@ -3401,7 +3410,7 @@ static void sweep_pressure_(int no_scene) {   // tex_lock held
             if (full && want < refused + (64ull << 20)) want = refused + (64ull << 20);
             if (leaving) want = 1ull << 62;   // all of it
             if (for_commit && want < (128ull << 20)) want = 128ull << 20;
-            load_all_now = leaving, commit_now = for_commit;
+            load_all_now = leaving, commit_now = for_commit ? (for_card ? 1 : 2) : 0;
             uint64_t got = evict_cold(want > ask ? want : ask, used, budget, mode);
             load_all_now = 0, commit_now = 0;
             if (ask && got) {   // what is still missing (unless the pool asked anew meanwhile); its next try says it anew
