@@ -234,7 +234,7 @@ void mem_thaw(uint64_t a, uint64_t n);                     // makes the frozen r
 void mem_freeze_stats(uint64_t *frozen, uint64_t *freezes, uint64_t *fault_thaws, uint64_t *other_thaws);
 void mem_cold_start(void);                                 // memory.c "Cold memory given back": its thread, once
 // vk_memory.c (memory.c has a weak 0): up to max pools that hold texture storage alone (no buffer object, never
-// imported) and that the texture code has not asked about for 3 s: their guest ranges.
+// imported) and that the texture code has not asked about for three 64-frame spans: their guest ranges.
 uint32_t vk_mem_cold_pools(uint64_t *lo, uint64_t *size, uint32_t max);
 void mem_heap_need(uint64_t a, uint64_t n);                // commits the heap's reserved regions over [a, a+n): before
                                                            // the kernel reads a guest buffer (a file write from it)

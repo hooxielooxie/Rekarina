@@ -64,7 +64,8 @@ typedef struct PoolRec {
     uint64_t npages;
     volatile int32_t used;                // resolved at least once: the GPU may still read it at finalize
     uint8_t lazy;                      // POOL_IMPORT: imported at its first need of a buffer ("Imports on demand"); buf NULL until then
-    uint64_t tex_ns;                   // when the texture code last asked about it (vk_mem_live), 0 never: vk_mem_cold_pools
+    uint64_t tex_ns;                   // the 64-frame span (frames / 64 + 1) in which the texture code last asked about
+                                       // it (vk_mem_live), 0 never: vk_mem_cold_pools
     uint64_t import_fail_ns;           // lazy: when its import was last refused (asked again IMPORT_RETRY_NS later), 0 never
     // REKARINA_TRACE=perf dirty census (vk_mem_dirty_submit), replay thread under the submit lock only:
     uint32_t bound_sub;                // last submit that bound it as a buffer (dirty_sub), 0 never
@@ -1284,21 +1285,29 @@ int vk_mem_live(uint64_t addr, uint64_t size, VkMemSpan *out) {
     resolve_live_only = 1;
     int ok = vk_mem_resolve(addr, size, out);
     resolve_live_only = 0;
-    if (ok && out->pool) __atomic_store_n(&((PoolRec *)out->pool)->tex_ns, plat_now_ns(), __ATOMIC_RELAXED);
+    // Written once a span, not at every call: the texture pool asks hundreds of times a frame from several threads, and
+    // a store at each made the record's cache line travel between them (2.0.0-rc.6's first build: the replay 0.3 ms a
+    // frame longer than rc.5's in two pairs, the texture pool's sections 0.05 ms each).
+    if (ok && out->pool) {
+        PoolRec *r = out->pool;
+        uint64_t f = (__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) >> 6) + 1;
+        if (__atomic_load_n(&r->tex_ns, __ATOMIC_RELAXED) != f) __atomic_store_n(&r->tex_ns, f, __ATOMIC_RELAXED);
+    }
     return ok;
 }
 
 // memory.c "Cold memory given back": the pools whose bytes nothing but the texture code reads (no buffer object was
-// made in them and no buffer address asked for, so they were never imported), quiet for 3 s. Any thread.
+// made in them and no buffer address asked for, so they were never imported), quiet for three 64-frame spans. Any
+// thread.
 uint32_t vk_mem_cold_pools(uint64_t *lo, uint64_t *size, uint32_t max) {
     uint32_t n = 0;
-    uint64_t now = plat_now_ns();
+    uint64_t now = (__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) >> 6) + 1;
     plat_mutex_lock_shared(&pool_lock);
     for (int i = 0; i < pool_index.n && n < max; i++) {
         const PoolRec *r = pool_index.e[i].buf;
         if (r->kind != POOL_IMPORT || !r->lazy || r->buf || r->size < 0x10000) continue;
         uint64_t t = __atomic_load_n(&r->tex_ns, __ATOMIC_RELAXED);
-        if (t && now - t < 3000000000ull) continue;
+        if (t && now - t < 3) continue;
         lo[n] = r->lo, size[n++] = r->size;
     }
     plat_mutex_unlock_shared(&pool_lock);
