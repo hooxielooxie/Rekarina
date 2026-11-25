@@ -687,6 +687,7 @@ int main(int argc, char **argv) {
     }
     if (!mode) {
         report_last_run_failed();   // read now, while logs/rekarina.1.log is the run before this one
+        report_last_run_os_events();
         {   // The game above the desktop's other programs (process_priority = normal | above | high; above by default).
             // Its frame is some twelve busy threads on the machine's cores: with a sensor monitor, a browser and a
             // download client taking a quarter of an 8-core CPU at normal priority, the camera spin fell from 94 to

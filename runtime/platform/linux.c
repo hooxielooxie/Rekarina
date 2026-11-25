@@ -833,6 +833,20 @@ int64_t plat_file_size(const char *path) {
     return stat(path, &st) ? -1 : (int64_t)st.st_size;
 }
 
+int plat_file_times(const char *path, int64_t *created, int64_t *written) {
+    struct stat st;
+    *created = *written = 0;
+    if (stat(path, &st)) return 0;
+    *created = (int64_t)st.st_ctime, *written = (int64_t)st.st_mtime;   // no birth time in stat: the change time
+    return 1;
+}
+
+int plat_os_events(int64_t since, const char *exe, char *out, size_t size, int max) {
+    (void)since, (void)exe, (void)max;
+    if (size) out[0] = 0;
+    return 0;
+}
+
 // The owner's write permission stands for Windows' read-only attribute.
 int plat_file_set_readonly(const char *path, int on) {
     struct stat st;

@@ -184,6 +184,12 @@ int report_folder(char *out, size_t n) {
 }
 
 typedef struct { char *buf; size_t cap, at; } Text;
+static int os_events_of(const char *log, char *out, size_t size, int64_t *started, int64_t *written);   // below
+static void utc_text(int64_t t, char *o, size_t n) {   // seconds since 1970 as "YYYY-MM-DD HH:MM:SS" (UTC)
+    time_t tt = (time_t)t;
+    struct tm *g = gmtime(&tt);
+    if (!g || !strftime(o, n, "%Y-%m-%d %H:%M:%S", g)) snprintf(o, n, "%lld", (long long)t);
+}
 
 static void add(Text *t, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void add(Text *t, const char *fmt, ...) {
@@ -326,6 +332,27 @@ int report_make(char *path, size_t n) {
         int64_t size = plat_file_size(p);
         if (size > 0 && size <= (16 << 20)) zip_add_file(&z, lost[i], p, 0);
     }
+    {   // the newest log, when it ended without a word: what Windows recorded since it started (os_events_of)
+        char *ev = malloc(32 * 1024);
+        int64_t started = 0, written = 0;
+        snprintf(p, sizeof p, "%s/logs/" RT_FILE_STEM ".log", dir);
+        int n = ev ? os_events_of(p, ev, 32 * 1024, &started, &written) : -1;
+        if (n >= 0) {
+            char head[256], when[40];
+            utc_text(started, when, sizeof when);
+            int k = snprintf(head, sizeof head, "logs/" RT_FILE_STEM ".log (started %s UTC, last written %lld s later) ended "
+                             "without a word; Windows recorded %d event%s since it started%s\n", when,
+                             (long long)(written - started), n, n == 1 ? "" : "s", n ? ":" : "");
+            size_t l = strlen(ev);
+            char *all = malloc((size_t)k + l + 2);
+            if (all) {
+                memcpy(all, head, (size_t)k), memcpy(all + k, ev, l), all[(size_t)k + l] = '\n';
+                zip_add(&z, "windows-events.txt", (const uint8_t *)all, (size_t)k + l + 1);
+                free(all);
+            }
+        }
+        free(ev);
+    }
     snprintf(p, sizeof p, "%s/" RT_INI_FILE, dir);
     zip_add_file(&z, RT_INI_FILE, p, 0);
     snprintf(p, sizeof p, "%s/" RT_FILE_STEM "-install.json", dir);
@@ -352,6 +379,8 @@ int report_make(char *path, size_t n) {
                  "logs/        the logs of the last five runs (the newest is " RT_FILE_STEM ".log; a crash or a lost "
                  "graphics device is written at its end), and after a lost device the driver's fault data and the code of "
                  "the shaders the graphics card stopped in\n"
+                 "windows-events.txt  when the newest log ended without a word: what Windows recorded since that run "
+                 "started (program errors, graphics driver resets, stop errors, restarts)\n"
                  RT_INI_FILE "  your settings file\n"
                  "met/         the graphics pipelines and shader variants this computer met that the release did not "
                  "bring (lists of keys), so a later release can prepare them for everyone\n"
@@ -365,6 +394,81 @@ int report_make(char *path, size_t n) {
     if (!ok) plat_file_delete(path);
     rt_log("report: %s %s (%d members)", ok ? "made" : "could not be written:", path, z.n);
     return ok;
+}
+
+// A run's log that does not end as every normal end does ("frametime: exit", perf.c perf_summary_flush) stopped
+// without a word: a crash the game's own handler did not see (a fast fail, a driver that ended the process), a hang
+// ended from outside, a stop error or a restart. What Windows recorded from that log's start on (plat_os_events) says
+// which. Kept to the log files' tails: 256 KiB. Returns the number of events written into out, -1 when the log ended
+// normally or is missing.
+static int log_ended_normally(const char *p) {
+    int64_t size = plat_file_size(p);
+    if (size <= 0) return -1;
+    PlatFile *f = plat_file_open(p);
+    if (!f) return -1;
+    enum { TAIL = 256 * 1024 };
+    char *b = malloc(TAIL + 1);
+    int normal = -1;
+    if (b) {
+        uint64_t from = size > TAIL ? (uint64_t)size - TAIL : 0;
+        int64_t got = plat_file_pread(f, b, (uint32_t)(size - (int64_t)from), from);
+        if (got > 0) {
+            b[got] = 0;
+            for (int64_t i = 0; i < got; i++) if (!b[i]) b[i] = ' ';
+            normal = strstr(b, "frametime: exit") != NULL;
+        }
+    }
+    free(b);
+    plat_file_close(f);
+    return normal;
+}
+
+static int os_events_of(const char *log, char *out, size_t size, int64_t *started, int64_t *written) {
+    if (log_ended_normally(log) != 0 || !plat_file_times(log, started, written) || !*started) return -1;
+    char exe[PLAT_PATH_MAX * 3];
+    const char *name = "";
+    if (plat_exe_path(exe, sizeof exe)) {
+        char *cut = plat_last_sep(exe), *f = strrchr(exe, '/');
+        name = f > cut ? f + 1 : cut ? cut + 1 : exe;
+    }
+    return plat_os_events(*started - 60, name, out, size, 24);
+}
+
+static void os_events_line_out(const char *text) {   // each line of the events' text into the log
+    const char *s = text;
+    while (*s) {
+        const char *e = strchr(s, '\n');
+        size_t l = e ? (size_t)(e - s) : strlen(s);
+        rt_log("report:   %.*s", (int)l, s);
+        s += l + (e != NULL);
+    }
+}
+
+static void last_run_os_events(void *arg) {
+    char *log = arg, *text = malloc(32 * 1024);
+    int64_t started = 0, written = 0;
+    int n = text ? os_events_of(log, text, 32 * 1024, &started, &written) : -1;
+    if (n >= 0) {
+        char when[40];
+        utc_text(started, when, sizeof when);
+        rt_log("report: the previous run (%s, started %s UTC, last written %lld s later) ended without a word in its log: "
+               "%d event%s Windows recorded since it started%s", log, when, (long long)(written - started), n,
+               n == 1 ? "" : "s", n ? ":" : " (none: ended from outside, by the power, or Windows kept nothing)");
+        if (n) os_events_line_out(text);
+    }
+    free(text);
+    free(log);
+}
+
+// At a start (main.c, beside report_last_run_failed): the run before, followed up on a thread of its own so that the
+// start does not wait for the event logs.
+void report_last_run_os_events(void) {
+    char dir[PLAT_PATH_MAX * 3];
+    if (!game_folder(dir, sizeof dir)) return;
+    char *p = malloc(PLAT_PATH_MAX * 3 + 64);
+    if (!p) return;
+    snprintf(p, PLAT_PATH_MAX * 3 + 64, "%s/logs/" RT_FILE_STEM ".1.log", dir);
+    if (log_ended_normally(p) != 0 || !plat_thread_spawn(last_run_os_events, p, "os events", 0)) free(p);
 }
 
 static int lost_device = -1;   // report_last_run_failed: the previous run's log says its graphics device was lost

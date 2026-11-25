@@ -359,6 +359,14 @@ static inline int64_t plat_ftell64(FILE *f) { return (int64_t)ftello(f); }
 void plat_file_delete(const char *path);
 int plat_file_truncate(const char *path, uint64_t size);  // 1 on success
 int64_t plat_file_size(const char *path);                 // bytes of a file, -1 when missing or unreadable
+// When the file was made and last written, in seconds since 1970 (UTC); 0 when unknown.
+int plat_file_times(const char *path, int64_t *created, int64_t *written);
+// What the system recorded from `since` (seconds since 1970, UTC) on that explains a program that stopped without a
+// word: on Windows its event logs' application errors and hangs of the exe named exe (Application 1000, 1002), Windows
+// Error Reporting's records of them and of kernel events such as a display driver's reset (1001), display driver
+// resets (Display 4101, nvlddmkm, amdkmdag), stop errors (BugCheck 1001) and unexpected restarts (Kernel-Power 41,
+// EventLog 6008). One line per event into out, at most max of them; returns the count (0 elsewhere or when none).
+int plat_os_events(int64_t since, const char *exe, char *out, size_t size, int max);
 int plat_file_set_readonly(const char *path, int on);     // sets or clears the read-only attribute; 1 on success
 // A file that only grows and other processes may read meanwhile: each write lands whole at its end, from any thread,
 // and reaches the file even if the process dies right after (no user-space buffer, no flush to the disk).

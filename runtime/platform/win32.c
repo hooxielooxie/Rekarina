@@ -17,6 +17,8 @@
 #include <string.h>
 #include <wchar.h>
 #include <wctype.h>
+#include <time.h>
+#include <winevt.h>
 
 #include "../ftrace.h"   // DEBUG-FAULTTRACE
 #include "cfg.h"
@@ -731,6 +733,193 @@ int64_t plat_file_size(const char *path) {
     WIN32_FILE_ATTRIBUTE_DATA d;
     if (!widen(path, w, WPATH) || !GetFileAttributesExW(w, GetFileExInfoStandard, &d)) return -1;
     return (int64_t)(((uint64_t)d.nFileSizeHigh << 32) | d.nFileSizeLow);
+}
+
+static int64_t filetime_unix(FILETIME t) {
+    uint64_t v = ((uint64_t)t.dwHighDateTime << 32) | t.dwLowDateTime;   // 100 ns since 1601
+    return v ? (int64_t)(v / 10000000ull) - 11644473600ll : 0;
+}
+
+int plat_file_times(const char *path, int64_t *created, int64_t *written) {
+    wchar_t w[WPATH];
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    *created = *written = 0;
+    if (!widen(path, w, WPATH) || !GetFileAttributesExW(w, GetFileExInfoStandard, &d)) return 0;
+    *created = filetime_unix(d.ftCreationTime), *written = filetime_unix(d.ftLastWriteTime);
+    return 1;
+}
+
+// ---- the system's event logs (plat_os_events), through wevtapi.dll loaded when first asked
+typedef EVT_HANDLE(WINAPI *PFN_EvtQuery)(EVT_HANDLE, LPCWSTR, LPCWSTR, DWORD);
+typedef BOOL(WINAPI *PFN_EvtNext)(EVT_HANDLE, DWORD, EVT_HANDLE *, DWORD, DWORD, PDWORD);
+typedef BOOL(WINAPI *PFN_EvtRender)(EVT_HANDLE, EVT_HANDLE, DWORD, DWORD, PVOID, PDWORD, PDWORD);
+typedef BOOL(WINAPI *PFN_EvtClose)(EVT_HANDLE);
+
+// The text between "<tag" ... ">" and "</tag>" (from), or an attribute's value; "" when absent.
+static void ev_attr(const char *x, const char *tag, const char *attr, char *o, size_t n) {
+    o[0] = 0;
+    const char *t = strstr(x, tag);
+    if (!t) return;
+    const char *end = strchr(t, '>'), *a = strstr(t, attr);
+    if (!a || (end && a > end)) return;
+    a += strlen(attr);
+    if (*a != '=' || (a[1] != '\'' && a[1] != '"')) return;
+    char q = a[1];
+    a += 2;
+    size_t k = 0;
+    while (*a && *a != q && k + 1 < n) o[k++] = *a++;
+    o[k] = 0;
+}
+
+static size_t ev_unescape(const char *s, const char *e, char *o, size_t n) {
+    static const struct { const char *ent; char c; } ents[] = {{"&amp;", '&'}, {"&lt;", '<'}, {"&gt;", '>'},
+                                                               {"&apos;", '\''}, {"&quot;", '"'}};
+    size_t k = 0;
+    while (s < e && k + 1 < n) {
+        int hit = 0;
+        for (size_t i = 0; i < sizeof ents / sizeof *ents && !hit; i++) {
+            size_t l = strlen(ents[i].ent);
+            if ((size_t)(e - s) >= l && !strncmp(s, ents[i].ent, l)) o[k++] = ents[i].c, s += l, hit = 1;
+        }
+        if (!hit) {
+            char c = *s++;
+            o[k++] = c == '\r' || c == '\n' || c == '\t' ? ' ' : c;
+        }
+    }
+    o[k] = 0;
+    return k;
+}
+
+// One event, rendered as XML, into a line: channel, id, provider, time and its data values (named ones as name=value).
+static int ev_line(const char *channel, const char *x, char *o, size_t n) {
+    char prov[96], tm[40], id[16] = "";
+    ev_attr(x, "<Provider", "Name", prov, sizeof prov);
+    ev_attr(x, "<TimeCreated", "SystemTime", tm, sizeof tm);
+    const char *e = strstr(x, "<EventID");
+    if (e && (e = strchr(e, '>'))) {
+        size_t k = 0;
+        for (e++; *e >= '0' && *e <= '9' && k + 1 < sizeof id; e++) id[k++] = *e;
+        id[k] = 0;
+    }
+    if (strlen(tm) > 19) tm[19] = 0;   // to the second
+    int k = snprintf(o, n, "%s %s %s %s UTC:", channel, id, prov, tm);
+    if (k < 0 || (size_t)k >= n) return 0;
+    size_t at = (size_t)k;
+    for (const char *d = strstr(x, "<Data"); d && at + 8 < n; d = strstr(d + 5, "<Data")) {
+        const char *gt = strchr(d, '>');
+        if (!gt) break;
+        if (gt[-1] == '/') continue;   // <Data Name='x'/>: empty
+        const char *close = strstr(gt, "</Data>");
+        if (!close) break;
+        char name[64], val[400];
+        ev_attr(d, "<Data", "Name", name, sizeof name);
+        // Windows Error Reporting's bookkeeping says nothing about the fault: left out
+        static const char *const skip[] = {"StorePath", "ReportId", "ReportStatus", "CabGuid", "CabId", "Rechecking",
+                                           "Response", "BucketType", "HashedBucket", "AppSessionGuid", "TargetAppId",
+                                           "TargetAppVer", "PackageFullName", "PackageRelativeAppId", "IntegratorReportId"};
+        int skipped = 0;
+        for (size_t i = 0; i < sizeof skip / sizeof *skip && !skipped; i++) skipped = !strcmp(name, skip[i]);
+        if (skipped || !ev_unescape(gt + 1, close, val, sizeof val) || !strcmp(val, "aaaaaaaaaaaaaaaa")) continue;
+        if (!strcmp(name, "AttachedFiles")) {   // the dump files only, by name (the kernel event's dump names its time)
+            char dumps[300] = "";
+            size_t dk = 0;
+            for (char *s = strstr(val, ".dmp"); s && dk + 40 < sizeof dumps; s = strstr(s + 4, ".dmp")) {
+                char *b = s;
+                while (b > val && b[-1] != '\\' && b[-1] != ' ') b--;
+                int w = snprintf(dumps + dk, sizeof dumps - dk, "%s%.*s", dk ? " " : "", (int)(s + 4 - b), b);
+                if (w > 0) dk += (size_t)w;
+            }
+            if (!dk) continue;
+            snprintf(val, sizeof val, "%s", dumps);
+        }
+        int w = name[0] ? snprintf(o + at, n - at, " %s=%s;", name, val) : snprintf(o + at, n - at, " %s;", val);
+        if (w > 0) at += (size_t)w < n - at ? (size_t)w : n - at - 1;
+    }
+    return 1;
+}
+
+static int ev_has(const char *x, const char *s) {   // case-insensitive
+    size_t l = strlen(s);
+    for (; *x; x++)
+        if (!_strnicmp(x, s, l)) return 1;
+    return 0;
+}
+
+int plat_os_events(int64_t since, const char *exe, char *out, size_t size, int max) {
+    if (size) out[0] = 0;
+    static HMODULE wev;
+    static PFN_EvtQuery q;
+    static PFN_EvtNext next;
+    static PFN_EvtRender render;
+    static PFN_EvtClose close_;
+    if (!wev) {
+        wev = LoadLibraryExW(L"wevtapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!wev) return 0;
+        q = (PFN_EvtQuery)(void *)GetProcAddress(wev, "EvtQuery");
+        next = (PFN_EvtNext)(void *)GetProcAddress(wev, "EvtNext");
+        render = (PFN_EvtRender)(void *)GetProcAddress(wev, "EvtRender");
+        close_ = (PFN_EvtClose)(void *)GetProcAddress(wev, "EvtClose");
+    }
+    if (!q || !next || !render || !close_) return 0;
+    time_t t = (time_t)since;
+    struct tm g;
+    if (gmtime_s(&g, &t)) return 0;
+    struct tm lt;
+    char since_local[20] = "";
+    if (!localtime_s(&lt, &t))
+        snprintf(since_local, sizeof since_local, "%04d%02d%02d-%02d%02d", lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday,
+                 lt.tm_hour, lt.tm_min);
+    wchar_t from[40];
+    swprintf(from, 40, L"%04d-%02d-%02dT%02d:%02d:%02d.000Z", g.tm_year + 1900, g.tm_mon + 1, g.tm_mday, g.tm_hour, g.tm_min,
+             g.tm_sec);
+    static const struct { const wchar_t *path; const char *name; const wchar_t *ids; } chans[] = {
+        {L"System", "System", L"EventID=41 or EventID=6008 or EventID=1001 or EventID=4101 or EventID=13 or EventID=14 or EventID=153"},
+        {L"Application", "Application", L"EventID=1000 or EventID=1001 or EventID=1002"}};
+    int count = 0, ndumps = 0;
+    size_t at = 0;
+    char *x = malloc(1 << 16), line[1200], dumps_seen[16][14];
+    wchar_t *xw = malloc(sizeof(wchar_t) << 16), query[400];
+    if (!x || !xw) return free(x), free(xw), 0;
+    for (size_t c = 0; c < sizeof chans / sizeof *chans && count < max; c++) {
+        swprintf(query, 400, L"*[System[(%ls) and TimeCreated[@SystemTime>='%ls']]]", chans[c].ids, from);
+        EVT_HANDLE r = q(NULL, chans[c].path, query, EvtQueryChannelPath | EvtQueryForwardDirection);
+        if (!r) continue;
+        EVT_HANDLE ev[16];
+        DWORD got = 0;
+        while (count < max && next(r, 16, ev, 2000, 0, &got) && got) {
+            for (DWORD i = 0; i < got; i++) {
+                DWORD used = 0, props = 0;
+                int ok = render(NULL, ev[i], EvtRenderEventXml, (DWORD)(sizeof(wchar_t) << 16), xw, &used, &props);
+                close_(ev[i]);
+                if (!ok || count >= max) continue;
+                if (!WideCharToMultiByte(CP_UTF8, 0, xw, -1, x, 1 << 16, NULL, NULL)) continue;
+                char prov[96];
+                ev_attr(x, "<Provider", "Name", prov, sizeof prov);
+                int keep;
+                if (c == 0)   // System: the resets of display drivers, stop errors and restarts
+                    keep = ev_has(prov, "Kernel-Power") || ev_has(prov, "EventLog") || ev_has(prov, "WER-SystemErrorReporting") ||
+                           ev_has(prov, "Display") || ev_has(prov, "nvlddmkm") || ev_has(prov, "amdkmdag") || ev_has(prov, "amdwddmg");
+                else {        // Application: the game's own errors and hangs, and kernel events Windows reported
+                    keep = (exe && *exe && ev_has(x, exe)) || ev_has(x, "LiveKernelEvent") || ev_has(x, "BlueScreen");
+                    // Windows Error Reporting sends queued reports again later: a kernel event's dump is named by its
+                    // local time (WATCHDOG-YYYYMMDD-HHMM.dmp), and one from before `since` is an older event's
+                    const char *dm = strstr(x, "WATCHDOG-");
+                    if (keep && dm && strlen(dm) >= 22 && strncmp(dm + 9, since_local, 13) < 0) keep = 0;
+                    // and sends one report again and again: each dump once
+                    for (int k = 0; keep && dm && strlen(dm) >= 22 && k < ndumps; k++)
+                        if (!strncmp(dumps_seen[k], dm + 9, 13)) keep = 0;
+                    if (keep && dm && strlen(dm) >= 22 && ndumps < 16) snprintf(dumps_seen[ndumps++], 14, "%.13s", dm + 9);
+                }
+                if (keep && ev_line(chans[c].name, x, line, sizeof line)) {
+                    int w = snprintf(out + at, size - at, "%s%s", at ? "\n" : "", line);
+                    if (w > 0 && (size_t)w < size - at) at += (size_t)w, count++;
+                }
+            }
+        }
+        close_(r);
+    }
+    free(x), free(xw);
+    return count;
 }
 
 int plat_file_set_readonly(const char *path, int on) {
