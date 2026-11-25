@@ -1134,10 +1134,28 @@ static int pred_ready(void) {
 static void pred_flush(VkExec *ex) {
     if (!npcq) return;
     // runs of consecutive slots into consecutive words go in one copy (the prepass's ~750 a frame are mostly one run)
+    // REKARINA_PRED_WAIT=0 (a test; 1, the default: as before): the copy does not wait for its queries. With the WAIT
+    // bit the GPU waits for every query of the run to become available, and a query that was reset and never ended
+    // makes it wait without end: no bad address, no fault record, the device lost seconds later. That is the picture
+    // of the losses with video memory to spare (39 NVIDIA logs read on 2026-11-25: every one of the 14 without memory
+    // pressure has no fault address and stops at a part's start or in the scene pass's stretch, which this copy
+    // follows). No path that leaves a slot unwritten was found in the code, so this is a test of the reading, not a
+    // fix of a known hole: the words are filled with 1 first (a draw whose query is not available is drawn), then the
+    // copy writes the queries that are available and leaves the others.
+    static int pred_wait = -1;
+    if (pred_wait < 0) {
+        pred_wait = rt_knob("PRED_WAIT", "1") != 0;
+        if (!pred_wait) rt_log("vk: predicate copies do not wait for their queries (REKARINA_PRED_WAIT=0): an unavailable one counts as visible");
+    }
     for (int i = 0, j; i < npcq; i = j) {
         for (j = i + 1; j < npcq && pcq[j].q == pcq[j - 1].q + 1 && pcq[j].off == pcq[j - 1].off + 4; j++) {}
+        if (!pred_wait) {
+            vkCmdFillBuffer(ex->cb, pred_buf, pcq[i].off, 4ull * (uint32_t)(j - i), 1);
+            ex->recorded++;
+            vk_exec_barrier(ex);   // the fill before the copy into the same words
+        }
         vkCmdCopyQueryPoolResults(ex->cb, oq_pool, pcq[i].q, (uint32_t)(j - i), pred_buf, pcq[i].off, 4,
-                                  VK_QUERY_RESULT_WAIT_BIT);
+                                  pred_wait ? VK_QUERY_RESULT_WAIT_BIT : 0);
         ex->recorded++;
     }
     for (int i = 0; i < npcq; i++) {
