@@ -889,6 +889,7 @@ void vk_texture_stream_ask(const tex_t *t);
 // a draw has bound the texture. Texture lock held.
 int vk_texture_pool_class(const VkTexImage *img);
 uint64_t vk_mem_vma_free(void);   // vk_memory.c: free room inside the allocator's device-local blocks
+int vk_mem_commit_tight(void);    // vk_memory.c: the system's memory commit is short
 // vk_memory.c: the allocator's device-local blocks (count, bytes) and the bytes allocated in them, e.g. before and after a
 // bulk free (blocks emptied = memory back to the driver; the rest is holes)
 void vk_mem_vma_blocks(uint64_t *blocks, uint64_t *block_bytes, uint64_t *alloc_bytes);

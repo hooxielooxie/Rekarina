@@ -2911,12 +2911,15 @@ static int tex_left(const Tex *e, uint64_t now) {
 // and that was made before this loading screen goes, a batch every LOAD_ALL_HOLD_MS; vk_memory.c mirror_cold_release
 // lets the buffer pools' whole mirrors go by the same test. What the next map shares with the left one (the hero,
 // the HUD) is made again in the arrival's unshown frames, as every texture of the next map is. A card that was not
-// tight keeps everything, as before.
+// tight keeps everything, as before. Tight is also a scene during which the system's memory commit was short
+// (vk_memory.c vk_mem_commit_tight): there the card may have room and the PC has none.
 #define LOAD_ALL_LINE 90
 #define LOAD_ALL_HOLD_MS 125
 __attribute__((weak)) int oot_map_loading(void) { return -1; }   // oot_warp.c; a game without the flag: never
 static uint64_t tight_frame;        // gfx_counters.frames at the last sweep with a scene on screen that found it tight
 static int load_all_now;            // sweep_pressure_ for evict_cold: this mode 2 batch is of that kind
+static int commit_now;              // sweep_pressure_ for evict_cold: the system's commit is short (vk_mem_commit_tight):
+                                    // a mode 0 batch takes the left map's textures as modes 1 and 3 do
 static uint64_t n_load_all, n_load_all_bytes, n_load_all_screens;   // textures that went so, their bytes, loading screens
 static int load_all_on(void) {
     static int on = -1;
@@ -2953,9 +2956,13 @@ static uint64_t evict_cold(uint64_t want, uint64_t used, uint64_t budget, int mo
         // 3,538 textures marked, the sweeps left a marked one 111,210 times, the age stood at COLD_LONG, and the
         // textures of both maps stayed, 1.4 to 1.85 GiB of them against 1.15 at the first stay.
         // REKARINA_TEX_LEFT=0: as before.
-        int left = (mode == 1 || mode == 3) && tex_left(e, now);
+        int left = (mode == 1 || mode == 3 || (mode == 0 && commit_now)) && tex_left(e, now);
         if (mode == 2 ? now - e->draw_frame < COLD_LOAD : !left && !cold(e, now, min_age)) continue;
         if (mode == 2 && load_all_now && e->born_gen == map_gen) continue;   // made behind this loading screen: the next map's
+        // nor one that only a handle table brings back (no draw ever bound it, not ASTC: cold_put's COLD_TAB below): the
+        // game's material table names every loaded material behind the loading screen too, so the pool made each of
+        // them again at its next turn (the first run: some 700 textures evicted and made again per loading screen)
+        if (mode == 2 && load_all_now && !e->ever_drawn && !fmt_astc(&e->f)) continue;
         if (e->hot && !left && (mode == 1 || mode == 3) && !cold(e, now, COLD_LONG)) {   // came back soon once: not for this
             n_hot_left++;
             continue;
@@ -2976,7 +2983,7 @@ static uint64_t evict_cold(uint64_t want, uint64_t used, uint64_t budget, int mo
     for (; n < nv && freed < want; n++) {
         freed += v[n]->bytes;
         cold_put(&v[n]->key, v[n]->ever_drawn || fmt_astc(&v[n]->f) ? COLD_KEY : COLD_TAB);
-        int left = (mode == 1 || mode == 3) && tex_left(v[n], now);
+        int left = (mode == 1 || mode == 3 || (mode == 0 && commit_now)) && tex_left(v[n], now);
         if (left) n_left_evicted++;
         else n_short++;
         hot_evicted(&v[n]->key, left ? 2 : mode);   // a left one is no short-cold eviction (short_age_note's count)
@@ -3273,7 +3280,8 @@ static void sweep_pressure_(int no_scene) {   // tex_lock held
                    (parked0 - parked_bytes) / 1048576.0, (unsigned)nreleased, n_cold);
     }
     // "The map behind a loading screen goes whole" (above evict_cold)
-    if (!no_scene && exact && budget && used > budget / 100 * LOAD_ALL_LINE)
+    int ctight = tex_evict && vk_mem_commit_tight();
+    if (!no_scene && ((exact && budget && used > budget / 100 * LOAD_ALL_LINE) || ctight))
         __atomic_store_n(&tight_frame, __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
     int leaving = no_scene && tex_evict && vk_texture_map_leaving();
     {
@@ -3289,7 +3297,7 @@ static void sweep_pressure_(int no_scene) {   // tex_lock held
         was = leaving;
     }
     uint64_t freed = 0;
-    if (vram_pressure && rel_head && (used > budget / 100 * (uint64_t)vram_pressure || full)) {
+    if (vram_pressure && rel_head && (used > budget / 100 * (uint64_t)vram_pressure || full || ctight)) {
         uint64_t now0 = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
         static int keep_used = -1;   // REKARINA_PRESSURE_KEEP_USED=0: drop them too, as before (a test switch)
         if (keep_used < 0) keep_used = rt_knob("PRESSURE_KEEP_USED", "1") != 0;
@@ -3339,7 +3347,10 @@ static void sweep_pressure_(int no_scene) {   // tex_lock held
             __atomic_compare_exchange_n(&room_ask, &ask0, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
         }
         ask = ask > freed ? ask - freed : 0;
-        if (room + freed < reserve || ask || full || leaving) {
+        // The system's commit short while the card has room: the long cold and the left map's textures go, a batch
+        // at a time, with a scene on screen (behind a pause screen nothing goes for it: its scene comes back).
+        int for_commit = ctight && !no_scene;
+        if (room + freed < reserve || ask || full || leaving || for_commit) {
             int over = exact && used > budget && over_budget_on();
             int mode = no_scene ? 2 : over ? 3 : ask || full || room < reserve / 3 || used > budget ? 1 : 0;
             if (over && !n_over_sweeps++)
@@ -3348,9 +3359,10 @@ static void sweep_pressure_(int no_scene) {   // tex_lock held
             uint64_t want = room + freed < reserve ? reserve - room - freed + (64ull << 20) : 0;
             if (full && want < refused + (64ull << 20)) want = refused + (64ull << 20);
             if (leaving) want = 1ull << 62;   // all of it
-            load_all_now = leaving;
+            if (for_commit && want < (128ull << 20)) want = 128ull << 20;
+            load_all_now = leaving, commit_now = for_commit;
             uint64_t got = evict_cold(want > ask ? want : ask, used, budget, mode);
-            load_all_now = 0;
+            load_all_now = 0, commit_now = 0;
             if (ask && got) {   // what is still missing (unless the pool asked anew meanwhile); its next try says it anew
                 uint64_t left = ask > got ? ask - got : 0;
                 __atomic_compare_exchange_n(&room_ask, &ask0, left, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);

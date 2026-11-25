@@ -1365,6 +1365,38 @@ int vk_mem_vram_short(double *used_gb, double *budget_gb) {
 
 // Device-local memory the allocator holds in its blocks without an allocation in it: room for new textures that
 // costs no video memory, and what stays taken after textures are freed until a whole block is empty.
+// The system's memory commit is short: under REKARINA_COMMIT_TIGHT_MB (default 4096; 0: never asked) of it are left,
+// and from then until half as much again is left. Every MiB of device-local memory is a MiB of the process's commit
+// on NVIDIA's driver ("what holds the process's commit", docs/oot-notes.md), and a Radeon player's log shows the same
+// growth (2.0.0-rc.3, RX 7900 XTX: the process's commit 16.7 GB at the first arrival, 28.9 GB after nine more, the
+// heap 4.2 to 4.9 GB of it throughout): on a card with room nothing of a left map is ever given back, since every rule
+// that gives memory back asks the video memory budget alone, and a PC with 16 GB of memory runs into its commit limit
+// with half the card free. So the rules for a left map (vk_texture.c sweep_pressure_ and evict_cold's "left",
+// "The map behind a loading screen goes whole", mirror_cold_release here) also run while this says 1. Asked at most
+// every 250 ms (two system calls); any thread.
+int vk_mem_commit_tight(void) {
+    static int64_t room_mb = -1;
+    static uint64_t at;
+    static int tight, said;
+    if (room_mb < 0) { const char *e = cfg_get("REKARINA_COMMIT_TIGHT_MB"); room_mb = e && *e ? atoll(e) : 4096; }
+    if (room_mb <= 0) return 0;
+    uint64_t now = plat_now_ns(), t = __atomic_load_n(&at, __ATOMIC_RELAXED);
+    if (t && now - t < 250000000ull) return __atomic_load_n(&tight, __ATOMIC_RELAXED);
+    if (!__atomic_compare_exchange_n(&at, &t, now, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return __atomic_load_n(&tight, __ATOMIC_RELAXED);
+    double proc, used, limit;
+    plat_commit_info(&proc, &used, &limit);
+    int was = __atomic_load_n(&tight, __ATOMIC_RELAXED), v = 0;
+    if (limit > 0 && used > 0) v = limit - used < (double)room_mb * (was ? 1.5 : 1.0);
+    __atomic_store_n(&tight, v, __ATOMIC_RELAXED);
+    if (v != was && __atomic_add_fetch(&said, 1, __ATOMIC_RELAXED) <= 12)
+        rt_log("mem: the system's memory commit is %s (%.0f of %.0f MB in use, this process %.0f MB; "
+               "REKARINA_COMMIT_TIGHT_MB %lld): %s", v ? "short" : "no longer short", used, limit, proc, (long long)room_mb,
+               v ? "what a left map holds in video memory is given back as on a card at its budget"
+                 : "a left map's textures and mirrors stay again while the card has room");
+    return v;
+}
+
 uint64_t vk_mem_vma_free(void) {
     VkCtx *c = vk_ctx();
     if (!c || !c->vma) return 0;
@@ -8275,7 +8307,9 @@ static void mirror_cold_release(void) {   // vk_mem_mirror_begin (replay thread)
     if (!leaving && (msub & 63)) return;   // every 64 submissions, some ten frames
     uint64_t used = 0, budget = 0;
     int exact = 0;
-    if (!vk_mem_vram(&used, &budget, &exact) || !budget || (!leaving && used <= budget / 100 * MIRROR_COLD_LINE)) return;
+    // (the system's commit short: as over the line, vk_mem_commit_tight)
+    if (!vk_mem_vram(&used, &budget, &exact) || !budget ||
+        (!leaving && used <= budget / 100 * MIRROR_COLD_LINE && !(left_on && vk_mem_commit_tight()))) return;
     uint32_t now = (uint32_t)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
     uint32_t since = (uint32_t)vk_texture_scene_since();
     int left_ok = left_on && since && now - since >= MIRROR_LEFT_SCENE, nleft = 0;
