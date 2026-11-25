@@ -1134,18 +1134,24 @@ static int pred_ready(void) {
 static void pred_flush(VkExec *ex) {
     if (!npcq) return;
     // runs of consecutive slots into consecutive words go in one copy (the prepass's ~750 a frame are mostly one run)
-    // REKARINA_PRED_WAIT=0 (a test; 1, the default: as before): the copy does not wait for its queries. With the WAIT
-    // bit the GPU waits for every query of the run to become available, and a query that was reset and never ended
-    // makes it wait without end: no bad address, no fault record, the device lost seconds later. That is the picture
-    // of the losses with video memory to spare (39 NVIDIA logs read on 2026-11-25: every one of the 14 without memory
-    // pressure has no fault address and stops at a part's start or in the scene pass's stretch, which this copy
-    // follows). No path that leaves a slot unwritten was found in the code, so this is a test of the reading, not a
-    // fix of a known hole: the words are filled with 1 first (a draw whose query is not available is drawn), then the
-    // copy writes the queries that are available and leaves the others.
+    // The copy does not wait for its queries on NVIDIA's driver (REKARINA_PRED_WAIT: 0 never waits, 1 always, unset:
+    // by the driver). With the WAIT bit the GPU waits for every query of the run to become available, and a query that
+    // was reset and never ended makes it wait without end: no bad address, no fault record, the device lost seconds
+    // later. That is the picture of the losses with video memory to spare (39 NVIDIA logs read on 2026-11-25: every
+    // one of the 14 without memory pressure has no fault address and stops at a part's start or in the scene pass's
+    // stretch, which this copy follows). No path that leaves a slot unwritten was found in the code, so whether this
+    // ends those losses is for the players who had them to tell. Without the bit the words are filled with 1 first (a
+    // draw whose query is not available is drawn), then the copy writes the queries that are available and leaves
+    // the others. On the RTX 5070 the queries are there either way: the 1440p tour of the field and the Market, wait /
+    // no wait / no wait / wait: 95.0 and 96.6 fps against 96.8 and 96.6 in the field, 98.2 and 100.2 against 98.2
+    // and 99.1 in the Market, the GPU's time a frame 9.53 and 9.55 ms against 9.46 and 9.50, 7.42 and 7.51 against
+    // 7.48 and 7.36 (more draws would show there). Other drivers keep the wait until it is measured on them.
     static int pred_wait = -1;
     if (pred_wait < 0) {
-        pred_wait = rt_knob("PRED_WAIT", "1") != 0;
-        if (!pred_wait) rt_log("vk: predicate copies do not wait for their queries (REKARINA_PRED_WAIT=0): an unavailable one counts as visible");
+        const char *pw = cfg_get("REKARINA_PRED_WAIT");
+        pred_wait = pw && *pw ? atoi(pw) != 0 : vk_ctx()->props.vendorID != 0x10de;
+        rt_log("vk: predicate copies %s (REKARINA_PRED_WAIT)", pred_wait ? "wait for their queries"
+               : "do not wait for their queries: an unavailable one counts as visible");
     }
     for (int i = 0, j; i < npcq; i = j) {
         for (j = i + 1; j < npcq && pcq[j].q == pcq[j - 1].q + 1 && pcq[j].off == pcq[j - 1].off + 4; j++) {}
