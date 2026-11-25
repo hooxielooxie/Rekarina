@@ -4082,6 +4082,35 @@ static void sparse_destroy(VkCtx *c, PoolRec *r) {
     plat_add64(&SP.all_bytes, -(int64_t)r->sp_size);
 }
 
+// A partial mirror let go while its pool lives (mirror_cold_release; replay thread, use_lock and pool_lock held, the
+// record already off the mirrored list): the record keeps nothing of it and reads as a pool without a mirror, so its
+// next binding makes a new one (mirror_create), partial again. What it had (the sparse buffer, every extent's memory
+// and the bitmap a late look may still hold) is handed back for sparse_dead_free, which the caller defers past every
+// submission handed out, as it does a whole mirror's buffer. d: from malloc, the caller's.
+typedef struct { VkBuffer buf; VmaAllocation *piece; uint8_t *head; uint64_t *bits; uint64_t np; } SparseDead;
+static void sparse_dead_free(void *p) {
+    SparseDead *d = p;
+    VkCtx *c = vk_ctx();
+    vkDestroyBuffer(c->device, d->buf, NULL);
+    for (uint64_t i = 0; i < d->np; i++)
+        if (d->head[i]) vmaFreeMemory(c->vma, d->piece[i]);
+    free(d->piece), free(d->head), free(d->bits), free(d);
+}
+static void sparse_take(PoolRec *r, SparseDead *d) {
+    plat_mutex_lock(&SP.lock);
+    int k = 0;
+    for (int i = 0; i < SP.npend; i++)   // extents made for it and not bound yet go with the rest
+        if (SP.pend[i].r != r) SP.pend[k++] = SP.pend[i];
+    SP.npend = k;
+    plat_mutex_unlock(&SP.lock);
+    uint64_t np = r->sp_size >> SP_SHIFT, got = 0;
+    for (uint64_t i = 0; i < np; i++) got += r->mhead[i] != 0;
+    *d = (SparseDead){r->mbuf, r->mpiece, r->mhead, __atomic_exchange_n(&r->res, NULL, __ATOMIC_ACQ_REL), np};
+    plat_add64(&SP.extents, -(int64_t)got), plat_add64(&SP.bytes, -(int64_t)r->sp_resident), plat_add64(&SP.pools, -1);
+    plat_add64(&SP.all_bytes, -(int64_t)r->sp_size);
+    r->mpiece = NULL, r->mhead = NULL, r->mbuf = VK_NULL_HANDLE, r->msparse = 0, r->sp_resident = 0;
+}
+
 // Replay thread: the pool's mirror on its first buffer use.
 static void mirror_create(PoolRec *r) {
     VkCtx *c = vk_ctx();
@@ -8313,51 +8342,63 @@ static void mirror_cold_release(void) {   // vk_mem_mirror_begin (replay thread)
     uint32_t now = (uint32_t)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
     uint32_t since = (uint32_t)vk_texture_scene_since();
     int left_ok = left_on && since && now - since >= MIRROR_LEFT_SCENE, nleft = 0;
+    // A partial mirror of a left map goes too (REKARINA_MIRROR_LEFT_SPARSE=0: it keeps its extents, as before): by the
+    // "left" rule only, never by the frames rule. On the 4 GB tour the extents of both maps stayed, 220 MiB against 16
+    // at the first stay.
+    static int sparse_left = -1;
+    if (sparse_left < 0) sparse_left = rt_knob("MIRROR_LEFT_SPARSE", "1") != 0;
     VkBuffer bufs[64];
     VmaAllocation allocs[64];
-    int nb = 0;
+    SparseDead *sdead[64];
+    int nb = 0, nsd = 0;
     uint64_t freed = 0;
     plat_rmutex_lock(&use_lock);
     plat_mutex_lock(&pool_lock);
-    for (int i = 0; i < nm && nb < 64 && freed < MIRROR_COLD_STEP;) {
+    for (int i = 0; i < nm && nb < 64 && nsd < 64 && freed < MIRROR_COLD_STEP;) {
         PoolRec *r = mlist[i];
         uint64_t n = r->import_hi - r->import_lo;
         uint32_t uf = __atomic_load_n(&r->use_frame, __ATOMIC_RELAXED), idle = now - uf;
         int left = (left_ok && (int32_t)(uf - since) < 0) ||   // not named since the scene on screen began
                    (leaving && idle >= MIRROR_LOAD_FRAMES);     // or behind the loading screen of a map change
-        if (r->mstate != MS_ON || !r->mbuf || r->msparse || !(left || (on && idle >= MIRROR_COLD_FRAMES)) || r->shader_written || r->wb_sub || r->fl_n ||
-            lz_has(r)) {
+        if (r->mstate != MS_ON || !r->mbuf || (r->msparse && !(left && sparse_left)) ||
+            !(left || (on && idle >= MIRROR_COLD_FRAMES)) || r->shader_written || r->wb_sub || r->fl_n || lz_has(r)) {
             i++;
             continue;
         }
+        SparseDead *sd = r->msparse ? malloc(sizeof *sd) : NULL;
+        if (r->msparse && !sd) { i++; continue; }
+        uint64_t held = r->msparse ? r->sp_resident : n;   // the video memory it gives back
         mirror_forget(r);   // out of mlist: i names the next one now
         if (r->da_of[1] == r->mbuf && r->da[1]) {   // for the fault report and the pool table's check (gone[])
             uint32_t gi = __atomic_fetch_add(&ngone, 1, __ATOMIC_RELAXED) % GONE_N;
             gone[gi].a = r->da[1], gone[gi].n = n, gone[gi].lo = r->lo, gone[gi].at_ns = plat_now_ns();
             gone[gi].which = 1, gone[gi].kind = (uint8_t)r->kind;
         }
-        bufs[nb] = r->mbuf, allocs[nb++] = r->malloc_;
+        if (sd) sparse_take(r, sd), sdead[nsd++] = sd;
+        else bufs[nb] = r->mbuf, allocs[nb++] = r->malloc_;
         r->mbuf = VK_NULL_HANDLE, r->malloc_ = NULL;
         r->da_of[1] = VK_NULL_HANDLE, r->da[1] = 0;
         r->mstate = MS_REFUSED, r->mwhy = MR_BUDGET, r->mtry = now;
         plat_inc64(&m_refused_n[MR_BUDGET]);
-        plat_add64(&m_refused_bytes[MR_BUDGET], (int64_t)n);
-        freed += n;
+        plat_add64(&m_refused_bytes[MR_BUDGET], (int64_t)held);
+        freed += held;
         nleft += left;
     }
     plat_mutex_unlock(&pool_lock);
     plat_rmutex_unlock(&use_lock);
-    if (!nb) return;
+    if (!nb && !nsd) return;
     __atomic_add_fetch(&gmem_mgen, 1, __ATOMIC_RELEASE);   // the pool table points at the import buffers
     __atomic_add_fetch(&mirror_gen, 1, __ATOMIC_RELEASE);
     vk_defer_past_reserved(1);
     for (int k = 0; k < nb; k++) defer(DEAD_BUFFER_VMA, (uint64_t)(uintptr_t)bufs[k], allocs[k]);
+    // (DEAD_POOL: a call past every submission handed out, with the grace a buffer's destruction gets)
+    for (int k = 0; k < nsd; k++) defer(DEAD_POOL, (uint64_t)(uintptr_t)sparse_dead_free, (VmaAllocation)sdead[k]);
     vk_defer_past_reserved(0);
-    cold_n += (uint64_t)nb, cold_bytes += freed;
+    cold_n += (uint64_t)(nb + nsd), cold_bytes += freed;
     static int lines;
     if (lines++ < 32 || !(lines % 64))
-        rt_log("mem: %d mirrors no binding named for %u frames or (%d of them) since the scene began gave their memory "
-               "back (%.1f MiB; %llu, %.0f MiB so far; %.0f of %.0f MiB in use)", nb, MIRROR_COLD_FRAMES, nleft,
-               freed / 1048576.0, (unsigned long long)cold_n,
+        rt_log("mem: %d mirrors (%d of them partial) no binding named for %u frames or (%d of them) since the scene began "
+               "gave their memory back (%.1f MiB; %llu, %.0f MiB so far; %.0f of %.0f MiB in use)", nb + nsd, nsd,
+               MIRROR_COLD_FRAMES, nleft, freed / 1048576.0, (unsigned long long)cold_n,
                cold_bytes / 1048576.0, used / 1048576.0, budget / 1048576.0);
 }
