@@ -5736,6 +5736,14 @@ In the tour this takes the field's stays from about 580 MiB of mirrors to 360 to
 Tried on top and taken back: every partial mirror starting anew behind the loading screen of a tight map change,
 bound lately or not. The same exe with and without it: the same mirrors and the same use at every stay.
 
+A refused extent (the first logs of 2.0.0-rc.3 from a 4 GB card). Where the card has no memory for an extent the
+binding reads the game's pages, and the request was made again at every binding: 66,691 extents refused by frame
+1800 in a player's log, some fifty failed allocations a frame with 5.0 GiB in use against a budget of 3.4. A pool
+now asks for no extent for 30 frames after a refusal (sparse_need, SP_FAIL_FRAMES). REKARINA_SPARSE_REFUSE=<n>
+refuses every n-th extent for a test: the tour with n = 3 and the use check ran its thirteen arrivals without a
+hazard, 2,807 extents refused and 9.8 million requests held back, at 94 to 100 fps a stay against 115 to 123
+(the price of reading the game's pages, which a refusal always had).
+
 Looked at and left:
 - The entry step's pipelines. "mem: footprint after the entry step" has the driver at 635 MiB with 2 MiB of VMA
   blocks: the 2,172 graphics, 130 mesh and 179 compute pipelines built ahead hold 633 MiB of video memory on NVIDIA,
