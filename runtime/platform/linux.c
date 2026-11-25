@@ -515,6 +515,8 @@ uint64_t plat_counter_hz(void) { return 1000000000u; }
 void plat_timer_1ms(void) { prctl(PR_SET_TIMERSLACK, 1000ul, 0, 0, 0); }
 int plat_power_full(void) { return 0; }
 int plat_ws_floor(uint64_t mb, unsigned long *err) { (void)mb, *err = 0; return 0; }   // Linux has no such control
+int plat_mem_resident(const uint64_t *pages, uint32_t n, uint8_t *out) { (void)pages, (void)n, (void)out; return 0; }
+int plat_mem_trim(uint64_t addr, uint64_t n) { (void)addr, (void)n; return 0; }
 
 // clock_nanosleep wakes within the timer slack (50 us by default) of its deadline; the last PLAT_SPIN_NS are spent
 // yielding so the deadline is met closely, as on Windows.

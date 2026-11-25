@@ -126,6 +126,13 @@ int plat_power_full(void);                // opts out of power throttling; 0 whe
 // A soft minimum for the process's working set of mb MiB (Windows: trimmed below it only when memory is critically
 // short); 1 when set, 0 when refused or the OS has no such control (*err: the system's error code, 0 if none).
 int plat_ws_floor(uint64_t mb, unsigned long *err);
+// Cold memory (memory.c "Cold memory given back"). plat_mem_resident: for each of n page addresses whether the page is
+// in the process's working set (out[i] 1 or 0); 0 when that cannot be asked (Linux). plat_mem_trim: the committed
+// pages of [addr, addr + n) leave the working set: they keep their contents and come back at their next use, from
+// memory while the system has not given the page to something else; 1 when the range was taken whole, 0 when it has
+// a page that is not committed (nothing is taken then) or the platform has no such call.
+int plat_mem_resident(const uint64_t *pages, uint32_t n, uint8_t *out);
+int plat_mem_trim(uint64_t addr, uint64_t n);
 void plat_timer_1ms(void);                // asks the OS for timed waits accurate to 1 ms or better (call before threads)
 // t * num / den for a fixed num / den without a 128-bit division per call (__udivti3 took 5% of the game's running
 // samples through plat_now_ns and rt_ticks): t * q + (t * f >> 64) with q = num / den and f = (num % den) * 2^64 / den.

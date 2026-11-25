@@ -640,6 +640,7 @@ int main(int argc, char **argv) {
         else if (mb && err)
             rt_log("main: the working set's minimum of %llu MiB was refused (error %lu)", (unsigned long long)mb, err);
     }
+    mem_cold_start();
     cfg = (RtConfig){.exefs = rt_default_exefs, .romfs = rt_default_romfs, .profile = rt_default_profile,
                      .gpu = cfg_get("REKARINA_GPU")};
     portable_paths(&cfg);   // command-line paths below still win

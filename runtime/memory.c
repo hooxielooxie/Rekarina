@@ -1273,3 +1273,113 @@ void mem_kernel_free(void *p, uint64_t size) {
     kfree_list[k] = f;
     plat_mutex_unlock(&klock);
 }
+
+// ---- Cold memory given back (REKARINA_COLD_TRIM=auto|1|0, REKARINA_COLD_TRIM_MB; Windows)
+// The game holds far more memory than it uses at any moment. Standing in the Market as a 16 GB PC with a 4 GB card
+// would run it (1080p), the process's working set was 9,789 MiB; emptied whole from outside, 747 MiB of it had come
+// back after 40 s and no frame showed the emptying (2026-11-25). The rest is the heap's and the pools' data of what
+// is loaded: every model, sound and texture source of the map, read once when it loaded (a texture's bytes went to
+// the card then). Windows takes such pages only when the PC has run out, and then from every program at once while
+// the next map waits for the page file: a 16 GB laptop sat at 15.0 to 15.3 of 15.4 GB with frames of 27 to 122 ms in
+// play and of half a second at the title (2.0.0-rc.5).
+// So while the PC is short of memory (under a quarter of it, 4 GiB at most, available; until half as much again is),
+// a thread walks the heap and the alias region in 2 MiB pieces every 2 s and takes the resident ones out of the
+// working set, 256 MiB a pass (plat_mem_trim: contents kept, the system writes them to the page file when it likes
+// and has the memory to hand out from then on). A piece that is in use comes back by itself at its next touch, from
+// memory, and is left alone for twice as long each time it does (4 s up to 17 minutes), so what the frame works with
+// settles in the working set and what only lies there stays out. Nothing changes what any page holds.
+// REKARINA_COLD_TRIM=1: always (a test on a PC with room); 0: never. REKARINA_COLD_TRIM_MB: the line.
+#define COLD_CHUNK (2ull << 20)
+#define COLD_PASS_MS 2000
+#define COLD_BUDGET 128           // pieces taken a pass: 256 MiB
+#define COLD_SAMPLES 4
+#define COLD_BACK_MAX 9
+static volatile int cold_stop;
+
+static void cold_take(uint64_t a) {   // the piece at a: whole, or run by run of its resident pages when it has holes
+    if (plat_mem_trim(a, COLD_CHUNK)) return;
+    static uint64_t pg[512];
+    static uint8_t in[512];
+    for (uint32_t i = 0; i < 512; i++) pg[i] = a + ((uint64_t)i << 12);
+    if (!plat_mem_resident(pg, 512, in)) return;
+    for (uint32_t i = 0; i < 512;) {
+        if (!in[i]) { i++; continue; }
+        uint32_t j = i;
+        while (j < 512 && in[j]) j++;
+        plat_mem_trim(pg[i], (uint64_t)(j - i) << 12);
+        i = j;
+    }
+}
+
+static void cold_main(void *arg) {
+    (void)arg;
+    plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);
+    const char *e = cfg_get("REKARINA_COLD_TRIM"), *lm = cfg_get("REKARINA_COLD_TRIM_MB");
+    int force = e && *e == '1', active = 0, said = 0;
+    uint32_t nheap = (uint32_t)(L.heap.size / COLD_CHUNK), nall = nheap + (uint32_t)(L.alias.size / COLD_CHUNK);
+    uint8_t *st = calloc(nall, 1), *back = calloc(nall, 1), *got = malloc((size_t)nall * COLD_SAMPLES);
+    uint32_t *due = calloc(nall, sizeof *due), *who = malloc((size_t)nall * COLD_SAMPLES * sizeof *who);
+    uint64_t *pg = malloc((size_t)nall * COLD_SAMPLES * sizeof *pg);
+    if (!st || !back || !got || !due || !who || !pg) return;
+    uint64_t taken = 0, returned = 0;
+    for (uint32_t pass = 1; !cold_stop; pass++) {
+        plat_sleep_ms(COLD_PASS_MS);
+        float used, total, proc;
+        plat_mem_info(&used, &total, &proc);
+        if (total <= 0 || used < 0) continue;
+        float line = lm && *lm ? (float)atof(lm) : total / 4 < 4096 ? total / 4 : 4096;
+        int was = active;
+        active = force || total - used < line * (was ? 1.5f : 1.0f);
+        if (active != was && said < 16) {
+            said++;
+            rt_log("mem: cold memory %s: the PC has %.0f of %.0f MiB in use, this process %.0f MiB of it (the line: under "
+                   "%.0f MiB available); taken so far %llu MiB, pieces that came back %llu (REKARINA_COLD_TRIM)",
+                   active ? "is given back from here on" : "stays again", used, total, proc, line,
+                   (unsigned long long)(taken * 2), (unsigned long long)returned);
+        }
+        if (!active) continue;
+        // the pieces' sample pages: the heap up to its size, the alias region where a sample page is mapped
+        uint32_t n = 0;
+        uint64_t hs = heap_size / COLD_CHUNK;
+        for (uint32_t c = 0; c < nheap && c < hs; c++)
+            for (uint32_t k = 0; k < COLD_SAMPLES; k++)
+                who[n] = c, pg[n++] = L.heap.base + c * COLD_CHUNK + ((64ull + 128 * k) << 12);
+        for (uint32_t c = 0; c < nall - nheap; c++)
+            for (uint32_t k = 0; k < COLD_SAMPLES; k++) {
+                uint64_t p = (uint64_t)c * 512 + 64 + 128 * k;
+                if (alias_pages[p]) who[n] = nheap + c, pg[n++] = L.alias.base + (p << 12);
+            }
+        if (!n || !plat_mem_resident(pg, n, got)) {
+            if (!n) continue;
+            rt_log("mem: cold memory: the working set cannot be asked here; nothing is given back");
+            return;
+        }
+        uint32_t left = COLD_BUDGET;
+        for (uint32_t i = 0; i < n;) {
+            uint32_t c = who[i], s = 0, r = 0;
+            for (; i < n && who[i] == c; i++) s++, r += got[i];
+            if (st[c]) {   // taken before: back in use when half its samples are resident again
+                if (r * 2 < s) continue;
+                st[c] = 0, returned++;
+                if (back[c] < COLD_BACK_MAX) back[c]++;
+                due[c] = pass + (1u << back[c]);
+            }
+            if (!r || pass < due[c] || !left) continue;
+            cold_take(c < nheap ? L.heap.base + c * COLD_CHUNK : L.alias.base + (uint64_t)(c - nheap) * COLD_CHUNK);
+            st[c] = 1, taken++, left--;
+        }
+        if (pass % 150 == 0)
+            rt_log("mem: cold memory: %llu MiB taken out of the working set so far, %llu pieces came back; the PC %.0f of "
+                   "%.0f MiB in use, this process %.0f MiB", (unsigned long long)(taken * 2), (unsigned long long)returned,
+                   used, total, proc);
+    }
+}
+
+void mem_cold_start(void) {
+    const char *e = cfg_get("REKARINA_COLD_TRIM");
+    if (e && *e == '0') return;
+    uint64_t probe = (uint64_t)(uintptr_t)&cold_stop & ~0xfffull;
+    uint8_t in;
+    if (!plat_mem_resident(&probe, 1, &in)) return;   // a platform without the calls
+    plat_thread_spawn(cold_main, NULL, "cold memory", 0);
+}

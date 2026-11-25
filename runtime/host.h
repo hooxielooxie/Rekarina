@@ -232,6 +232,7 @@ int mem_frozen(uint64_t a);                                // the 2 MiB region o
 void mem_thaw(uint64_t a, uint64_t n);                     // makes the frozen regions over [a, a+n) writable again;
                                                            // before a kernel write (file read) into guest memory
 void mem_freeze_stats(uint64_t *frozen, uint64_t *freezes, uint64_t *fault_thaws, uint64_t *other_thaws);
+void mem_cold_start(void);                                 // memory.c "Cold memory given back": its thread, once
 void mem_heap_need(uint64_t a, uint64_t n);                // commits the heap's reserved regions over [a, a+n): before
                                                            // the kernel reads a guest buffer (a file write from it)
 void mem_heap_commit(uint64_t *committed, uint64_t *size); // the heap's committed bytes and its size

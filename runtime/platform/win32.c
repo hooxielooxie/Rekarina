@@ -466,6 +466,23 @@ int plat_power_full(void) {
 // idle, the working set at 1.1 GB of 20 GB private). A soft minimum (QUOTA_LIMITS_HARDWS_MIN_DISABLE) makes Windows
 // trim other processes and the game's pages above it first, and still lets it go below when memory is critically
 // short. Raising it needs SeIncreaseWorkingSetPrivilege, which every account holds disabled: it is enabled for the call.
+int plat_mem_resident(const uint64_t *pages, uint32_t n, uint8_t *out) {
+    static _Thread_local PSAPI_WORKING_SET_EX_INFORMATION ws[1024];
+    for (uint32_t at = 0; at < n; at += 1024) {
+        uint32_t k = n - at < 1024 ? n - at : 1024;
+        for (uint32_t i = 0; i < k; i++) ws[i].VirtualAddress = (PVOID)(uintptr_t)pages[at + i];
+        if (!QueryWorkingSetEx(GetCurrentProcess(), ws, (DWORD)(k * sizeof *ws))) return 0;
+        for (uint32_t i = 0; i < k; i++) out[at + i] = (uint8_t)ws[i].VirtualAttributes.Valid;
+    }
+    return 1;
+}
+
+// VirtualUnlock of pages that were never locked fails with ERROR_NOT_LOCKED and takes them out of the working set
+// (the documented way to do that for a range; the other calls empty the whole process).
+int plat_mem_trim(uint64_t addr, uint64_t n) {
+    return VirtualUnlock((void *)(uintptr_t)addr, (SIZE_T)n) || GetLastError() == ERROR_NOT_LOCKED;
+}
+
 int plat_ws_floor(uint64_t mb, unsigned long *err) {
     *err = 0;
     if (!mb) return 0;
