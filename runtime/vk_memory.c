@@ -3938,7 +3938,13 @@ static int sparse_need(PoolRec *r, uint64_t off, uint64_t len) {
         VmaAllocationCreateInfo ai = {.pool = bytes >= SP_BIG ? NULL : SP.pool,
                                       .requiredFlags = bytes >= SP_BIG ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : 0};
         VmaAllocation al = NULL;
-        if (vmaAllocateMemory(c->vma, &req, &ai, &al, NULL) != VK_SUCCESS) {
+        // DEBUG-SPREFUSE: REKARINA_SPARSE_REFUSE=<n>: every n-th extent is refused as if the card had no memory for
+        // it (the refusal's path and the hold-back after it, on a card that never refuses)
+        static int refuse_n = -1;
+        static uint32_t refuse_i;
+        if (refuse_n < 0) { const char *e = cfg_get("REKARINA_SPARSE_REFUSE"); refuse_n = e && *e ? atoi(e) : 0; }
+        int forced = refuse_n > 0 && !(++refuse_i % (uint32_t)refuse_n);
+        if (forced || vmaAllocateMemory(c->vma, &req, &ai, &al, NULL) != VK_SUCCESS) {
             if (plat_add64(&SP.refused, 1) <= 8)
                 rt_log("mem: partial mirrors: no memory for %.2f MiB of pool %#llx (+%#llx): its bindings read the game's "
                        "pages meanwhile", bytes / 1048576.0, (unsigned long long)r->lo, (unsigned long long)(a << SP_SHIFT));
