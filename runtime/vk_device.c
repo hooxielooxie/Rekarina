@@ -541,6 +541,7 @@ typedef struct {
     VkPhysicalDeviceVulkan12Features f12;
     VkPhysicalDeviceVulkan13Features f13;
     VkPhysicalDeviceDepthClipControlFeaturesEXT clip;
+    VkPhysicalDeviceMemoryPriorityFeaturesEXT mprio;
     VkPhysicalDeviceCustomBorderColorFeaturesEXT cbc;
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds;
     VkPhysicalDeviceExtendedDynamicState2FeaturesEXT eds2;
@@ -598,9 +599,9 @@ static int create_device(void) {
     VkExtensionProperties *ep = calloc(ne ? ne : 1, sizeof *ep);
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, ep);
 #ifdef GAME_NS2
-    const char *ext[58];   // one more: VK_EXT_mesh_shader (and one for DEBUG-PIPESTATS, one for cooperative matrices)
+    const char *ext[59];   // (one for VK_EXT_memory_priority) one more: VK_EXT_mesh_shader (and one for DEBUG-PIPESTATS, one for cooperative matrices)
 #else
-    const char *ext[57];   // two for FSR 4's extensions, two for the placed map (VK_KHR_map_memory2, VK_EXT_map_memory_placed), one for full-screen exclusive
+    const char *ext[58];   // (one for VK_EXT_memory_priority) two for FSR 4's extensions, two for the placed map (VK_KHR_map_memory2, VK_EXT_map_memory_placed), one for full-screen exclusive
 #endif
     uint32_t n_ext = 0;
     for (size_t i = 0; i < sizeof k_required_ext / sizeof *k_required_ext; i++) ext[n_ext++] = k_required_ext[i];
@@ -678,6 +679,21 @@ static int create_device(void) {
     }
 #endif
     if (has_ext(ep, ne, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) { g_vk.has_memory_budget = 1; ext[n_ext++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME; }
+    // ---- Memory priorities (REKARINA_MEM_PRIORITY, default 1; 0: every allocation as before, at the driver's 0.5)
+    // When the game holds more video memory than the card has for it, Windows moves some of its allocations to system
+    // memory, and nothing told it which: a 4 GB card's long session stood at 20 fps with the GPU busy 48 ms a frame at
+    // 54 % load where the same spot after a restart ran at 41 fps and 17 ms with the same 3.4-3.5 GiB held (a tester's
+    // pictures, 2.0.0-rc.5, 2026-11-25): what every frame draws into or reads had gone to system memory and what the
+    // scene no longer used had stayed on the card. With VK_EXT_memory_priority an allocation says how much it matters
+    // (vk.h VK_PRIO_*): the render targets, the frame's pools and the shadow maps most, the mirrors next, everything
+    // else the default, and the textures made from the game's files least, since those can be made again and wait in
+    // RAM anyway. The allocator applies it to dedicated allocations and to pools; small sub-allocated things share
+    // blocks at the default.
+    if (rt_knob("MEM_PRIORITY", "1") && has_ext(ep, ne, VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME) && n_ext < sizeof ext / sizeof *ext) {
+        g_vk.has_memory_priority = 1;
+        ext[n_ext++] = VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME;
+        CHAIN(mprio, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT);
+    }
     // Full-screen exclusive disallowed on the swap chain (gfx_window_win.c gfx_window_swapchain_next): NVIDIA's and AMD's
     // Windows drivers report the extension; it needs surface capabilities 2 on the instance.
     if (g_inst_caps2 && fse_wanted() && has_ext(ep, ne, "VK_EXT_full_screen_exclusive") && n_ext < sizeof ext / sizeof *ext) {
@@ -998,7 +1014,8 @@ static int create_device(void) {
                                  .vulkanApiVersion = VK_API_VERSION_1_3,
                                  .preferredLargeHeapBlockSize = (VkDeviceSize)block_mb << 20,
                                  .flags = (g_vk.has_buffer_device_address ? VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT : 0) |
-                                          (g_vk.has_memory_budget ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0),
+                                          (g_vk.has_memory_budget ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0) |
+                                          (g_vk.has_memory_priority ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_PRIORITY_BIT : 0),
                                  .pDeviceMemoryCallbacks = vk_headroom_callbacks(),
                                  .pVulkanFunctions = sec_on ? &vma_fn : NULL};
     if ((r = vmaCreateAllocator(&ai, &g_vk.vma)) != VK_SUCCESS) { rt_log("vk: vmaCreateAllocator failed (%d)", (int)r); return 0; }

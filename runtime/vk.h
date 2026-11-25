@@ -33,7 +33,7 @@ typedef struct VkCtx {
     volatile int32_t validation_errors;        // errors seen by the messenger (REKARINA_VK_VALIDATION=1)
     int validation;                         // layer active
     int has_custom_border_color, has_eds, has_eds2, has_eds3, has_vertex_input_dynamic_state,
-        has_conditional_rendering, has_transform_feedback, has_provoking_vertex, has_device_fault, has_memory_budget,
+        has_conditional_rendering, has_transform_feedback, has_provoking_vertex, has_device_fault, has_memory_budget, has_memory_priority,
         has_robustness2, has_sparse_buffer, has_buffer_device_address, has_fragment_shader_interlock, has_buffer_marker,
         has_nv_checkpoints,                 // VK_NV_device_diagnostic_checkpoints (REKARINA_PASS_CRUMBS=1, vk_crumbs.c)
         has_astc_ldr,                       // textureCompressionASTC_LDR (enabled when reported)
@@ -512,6 +512,11 @@ int vk_sync_results_wait(uint64_t value, uint64_t timeout_ns);
 void vk_mem_reap_drain(void);   // returns once every object handed to the reaper thread is destroyed
 int vk_mem_resolve(uint64_t addr, uint64_t size, VkMemSpan *out);   // 1 when all of [addr, addr+size) is backed
 int vk_mem_live(uint64_t addr, uint64_t size, VkMemSpan *out);      // the same without asking for the range's buffer
+// Memory priorities (vk_device.c "Memory priorities"): what an allocation's VmaAllocationCreateInfo.priority or a
+// pool's takes. Read where the allocator has the extension; a no-op without it.
+#define VK_PRIO_FRAME 1.0f      // drawn into or read by every frame: render targets, the frame's pools, shadow maps
+#define VK_PRIO_GEOMETRY 0.9f   // the mirrors: vertex, index and uniform data of what is on screen
+#define VK_PRIO_TEXTURE 0.25f   // a texture the CPU provided (the game's files): it can be made again and waits in RAM
 // Changes whenever vk_mem_resolve plus VK_MEM_USE may give another span for an address: a pool added, finalized or
 // mapped, a mirror created, refused or forgotten, a submission started.
 uint64_t vk_mem_gen(void);

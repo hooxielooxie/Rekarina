@@ -486,7 +486,7 @@ static int alloc_physical(VkCtx *c, PoolRec *r) {
     if (ri.memoryRequirements.alignment > align) align = ri.memoryRequirements.alignment;
     VkMemoryRequirements req = {.size = (rb.size + align - 1) & ~(align - 1), .alignment = align, .memoryTypeBits = bits};
     VmaAllocationCreateInfo aci = {.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT,
-                                   .requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT};
+                                   .requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, .priority = VK_PRIO_FRAME};
     if ((res = vmaAllocateMemory(c->vma, &req, &aci, &r->alloc, NULL)) != VK_SUCCESS ||
         (res = vmaBindBufferMemory(c->vma, r->alloc, r->buf)) != VK_SUCCESS) {
         rt_log("vk: physical pool of %#llx bytes: device-local allocation failed (%d)", (unsigned long long)r->size, (int)res);
@@ -980,7 +980,7 @@ VmaAllocation vk_mem_phys_twin(VmaAllocation main, VkDeviceSize at, VkDeviceSize
         if (grown && r->size == shipped + grown && tw_size > shipped) tw_size = shipped;
 #endif
         VmaAllocationCreateInfo ai = {.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT,
-                                      .memoryTypeBits = 1u << info.memoryType};
+                                      .memoryTypeBits = 1u << info.memoryType, .priority = VK_PRIO_FRAME};
         if (!gran || r->alloc_tw || tw_size > (VkDeviceSize)gran * TW_GRAN_MAX) {   // whole
             if (!r->alloc_tw) {
                 VkMemoryRequirements req = {.size = tw_size, .alignment = 65536, .memoryTypeBits = 1u << info.memoryType};
@@ -4075,7 +4075,7 @@ static int sparse_create(VkCtx *c, PoolRec *r, uint64_t n) {
     if (!SP.pool) {
         uint32_t type = 0;
         VmaAllocationCreateInfo want = {.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT};
-        VmaPoolCreateInfo pi = {.blockSize = SP_POOL_BLOCK};
+        VmaPoolCreateInfo pi = {.blockSize = SP_POOL_BLOCK, .priority = VK_PRIO_GEOMETRY};
         if (vmaFindMemoryTypeIndex(c->vma, req.memoryTypeBits, &want, &type) == VK_SUCCESS) {
             pi.memoryTypeIndex = type;
             if (vmaCreatePool(c->vma, &pi, &SP.pool) != VK_SUCCESS) SP.pool = NULL;
@@ -4135,7 +4135,8 @@ static int sparse_need(PoolRec *r, uint64_t off, uint64_t len) {
         uint64_t count = k - a, bytes = count << SP_SHIFT;
         VkMemoryRequirements req = {.size = bytes, .alignment = r->sp_align, .memoryTypeBits = bytes >= SP_BIG ? r->sp_types : ~0u};
         VmaAllocationCreateInfo ai = {.pool = bytes >= SP_BIG ? NULL : SP.pool,
-                                      .requiredFlags = bytes >= SP_BIG ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : 0};
+                                      .requiredFlags = bytes >= SP_BIG ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : 0,
+                                      .priority = VK_PRIO_GEOMETRY};
         VmaAllocation al = NULL;
         // DEBUG-SPREFUSE: REKARINA_SPARSE_REFUSE=<n>: every n-th extent is refused as if the card had no memory for
         // it (the refusal's path and the hold-back after it, on a card that never refuses)
@@ -4425,7 +4426,8 @@ static void mirror_create(PoolRec *r) {
     if (own_mb < 0) { const char *e = cfg_get("REKARINA_MIRROR_OWN_MB"); own_mb = e && *e ? atoll(e) : 0; }
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
                                   .requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                                  .flags = own_mb > 0 && n >= (uint64_t)own_mb << 20 ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0};
+                                  .flags = own_mb > 0 && n >= (uint64_t)own_mb << 20 ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0,
+                                  .priority = VK_PRIO_GEOMETRY};
     VkResult res = partial && sparse_create(c, r, n) ? VK_SUCCESS : vmaCreateBuffer(c->vma, &bi, &ai, &r->mbuf, &r->malloc_, NULL);
     if (res != VK_SUCCESS) {
         r->mbuf = VK_NULL_HANDLE, r->malloc_ = NULL;

@@ -1401,7 +1401,7 @@ static VkImage sq_make(VkCtx *c, const VkImageCreateInfo *ci, VmaAllocation *out
     uint64_t t0 = plat_now_ns();
     if (!SQ.pool && !SQ.failed) {   // the pool, at the first square: the memory type such an image takes here
         VmaAllocationCreateInfo want = {.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT};
-        VmaPoolCreateInfo pi = {.blockSize = SQ_BLOCK};
+        VmaPoolCreateInfo pi = {.blockSize = SQ_BLOCK, .priority = VK_PRIO_FRAME};
         SQ.failed = vmaFindMemoryTypeIndexForImageInfo(c->vma, ci, &want, &SQ.type) != VK_SUCCESS ||
                     (pi.memoryTypeIndex = SQ.type, vmaCreatePool(c->vma, &pi, &SQ.pool)) != VK_SUCCESS;
         rt_log("vk: square depth targets take their memory from a pool of %llu MiB blocks%s (REKARINA_SQ_MEM)",
@@ -1551,7 +1551,7 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
             // cannot alias for a reason that holds for the replay too (its shape, size or address, not a pool not yet
             // there): the replay need not try again
             pm_out->noalias = 1, pm_out->ci = ci;
-            VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+            VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, .priority = VK_PRIO_FRAME};
             VmaAllocation own = NULL;
             // and while recycling a released image has been failing, the image with memory of its own is made now
             if (__atomic_load_n(&pm_own_score, __ATOMIC_RELAXED) >= 8 && (vk_drv_bg_turn(), 1) &&
@@ -1607,7 +1607,8 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
             ic_end(ICS_REQ, SEC_IC_REQ, sec1);
             VkMemoryRequirements mr = mr2.memoryRequirements;
             VmaAllocationCreateInfo ai = {.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                                          .pool = mr.size <= suballoc_max ? tex_pool_for(c, mr.memoryTypeBits) : NULL};
+                                          .pool = mr.size <= suballoc_max ? tex_pool_for(c, mr.memoryTypeBits) : NULL,
+                                          .priority = tex_mirrored(t) ? VK_PRIO_TEXTURE : VK_PRIO_FRAME};
             sec1 = sec_begin();
             own_memory = mr.size > suballoc_max;
             int ok = !dr.requiresDedicatedAllocation && mr.size <= SUBALLOC_MAX && !own_memory &&
@@ -1643,7 +1644,8 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
     }
     if (!img) {
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
-                                      .flags = own_memory ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0};
+                                      .flags = own_memory ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0,
+                                      .priority = tex_mirrored(t) ? VK_PRIO_TEXTURE : VK_PRIO_FRAME};
         uint64_t sec1 = sec_begin();
         VkResult r = vmaCreateImage(c->vma, &ci, &ai, &img, &e->alloc, NULL);
         // refused: what the GPU no longer needs goes back and the image is asked for once more; refused again, the
@@ -4555,7 +4557,8 @@ static MadeAhead *ma_make(const tex_t *t, uint64_t chash) {
         }
     } else {
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
-                                      .flags = own_memory ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0};
+                                      .flags = own_memory ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0,
+                                      .priority = VK_PRIO_TEXTURE};   // (the stream makes the CPU's textures only)
         if (vmaCreateImage(c->vma, &P.ci, &ai, &img, &al, NULL) == VK_SUCCESS) vk_live_check_born((uint64_t)(uintptr_t)img);
         else img = VK_NULL_HANDLE, al = NULL;
     }
