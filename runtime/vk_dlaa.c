@@ -1986,10 +1986,27 @@ static int dbg_feat_clear(void) {
 // K, j is the other transformer model, which NVIDIA describes as slightly less ghosting at the cost of extra flicker, e
 // the older CNN model, cheaper on slower RTX cards. The value is an NVSDK_NGX_DLSS_Hint_Render_Preset (1 A ... 13 M),
 // read when a feature is created; a change recreates the features (preset_check).
+// On a card with under 7 GiB of its own video memory (cards of 4 and 6 GB, the line Texture quality's Automatic and the
+// far shadow map take) default is E in every mode: a tester's RTX 3060 Laptop (6 GB, 2560x1440, 2.0.0-rc.4) crashed
+// often and slowed down with K and ran stable with E at the same settings, and the transformer models cost such cards
+// several times E's time a frame. In video memory the two are close (the Market at 1080p with DLAA on the RTX 5070: the
+// driver holds about 30 MiB more outside the allocator with K, NGX's own allocations 81.5 against 54.2 MiB), so it is
+// the card's time, not its memory, that E spares. A letter in the setting still takes that model on any card.
+double vk_mem_card_gib(void);   // vk_memory.c: the card's own video memory, 0 on an integrated GPU, -1 before the device
 static int preset_value(void) {
     const char *v = cfg_get("REKARINA_DLSS_PRESET");
     int c = v && v[0] && !v[1] ? v[0] | 0x20 : 0;
-    return c >= 'a' && c <= 'm' ? c - 'a' + 1 : 0;
+    if (c >= 'a' && c <= 'm') return c - 'a' + 1;
+    static int small = -1, said;
+    if (small < 0) {
+        double gib = vk_mem_card_gib();
+        if (gib < 0) return 0;   // no device yet: asked again
+        small = gib > 0 && gib < 7.0;
+        if (small && !said++)
+            rt_log("dlaa: DLSS model E in every mode on this card (%.1f GiB of video memory, REKARINA_DLSS_PRESET=default; "
+                   "k, j, m or l in the setting take those models)", gib);
+    }
+    return small ? 5 : 0;
 }
 
 // How strongly DLSS favours the current frame on characters and where they just were (REKARINA_DLSS_CHAR_MASK, percent,

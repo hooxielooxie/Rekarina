@@ -170,7 +170,8 @@ static const char *const text_en[UI_TEXT_COUNT] = {
                                  "and Balanced, M for Performance, L for Ultra Performance. K and J are the first "
                                  "transformer models (J: slightly less ghosting, a little more flicker); M and L the "
                                  "second generation, sharper in motion and heavier on RTX 20 and 30 cards; E is the "
-                                 "older CNN model, the lightest. Applies at once.",
+                                 "older CNN model, the lightest, and what Automatic takes on cards with under 7 GB of video "
+                                 "memory. Applies at once.",
     [UI_MENU_DLSS_PRESET_DEFAULT] = "Automatic", [UI_MENU_DLSS_PRESET_K] = "K (sharpest)",
     [UI_MENU_DLSS_PRESET_J] = "J (less ghosting)",
     [UI_MENU_DLSS_CHARS] = "DLSS character trails",
@@ -807,7 +808,8 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
                                  "для DLAA, «Качество» и «Баланс», M для «Производительность», L для «Ультра». K и J — "
                                  "первые модели-трансформеры (J: чуть меньше шлейфов, чуть больше мерцания); M и L — "
                                  "второе поколение, чётче в движении и тяжелее для RTX 20 и 30; E — старая модель CNN, "
-                                 "самая лёгкая. Применяется сразу.",
+                                 "самая лёгкая: её «Автоматически» берёт на картах с видеопамятью меньше 7 ГБ. Применяется "
+                                 "сразу.",
     [UI_MENU_DLSS_PRESET_DEFAULT] = "Автоматически", [UI_MENU_DLSS_PRESET_K] = "K (самая чёткая)",
     [UI_MENU_DLSS_PRESET_J] = "J (меньше шлейфов)",
     [UI_MENU_DLSS_CHARS] = "Шлейфы персонажей в DLSS",
@@ -1887,7 +1889,8 @@ static const char *const text_pt_br[UI_TEXT_COUNT] = {
     [UI_MENU_DLSS_PRESET_DESC] = "Qual modelo do DLSS roda. Automático segue a recomendação da NVIDIA para cada modo: K "
                                  "para DLAA, Qualidade e Equilibrado, M para Desempenho, L para Ultra Desempenho. J: um "
                                  "pouco menos de rastro atrás de personagens em movimento, um pouco mais de cintilação. K: "
-                                 "o modelo mais nítido em todos os modos. Vale na hora.",
+                                 "o modelo mais nítido em todos os modos. Em placas com menos de 7 GB de memória de vídeo "
+                                 "Automático usa o E, o modelo mais leve. Vale na hora.",
     [UI_MENU_DLSS_PRESET_DEFAULT] = "Automático", [UI_MENU_DLSS_PRESET_K] = "K (mais nítido)",
     [UI_MENU_DLSS_PRESET_J] = "J (menos rastro)",
     [UI_MENU_DLSS_CHARS] = "Rastros de personagens no DLSS",
@@ -2631,7 +2634,7 @@ static const char *const text_zh_hans[UI_TEXT_COUNT] = {
     [UI_MENU_FSR4_OLD_LIB] = "游戏旁的 AMD FSR 库版本过旧，没有 FSR 4.1（请重新运行安装程序）：运行的是 FSR 3.1。",
     [UI_MENU_DLSS_PRESET] = "DLSS 模型",
     [UI_MENU_DLSS_PRESET_DESC] = "运行哪个 DLSS 模型。自动按 NVIDIA 对各模式的建议：DLAA、质量和平衡用 K，性能用 M，超级性能用 L。"
-                                 "J：移动角色身后的拖影略少，闪烁略多。K：所有模式都用最清晰的模型。立即生效。",
+                                 "J：移动角色身后的拖影略少，闪烁略多。K：所有模式都用最清晰的模型。显存不足 7 GB 的显卡上，自动使用最轻的 E 模型。立即生效。",
     [UI_MENU_DLSS_PRESET_DEFAULT] = "自动", [UI_MENU_DLSS_PRESET_K] = "K（最清晰）",
     [UI_MENU_DLSS_PRESET_J] = "J（拖影更少）",
     [UI_MENU_DLSS_CHARS] = "DLSS 角色拖影",
