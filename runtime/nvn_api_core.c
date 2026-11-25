@@ -487,7 +487,7 @@ NVN_API(nvnMemoryPoolFlushMappedRange) {
     if (p && off >= 0 && (uint64_t)off < p->size) nvn_pool_flushed(p, (uint64_t)off, size < p->size - (uint64_t)off ? size : p->size - (uint64_t)off);
 }
 // NVNmemoryPoolFlags nvnMemoryPoolGetFlags(const NVNmemoryPool *p)
-NVN_API(nvnMemoryPoolGetFlags) { ret_x(c, ((const pool_t *)arg_p(c, 0))->flags); }
+NVN_API(nvnMemoryPoolGetFlags) { ret_x(c, ((const pool_t *)arg_p(c, 0))->flags & ~NVN_POOL_HAS_BUFFERS); }
 // void *nvnMemoryPoolMap(const NVNmemoryPool *p): NULL for CPU_NO_ACCESS
 NVN_API(nvnMemoryPoolMap) {
     const pool_t *o = arg_p(c, 0);
@@ -545,7 +545,11 @@ NVN_API(nvnMemoryPoolMapVirtual) {
     ret_x(c, 1);
 }
 // NVNbufferAddress nvnMemoryPoolGetBufferAddress(const NVNmemoryPool *p)
-NVN_API(nvnMemoryPoolGetBufferAddress) { ret_x(c, (uintptr_t)((const pool_t *)arg_p(c, 0))->mem); }
+NVN_API(nvnMemoryPoolGetBufferAddress) {
+    pool_t *p = arg_p(c, 0);
+    if (!(p->flags & NVN_POOL_HAS_BUFFERS)) __atomic_or_fetch(&p->flags, NVN_POOL_HAS_BUFFERS, __ATOMIC_RELAXED);
+    ret_x(c, (uintptr_t)p->mem);
+}
 
 // ---------- Buffers: they reference their pool and own no storage
 // void nvnBufferBuilderSetDevice(NVNbufferBuilder *b, NVNdevice *d)
@@ -575,6 +579,7 @@ NVN_API(nvnBufferInitialize) {
         return;
     }
     *o = (buf_t){BUF_MAGIC, s->pool, s->off, s->size};
+    if (!(s->pool->flags & NVN_POOL_HAS_BUFFERS)) __atomic_or_fetch(&s->pool->flags, NVN_POOL_HAS_BUFFERS, __ATOMIC_RELAXED);
     if (nvn_buffer_decl_hook && s->pool->mem) nvn_buffer_decl_hook((uintptr_t)s->pool->mem + (uint64_t)s->off, s->size);
     ret_x(c, 1);
 }

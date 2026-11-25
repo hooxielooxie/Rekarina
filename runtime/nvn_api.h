@@ -26,6 +26,10 @@ static inline int nvn_arg_bool(const Cpu *c, int i) { return (int)(arg_x(c, i) &
 
 #define NVN_POOL_MAGIC MAGIC('P', 'O', 'O', 'L')           // pool_t.magic of an initialized pool
 #define NVN_VPOOL_PAGE 0x10000ull                          // NVN virtual mapping granularity (64 KiB)
+// pool_t.flags, ours (never the game's: nvnMemoryPoolGetFlags leaves it out): a buffer object was made in the pool or
+// the pool's buffer address was asked for. The game learns a GPU address only that way, so a pool without the bit can
+// be named by no binding and by no address a shader loads from memory; its textures need no address.
+#define NVN_POOL_HAS_BUFFERS 0x80000000u
 static inline int nvn_gpu_only(uint64_t a) { return a - RT_GPU_VA_BASE < RT_GPU_VA_SIZE; }   // address in the GPU window
 // A CPU-invisible physical or virtual pool lives in the GPU window: mem is its GPU address (never mapped on the host),
 // game_mem the game's storage (never touched), span the reserved window bytes, host NULL. Every other pool: mem is the
