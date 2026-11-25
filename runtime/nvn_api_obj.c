@@ -863,7 +863,8 @@ NVN_API(nvnWindowSetCrop) {
 #define VSYNC_HZ 60ull
 static int u32cmp(const void *a, const void *b) { uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b; return x < y ? -1 : x > y; }
 
-// ---- The present held to a steady offset after the game's handover (REKARINA_PRESENT_HOLD=1; ab for an in-run A/B)
+// ---- The present held to a steady offset after the game's handover (on by default; REKARINA_PRESENT_HOLD=0 turns it
+// off, ab for an in-run A/B)
 // OoT's frame passes through two of its threads: its main thread runs the game's cycle with the module workers and
 // sends a message to the presenting thread (the handover); the presenting thread then makes a few small submissions,
 // the big one (our replay, 6-10 ms) and the present, and sleeps until the next message. Where the CPU side is the limit
@@ -882,6 +883,11 @@ static int u32cmp(const void *a, const void *b) { uint32_t x = *(const uint32_t 
 // for the GPU (the GPU sets the cadence there). Only the display (the back end's flip) waits;
 // the presenting thread does not, so the game's cycle and the frame rate are untouched. The real-time step follows the
 // held display times. Off with frame generation and while an arrival holds frames.
+// On by default since 2.0: at the Market fountain (1440p base, RTX 5070, two ABBA pairs of the same exe, 2026-11-25) the
+// shown intervals' jumps over 4 ms went from 9.2-13.5 to 4.2-4.6 a second and their |change| p90 from 4.2-5.3 to
+// 2.9-3.3 ms, the motion error (the step simulated minus the interval shown) from 1.51-1.93 to 1.16-1.31 ms mean, for
+// about 2.6 ms of latency (the hold itself); the frame rate the same (neighbouring runs 84.2 held, 83.7 not; 79.9
+// against 77.9 over the eight).
 int vk_fg_generating(void);   // vk_fg.cpp
 int vk_dlssg_active(void);    // vk_dlssg.c
 static int ho_on = -1, ho_meas;   // ho_meas: the hold or the pacing log (which records the handover without holding)
@@ -931,7 +937,7 @@ static uint64_t hold_until(uint64_t now, int held) {
 }
 static uint64_t hold_until_(uint64_t now, int held) {
     if (ho_on < 0) {
-        ho_on = rt_knob("PRESENT_HOLD", "0");
+        ho_on = rt_knob("PRESENT_HOLD", "1");
         if (ho_on) rt_log("nvn: present held to a steady offset after the game's handover (REKARINA_PRESENT_HOLD%s)", ho_on == 2 ? "=ab" : "");
         ho_meas = ho_on || pacelog_on();
     }
