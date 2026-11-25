@@ -818,10 +818,12 @@ static void quar_drain(VkCtx *c, int all) {
 // memory is short (bind_pool_memory makes it over 80 % of the budget). So the first piece runs from the heap's bottom
 // to a quarter past what is in use by then: the end of the image asked for, or `span`, the highest end an image was
 // bound at in the pool's own block so far, whichever is higher. An image past the pieces there are gets the next
-// piece, from the end of the one below to the twin's end (or the piece above), so the pieces lie end to end and a
-// scene that needs the whole heap has it in two. An image across the line between two pieces gets NULL and takes
-// memory of its own, as one past the twin's end does. *base: where the piece starts in the twin's range (the image
-// binds at at - *base).
+// piece, from the end of the one below to a quarter past what is in use then (or up to the piece above), so the
+// pieces lie end to end and there is a line between two only where the use grew. An image across such a line gets
+// NULL and takes memory of its own, as one past the twin's end does. *base: where the piece starts in the twin's
+// range (the image binds at at - *base). (A second piece that ran to the twin's end, the version before this one,
+// gave the whole twin back on the 4 GB tour: the twin's first use came with 51 MiB of the heap in use, the first
+// piece was 64 MiB, and the first image past it took the other 241.)
 // The first version cut the range into pieces of one granule each wherever an image was first bound. At a 1440-line
 // scene, where one target is 29 to 54 MiB, nearly every image lay across two of them: 14,118 images across pieces
 // against 1,236 bound in a tour of two maps, each with memory of its own, and the field held 0.65 GiB more video
@@ -885,14 +887,12 @@ VmaAllocation vk_mem_phys_twin(VmaAllocation main, VkDeviceSize at, VkDeviceSize
         } else if (any) {
             __atomic_add_fetch(&tw_mixed, 1, __ATOMIC_RELAXED);
         } else if (!r->tw_fail_ns || plat_now_ns() - r->tw_fail_ns > 1000000000ull) {
-            uint32_t ng = (uint32_t)((tw_size + (VkDeviceSize)gran - 1) / (VkDeviceSize)gran), gs = g0, ge = ng;
+            uint32_t ng = (uint32_t)((tw_size + (VkDeviceSize)gran - 1) / (VkDeviceSize)gran), gs = g0, ge;
             while (gs > 0 && !r->tw_g[gs - 1]) gs--;   // from the end of the piece below (the bottom: none)
-            if (!r->tw_pieces) {   // the first: to a quarter past what is in use
-                VkDeviceSize end = at + size > span ? at + size : span;
-                end += end / 4;
-                ge = (uint32_t)((end + (VkDeviceSize)gran - 1) / (VkDeviceSize)gran);
-                if (ge > ng) ge = ng;
-            }
+            VkDeviceSize end = at + size > span ? at + size : span;   // to a quarter past what is in use
+            end += end / 4;
+            ge = (uint32_t)((end + (VkDeviceSize)gran - 1) / (VkDeviceSize)gran);
+            if (ge > ng) ge = ng;
             for (uint32_t g = g1 + 1; g < ge; g++)   // not into a piece above
                 if (r->tw_g[g]) { ge = g; break; }
             if (ge <= g1) ge = g1 + 1;
