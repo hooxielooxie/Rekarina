@@ -5661,25 +5661,34 @@ driver's use at the stays, MiB:
 
 | stay | before | after |
 |---|---|---|
-| the Market, first | 3,815 | 3,645 |
-| the Market, later | 4,210 to 4,398 | 3,831 to 3,865 |
-| the field, first | 4,409 | 3,844 |
-| the field, later | 4,077 to 4,393 | 3,413 to 3,431 |
+| the Market, first | 3,815 | 3,594 |
+| the Market, later | 4,210 to 4,398 | 3,754 to 3,790 |
+| the field, first | 4,409 | 3,687 |
+| the field, later | 4,077 to 4,393 | 3,321 to 3,649 |
 
 Allocations 2.58 to 2.91 GiB before and 2.15 to 2.62 after, VMA's blocks 3.25 to 3.57 GiB and 2.56 to 3.02, the
 process's commit 15.3 to 15.9 GiB and 14.5 to 15.1; the frame rate per stay the same (115 to 131 fps on the RTX 5070,
 which has the memory), thirteen arrivals 6.4 to 8.1 s after their requests in both, 0 to 5 frames over 25 ms at an
 arrival in both, no FATAL, no loss, and a run with REKARINA_USE_CHECK=1 (421 million commands, 64,503 images
-destroyed) without a hazard. The field is at the budget now; the Market is 0.47 GiB over it, 0.28 of that at its
-first visit already.
+destroyed) without a hazard. The field is at the budget in three of its five later stays and up to 0.28 GiB over it
+in the others; the Market is 0.4 GiB over it, 0.22 of that at its first visit already.
 
 The twin in pieces (REKARINA_POOL_TWIN_CHUNK_MB, default 32; 0: whole). The physical pool's twin (vk_mem_phys_twin),
 made only while video memory is over 80 % of the budget, was one block of the texture heap's shipped size, 305 MiB.
 The game fills that heap from the bottom: in the tour images were bound into the first 67 MiB of the twin (and of the
-pool's own block: the census line gives both spans now). The twin's range is cut into granules; an image gets the
-piece that covers its granules, a new one over exactly those when none of them has a piece, and memory of its own
-when its granules lie in two pieces or partly in none (2,000 of 18,300 twin binds in the tour), as one past the twin's
-end always did. Three pieces, 96 MiB; the pool's allocations 610 to 401 MiB. The pool's own block carries the pool's
+pool's own block: the census line gives both spans now). The first piece runs from the heap's bottom to a quarter
+past what is in use when the twin is first needed (the end of the image asked for, or the highest end an image was
+bound at in the pool's own block so far, whichever is higher), in granules of that size; an image past the pieces
+gets the next one, from the end of the piece below to a quarter past what is in use then; an image across the line
+between two pieces takes memory of its own, as one past the twin's end always did. In the tour: 64 MiB, then 32, and
+335 of 15,700 twin binds across the line; the pool's allocations 610 to 401 MiB. Two earlier forms failed, each
+measured. One granule per piece wherever an image was first bound: right for this tour, but at a 1440-line scene one
+target is 29 to 54 MiB and nearly every image lay across two pieces (14,118 across against 1,236 bound in the gate's
+tour of the field and the Market), each taking memory of its own, and the field held 7.15 GiB of video memory
+against 6.49 with the whole twin. A second piece that ran to the twin's end: on this tour the twin's first use came
+with 51 MiB of the heap in use and the first image past the 64 MiB piece took the other 241. At 1440p on a 12 GB card
+the pool's own block is in use up to 546 MiB, so the first piece is the whole twin and nothing changes there (the
+same video memory, commit and frame rate in the gate's tour). The pool's own block carries the pool's
 buffer, whose device address is in the pool table: cutting it the same way needs a sparse buffer and is not done
 (about 200 MiB more at these settings).
 
