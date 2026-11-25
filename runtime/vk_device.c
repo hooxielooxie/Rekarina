@@ -396,6 +396,36 @@ static int pick_device(void) {
             if (moved < 0) name = NULL;
         }
     }
+    if (want >= 0 && !(name && *name)) {
+        // An index saved without a name (the menu wrote the index alone up to 1.2.10) counts in whatever order the
+        // cards were listed in when it was chosen, and with DLSS frame generation on the list comes from Streamline's
+        // interposer (vk_dlssg_enumerate), which puts the cards in another order than Vulkan's loader does. A player's
+        // laptop (2.0.0-rc.3, an RTX card and Intel graphics, gpu_index = 1 in the ini, frame generation on): number 1
+        // was the Intel there, and the game ended in Intel's driver, twice. So where the two orders name different
+        // cards at that index, the card is the loader's, unless exactly one of the two is NVIDIA's and the other is
+        // not: Streamline is loaded only for DLSS frame generation, which runs on an NVIDIA card alone.
+        uint32_t m = 0;
+        vkEnumeratePhysicalDevices(g_vk.instance, &m, NULL);
+        VkPhysicalDevice *raw = m ? calloc(m, sizeof *raw) : NULL;
+        if (raw && vkEnumeratePhysicalDevices(g_vk.instance, &m, raw) >= 0 && want < (int)m && want < (int)n) {
+            VkPhysicalDeviceProperties a, b, q;
+            vkGetPhysicalDeviceProperties(raw[want], &a);
+            vkGetPhysicalDeviceProperties(pd[want], &b);
+            if (a.vendorID != b.vendorID || a.deviceID != b.deviceID || strcmp(a.deviceName, b.deviceName)) {
+                int nv_a = a.vendorID == 0x10de, nv_b = b.vendorID == 0x10de, at = -1;
+                if (nv_b && !nv_a) at = want;   // the listed order's card is the NVIDIA one: as saved
+                for (uint32_t i = 0; i < n && at < 0; i++) {
+                    vkGetPhysicalDeviceProperties(pd[i], &q);
+                    if (q.vendorID == a.vendorID && q.deviceID == a.deviceID && !strcmp(q.deviceName, a.deviceName)) at = (int)i;
+                }
+                rt_log("vk: REKARINA_GPU_INDEX=%d without a name: Vulkan's own list has %s there, this start's list %s; "
+                       "gpu %d is taken (the Graphics card row saves the name with the number)", want, a.deviceName,
+                       b.deviceName, at >= 0 ? at : want);
+                if (at >= 0) want = at;
+            }
+        }
+        free(raw);
+    }
     int best = -1, best_score = -1;
 again:
     for (uint32_t i = 0; i < n; i++) {
