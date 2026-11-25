@@ -6697,6 +6697,16 @@ static void late_put(const LateSum *e, uint64_t before, const char *how) {
 // cores and eight threads, base mode, 75 fps limit, the same exe both ways: 100 or more bridges a run against 4, frames
 // over 25 ms 77 against 11, 1 % low 41.4 against 55.6 fps, 71.8 against 74.6 fps (2026-11-22).
 // REKARINA_LATE_BRIDGE_PLAY=1 (DEBUG A/B): skips in play are bridged too, as up to 1.2.11.
+//
+// A gap of LATE_PLAY_GAP frames and more is bridged whether a scene counted as drawn in it or not. The item bar
+// (PLUS) draws no scene of the world, but it draws the hero and the items with enough textures to count as one
+// (220 draws a frame against 2,100; vk_texture.c DRAW_SUBMIT_MIN), and the environment's sums stop for as long as it
+// is open. So its close was taken for a skip in play ("had no sum for the wait ..., 303 frames after its last, with
+// the scene drawn throughout"), the first read after it found nothing, and the exposure stepped up for 15 frames as
+// after the pause menu before the bridge: the field at noon, the sky LUT's factor 2.72 before the bar, 2.85 for the
+// 14 frames after its close (a player's and the owner's report of a flash when the bar closes). A skip in play is one
+// frame, two or three at the most.
+#define LATE_PLAY_GAP 8
 #define LATE_BRIDGE_MAX 8
 int perf_scene_frames_ago(void);   // vk_texture.c: presents since a submission last drew a scene
 static uint64_t late_noscene;      // the last frame a wait returned in with no scene drawn lately (atomic)
@@ -6737,7 +6747,8 @@ void vk_mem_late_apply(uint64_t before) {
         int older = 0;
         for (int j = 0; j < k; j++) older |= LS.q[j].addr == e->addr && LS.q[j].size == e->size && LS.q[j].fence < before;
         if (older) continue;
-        if (!in_play && __atomic_load_n(&late_noscene, __ATOMIC_RELAXED) <= s->frame) {   // a skip in play: no wait
+        if (!in_play && __atomic_load_n(&late_noscene, __ATOMIC_RELAXED) <= s->frame &&
+            frame - s->frame < LATE_PLAY_GAP) {   // a skip in play: no wait
             if (++LS.short_gaps <= 20 || LS.short_gaps % 100 == 0)
                 rt_log("vk: late sums: %#llx+%#llx had no sum for the wait for %llu, %llu frames after its last, with the "
                        "scene drawn throughout: the newer one goes in at its own slot, no wait (%llu such skips so far)",
