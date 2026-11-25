@@ -684,6 +684,63 @@ void vk_sync_start(void) {
     plat_mutex_unlock(&start_lock);
 }
 
+// ---- Chunk command buffer states (REKARINA_CHUNK_STATE: 0 off; 1, the default, the checks below; 2 also at each draw)
+// A player's RTX 5060 (driver 621.24) ended in access violations inside NVIDIA's driver that read small addresses, in
+// a chunk thread of a draw stretch (vk_exec.c par_run) pushing descriptors (vk_exec_draw.c bind_resources), at a map
+// arrival or a second or two after one, with no device loss in the log. Such a read is what a vkCmd call into a command
+// buffer that is not recording looks like. Each command buffer slot has a word that follows a chunk's command buffer
+// through its life, set with atomic stores where it changes: claimed again (claim_slot; its next begin resets it),
+// begun for a chunk (vk_sync_chain_ex), handed to a chunk (vk_exec.c par_try), its last command recorded and ended by
+// the chunk (par_run), submitted with its part (vk_sync_split). Where a thread is about to record into it or change
+// it, the word is checked: a wrong state, and a begin or end of a chunk's command buffer that fails, is counted (the
+// draw stretches' perf line) and logged, the first of each kind and then at each power of two; nothing else changes.
+#define CBST_N 4096                      // slots past this many have no word
+static volatile int32_t cbst[CBST_N];
+static volatile int64_t cbst_n[VK_CBST_KINDS], cbst_all;
+static int cbst_mode = -1;
+
+int vk_sync_cbst_on(void) {
+    if (cbst_mode < 0) {
+        const char *e = cfg_get("REKARINA_CHUNK_STATE");
+        cbst_mode = e && *e ? atoi(e) : 1;
+    }
+    return cbst_mode;
+}
+
+uint64_t vk_sync_cbst_count(void) { return (uint64_t)__atomic_load_n(&cbst_all, __ATOMIC_RELAXED); }
+
+void vk_sync_cbst_bad(int kind, int found, unsigned accept, volatile int32_t *w, uint32_t word, const char *who) {
+    static const char *const state[8] = {"free", "begun", "handed to a chunk", "finished by its chunk", "ended",
+                                         "submitted", "claimed again", "?"};
+    static const char *const where[VK_CBST_KINDS] = {
+        "the begin of a chunk's command buffer", "a chunk's command buffer handed out", "a chunk's start",
+        "a draw of a chunk", "a chunk's last command", "the end of a chunk's command buffer", "the join of the chunks",
+        "a chunk's command buffer submitted with its part", "a command buffer slot claimed again"};
+    if (vk_sync_cbst_on() <= 0 || kind < 0 || kind >= VK_CBST_KINDS) return;
+    int64_t n = plat_inc64(&cbst_n[kind]), all = plat_inc64(&cbst_all);
+    if (n & (n - 1)) return;   // the first of each kind, then at each power of two
+    char what[96] = "";
+    if (!accept) snprintf(what, sizeof what, "returned %d", found);
+    else {
+        int o = snprintf(what, sizeof what, "found %s, expected ", state[found & 7]);
+        for (int s = 0, k = 0; s < 7 && o < (int)sizeof what; s++)
+            if (accept >> s & 1) o += snprintf(what + o, sizeof what - (size_t)o, "%s%s", k++ ? " or " : "", state[s]);
+    }
+    rt_log("vk: chunk command buffer state: %s %s; frame %llu, stretch %u chunk %u, slot %d, %s (thread %u); %lld of this "
+           "kind, %lld in all (REKARINA_CHUNK_STATE)", where[kind], what,
+           (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), word >> 8, word >> 4 & 15,
+           w ? (int)(w - cbst) : -1, who, plat_thread_id(), (long long)n, (long long)all);
+}
+
+int vk_sync_cbst(volatile int32_t *w, int kind, unsigned accept, int set, int32_t tag, const char *who) {
+    if (!w || vk_sync_cbst_on() <= 0) return 1;
+    uint32_t v = (uint32_t)__atomic_load_n(w, __ATOMIC_ACQUIRE);
+    int ok = kind < 0 || (accept >> (v & 15) & 1);
+    if (!ok) vk_sync_cbst_bad(kind, (int)(v & 15), accept, w, v, who);
+    if (set >= 0) __atomic_store_n(w, (int32_t)((tag >= 0 ? (uint32_t)tag << 4 : v & ~15u) | (uint32_t)set), __ATOMIC_RELEASE);
+    return ok;
+}
+
 // The index of a command buffer the GPU no longer uses, claimed for value `fence`. Called with sub_lock held; may move
 // slots[].
 static int claim_slot(VkCtx *c, uint64_t fence) {
@@ -692,8 +749,13 @@ static int claim_slot(VkCtx *c, uint64_t fence) {
     for (int i = 0; i < nslots; i++)
         if (slots[i].fence <= gpu) {
             slots[i].fence = fence;
+            // a chunk's command buffer comes back only after its part was submitted
+            if (i < CBST_N)
+                vk_sync_cbst(&cbst[i], VK_CBST_K_CLAIM, 1u << VK_CBST_FREE | 1u << VK_CBST_SUBMITTED | 1u << VK_CBST_CLAIMED,
+                             VK_CBST_CLAIMED, -1, "the replay thread");
             return i;
         }
+    if (nslots < CBST_N) __atomic_store_n(&cbst[nslots], VK_CBST_CLAIMED, __ATOMIC_RELEASE);
     CmdSlot *n = realloc(slots, sizeof *n * (size_t)(nslots + 1));
     if (!n) rt_fatal("vk: out of memory (command buffers)");
     slots = n;
@@ -956,11 +1018,12 @@ int vk_sync_submit_upload(VkCommandBuffer cb, VkFence vkfence) {
 // recording asked for, after vk_exec_par_join says the other threads are done. The part's timestamps span the batch.
 // VK_NULL_HANDLE: the part holds too many already, split first.
 static VkCommandBuffer chain_cb[CHAIN_MAX];
+static volatile int32_t *chain_st[CHAIN_MAX];   // their state words (NULL: the replay's own, or a slot without one)
 static int chain_n;
 WEAK void vk_exec_par_join(void) {}
 
-VkCommandBuffer vk_sync_chain(int n, VkCommandBuffer *cbs) { return vk_sync_chain_ex(n, cbs, 1); }
-VkCommandBuffer vk_sync_chain_ex(int n, VkCommandBuffer *cbs, int begin) {
+VkCommandBuffer vk_sync_chain(int n, VkCommandBuffer *cbs) { return vk_sync_chain_ex(n, cbs, 1, NULL); }
+VkCommandBuffer vk_sync_chain_ex(int n, VkCommandBuffer *cbs, int begin, volatile int32_t **st) {
     VkCtx *c = vk_ctx();
     if (chain_n + n + 1 > CHAIN_MAX) return VK_NULL_HANDLE;
     VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -970,11 +1033,19 @@ VkCommandBuffer vk_sync_chain_ex(int n, VkCommandBuffer *cbs, int begin) {
     // it (rec_begin below hands it over); the part's submission waits for its last command buffer's flag.
     int rec = rec_chain_end(cb);
     if (!rec) vkEndCommandBuffer(cb);
+    chain_st[chain_n] = NULL;
     chain_cb[chain_n++] = cb;
     for (int i = 0; i < n; i++) {
         int k = claim_slot(c, cur_fence);   // may move slots[]: the handle is taken at once
+        volatile int32_t *w = st && k < CBST_N ? &cbst[k] : NULL;   // followed for a caller that takes the words
+        if (st) st[i] = w;
+        chain_st[chain_n] = w;
         cbs[i] = chain_cb[chain_n++] = slots[k].cb;
-        if (begin) vkBeginCommandBuffer(cbs[i], &bi);
+        if (begin) {
+            VkResult r = vkBeginCommandBuffer(cbs[i], &bi);
+            if (r != VK_SUCCESS) vk_sync_cbst_bad(VK_CBST_K_BEGIN, (int)r, 0, w, 0, "the replay thread");
+            else vk_sync_cbst(w, -1, 0, VK_CBST_BEGUN, -1, NULL);
+        }
     }
     __atomic_fetch_add(&cb_serial, 1, __ATOMIC_RELAXED);
     cur_slot = claim_slot(c, cur_fence);
@@ -1051,8 +1122,10 @@ VkCommandBuffer vk_sync_split(void) {
                             .pSignalSemaphoreInfos = asg}};
     VkCommandBufferSubmitInfo chain_ci[CHAIN_MAX + 1];
     if (chain_n) {   // the part is the chained command buffers and this one, in order (vk_sync_chain)
-        for (int i = 0; i < chain_n; i++)
+        for (int i = 0; i < chain_n; i++) {
             chain_ci[i] = (VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = chain_cb[i]};
+            vk_sync_cbst(chain_st[i], VK_CBST_K_SUBMIT, 1u << VK_CBST_ENDED, VK_CBST_SUBMITTED, -1, "the replay thread");
+        }
         chain_ci[chain_n] = cbi[1];
         si[1].commandBufferInfoCount = (uint32_t)chain_n + 1, si[1].pCommandBufferInfos = chain_ci;
         chain_n = 0;

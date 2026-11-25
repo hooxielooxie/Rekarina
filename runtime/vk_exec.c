@@ -84,6 +84,7 @@ typedef struct {
     uint32_t pass_step;                  // pass marks: the step of the stretch's pass in its submission
     uint16_t chunk, nchunks;             // pass marks: this chunk's place in the stretch, the chunks asked for
     uint8_t begin;                       // the thread that records cb begins it (REKARINA_PAR_BEGIN)
+    volatile int32_t *cst;               // cb's state word (vk_sync.c "Chunk command buffer states"), NULL: none
 } ParJob;
 static struct {
     int threads;                         // -1: not read; 0: off
@@ -113,6 +114,8 @@ static struct {
     uint32_t cap_slots, cap_conds, nslots, nconds;
     const op_hdr *no_from, *no_until;    // ops looked at already: no stretch begins among them
     uint64_t stretches, chunks_n, draws, walk_ns, join_ns, joins;   // REKARINA_TRACE=perf
+    uint32_t serial;                     // stretches handed out: the tag of their chunks' state words
+    int cbst;                            // REKARINA_CHUNK_STATE (vk_sync.c vk_sync_cbst_on); 2: checked at each draw too
 } PAR = {.threads = -1};
 _Thread_local int vk_par_worker;
 int vk_par_walk;
@@ -1491,10 +1494,15 @@ static int chunk_log_on(void) {
 
 // Records one chunk into its command buffer; any thread.
 static void par_run(ParJob *j) {
+    // the command buffer is begun and handed to this chunk alone, from here to its end (vk_sync.c "Chunk command
+    // buffer states")
+    const char *who = x_here ? "the replay thread" : "a chunk thread";
+    vk_sync_cbst(j->cst, VK_CBST_K_START, 1u << VK_CBST_HANDED, -1, -1, who);
     if (j->begin) {   // REKARINA_PAR_BEGIN: the begin (the reset of the slot's last recording) on this thread
         VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-        vkBeginCommandBuffer(j->cb, &bi);
+        VkResult r = vkBeginCommandBuffer(j->cb, &bi);
+        if (r != VK_SUCCESS) vk_sync_cbst_bad(VK_CBST_K_BEGIN, (int)r, 0, j->cst, j->cst ? (uint32_t)*j->cst : 0, who);
     }
     VkExec *ex = &PX;
     *ex = j->st;
@@ -1548,6 +1556,7 @@ static void par_run(ParJob *j) {
         const void *a = nvn_op_payload(h);
         uint32_t op = h->op;
         if (par_is_draw(op)) {
+            if (PAR.cbst > 1) vk_sync_cbst(j->cst, VK_CBST_K_DRAW, 1u << VK_CBST_HANDED, -1, -1, who);   // before its binds and draw
             vk_exec_oq_worker_slot(j->slot[di++]);
             vk_exec_op_draw(ex, op, a);
             if (cm) {
@@ -1585,7 +1594,10 @@ done:
         }
     }
     if (j->crumb) vk_crumb(ex->cb, VK_CRUMB_CHUNK_END, j->crumb);   // DEBUG-PARCRUMB
-    vkEndCommandBuffer(ex->cb);
+    vk_sync_cbst(j->cst, VK_CBST_K_LAST, 1u << VK_CBST_HANDED, VK_CBST_FINISHED, -1, who);   // still ours after the last command
+    VkResult er = vkEndCommandBuffer(ex->cb);
+    if (er != VK_SUCCESS) vk_sync_cbst_bad(VK_CBST_K_END, (int)er, 0, j->cst, j->cst ? (uint32_t)*j->cst : 0, who);
+    vk_sync_cbst(j->cst, -1, 0, VK_CBST_ENDED, -1, NULL);
     vk_exec_oq_worker(0);
     vk_texture_asof(was_asof);
     vk_exec_draw_upd_limit(UINT32_MAX), vk_usnap_view_limit(UINT32_MAX);
@@ -1686,14 +1698,16 @@ static int par_on(void) {
     const char *js = cfg_get("REKARINA_PAR_JOIN_SPIN");
     int jsn = js && *js ? atoi(js) : 80000;
     PAR.join_spin = jsn > 0 ? (int)plat_spin_count((uint32_t)jsn) : 0;
+    PAR.cbst = vk_sync_cbst_on();
     plat_event_init(&PAR.join_ev, 0, 0);
     int started = 1;
     for (int i = 1; i < n; i++)
         if (plat_thread_spawn(par_thread, (void *)(intptr_t)(i - 1), "vk replay chunk", 0)) started++;
     PAR.threads = started;
     if (PAR.chunks)
-        rt_log("vk: draw stretches of %d draws or more are recorded in up to %d chunks by %d threads (replay_threads)",
-               PAR.min_draws, PAR.chunks, PAR.threads);
+        rt_log("vk: draw stretches of %d draws or more are recorded in up to %d chunks by %d threads (replay_threads); "
+               "their command buffers' states %s (REKARINA_CHUNK_STATE=%d)", PAR.min_draws, PAR.chunks, PAR.threads,
+               PAR.cbst > 1 ? "are checked, at each draw too" : PAR.cbst > 0 ? "are checked" : "are not checked", PAR.cbst);
     else
         rt_log("vk: draws are recorded by the replay thread alone (replay_threads = 1)");
     return PAR.chunks > 0;
@@ -1738,6 +1752,8 @@ void vk_exec_par_join(void) {
             __atomic_store_n(&PAR.joiner_asleep, 0, __ATOMIC_SEQ_CST);
         }
     if (s0) sec_add(SEC_PAR_RUN, s1 - s0), sec_add(SEC_PAR_SPIN, sec_clock() - s1);
+    for (int i = 0; i < n; i++)   // each chunk's command buffer is ended, and stays so until its part is submitted
+        vk_sync_cbst(PAR.job[i].cst, VK_CBST_K_JOIN, 1u << VK_CBST_ENDED, -1, -1, "the replay thread");
     void vk_exec_draw_tchk_drain(void);
     vk_exec_draw_tchk_drain();   // the chunks' storage checks, before the part and its uploads go
     for (int i = 0; i < n; i++) PAR.jstate[i] = 0;
@@ -1862,7 +1878,8 @@ static const op_hdr *par_try(VkExec *ex, const op_hdr *h) {
     // the begins with the end of the replay's own command buffer, was 2.3 % of the thread's samples.
     static int pbegin = -1;
     if (pbegin < 0) pbegin = rt_knob("PAR_BEGIN", "0");
-    VkCommandBuffer next = vk_sync_chain_ex(want, cbs, !pbegin);
+    volatile int32_t *csts[PAR_CHUNKS];   // their state words (vk_sync.c "Chunk command buffer states")
+    VkCommandBuffer next = vk_sync_chain_ex(want, cbs, !pbegin, csts);
     if (!next) rt_fatal("vk: no room in the part for %d chunks", want);
     ex->cb = next;
     ex->dirty = VK_EXEC_DIRTY_ALL;
@@ -1884,9 +1901,15 @@ static const op_hdr *par_try(VkExec *ex, const op_hdr *h) {
     vk_par_walk = 1;
     uint32_t in_chunk = 0;
     int k = 0, ji = PAR.njobs;
+    uint32_t serial = ++PAR.serial & 0x7fffff;
+    // A chunk's command buffer is begun (by its thread with REKARINA_PAR_BEGIN) and goes to its thread alone: the state
+    // word says so, with the stretch and the chunk, before the job is out.
 #define PAR_JOB_OUT(first_op)                                                                                               \
     do {                                                                                                                    \
         j = &PAR.job[ji];                                                                                                   \
+        j->cst = csts[k];                                                                                                   \
+        vk_sync_cbst(j->cst, VK_CBST_K_HAND, 1u << (pbegin ? VK_CBST_CLAIMED : VK_CBST_BEGUN), VK_CBST_HANDED,               \
+                     (int32_t)(serial << 4 | (uint32_t)(k & 15)), "the replay thread");                                     \
         j->st = *ex, j->from = (first_op), j->to = NULL, j->cb = cbs[k];                                                    \
         j->crumb = crumb0 ? crumb0 | (uint32_t)(k & 15) : 0;                                                                \
         j->asof = asof_mark, j->updn = upd_mark, j->useq = useq_mark;                                                       \
@@ -1948,6 +1971,7 @@ static const op_hdr *par_try(VkExec *ex, const op_hdr *h) {
             vkBeginCommandBuffer(cbs[i], &bi);
         }
         vkEndCommandBuffer(cbs[i]);
+        vk_sync_cbst(csts[i], -1, 0, VK_CBST_ENDED, (int32_t)(serial << 4 | (uint32_t)(i & 15)), NULL);
     }
     vk_par_walk = 0;
     vk_exec_op_window++;                 // resets and reports end a stretch of ops that write no memory
@@ -1965,9 +1989,10 @@ static const op_hdr *par_try(VkExec *ex, const op_hdr *h) {
     PAR.stretches++, PAR.chunks_n += (uint64_t)k, PAR.draws += nd, PAR.walk_ns += t1 - t0;
     if ((rt_trace & RT_TRACE_PERF) && PAR.stretches >= 8000) {
         rt_log("perf: draw stretches: %.1f draws in %.1f chunks each, the walk %.3f ms each; %.2f waits for the chunks per stretch, "
-               "%.3f ms each", (double)PAR.draws / (double)PAR.stretches, (double)PAR.chunks_n / (double)PAR.stretches,
-               PAR.walk_ns / 1e6 / (double)PAR.stretches, (double)PAR.joins / (double)PAR.stretches,
-               PAR.joins ? PAR.join_ns / 1e6 / (double)PAR.joins : 0.0);
+               "%.3f ms each; %llu wrong chunk command buffer states so far%s", (double)PAR.draws / (double)PAR.stretches,
+               (double)PAR.chunks_n / (double)PAR.stretches, PAR.walk_ns / 1e6 / (double)PAR.stretches,
+               (double)PAR.joins / (double)PAR.stretches, PAR.joins ? PAR.join_ns / 1e6 / (double)PAR.joins : 0.0,
+               (unsigned long long)vk_sync_cbst_count(), PAR.cbst > 0 ? "" : " (not checked: REKARINA_CHUNK_STATE=0)");
         for (int w = 0; w < 128; w++)   // DEBUG-PARWHY
             if (par_why_n[w])
                 rt_log("perf: chunk waits asked by %s: %llu, %.3f ms each, %.1f chunks still out", w == 0 ? "a split" : w == 100 ? "the go" :

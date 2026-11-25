@@ -483,8 +483,21 @@ void vk_completion_add_result(uint64_t fence, void (*fn)(void *), void *arg);   
 int vk_sync_results_sent(void);          // the submission being recorded has issued its results point
 VkCommandBuffer vk_sync_chain(int n, VkCommandBuffer *cbs);   // the part goes on in n command buffers for other threads and a new one
 // The same, the n command buffers not begun when begin is 0: the threads that record them begin them (vk_exec.c par_run).
-VkCommandBuffer vk_sync_chain_ex(int n, VkCommandBuffer *cbs, int begin);
+// st (or NULL): each one's state word (vk_sync.c "Chunk command buffer states"; NULL for a slot that has none).
+VkCommandBuffer vk_sync_chain_ex(int n, VkCommandBuffer *cbs, int begin, volatile int32_t **st);
 int vk_sync_chain_pending(void);         // command buffers the part being recorded holds beside the current one
+// Chunk command buffer states (vk_sync.c): a word per command buffer slot, the state in its low 4 bits, the chunk above
+// them and the stretch's serial above that (the tag). Kinds: where a word is checked.
+enum { VK_CBST_FREE, VK_CBST_BEGUN, VK_CBST_HANDED, VK_CBST_FINISHED, VK_CBST_ENDED, VK_CBST_SUBMITTED, VK_CBST_CLAIMED };
+enum { VK_CBST_K_BEGIN, VK_CBST_K_HAND, VK_CBST_K_START, VK_CBST_K_DRAW, VK_CBST_K_LAST, VK_CBST_K_END, VK_CBST_K_JOIN,
+       VK_CBST_K_SUBMIT, VK_CBST_K_CLAIM, VK_CBST_KINDS };
+int vk_sync_cbst_on(void);               // REKARINA_CHUNK_STATE: 0 off, 1 (default) the checks, 2 also at each draw
+// w (NULL: none) is checked to be in a state of the mask accept (kind < 0: not checked), then gets state set (-1: kept)
+// and tag (-1: kept); a wrong state is logged and counted. who: the thread that does it. 1: as expected.
+int vk_sync_cbst(volatile int32_t *w, int kind, unsigned accept, int set, int32_t tag, const char *who);
+// A wrong state (found; accept 0: found is the VkResult of a begin or an end) logged as kind and counted.
+void vk_sync_cbst_bad(int kind, int found, unsigned accept, volatile int32_t *w, uint32_t word, const char *who);
+uint64_t vk_sync_cbst_count(void);       // wrong states so far
 void vk_exec_par_join(void);             // vk_exec.c: every chained command buffer is recorded and ended
 uint64_t vk_sync_cb_serial(void);        // changes whenever the replay starts a command buffer (its state is unset)
 int vk_sync_results_on(void);            // REKARINA_RESULTS_FENCE: the game's waits take a submission's results as its completion
