@@ -5606,3 +5606,49 @@ The held memory: `REKARINA_VRAM_HOG_MB` counts as the game's own, so the game se
 far harder than on a small card. `scratch\o13\vhog.exe <MiB> <seconds>` holds device memory in a second process instead
 (as a browser or another game would): the game's budget drops as on the smaller card (7936 MiB held: budget about 3,800
 MiB, the game 4.3 to 5.3 GiB in use). It cannot stand in for a laptop's system commit or shared GPU memory limits.
+
+## 2026-11-25: video memory after map round trips on a 4 GB card's budget (REKARINA_TEX_LEFT, REKARINA_MIRROR_LEFT)
+
+A player on a 4 GB card (2.0.0-rc.2, Quarter textures, an 810-line scene scaled to 1080p) reported 30 fps at the Market's
+first stay and 12 by the sixth round trip with the field; his log has the game's video memory at 2.7 GiB at the first
+stay, 4.1 after the first field arrival and 5.0 by the tenth, against a budget of 3.4, with the 288 MiB far shadow map
+refused twice. Reproduced on the RTX 5070 with the budget capped at 3,370 MiB (REKARINA_VRAM_BUDGET_MB), his settings,
+the Market and the field by turns every 30 s, 13 arrivals, the vram line and VMA's named map every 600 frames
+(REKARINA_VRAM_LOG_EVERY, REKARINA_VMA_DUMP): the driver's use 3,389 MiB at the first Market stay, 3,081 at the first
+field stay, then 3,940, 4,154, and 4.3 to 4.6 GiB for good. The RTX keeps its frame rate there (it has the memory); a
+real 4 GB card does not. First against last Market stay, MiB: textures 1,151 to 1,756, buffer pool mirrors 317 to 741,
+the physical pool and its twin 610 both times, free ranges inside VMA's blocks 384 to 454, outside VMA 793 to 912.
+
+Two causes found and taken out, both on by default:
+- Textures. 7,754 evictions in the run, 3,538 textures marked as "came back within 60 s of its eviction", the sweeps
+  left a marked one 111,210 times, and the short-cold age stood at its limit: the mark and the age that follows what
+  comes back, made for what the camera turns away from within one scene, kept the LEFT map's textures when the player
+  comes and goes within a minute; the loading screen's own sweep takes 128 textures per 500 ms and a loading screen
+  here lasts one to three seconds. REKARINA_TEX_LEFT (vk_texture.c evict_cold, tex_left): while room is short, a
+  texture no draw named since the scene on screen began (scene_since: the first scene drawn after 30 presents without
+  one), that scene 600 presents old, goes whatever its mark and the age; not counted as a short-cold eviction. After:
+  textures 1.15 to 1.24 GiB at the later stays (1.44 to 1.85 before).
+- Mirrors. The release of a mirror nothing binds existed (REKARINA_MIRROR_COLD, off: in 2026-11-20's tour the textures
+  took the room it gave). REKARINA_MIRROR_LEFT (vk_memory.c mirror_cold_release): over 90 % of the budget a whole
+  mirror no binding named since the scene on screen began, that scene 600 presents old, gives its memory back (the
+  pool is read in place and mirrored again at its next binding); partial mirrors keep their extents. After: 1,812
+  mirrors released in the run, mirrors 540 to 583 MiB at the later stays (740 before).
+With both: allocations 2.57 to 2.90 GiB (3.0 to 3.35), the driver's use 4.09 to 4.42 GiB (4.3 to 4.6), the frame rate
+per stay as before (115 to 131 fps), and a run with REKARINA_USE_CHECK=1: 414 million commands, 59,879 images destroyed,
+no hazard. Not enough for a 4 GB card yet.
+
+Where the rest is (the census of "mem: textures frame N" at the last Market stay): "other CPU-written 1,576 textures 844
+MiB, no draw ever bound 811 textures 582 MiB"; by the loading screen they were made after: this map 483 MiB, seven
+and more back 321 MiB. These are the textures shaders read through the texture pool by a handle loaded from a storage
+buffer (the baked lighting and the like). Such a texture goes only when no handle table names it (evictable), and
+the game's material table (5.5 MiB, bound WHOLE at its start by every draw that reads the pool: REKARINA_POOLTAB=1
+logged 26 bindings of 0x1bd600000 size 0x580020 at the Market) names every loaded material, the left maps' too. So
+both maps' pool-read textures stay, and which records the scene on screen reads cannot be taken from the binding;
+the material index comes from the draw's other data. Open.
+
+Tried and out: REKARINA_TEX_GEN_POOLS=1 (a VMA pool per map generation: the driver's use rose to 6.1 GiB, 5,274 MiB of
+blocks for 2,864 of allocations after thirteen loading screens); REKARINA_VMA_BLOCK_MB=4 (no change: the default pools
+keep their 16 MiB blocks); REKARINA_TEX_SUBALLOC_KB=256 and 64 (757 and 1,994 dedicated allocations: the default pool's
+holes fall from 593 to 491 and 459 MiB, the driver's use stays). Also still there: the partial mirrors' extents of a
+left map (292 MiB resident for both maps), the physical pool's twin (305 MiB, bound up to 172), 790 to 910 MiB outside
+VMA.
