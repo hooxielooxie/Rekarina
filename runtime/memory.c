@@ -1294,7 +1294,14 @@ void mem_kernel_free(void *p, uint64_t size) {
 // The first form of this walked all of it every 2 s in play and cost 5 to 9 % of the frame rate with frames over 25 ms
 // three to five times as many (the Market and the field, 2026-11-26): pieces a frame reads were taken again and
 // again. Nothing here changes what any page holds.
-// REKARINA_COLD_TRIM=1: always (a test on a PC with room); 0: never. REKARINA_COLD_TRIM_MB: the line.
+// Off unless asked for (REKARINA_COLD_TRIM=auto: by the line above; pools: the texture storage alone, by the line; 1:
+// always, a test on a PC with room; REKARINA_COLD_TRIM_MB: the line). What it frees is measured: as a 16 GB PC the
+// process's working set in the Market was 4.7 to 4.9 GiB against 9.8, the heap's resident part 1.4 GiB against 4.1
+// and the alias region's 0.45 against 2.7 (2,646 MiB of texture storage taken in play, twelve pools came back).
+// What it costs is not: three stays of one pair read 75.7 / 81.1 / 79.9 fps against 79.3 / 88.3 / 75.1 with 11 / 7 /
+// 30 frames over 25 ms against 8 / 1 / 16 on a PC whose two runs without it differed by more than that, and a PC
+// that is really short of memory, where the gain would show, is not one a run here can stand in for. So it waits
+// for a tester with 16 GB.
 #define COLD_CHUNK (2ull << 20)
 #define COLD_TICK_MS 250
 #define COLD_PASS_TICKS 8         // the pools' pass and the look at what came back: every 2 s
@@ -1331,7 +1338,7 @@ static void cold_main(void *arg) {
     (void)arg;
     plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);
     const char *e = cfg_get("REKARINA_COLD_TRIM"), *lm = cfg_get("REKARINA_COLD_TRIM_MB");
-    int force = e && *e == '1', active = 0, said = 0, was_loading = 0, watch = 0;
+    int force = e && *e == '1', pools_only = e && *e == 'p', active = 0, said = 0, was_loading = 0, watch = 0;
     uint32_t nheap = (uint32_t)(L.heap.size / COLD_CHUNK), nall = nheap + (uint32_t)(L.alias.size / COLD_CHUNK);
     uint8_t *st = calloc(nall, 1), *back = calloc(nall, 1), *got = malloc((size_t)nall * 2);
     uint32_t *due = calloc(nall, sizeof *due), *who = malloc((size_t)nall * 2 * sizeof *who);
@@ -1361,7 +1368,7 @@ static void cold_main(void *arg) {
             pass++;
         }
         int loading = perf_scene_frames_ago() >= 30;
-        int edge = loading && !was_loading;
+        int edge = loading && !was_loading && !pools_only;
         was_loading = loading;
         if (!active) continue;
         if (edge || (do_pass && watch)) {
@@ -1386,7 +1393,7 @@ static void cold_main(void *arg) {
                 for (; i < n && who[i] == c; i++) r += got[i];
                 if (st[c] && r) {   // taken at a sweep and here again: in use
                     st[c] = 0, returned++;
-                    if (back[c] < COLD_BACK_MAX) back[c]++;
+                    back[c] = back[c] < 3 ? 3 : back[c] < COLD_BACK_MAX ? back[c] + 1 : back[c];   // 8, 16, 32, 64 sweeps
                     due[c] = sweeps + (1u << back[c]);
                 }
                 if (!edge || !r || sweeps < due[c]) continue;
@@ -1436,7 +1443,7 @@ static void cold_main(void *arg) {
 
 void mem_cold_start(void) {
     const char *e = cfg_get("REKARINA_COLD_TRIM");
-    if (e && *e == '0') return;
+    if (!e || !*e || *e == '0') return;
     uint64_t probe = (uint64_t)(uintptr_t)&cold_stop & ~0xfffull;
     uint8_t in;
     if (!plat_mem_resident(&probe, 1, &in)) return;   // a platform without the calls
