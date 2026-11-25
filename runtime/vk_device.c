@@ -601,22 +601,21 @@ static VKAPI_ATTR VkResult VKAPI_CALL timed_alloc(VkDevice d, const VkMemoryAllo
                                                   VkDeviceMemory *m);
 static VKAPI_ATTR VkResult VKAPI_CALL prio_alloc(VkDevice d, const VkMemoryAllocateInfo *i, const VkAllocationCallbacks *a,
                                                  VkDeviceMemory *m) {
-    static uint64_t sum[4], said;   // frame, geometry, default, texture
+    static uint64_t sum[3], said;   // frame, geometry, the default (textures with it)
     for (VkBaseOutStructure *s = (VkBaseOutStructure *)i->pNext; s; s = s->pNext) {
         if (s->sType != VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT) continue;
         VkMemoryPriorityAllocateInfoEXT *p = (VkMemoryPriorityAllocateInfoEXT *)s;
         if (p->priority <= 0.0f) p->priority = 0.5f;
-        int k = p->priority >= VK_PRIO_FRAME ? 0 : p->priority >= VK_PRIO_GEOMETRY ? 1 : p->priority > VK_PRIO_TEXTURE ? 2 : 3;
+        int k = p->priority >= VK_PRIO_FRAME ? 0 : p->priority >= VK_PRIO_GEOMETRY ? 1 : 2;
         __atomic_fetch_add(&sum[k], i->allocationSize, __ATOMIC_RELAXED);
         break;
     }
-    uint64_t all = 0, v[4];
-    for (int k = 0; k < 4; k++) all += v[k] = __atomic_load_n(&sum[k], __ATOMIC_RELAXED);
+    uint64_t all = 0, v[3];
+    for (int k = 0; k < 3; k++) all += v[k] = __atomic_load_n(&sum[k], __ATOMIC_RELAXED);
     uint64_t was = __atomic_load_n(&said, __ATOMIC_RELAXED);
     if (all >> 31 > was && __atomic_compare_exchange_n(&said, &was, all >> 31, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-        rt_log("vk: memory allocated so far by priority: frame %llu, geometry %llu, default %llu, textures %llu MiB",
-               (unsigned long long)(v[0] >> 20), (unsigned long long)(v[1] >> 20), (unsigned long long)(v[2] >> 20),
-               (unsigned long long)(v[3] >> 20));
+        rt_log("vk: memory allocated so far by priority: frame %llu, geometry %llu, default %llu MiB",
+               (unsigned long long)(v[0] >> 20), (unsigned long long)(v[1] >> 20), (unsigned long long)(v[2] >> 20));
     return sec_on ? timed_alloc(d, i, a, m) : vkAllocateMemory(d, i, a, m);
 }
 
@@ -712,10 +711,13 @@ static int create_device(void) {
     // 54 % load where the same spot after a restart ran at 41 fps and 17 ms with the same 3.4-3.5 GiB held (a tester's
     // pictures, 2.0.0-rc.5, 2026-11-25): what every frame draws into or reads had gone to system memory and what the
     // scene no longer used had stayed on the card. With VK_EXT_memory_priority an allocation says how much it matters
-    // (vk.h VK_PRIO_*): the render targets, the frame's pools and the shadow maps most, the mirrors next, everything
-    // else the default, and the textures made from the game's files least, since those can be made again and wait in
-    // RAM anyway. The allocator applies it to dedicated allocations and to pools; small sub-allocated things share
-    // blocks at the default.
+    // (vk.h VK_PRIO_*): the render targets, the frame's pools and the shadow maps most, the mirrors next, and
+    // everything else, the textures made from the game's files with it, the default. The allocator applies it to
+    // dedicated allocations and to pools; small sub-allocated things share blocks at the default.
+    // Measured on an RTX 5070 with the process holding 8.7 GiB of unused memory beside the game (driver 11.3 to 13.4 GiB
+    // against a budget of about 10; the Market and the field by turns, 1080p, two runs each, 2026-11-25): without
+    // priorities the Market ran at 14 to 19 fps with the GPU busy 46 to 65 ms a frame and the field at 28 to 40 fps;
+    // with them 72 to 75 and 82 to 86 fps, the GPU busy 7.4 to 9.5 ms.
     if (rt_knob("MEM_PRIORITY", "1") && has_ext(ep, ne, VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME) && n_ext < sizeof ext / sizeof *ext) {
         g_vk.has_memory_priority = 1;
         rt_log("vk: video memory allocations carry priorities (VK_EXT_memory_priority, REKARINA_MEM_PRIORITY)");
