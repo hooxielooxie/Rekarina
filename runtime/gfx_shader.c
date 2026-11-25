@@ -1473,7 +1473,26 @@ enum { MN_TYPE_FLOAT = 22, MN_TYPE_VECTOR = 23, MN_TYPE_ARRAY = 28, MN_TYPE_POIN
        MN_FUNCTION = 54, MN_FUNCTION_END = 56, MN_VARIABLE = 59, MN_LOAD = 61, MN_STORE = 62, MN_ACCESS = 65,
        MN_ACCESS_IB = 66, MN_DECORATE = 71, MN_MEMBER_DECORATE = 72, MN_EXTRACT = 81, MN_INSERT = 82, MN_FADD = 129,
        MN_FMUL = 133, MN_EMIT = 218, MN_EMIT_STREAM = 220, MN_RETURN = 253, MN_ENTRY_POINT = 15, MN_SC_OUTPUT = 3,
-       MN_DEC_BUILTIN = 11, MN_BI_POSITION = 0, MN_TYPE_BOOL = 20, MN_FNEGATE = 127, MN_SELECT = 169, MN_FLESS = 184 };
+       MN_DEC_BUILTIN = 11, MN_BI_POSITION = 0, MN_TYPE_BOOL = 20, MN_FNEGATE = 127, MN_SELECT = 169, MN_FLESS = 184,
+       MN_FGREATER = 186, MN_LAND = 167 };
+
+// DEBUG-SHADOWCLAMP: REKARINA_SHADOW_HOLD=<K> (a test for Radeon RDNA 3 / 4; 0, the default: every vertex in front of the
+// near plane is held): with K > 0 a near twin holds a vertex only when w > 0 and z > -K * w, that is not behind the
+// projection's eye and not closer to it than about 2 / (1 + K) of the near plane's distance (in a perspective
+// projection z / w falls without bound as a point nears the eye); the others keep their depth and the near clip cuts
+// their primitives. An RX 7900 XTX drew the two warped cascades wrong with the device's clamp AND with the hold of
+// 2.0.0-rc.3, and right with neither: what breaks them is something among the geometry that lands on the near plane.
+// K = 1 holds nothing (the clamp off); larger values hold more.
+static float near_hold_k(void) {
+    static float v = -1;
+    if (v < 0) {
+        const char *e = cfg_env("REKARINA_SHADOW_HOLD");
+        float k = e && *e ? (float)atof(e) : 0;
+        v = k > 0 ? k : 0;
+        if (v > 0) rt_log("gfx_shader: a near twin holds a vertex only when w > 0 and z > -%g * w (REKARINA_SHADOW_HOLD)", (double)v);
+    }
+    return v;
+}
 
 // instructions whose words never use the block (debug, annotations, the module's header): not looked at
 static int mn_annotation(uint32_t op) {
@@ -1576,11 +1595,12 @@ static uint32_t *ndc_convert(const uint32_t *w, uint64_t n, int stage, int mode,
         for (uint32_t id = 0; id < bound && !*why; id++)
             if (kind[id] == 5 && (acty[id] >= bound || !vec4f[pointee[acty[id]]])) *why = "a chain of an unknown type";
     if (*why) goto out;
-    o = malloc((n + 24 + (uint64_t)*points * 64) * sizeof *o);
+    o = malloc((n + 32 + (uint64_t)*points * 96) * sizeof *o);
     if (!o) { *why = "out of memory"; goto out; }
     uint64_t k = 0;
     uint32_t next = w[3], half = mode != 1 ? next++ : 0, cmem = block ? next++ : 0, newptr = block && !ptrv4 ? next++ : 0;
-    uint32_t zero = mode == 2 ? next++ : 0, newbool = mode && !tbool ? next++ : 0;
+    float hk = mode ? near_hold_k() : 0;
+    uint32_t zero = mode == 2 || hk > 0 ? next++ : 0, newbool = mode && !tbool ? next++ : 0, limc = hk > 0 ? next++ : 0;
     if (newbool) tbool = newbool;
     if (newptr) ptrv4 = newptr;
     in_entry = 0;
@@ -1590,6 +1610,12 @@ static uint32_t *ndc_convert(const uint32_t *w, uint64_t n, int stage, int mode,
         if (i == first_fn) {
             if (half) o[k++] = 4u << 16 | MN_CONSTANT, o[k++] = f32, o[k++] = half, o[k++] = 0x3f000000u;   // 0.5f
             if (zero) o[k++] = 4u << 16 | MN_CONSTANT, o[k++] = f32, o[k++] = zero, o[k++] = 0;             // 0.0f
+            if (limc) {   // the guard's factor of w: -K in the -w..w space, (1 - K) / 2 after the conversion
+                float lv = mode == 1 ? -hk : (1.0f - hk) * 0.5f;
+                uint32_t lb;
+                memcpy(&lb, &lv, 4);
+                o[k++] = 4u << 16 | MN_CONSTANT, o[k++] = f32, o[k++] = limc, o[k++] = lb;
+            }
             if (newbool) o[k++] = 2u << 16 | MN_TYPE_BOOL, o[k++] = newbool;
             if (cmem) o[k++] = 4u << 16 | MN_CONSTANT, o[k++] = i32, o[k++] = cmem, o[k++] = pmem[bstruct] - 1;   // the member
             if (newptr) o[k++] = 4u << 16 | MN_TYPE_POINTER, o[k++] = newptr, o[k++] = MN_SC_OUTPUT, o[k++] = posvec;
@@ -1620,6 +1646,15 @@ static uint32_t *ndc_convert(const uint32_t *w, uint64_t n, int stage, int mode,
                 uint32_t nearz = zero, lt = next++, held = next++;
                 if (mode == 1) nearz = next++, o[k++] = 4u << 16 | MN_FNEGATE, o[k++] = f32, o[k++] = nearz, o[k++] = ww;
                 o[k++] = 5u << 16 | MN_FLESS, o[k++] = tbool, o[k++] = lt, o[k++] = h, o[k++] = nearz;
+                if (limc) {   // REKARINA_SHADOW_HOLD: and w > 0, and z > factor * w
+                    uint32_t wpos = next++, lim = next++, nf = next++, a1 = next++, a2 = next++;
+                    o[k++] = 5u << 16 | MN_FGREATER, o[k++] = tbool, o[k++] = wpos, o[k++] = ww, o[k++] = zero;
+                    o[k++] = 5u << 16 | MN_FMUL, o[k++] = f32, o[k++] = lim, o[k++] = ww, o[k++] = limc;
+                    o[k++] = 5u << 16 | MN_FGREATER, o[k++] = tbool, o[k++] = nf, o[k++] = h, o[k++] = lim;
+                    o[k++] = 5u << 16 | MN_LAND, o[k++] = tbool, o[k++] = a1, o[k++] = lt, o[k++] = wpos;
+                    o[k++] = 5u << 16 | MN_LAND, o[k++] = tbool, o[k++] = a2, o[k++] = a1, o[k++] = nf;
+                    lt = a2;
+                }
                 o[k++] = 6u << 16 | MN_SELECT, o[k++] = f32, o[k++] = held, o[k++] = lt, o[k++] = nearz, o[k++] = h;
                 h = held;
             }

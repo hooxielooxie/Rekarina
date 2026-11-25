@@ -3877,7 +3877,7 @@ static int prepare_stages(VkExec *ex, int mesh, int prim, int restart);
 // 1: from the device (depthClampEnable), as every other draw. 0: no clamp at all (a test: what lies in front of a
 // cascade's near plane is clipped and its shadow lost). shader: without the device's clamp, the draw's last stage
 // before the rasterizer holding the depth at the near plane itself (gfx_shader.c gfx_shader_near_twin, where what
-// that keeps and changes is listed). auto, the default: shader on AMD's Windows driver for RDNA 3 and 4 (its LLPC
+// that keeps and changes is listed). auto, the default: 0 on AMD's Windows driver for RDNA 3 and 4 (its LLPC
 // branch: vk_caps.amd_prop without amd_sc), 1 everywhere else.
 // Why: on an RX 7900 XTX the cascade layers 1 and 2 (the two with a perspective warp; layer 0 is orthographic and
 // right) come out all 0 in a fifth to a third of the frames, so their shadows blink; RDNA 2 and NVIDIA draw them. Its
@@ -3886,14 +3886,20 @@ static int prepare_stages(VkExec *ex, int mesh, int prim, int restart);
 // as before; the emulated mesh path: flicker; steady mesh counts. So the fault goes with the device's clamp (the
 // near and far clip off) on that hardware, in either clip space, and the draws must not use it there. With the
 // clamp simply off the field's nearest cascade loses the casters in front of its near plane (the RTX 5070,
-// 2026-11-24: the share of its texels at depth 0 falls from 35.4 to 0.2 %), so the shader holds them instead.
+// 2026-11-24: the share of its texels at depth 0 falls from 35.4 to 0.2 %), so 2.0.0-rc.3 had the shader hold them
+// instead there. His run of rc.3 (2026-11-25): the hold gives his card the SAME broken cascades as the device's clamp
+// (no sun at whole places, the drawbridge's flicker worse), where no clamp at all gives the right picture at all nine
+// of his places. So it is not the clamp state: something among the geometry that lands on the near plane breaks the
+// two warped cascades when it is drawn, by either means. Until that part is told apart (REKARINA_SHADOW_HOLD,
+// gfx_shader.c near_hold_k: a guard on the hold, for his next run) the default there is no clamp: the picture he
+// called right, at the price of the casters in front of a cascade's near plane.
 // Returns 0: the draw keeps the game's state; 1: clamp off; 2: clamp off with the near twin where it can be made.
 static int shadow_clamp_mode(const VkExec *ex) {
     static int mode = -1;
     if (mode < 0) {
         const char *e = cfg_env("REKARINA_SHADOW_CLAMP");
         int llpc = vk_caps.amd_prop && !vk_caps.amd_sc;
-        mode = e && !strcmp(e, "shader") ? 2 : e && *e == '0' ? 1 : e && *e == '1' ? 0 : llpc ? 2 : 0;
+        mode = e && !strcmp(e, "shader") ? 2 : e && *e == '0' ? 1 : e && *e == '1' ? 0 : llpc ? 1 : 0;
     }
     if (!mode || !ex->pipe.depth_clamp) return 0;
     const VkExecTarget *z = &ex->depth;
