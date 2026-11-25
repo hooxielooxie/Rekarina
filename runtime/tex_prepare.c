@@ -215,10 +215,10 @@ static int one_desc(const nvn_texdesc *dd, const uint8_t *storage, uint64_t ssiz
     for (uint32_t s = umax(umax(w0, h0), dep); s > 1; s >>= 1) most++;
     if (levels > most) levels = most;
     uint64_t hash = vk_texture_content_hash(storage, ssize);
-    snprintf(j->path, sizeof j->path, "%s/%016llx-%x-%ux%ux%u-%ux%u.bc3", dir, (unsigned long long)hash, (unsigned)d.format,
-             d.width, d.height, d.depth, levels, layers);
+    snprintf(j->path, sizeof j->path, "%s/%016llx-%x-%ux%ux%u-%ux%u.%s", dir, (unsigned long long)hash, (unsigned)d.format,
+             d.width, d.height, d.depth, levels, layers, vk_astc_bc7() ? "bc7" : "bc3");
     j->check = plat_file_exists(j->path);
-    j->bc1_ok = rt_knob("TEX_BC1", "1") != 0;
+    j->bc1_ok = rt_knob("TEX_BC1", "1") != 0 && !vk_astc_bc7();   // BC7 keeps opaque textures BC7 (vk_astc.c)
     if (!j->check && j->bc1_ok) {   // kept as BC1 (opaque): the same name with .bc1
         size_t pl = strlen(j->path);
         j->path[pl - 1] = '1';
@@ -297,7 +297,7 @@ static void run_count_disk(TxRun *x) {
     const char *mb = cfg_get("REKARINA_TEX_CACHE_MB");
     disk_limit = (int64_t)(mb && atoi(mb) >= 256 ? atoi(mb) : 14336) << 20;
     disk_bytes = 0;
-    plat_file_list(x->dir, ".bc3", count_one, (void *)x->dir);
+    plat_file_list(x->dir, vk_astc_bc7() ? ".bc7" : ".bc3", count_one, (void *)x->dir);
     plat_file_list(x->dir, ".bc1", count_one, (void *)x->dir);
 }
 

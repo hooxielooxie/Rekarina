@@ -21,6 +21,7 @@
 
 #include "astc_decode_spv.h"
 #include "bc3_encode_spv.h"
+#include "bc7_encode_spv.h"
 #include "cfg.h"
 #include "host.h"
 #include "tex.h"
@@ -104,7 +105,8 @@ static struct {
     VkDescriptorSetLayout dsl;
     VkPipelineLayout layout;
     VkPipeline pipe;
-    VkPipeline bc_pipe;           // the BC3 encoder (REKARINA_ASTC_BC): the decoder's layout, bindings 0 and 1
+    VkPipeline bc_pipe;           // the BC3 or BC7 encoder (REKARINA_ASTC_BC): the decoder's layout, bindings 0 and 1
+    int bc7;                      // 1: the encoder writes BC7 (REKARINA_ASTC_BC7), images are BC7
     int bc;                       // 1: ASTC images are BC3 (vk_astc_bc)
     PFN_vkCmdPushDescriptorSetKHR push;
     VkBuffer tab;                 // device-local copy of the tables
@@ -325,8 +327,21 @@ static int create_bc_pipeline(VkCtx *c) {
         rt_log("vk: REKARINA_ASTC_BC: the device does not sample BC3; ASTC stays RGBA8");
         return 0;
     }
-    VkShaderModuleCreateInfo mi = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof bc3_encode_spv,
-                                   .pCode = bc3_encode_spv};
+    // REKARINA_ASTC_BC7 = auto (default) | 0 | 1: BC7 instead of BC3, the same 8 bits a texel. BC3's colour has four
+    // steps between its endpoints (BC1's), which turned smooth surfaces and normal maps into 4x4 terraces (reflections
+    // on the key-items marble, 2026-11-25); BC7 has sixteen (bc7_encode.comp). Opaque textures then stay BC7, where BC3
+    // made them BC1 at 4 bits a texel (vk_texture.c bc1_on): auto takes BC7 where the largest device-local heap has
+    // 7 GiB or more, and cards with less keep BC3 and BC1 for their memory.
+    const char *e7 = cfg_get("REKARINA_ASTC_BC7");
+    int want7 = e7 && *e7 && strcmp(e7, "auto") ? *e7 != '0' : vram >= (7ull << 30);
+    VkFormatProperties p7;
+    vkGetPhysicalDeviceFormatProperties(c->phys, VK_FORMAT_BC7_SRGB_BLOCK, &p7);
+    G.bc7 = want7 && (p7.optimalTilingFeatures & need) == need;
+    rt_log("vk: ASTC textures are encoded to %s (REKARINA_ASTC_BC7%s)", G.bc7 ? "BC7" : "BC3",
+           want7 && !G.bc7 ? ": the device does not sample BC7" : "");
+    VkShaderModuleCreateInfo mi = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                                   .codeSize = G.bc7 ? sizeof bc7_encode_spv : sizeof bc3_encode_spv,
+                                   .pCode = G.bc7 ? bc7_encode_spv : bc3_encode_spv};
     VkShaderModule m = VK_NULL_HANDLE;
     if (vkCreateShaderModule(c->device, &mi, NULL, &m) != VK_SUCCESS) return 0;
     VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
@@ -402,6 +417,15 @@ int vk_astc_gpu(void) {
     int ok = G.pipe != VK_NULL_HANDLE;
     plat_mutex_unlock_shared(&g_lock);
     return ok;
+}
+
+int vk_astc_bc7(void) {   // the BC encoder writes BC7 (vk_formats.c, the texture cache's .bc7 files)
+    VkCtx *c = vk_ctx();
+    if (!c || vk_astc_mode() != VK_ASTC_GPU) return 0;
+    plat_mutex_lock_shared(&g_lock);
+    int on = G.dev == c->device && G.bc && G.bc7;
+    plat_mutex_unlock_shared(&g_lock);
+    return on;
 }
 
 int vk_astc_bc(void) {

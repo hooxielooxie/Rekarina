@@ -3781,7 +3781,7 @@ static int tex_cache_warm_one(const char *name, void *ctx) {
 // REKARINA_TEX_BC1=0: no BC1 image and no .bc1 file written (the files there are left alone).
 static int bc1_on(void) {
     static int on = -1;
-    if (on < 0) on = rt_knob("TEX_BC1", "1");
+    if (on < 0) on = rt_knob("TEX_BC1", "1") && !vk_astc_bc7();   // BC7 keeps opaque textures BC7 (vk_astc.c)
     return on;
 }
 static uint64_t *bc1_tab;   // open addressing, 0 = empty; filled before the first texture is made, read-only after
@@ -3842,7 +3842,7 @@ static int is_bc1(const Tex *e) {
 
 static void tex_cache_scan(void *arg) {
     TexCacheScan s = {.dir = arg, .limit = tc_limit};
-    plat_file_list(s.dir, ".bc3", tex_cache_count, &s);
+    plat_file_list(s.dir, vk_astc_bc7() ? ".bc7" : ".bc3", tex_cache_count, &s);
     plat_file_list(s.dir, ".bc1", tex_cache_count, &s);
     __atomic_store_n(&tc_disk, s.total, __ATOMIC_RELEASE);
     rt_log("vk: texture cache: %d textures, %.2f GiB of at most %.2f%s", s.files, s.total / 1073741824.0,
@@ -3874,7 +3874,7 @@ static void tex_cache_scan(void *arg) {
         w.t0 = plat_now_ns();
         w.slow = -1;   // not judged: at background priority it holds up none of the game's reads, a hard disk's either
     }
-    plat_file_list(s.dir, ".bc3", tex_cache_warm_one, &w);
+    plat_file_list(s.dir, vk_astc_bc7() ? ".bc7" : ".bc3", tex_cache_warm_one, &w);
     if (w.done < w.limit && w.slow <= 0) plat_file_list(s.dir, ".bc1", tex_cache_warm_one, &w);
     free(w.buf);
     rt_log("vk: texture cache: %d files, %.2f GiB, read into the system's file cache in %.1f s%s", w.files,
@@ -3915,7 +3915,7 @@ static const char *tex_cache_dir(void) {
 static void tex_cache_path(char *out, size_t n, const Tex *e, uint64_t hash, uint32_t levels, uint32_t layers) {
     const nvn_texdesc *d = &e->t.d;
     snprintf(out, n, "%s/%016llx-%x-%ux%ux%u-%ux%u.%s", tex_cache_dir(), (unsigned long long)hash, (unsigned)d->format,
-             d->width, d->height, d->depth, levels, layers, is_bc1(e) ? "bc1" : "bc3");
+             d->width, d->height, d->depth, levels, layers, is_bc1(e) ? "bc1" : vk_astc_bc7() ? "bc7" : "bc3");
 }
 
 // The reaper thread, after the GPU wrote the blocks: to a file of its own name first, then renamed, so a reader never
@@ -4301,7 +4301,7 @@ static int ts_cache_file(const tex_t *t, uint64_t hash, char *path, size_t n, ui
         total += (uint64_t)layers * vk_astc_bc_bytes(mip(d->width, lv), one_d ? 1 : mip(d->height, lv), is3d ? mip(d->depth, lv) : 1);
     int bc1 = bc1_has(bc1_key(hash, (unsigned)d->format, d->width, d->height, d->depth, levels, layers));   // bc1_choose's
     snprintf(path, n, "%s/%016llx-%x-%ux%ux%u-%ux%u.%s", dir, (unsigned long long)hash, (unsigned)d->format, d->width,
-             d->height, d->depth, levels, layers, bc1 ? "bc1" : "bc3");
+             d->height, d->depth, levels, layers, bc1 ? "bc1" : vk_astc_bc7() ? "bc7" : "bc3");
     *bytes = bc1 ? total / 2 : total;
     return 1;
 }
