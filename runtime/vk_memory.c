@@ -1112,6 +1112,18 @@ static int resolve_check_on(void) {
 
 static int resolve_locked(uint64_t addr, uint64_t size, VkMemSpan *out);
 
+// DEBUG-POOLWITNESS (vk_texture.c texture_census): the imported pool whose GPU range holds addr (its record as an
+// identity, NULL: none) and its size; nothing is noted for the pool.
+void *vk_mem_pool_at(uint64_t addr, uint64_t *size) {
+    void *p = NULL;
+    plat_mutex_lock_shared(&pool_lock);
+    const pidx_ent *e = pidx_find(&pool_index, (uintptr_t)addr, 1);
+    PoolRec *r = e ? e->buf : NULL;
+    if (r && r->kind == POOL_IMPORT) p = r, *size = r->size;
+    plat_mutex_unlock_shared(&pool_lock);
+    return p;
+}
+
 int vk_mem_resolve(uint64_t addr, uint64_t size, VkMemSpan *out) {
     memset(out, 0, sizeof *out);
     uint64_t g = __atomic_load_n(&pool_gen, __ATOMIC_ACQUIRE), end = addr + size;

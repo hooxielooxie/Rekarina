@@ -3148,6 +3148,47 @@ static void texture_census(uint64_t frame) {   // tex_lock held
                   bc1_made_bytes / M, 2 * bc1_made_bytes / M, (unsigned long long)bc1_redone, bc1_nfailed, (long long)bc1_written,
                   (long long)bc1_refilled);
     rt_log("%s", line);
+    {   // DEBUG-POOLWITNESS: the textures no draw ever bound (read through the pool by a handle, kept while a table
+        // names them), by the game's memory pool their storage lies in and by what the DRAWN textures of that pool say:
+        // some drawn since the scene on screen began (the pool is in use), drawn ones but none since then (a left
+        // map's pool by its witnesses), no drawn texture in the pool at all (nothing to go by).
+        enum { WN = 4096 };
+        static struct { void *pool; uint64_t size, nv_b, last; uint32_t nv_n, dr_n; } *w;
+        if (!w) w = calloc(WN, sizeof *w);
+        if (w) {
+            memset(w, 0, WN * sizeof *w);
+            uint32_t npools = 0, lost = 0;
+            for (uint32_t i = 0; i < by_key.cap; i++) {
+                Tex *e = by_key.vals[i];
+                if (!e || e->released || !e->bytes || e->pub.gpu_owned) continue;
+                void *vk_mem_pool_at(uint64_t addr, uint64_t *size);   // vk_memory.c
+                uint64_t psize = 0;
+                void *pl = vk_mem_pool_at(e->pub.addr, &psize);
+                if (!pl) continue;
+                uint32_t h = (uint32_t)(((uintptr_t)pl >> 4) * 2654435761u) & (WN - 1), k = 0;
+                while (k < WN && w[h].pool && w[h].pool != pl) h = (h + 1) & (WN - 1), k++;
+                if (k == WN) { lost++; continue; }
+                if (!w[h].pool) w[h].pool = pl, w[h].size = psize, npools++;
+                if (e->ever_drawn) { w[h].dr_n++; if (e->draw_frame > w[h].last) w[h].last = e->draw_frame; }
+                else w[h].nv_n++, w[h].nv_b += e->bytes;
+            }
+            uint64_t cn[3] = {0}, cb[3] = {0}, cp[3] = {0}, top_b[3] = {0}, top_sz[3] = {0};
+            for (uint32_t i = 0; i < WN; i++) {
+                if (!w[i].pool || !w[i].nv_n) continue;
+                int c = !w[i].dr_n ? 2 : scene_since && w[i].last < scene_since ? 1 : 0;
+                cn[c] += w[i].nv_n, cb[c] += w[i].nv_b, cp[c]++;
+                if (w[i].nv_b > top_b[c]) top_b[c] = w[i].nv_b, top_sz[c] = w[i].size;
+            }
+            rt_log("mem: textures frame %llu: no draw ever bound, by their memory pool (%u pools hold CPU textures%s): in a "
+                   "pool with a texture drawn since the scene began %llu %.0f MiB in %llu pools (largest %.0f MiB in a pool "
+                   "of %.0f); in a pool whose drawn textures were all last drawn before it %llu %.0f MiB in %llu pools "
+                   "(largest %.0f in %.0f); in a pool without a drawn texture %llu %.0f MiB in %llu pools (largest %.0f in "
+                   "%.0f)", (unsigned long long)frame, npools, lost ? ", table full" : "", (unsigned long long)cn[0],
+                   cb[0] / M, (unsigned long long)cp[0], top_b[0] / M, top_sz[0] / M, (unsigned long long)cn[1], cb[1] / M,
+                   (unsigned long long)cp[1], top_b[1] / M, top_sz[1] / M, (unsigned long long)cn[2], cb[2] / M,
+                   (unsigned long long)cp[2], top_b[2] / M, top_sz[2] / M);
+        }
+    }
 }
 
 // ---- video memory in the minute before a lost device
