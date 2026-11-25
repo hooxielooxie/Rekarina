@@ -1625,6 +1625,24 @@ int vk_mem_commit_tight(void) {
                "REKARINA_COMMIT_TIGHT_MB %lld): %s", v ? "short" : "no longer short", used, limit, proc, (long long)room_mb,
                v ? "what a left map holds in video memory is given back as on a card at its budget"
                  : "a left map's textures and mirrors stay again while the card has room");
+    // The PC's memory itself nearly full (under a twentieth of it, 768 MiB at least, available; until half as much
+    // again is): said in the log at each change and nothing more. The commit above has the page file in it and was
+    // not short when a 16 GB laptop started 2.0.0-rc.5 with 15.3 of its 15.4 GB in use: frames of 423 to 567 ms with
+    // the CPU at 2 % and the GPU at 0 %, the title's music running ahead of its picture, and nothing in the log that
+    // said why. (Not with REKARINA_TEST_RAM_MB, which makes the total smaller and the rest meaningless.)
+    static int ram_low, ram_said, ram_test = -1;
+    if (ram_test < 0) { const char *e = cfg_get("REKARINA_TEST_RAM_MB"); ram_test = e && *e; }
+    float ru, rt, rp;
+    plat_mem_info(&ru, &rt, &rp);
+    if (!ram_test && rt > 0 && ru >= 0) {
+        float line = rt / 20 > 768 ? rt / 20 : 768;
+        int lw = __atomic_load_n(&ram_low, __ATOMIC_RELAXED), l = rt - ru < line * (lw ? 1.5f : 1.0f);
+        __atomic_store_n(&ram_low, l, __ATOMIC_RELAXED);
+        if (l != lw && __atomic_add_fetch(&ram_said, 1, __ATOMIC_RELAXED) <= 16)
+            rt_log("mem: the PC's memory is %s: %.0f of %.0f MiB in use, %.0f available; this process has %.0f MiB of it "
+                   "and %.0f MiB of commit%s", l ? "nearly full" : "no longer nearly full", ru, rt, rt - ru, rp, proc,
+                   l ? " (Windows pages memory out from here on: long frames with the CPU and the GPU idle)" : "");
+    }
     return v;
 }
 
