@@ -97,6 +97,8 @@ typedef struct PoolRec {
     uint64_t *cen;                     // DEBUG-MIRCENSUS: four bitmaps of 64 KiB pieces (cen_get), NULL without the census
     uint64_t *res;                     // the pieces of its mirror that are resident (mres_mark, sparse_need), NULL: all
     uint8_t msparse;                   // its mirror is a sparse buffer with memory per piece ("Partial mirrors")
+    uint32_t mmade;                    // the frame its mirror was made in (mirror_cold_release: a partial one starts anew
+                                       // behind the loading screen of a map change)
     uint8_t res_shift;                 // log2 of the bitmap's piece: 16 for a partial mirror, 21 for DEBUG-PIECES
     VmaAllocation *mpiece;             // msparse: each 64 KiB piece's extent, NULL without memory
     uint8_t *mhead;                    // msparse: 1 at the first piece of an extent (its allocation is freed once)
@@ -4216,7 +4218,7 @@ static void mirror_create(PoolRec *r) {
     nm++;
     plat_mutex_unlock(&pool_lock);
     r->acc_sub = msub;
-    r->use_frame = (uint32_t)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    r->use_frame = r->mmade = (uint32_t)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
     if (!r->msparse) mres_init(r);   // DEBUG-PIECES
     r->mstate = MS_ON;
 #ifdef GAME_NS2
@@ -8326,6 +8328,7 @@ static void hot_demote_pending(void) {   // vk_mem_mirror_begin (replay thread)
 #define MIRROR_LEFT_SCENE 600u
 #define MIRROR_LOAD_FRAMES 30u
 uint64_t vk_texture_scene_since(void);   // vk_texture.c
+uint64_t vk_texture_scene_frame(void);
 int vk_texture_map_leaving(void);
 #define MIRROR_COLD_FRAMES 3600u
 #define MIRROR_COLD_LINE 90
@@ -8356,7 +8359,13 @@ static void mirror_cold_release(void) {   // vk_mem_mirror_begin (replay thread)
     int left_ok = left_on && since && now - since >= MIRROR_LEFT_SCENE, nleft = 0;
     // A partial mirror of a left map goes too (REKARINA_MIRROR_LEFT_SPARSE=0: it keeps its extents, as before): by the
     // "left" rule only, never by the frames rule. On the 4 GB tour the extents of both maps stayed, 220 MiB against 16
-    // at the first stay.
+    // at the first stay. The rule as it stands for whole mirrors found none of them, though (0 of 3,634 mirrors let go
+    // in the tour were partial): the partial ones are the game's large pools, which every map binds, and what a left
+    // map leaves in them is extents under the pieces only it used. So behind the loading screen of a map change that
+    // ends a tight scene every partial mirror made before that loading screen starts anew, bound lately or not: it is
+    // let go, the pool is read in place for MIRROR_RETRY frames, and its next binding makes a partial mirror that
+    // holds the pieces the loading screen and then the next map use.
+    uint32_t last_scene = (uint32_t)vk_texture_scene_frame();
     static int sparse_left = -1;
     if (sparse_left < 0) sparse_left = rt_knob("MIRROR_LEFT_SPARSE", "1") != 0;
     VkBuffer bufs[64];
@@ -8371,7 +8380,8 @@ static void mirror_cold_release(void) {   // vk_mem_mirror_begin (replay thread)
         uint64_t n = r->import_hi - r->import_lo;
         uint32_t uf = __atomic_load_n(&r->use_frame, __ATOMIC_RELAXED), idle = now - uf;
         int left = (left_ok && (int32_t)(uf - since) < 0) ||   // not named since the scene on screen began
-                   (leaving && idle >= MIRROR_LOAD_FRAMES);     // or behind the loading screen of a map change
+                   (leaving && idle >= MIRROR_LOAD_FRAMES) ||   // or behind the loading screen of a map change
+                   (leaving && sparse_left && r->msparse && (int32_t)(r->mmade - last_scene) <= 0);   // anew there
         if (r->mstate != MS_ON || !r->mbuf || (r->msparse && !(left && sparse_left)) ||
             !(left || (on && idle >= MIRROR_COLD_FRAMES)) || r->shader_written || r->wb_sub || r->fl_n || lz_has(r)) {
             i++;

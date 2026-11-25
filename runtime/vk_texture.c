@@ -2893,6 +2893,8 @@ static int left_on(void) {
 }
 // vk_memory.c mirror_cold_release: when the scene on screen began (0: none yet), for the mirrors of a left map.
 uint64_t vk_texture_scene_since(void) { return scene_since; }
+// ... and when a submission last drew a scene (behind a loading screen: when it began), for its partial mirrors.
+uint64_t vk_texture_scene_frame(void) { return __atomic_load_n(&scene_frame, __ATOMIC_RELAXED); }
 // e was not drawn since the scene on screen began, and that scene is COLD_SHORT presents old or more (evict_cold).
 static int tex_left(const Tex *e, uint64_t now) {
     return left_on() && scene_since && e->draw_frame < scene_since && now - scene_since >= COLD_SHORT;
