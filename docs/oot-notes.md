@@ -6018,3 +6018,37 @@ last pair of tours 80.3 / 90.1 / 79.2 fps with 5 / 9 / 27 frames over 25 ms agai
 27 (the Market, the field, the Market; two runs without it differed by 10 fps that hour, so the pair says "no cost
 seen", not "none"). What it gains needs a PC that is really out of memory: a run here cannot stand in for one
 without the whole PC paging. It waits for a tester with 16 GB (`set "REKARINA_COLD_TRIM=auto"`).
+
+## 2026-11-26: an RX 5600 XT on 2.0.0-rc.5: seconds of waiting for pipelines, and requests a full heap refused every frame
+
+A tester's four clips and logs (RX 5600 XT 6 GB, 16 GB, 900p, Half textures, a 60 fps limit; scratch/d/p18,
+gdrive_p18): the woods at 43 to 50 fps with a 1 % low of 4 to 6 and single frames of 1.7 s, video memory 3.3 to 3.8
+of 6.0 GB and the PC's memory 11.1 to 11.4 of 15.9 GB, so neither was short there; then, walking into the woods
+from the forest, frames of 0.4 to 6 s with the CPU at 3 to 25 % and the GPU at 4 to 14 %, the PC's memory up from
+11.6 to 14.9 GB, and the game gone. The log has no last word (the follow-up in Windows' records is newer than rc.5).
+
+**The waits.** The log: 305 pipelines built in play, 200 draws waited 67.4 s in all in four minutes, 55 of them over
+100 ms and 15 over a second; frames of 4.3, 6.6 and 23.1 s. The same PC on 2.0.0-rc.2: 92 waits, 16.6 s, in a longer
+session. rc.5 left the release's seed to its first draw on a card under 7 GiB or a PC under 20 GiB ("seed by use":
+NVIDIA's driver keeps memory for every pipeline built), and counted on the stand-in a draw gets while its pipeline
+builds. That stand-in is the graphics pipeline library, which is off on AMD's RDNA 1 / 2 driver branch (hw_policy
+gpl; the launcher's --warm-libraries builds nothing there either: "0 built" in his log), so there a draw waits or is
+skipped and a one-shot draw always waits, 2 s and more a pipeline on that driver. Now the seed is by use only where
+the library is on (vk_pipeline.c seed_mode); elsewhere it is built whole at the start as before rc.5. What the whole
+seed cost his card on rc.2: 320 MiB of the driver's memory (454 MiB after the entry step against 134) and 463 s of
+the first start after the update; a later start read 10,726 of 11,214 from the pipeline cache in 6.4 s. Checked here
+as a 16 GB PC with the release's seed beside the test keys: the library on, "by use", 4,214 graphics and 594 mesh
+records left; REKARINA_GPL=0, "whole (no stand-in for a building pipeline on this driver)", none left, 6,613 and 492
+built in 158 s.
+
+**The refusals.** At the log's end every frame asked the driver for 128, 64 and 32 MiB of memory type 2 twice (and
+16 MiB, which the line does not print): the card's 1 GiB heap that is both device-local and host-visible was full,
+the allocator asks for a new block at every request that fits none, halves after each refusal and only then takes
+another type; 0.13 to 2.3 ms a call on the replay thread. vk_device.c now remembers a memory type's refusal for
+250 ms (prio_alloc; REKARINA_ALLOC_MEMO=0), until memory goes back to the driver or a request as large succeeds.
+Checked with REKARINA_ALLOC_TEST_REFUSE_TYPE=4 on the RTX (every request of that type refused): the tour ran at
+100 fps and the memo answered. Not checked: an AMD card.
+
+Also his: square depth targets made anew every frame at a new size ("own memory after alias failed", 3 to 16 ms
+each, 400 to 730 ms when the card was full): the pool of 2026-11-25 (REKARINA_SQ_MEM) is newer than his build.
+What ended the game is not known.
