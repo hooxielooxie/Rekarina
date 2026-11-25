@@ -1125,6 +1125,7 @@ static void pub_fill(VkTexImage *p, const TexVkFormat *f, VkImageType type, VkIm
                  : d->target == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY && (flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY
                  : layers > 1 || d->target == NVN_TEXTURE_TARGET_2D_ARRAY || d->target == NVN_TEXTURE_TARGET_2D_MULTISAMPLE_ARRAY
                      ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+    p->cube_ok = (flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) != 0;
     p->alpha_one = f->alpha_one;
     memcpy(p->chan, f->chan, sizeof p->chan);
     p->swz[0] = (uint8_t)d->swizzle_r, p->swz[1] = (uint8_t)d->swizzle_g;
@@ -1153,6 +1154,11 @@ typedef struct {
     int scale, block_views, fb_usage;
     VkImageCreateInfo ci;
 } TexPlan;
+static int cube_arrays_on(void) {   // tex_plan: square 2D arrays of whole cubes made cube compatible (REKARINA_CUBE_ARRAYS)
+    static int on = -1;
+    if (on < 0) on = rt_knob("CUBE_ARRAYS", "1") != 0;
+    return on;
+}
 static int tex_plan(const tex_t *t, int bc1, TexPlan *P) {
     static volatile int32_t n_unmapped, n_unsupported, n_thick;
     VkCtx *c = vk_ctx();
@@ -1225,6 +1231,21 @@ static int tex_plan(const tex_t *t, int bc1, TexPlan *P) {
     if (type == VK_IMAGE_TYPE_2D && layers >= 6 && w == h && samples == 1 &&
         (d->target == NVN_TEXTURE_TARGET_CUBEMAP || d->target == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY))
         flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+    // A square colour 2D array of whole cubes is cube compatible too: OoT keeps its baked environment maps as 2D arrays of
+    // six layers (the key-items screen's: a 128x128 R11G11B10F array of 6 layers, 8 levels) and samples them through
+    // cube samplers, which the console's texture unit allows (the layers are the faces). Without the flag no cube view
+    // of such an image could be made, the slot got a stand-in of zeros, and every surface lit by that map lost its
+    // ambient and reflected light: the stone wall behind the key-items board was black where another port shows it lit
+    // (yayaya, 2026-11-23). Six layers everywhere; more (cube arrays) not on AMD's Windows driver, whose layout of such
+    // images broke terrain arrays (above). REKARINA_CUBE_ARRAYS=0: as before.
+    if (type == VK_IMAGE_TYPE_2D && w == h && samples == 1 && !ds && d->target == NVN_TEXTURE_TARGET_2D_ARRAY &&
+        layers >= 6 && layers % 6 == 0 && (layers == 6 || !hw_pol.amd_prop) && cube_arrays_on()) {
+        static volatile int32_t n_cube_arrays;
+        flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+        if (plat_inc32(&n_cube_arrays) <= 4)
+            rt_log("vk: a %ux%u 2D array of %u layers (format %#x, %u levels) is made cube compatible: shaders may sample it "
+                   "as a cube (REKARINA_CUBE_ARRAYS)", w, h, layers, d->format, umax(d->levels, 1));
+    }
     // NVN renders into a 3D texture slice by slice (a view's min layer is the depth plane, nvn_mtl.m), e.g. the
     // grading LUT of the menu background blur. Vulkan needs a 2D view of the slice for that.
     if (type == VK_IMAGE_TYPE_3D && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;

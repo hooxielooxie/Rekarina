@@ -736,7 +736,8 @@ static int sampled_view_setup(const VkTexImage *img, const view_t *v, int hv, ui
     case VK_IMAGE_VIEW_TYPE_3D: ok = img->type == VK_IMAGE_TYPE_3D; break;
     case VK_IMAGE_VIEW_TYPE_CUBE:
     case VK_IMAGE_VIEW_TYPE_CUBE_ARRAY:
-        ok = img->type == VK_IMAGE_TYPE_2D && (img->view_type == VK_IMAGE_VIEW_TYPE_CUBE || img->view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY);
+        ok = img->type == VK_IMAGE_TYPE_2D && (img->view_type == VK_IMAGE_VIEW_TYPE_CUBE || img->view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY ||
+                                               img->cube_ok);   // a 2D array of whole cubes (vk_texture.c tex_plan)
         break;
     default: ok = img->type == VK_IMAGE_TYPE_2D; break;
     }
