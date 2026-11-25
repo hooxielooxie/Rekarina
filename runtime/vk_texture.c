@@ -3056,7 +3056,15 @@ static int tex_left(const Tex *e, uint64_t now) {
 // the HUD) is made again in the arrival's unshown frames, as every texture of the next map is. A card that was not
 // tight keeps everything, as before. Tight is also a scene during which the system's memory commit was short
 // (vk_memory.c vk_mem_commit_tight): there the card may have room and the PC has none.
+// Tight is also a scene that left less room under the budget than a map's arrival takes (LOAD_ALL_ROOM_MB,
+// REKARINA_LOAD_ALL_ROOM_MB; 0: the line alone). The line asked how full the card was, not whether the next map fits:
+// a 6 GB card's scene at 3,904 of 4,910 MiB (80 %) kept everything, the next part of the town added 1.4 GiB on top
+// (5,369 MiB, 109 % of the budget), the evictions of the next forty seconds only left holes in the allocator's blocks
+// (0.9 to 1.5 GiB of them), and the device was lost at the next loading screen (2.0.0-rc.5, 2026-11-25). Of 34 loss
+// logs read that day, 28 had video memory over the budget in their last minute. The heaviest arrivals seen add 1.3 to
+// 1.45 GiB, so a scene with less than 1.5 GiB of room is one whose map goes behind its loading screen.
 #define LOAD_ALL_LINE 90
+#define LOAD_ALL_ROOM_MB 1536
 #define LOAD_ALL_HOLD_MS 125
 __attribute__((weak)) int oot_map_loading(void) { return -1; }   // oot_warp.c; a game without the flag: never
 static uint64_t tight_frame;        // gfx_counters.frames at the last sweep with a scene on screen that found it tight
@@ -3474,7 +3482,14 @@ static void sweep_pressure_(int no_scene) {   // tex_lock held
     // "The map behind a loading screen goes whole" (above evict_cold)
     int ctight = tex_evict && vk_mem_commit_tight();
     if (ctight && !full) park_trim(1ull << 62);   // and the image cache keeps nothing, as at a full budget
-    if (!no_scene && ((exact && budget && used > budget / 100 * LOAD_ALL_LINE) || ctight))
+    static int64_t room_mb = -1;
+    if (room_mb < 0) {
+        const char *e = cfg_get("REKARINA_LOAD_ALL_ROOM_MB");
+        room_mb = e && *e ? atoll(e) : LOAD_ALL_ROOM_MB;
+        if (room_mb < 0) room_mb = 0;
+    }
+    if (!no_scene && ((exact && budget && (used > budget / 100 * LOAD_ALL_LINE || used + ((uint64_t)room_mb << 20) > budget)) ||
+                      ctight))
         __atomic_store_n(&tight_frame, __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
     int leaving = no_scene && tex_evict && vk_texture_map_leaving();
     {
