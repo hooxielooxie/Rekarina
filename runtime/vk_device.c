@@ -593,6 +593,33 @@ static VKAPI_ATTR VkResult VKAPI_CALL timed_alloc(VkDevice d, const VkMemoryAllo
     return r;
 }
 
+// Memory priorities: every vkAllocateMemory of the allocator goes through this where the extension is on. The allocator
+// passes an allocation's own priority field for dedicated memory and a pool's for its blocks, and that field is 0 (the
+// lowest there is) wherever the code that allocates never named one, which is most of it: those get the Vulkan
+// default, 0.5. The sums by class (bytes ever allocated, not what is held) go to the log at every further 2 GiB.
+static VKAPI_ATTR VkResult VKAPI_CALL timed_alloc(VkDevice d, const VkMemoryAllocateInfo *i, const VkAllocationCallbacks *a,
+                                                  VkDeviceMemory *m);
+static VKAPI_ATTR VkResult VKAPI_CALL prio_alloc(VkDevice d, const VkMemoryAllocateInfo *i, const VkAllocationCallbacks *a,
+                                                 VkDeviceMemory *m) {
+    static uint64_t sum[4], said;   // frame, geometry, default, texture
+    for (VkBaseOutStructure *s = (VkBaseOutStructure *)i->pNext; s; s = s->pNext) {
+        if (s->sType != VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT) continue;
+        VkMemoryPriorityAllocateInfoEXT *p = (VkMemoryPriorityAllocateInfoEXT *)s;
+        if (p->priority <= 0.0f) p->priority = 0.5f;
+        int k = p->priority >= VK_PRIO_FRAME ? 0 : p->priority >= VK_PRIO_GEOMETRY ? 1 : p->priority > VK_PRIO_TEXTURE ? 2 : 3;
+        __atomic_fetch_add(&sum[k], i->allocationSize, __ATOMIC_RELAXED);
+        break;
+    }
+    uint64_t all = 0, v[4];
+    for (int k = 0; k < 4; k++) all += v[k] = __atomic_load_n(&sum[k], __ATOMIC_RELAXED);
+    uint64_t was = __atomic_load_n(&said, __ATOMIC_RELAXED);
+    if (all >> 31 > was && __atomic_compare_exchange_n(&said, &was, all >> 31, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        rt_log("vk: memory allocated so far by priority: frame %llu, geometry %llu, default %llu, textures %llu MiB",
+               (unsigned long long)(v[0] >> 20), (unsigned long long)(v[1] >> 20), (unsigned long long)(v[2] >> 20),
+               (unsigned long long)(v[3] >> 20));
+    return sec_on ? timed_alloc(d, i, a, m) : vkAllocateMemory(d, i, a, m);
+}
+
 static int create_device(void) {
     uint32_t ne = 0;
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, NULL);
@@ -691,6 +718,7 @@ static int create_device(void) {
     // blocks at the default.
     if (rt_knob("MEM_PRIORITY", "1") && has_ext(ep, ne, VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME) && n_ext < sizeof ext / sizeof *ext) {
         g_vk.has_memory_priority = 1;
+        rt_log("vk: video memory allocations carry priorities (VK_EXT_memory_priority, REKARINA_MEM_PRIORITY)");
         ext[n_ext++] = VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME;
         CHAIN(mprio, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT);
     }
@@ -978,7 +1006,7 @@ static int create_device(void) {
 
     sec_init();
     static VmaVulkanFunctions vma_fn;
-    vma_fn.vkAllocateMemory = sec_on ? timed_alloc : NULL;   // REKARINA_SECTIONS: VMA's vkAllocateMemory is timed
+    vma_fn.vkAllocateMemory = g_vk.has_memory_priority ? prio_alloc : sec_on ? timed_alloc : NULL;   // REKARINA_SECTIONS: VMA's vkAllocateMemory is timed
     // Blocks of 16 MiB (REKARINA_VMA_BLOCK_MB; the allocator's own default is 256): a block goes back to the system only
     // when nothing is left in it, and the textures of a map the player left (vk_texture.c evict_cold) were made
     // together, so they empty small blocks whole where they left a quarter-gigabyte block a tenth full: after four
@@ -1017,7 +1045,7 @@ static int create_device(void) {
                                           (g_vk.has_memory_budget ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0) |
                                           (g_vk.has_memory_priority ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_PRIORITY_BIT : 0),
                                  .pDeviceMemoryCallbacks = vk_headroom_callbacks(),
-                                 .pVulkanFunctions = sec_on ? &vma_fn : NULL};
+                                 .pVulkanFunctions = vma_fn.vkAllocateMemory ? &vma_fn : NULL};
     if ((r = vmaCreateAllocator(&ai, &g_vk.vma)) != VK_SUCCESS) { rt_log("vk: vmaCreateAllocator failed (%d)", (int)r); return 0; }
     {   // DEBUG-VRAMHOG: REKARINA_VRAM_HOG_MB=<n> takes that much device memory away for the life of the process, to see
         // the port on a card with less VRAM (dedicated 256 MiB buffers, never used)

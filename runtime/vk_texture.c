@@ -517,7 +517,7 @@ static VmaPool tex_gen_pool(VkCtx *c, uint32_t t) {   // texture lock held (crea
     if (ngenp == 64) return NULL;   // 64 generations still holding textures: VMA's default pools
     const char *bm = cfg_get("REKARINA_VMA_BLOCK_MB");
     int mb = bm && atoi(bm) >= 16 ? atoi(bm) : 16;
-    VmaPoolCreateInfo pi = {.memoryTypeIndex = t, .blockSize = (VkDeviceSize)mb << 20};
+    VmaPoolCreateInfo pi = {.memoryTypeIndex = t, .blockSize = (VkDeviceSize)mb << 20, .priority = VK_PRIO_TEXTURE};
     VmaPool p;
     if (vmaCreatePool(c->vma, &pi, &p) != VK_SUCCESS) return NULL;
     genp[ngenp++] = (typeof(genp[0])){p, map_gen, (uint8_t)t};
@@ -551,7 +551,7 @@ static VmaPool tex_pool_for(VkCtx *c, uint32_t type_bits) {
     if (!(p = tex_vma_pool[t])) {
         const char *bm = cfg_get("REKARINA_VMA_BLOCK_MB");
         int mb = bm && atoi(bm) >= 16 ? atoi(bm) : 16;
-        VmaPoolCreateInfo pi = {.memoryTypeIndex = t, .blockSize = (VkDeviceSize)mb << 20};
+        VmaPoolCreateInfo pi = {.memoryTypeIndex = t, .blockSize = (VkDeviceSize)mb << 20, .priority = VK_PRIO_TEXTURE};
         if (vmaCreatePool(c->vma, &pi, &p) != VK_SUCCESS) p = NULL;
         else {
             __atomic_store_n(&tex_vma_pool[t], p, __ATOMIC_RELEASE);

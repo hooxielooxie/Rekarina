@@ -514,6 +514,7 @@ int vk_mem_resolve(uint64_t addr, uint64_t size, VkMemSpan *out);   // 1 when al
 int vk_mem_live(uint64_t addr, uint64_t size, VkMemSpan *out);      // the same without asking for the range's buffer
 // Memory priorities (vk_device.c "Memory priorities"): what an allocation's VmaAllocationCreateInfo.priority or a
 // pool's takes. Read where the allocator has the extension; a no-op without it.
+// An allocation that names none gets the Vulkan default, 0.5 (vk_device.c prio_alloc), not the 0 of its zeroed field.
 #define VK_PRIO_FRAME 1.0f      // drawn into or read by every frame: render targets, the frame's pools, shadow maps
 #define VK_PRIO_GEOMETRY 0.9f   // the mirrors: vertex, index and uniform data of what is on screen
 #define VK_PRIO_TEXTURE 0.25f   // a texture the CPU provided (the game's files): it can be made again and waits in RAM
