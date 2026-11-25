@@ -1282,96 +1282,155 @@ void mem_kernel_free(void *p, uint64_t size) {
 // the card then). Windows takes such pages only when the PC has run out, and then from every program at once while
 // the next map waits for the page file: a 16 GB laptop sat at 15.0 to 15.3 of 15.4 GB with frames of 27 to 122 ms in
 // play and of half a second at the title (2.0.0-rc.5).
-// So while the PC is short of memory (under a quarter of it, 4 GiB at most, available; until half as much again is),
-// a thread walks the heap and the alias region in 2 MiB pieces every 2 s and takes the resident ones out of the
-// working set, 256 MiB a pass (plat_mem_trim: contents kept, the system writes them to the page file when it likes
-// and has the memory to hand out from then on). A piece that is in use comes back by itself at its next touch, from
-// memory, and is left alone for twice as long each time it does (4 s up to 17 minutes), so what the frame works with
-// settles in the working set and what only lies there stays out. Nothing changes what any page holds.
+// So while the PC is short of memory (under a quarter of it, 4 GiB at most, available; until half as much again is)
+// a thread takes resident memory out of the working set (plat_mem_trim: contents kept, the system writes the pages
+// to the page file when it likes and has them to hand out from then on; a page that is used after all comes back at
+// that touch, from memory). Two kinds, and nothing a frame reads while the game is played:
+// - Texture storage, every 2 s: the pools the texture code alone reads (vk_mem_cold_pools), 256 MiB a pass. One that
+//   came back (a texture made again from its source) waits twice as long each time.
+// - Everything, once when a loading screen comes up: the heap and the alias region in 2 MiB pieces. What the
+//   loading and the game's own threads use comes back behind the screen; the pieces seen back within 20 s are the
+//   ones in use and sit out the next 2, 4, 8... loading screens, so the working core settles and is left alone.
+// The first form of this walked all of it every 2 s in play and cost 5 to 9 % of the frame rate with frames over 25 ms
+// three to five times as many (the Market and the field, 2026-11-26): pieces a frame reads were taken again and
+// again. Nothing here changes what any page holds.
 // REKARINA_COLD_TRIM=1: always (a test on a PC with room); 0: never. REKARINA_COLD_TRIM_MB: the line.
 #define COLD_CHUNK (2ull << 20)
-#define COLD_PASS_MS 2000
-#define COLD_BUDGET 128           // pieces taken a pass: 256 MiB
-#define COLD_SAMPLES 4
-#define COLD_BACK_MAX 9
+#define COLD_TICK_MS 250
+#define COLD_PASS_TICKS 8         // the pools' pass and the look at what came back: every 2 s
+#define COLD_POOL_MB 256          // texture storage taken a pass
+#define COLD_WATCH 10             // passes after a loading screen's sweep in which a piece back in use is seen
+#define COLD_BACK_MAX 6
+#define COLD_POOLS 8192
 static volatile int cold_stop;
+__attribute__((weak)) uint32_t vk_mem_cold_pools(uint64_t *lo, uint64_t *size, uint32_t max) {
+    (void)lo, (void)size, (void)max;
+    return 0;
+}
 
-static void cold_take(uint64_t a) {   // the piece at a: whole, or run by run of its resident pages when it has holes
-    if (plat_mem_trim(a, COLD_CHUNK)) return;
+// [a, a + n): whole, or run by run of its resident pages when it has holes (512 pages at most)
+static void cold_take(uint64_t a, uint64_t n) {
+    if (plat_mem_trim(a, n) || n > COLD_CHUNK) return;
     static uint64_t pg[512];
     static uint8_t in[512];
-    for (uint32_t i = 0; i < 512; i++) pg[i] = a + ((uint64_t)i << 12);
-    if (!plat_mem_resident(pg, 512, in)) return;
-    for (uint32_t i = 0; i < 512;) {
+    uint32_t k = (uint32_t)(n >> 12);
+    for (uint32_t i = 0; i < k; i++) pg[i] = a + ((uint64_t)i << 12);
+    if (!plat_mem_resident(pg, k, in)) return;
+    for (uint32_t i = 0; i < k;) {
         if (!in[i]) { i++; continue; }
         uint32_t j = i;
-        while (j < 512 && in[j]) j++;
+        while (j < k && in[j]) j++;
         plat_mem_trim(pg[i], (uint64_t)(j - i) << 12);
         i = j;
     }
 }
 
+typedef struct { uint64_t lo; uint32_t due; uint8_t st, back; } ColdPool;   // by the pool's address (open addressing)
+
 static void cold_main(void *arg) {
     (void)arg;
     plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);
     const char *e = cfg_get("REKARINA_COLD_TRIM"), *lm = cfg_get("REKARINA_COLD_TRIM_MB");
-    int force = e && *e == '1', active = 0, said = 0;
+    int force = e && *e == '1', active = 0, said = 0, was_loading = 0, watch = 0;
     uint32_t nheap = (uint32_t)(L.heap.size / COLD_CHUNK), nall = nheap + (uint32_t)(L.alias.size / COLD_CHUNK);
-    uint8_t *st = calloc(nall, 1), *back = calloc(nall, 1), *got = malloc((size_t)nall * COLD_SAMPLES);
-    uint32_t *due = calloc(nall, sizeof *due), *who = malloc((size_t)nall * COLD_SAMPLES * sizeof *who);
-    uint64_t *pg = malloc((size_t)nall * COLD_SAMPLES * sizeof *pg);
-    if (!st || !back || !got || !due || !who || !pg) return;
-    uint64_t taken = 0, returned = 0;
-    for (uint32_t pass = 1; !cold_stop; pass++) {
-        plat_sleep_ms(COLD_PASS_MS);
-        float used, total, proc;
-        plat_mem_info(&used, &total, &proc);
-        if (total <= 0 || used < 0) continue;
-        float line = lm && *lm ? (float)atof(lm) : total / 4 < 4096 ? total / 4 : 4096;
-        int was = active;
-        active = force || total - used < line * (was ? 1.5f : 1.0f);
-        if (active != was && said < 16) {
-            said++;
-            rt_log("mem: cold memory %s: the PC has %.0f of %.0f MiB in use, this process %.0f MiB of it (the line: under "
-                   "%.0f MiB available); taken so far %llu MiB, pieces that came back %llu (REKARINA_COLD_TRIM)",
-                   active ? "is given back from here on" : "stays again", used, total, proc, line,
-                   (unsigned long long)(taken * 2), (unsigned long long)returned);
+    uint8_t *st = calloc(nall, 1), *back = calloc(nall, 1), *got = malloc((size_t)nall * 2);
+    uint32_t *due = calloc(nall, sizeof *due), *who = malloc((size_t)nall * 2 * sizeof *who);
+    uint64_t *pg = malloc((size_t)nall * 2 * sizeof *pg);
+    ColdPool *ht = calloc(COLD_POOLS * 2, sizeof *ht);
+    uint64_t *plo = malloc(COLD_POOLS * sizeof *plo), *psz = malloc(COLD_POOLS * sizeof *psz);
+    if (!st || !back || !got || !due || !who || !pg || !ht || !plo || !psz) return;
+    uint64_t sweep_mb = 0, pool_mb = 0, returned = 0, pool_returned = 0;
+    uint32_t sweeps = 0, pass = 0, ht_n = 0;
+    float used = 0, total = 0, proc = 0;
+    for (uint32_t tick = 1; !cold_stop; tick++) {
+        plat_sleep_ms(COLD_TICK_MS);
+        int do_pass = tick % COLD_PASS_TICKS == 0;
+        if (do_pass) {
+            plat_mem_info(&used, &total, &proc);
+            if (total <= 0 || used < 0) continue;
+            float line = lm && *lm ? (float)atof(lm) : total / 4 < 4096 ? total / 4 : 4096;
+            int was = active;
+            active = force || total - used < line * (was ? 1.5f : 1.0f);
+            if (active != was && said < 16) {
+                said++;
+                rt_log("mem: cold memory %s: the PC has %.0f of %.0f MiB in use, this process %.0f MiB of it (the line: "
+                       "under %.0f MiB available); taken so far: texture storage %llu MiB, at %u loading screens %llu MiB "
+                       "(REKARINA_COLD_TRIM)", active ? "is given back from here on" : "stays again", used, total, proc,
+                       line, (unsigned long long)pool_mb, sweeps, (unsigned long long)sweep_mb);
+            }
+            pass++;
         }
+        int loading = perf_scene_frames_ago() >= 30;
+        int edge = loading && !was_loading;
+        was_loading = loading;
         if (!active) continue;
-        // the pieces' sample pages: the heap up to its size, the alias region where a sample page is mapped
-        uint32_t n = 0;
-        uint64_t hs = heap_size / COLD_CHUNK;
-        for (uint32_t c = 0; c < nheap && c < hs; c++)
-            for (uint32_t k = 0; k < COLD_SAMPLES; k++)
-                who[n] = c, pg[n++] = L.heap.base + c * COLD_CHUNK + ((64ull + 128 * k) << 12);
-        for (uint32_t c = 0; c < nall - nheap; c++)
-            for (uint32_t k = 0; k < COLD_SAMPLES; k++) {
-                uint64_t p = (uint64_t)c * 512 + 64 + 128 * k;
-                if (alias_pages[p]) who[n] = nheap + c, pg[n++] = L.alias.base + (p << 12);
+        if (edge || (do_pass && watch)) {
+            // two sample pages of each piece: the heap up to its size, the alias region where a sample is mapped
+            uint32_t n = 0;
+            uint64_t hs = heap_size / COLD_CHUNK;
+            for (uint32_t c = 0; c < nheap && c < hs; c++)
+                for (uint32_t k = 0; k < 2; k++) who[n] = c, pg[n++] = L.heap.base + c * COLD_CHUNK + ((128ull + 256 * k) << 12);
+            for (uint32_t c = 0; c < nall - nheap; c++)
+                for (uint32_t k = 0; k < 2; k++) {
+                    uint64_t p = (uint64_t)c * 512 + 128 + 256 * k;
+                    if (alias_pages[p]) who[n] = nheap + c, pg[n++] = L.alias.base + (p << 12);
+                }
+            if (n && !plat_mem_resident(pg, n, got)) {
+                rt_log("mem: cold memory: the working set cannot be asked here; nothing is given back");
+                return;
             }
-        if (!n || !plat_mem_resident(pg, n, got)) {
-            if (!n) continue;
-            rt_log("mem: cold memory: the working set cannot be asked here; nothing is given back");
-            return;
-        }
-        uint32_t left = COLD_BUDGET;
-        for (uint32_t i = 0; i < n;) {
-            uint32_t c = who[i], s = 0, r = 0;
-            for (; i < n && who[i] == c; i++) s++, r += got[i];
-            if (st[c]) {   // taken before: back in use when half its samples are resident again
-                if (r * 2 < s) continue;
-                st[c] = 0, returned++;
-                if (back[c] < COLD_BACK_MAX) back[c]++;
-                due[c] = pass + (1u << back[c]);
+            if (edge) sweeps++, watch = COLD_WATCH;
+            else watch--;
+            for (uint32_t i = 0; i < n;) {
+                uint32_t c = who[i], r = 0;
+                for (; i < n && who[i] == c; i++) r += got[i];
+                if (st[c] && r) {   // taken at a sweep and here again: in use
+                    st[c] = 0, returned++;
+                    if (back[c] < COLD_BACK_MAX) back[c]++;
+                    due[c] = sweeps + (1u << back[c]);
+                }
+                if (!edge || !r || sweeps < due[c]) continue;
+                cold_take(c < nheap ? L.heap.base + c * COLD_CHUNK : L.alias.base + (uint64_t)(c - nheap) * COLD_CHUNK, COLD_CHUNK);
+                st[c] = 1, sweep_mb += 2;
             }
-            if (!r || pass < due[c] || !left) continue;
-            cold_take(c < nheap ? L.heap.base + c * COLD_CHUNK : L.alias.base + (uint64_t)(c - nheap) * COLD_CHUNK);
-            st[c] = 1, taken++, left--;
+            if (!watch)   // what stayed out is cold and done with: only a piece seen back counts as in use
+                for (uint32_t c = 0; c < nall; c++) st[c] = 0;
         }
-        if (pass % 150 == 0)
-            rt_log("mem: cold memory: %llu MiB taken out of the working set so far, %llu pieces came back; the PC %.0f of "
-                   "%.0f MiB in use, this process %.0f MiB", (unsigned long long)(taken * 2), (unsigned long long)returned,
-                   used, total, proc);
+        if (do_pass && !loading) {
+            uint32_t np = vk_mem_cold_pools(plo, psz, COLD_POOLS), n = 0;
+            for (uint32_t i = 0; i < np; i++) {
+                uint64_t a = (plo[i] + 0xfff) & ~0xfffull, b = (plo[i] + psz[i]) & ~0xfffull;
+                plo[i] = a, psz[i] = b > a ? b - a : 0;
+                pg[n++] = a, pg[n++] = a + ((psz[i] / 2) & ~0xfffull);
+            }
+            if (np && plat_mem_resident(pg, n, got)) {
+                uint64_t left = (uint64_t)COLD_POOL_MB << 20;
+                for (uint32_t i = 0; i < np && left; i++) {
+                    if (!psz[i]) continue;
+                    uint32_t h = (uint32_t)((plo[i] >> 12) * 0x9E3779B1u) & (COLD_POOLS * 2 - 1);
+                    while (ht[h].lo && ht[h].lo != plo[i]) h = (h + 1) & (COLD_POOLS * 2 - 1);
+                    if (!ht[h].lo) {
+                        if (ht_n >= COLD_POOLS) continue;   // the table full: the pools it knows
+                        ht[h].lo = plo[i], ht_n++;
+                    }
+                    int r = got[2 * i] || got[2 * i + 1];
+                    if (ht[h].st && r) {
+                        ht[h].st = 0, pool_returned++;
+                        if (ht[h].back < COLD_BACK_MAX + 3) ht[h].back++;
+                        ht[h].due = pass + (2u << ht[h].back);
+                    }
+                    if (!r || pass < ht[h].due) continue;
+                    for (uint64_t a = plo[i]; a < plo[i] + psz[i]; a += COLD_CHUNK)
+                        cold_take(a, plo[i] + psz[i] - a < COLD_CHUNK ? plo[i] + psz[i] - a : COLD_CHUNK);
+                    ht[h].st = 1, pool_mb += psz[i] >> 20, left = left > psz[i] ? left - psz[i] : 0;
+                }
+            }
+        }
+        if (do_pass && pass % ((rt_trace & RT_TRACE_PERF) ? 15 : 300) == 0)
+            rt_log("mem: cold memory: texture storage %llu MiB taken (%llu pools came back), at %u loading screens %llu MiB "
+                   "(%llu pieces came back); the PC %.0f of %.0f MiB in use, this process %.0f MiB",
+                   (unsigned long long)pool_mb, (unsigned long long)pool_returned, sweeps, (unsigned long long)sweep_mb,
+                   (unsigned long long)returned, used, total, proc);
     }
 }
 
