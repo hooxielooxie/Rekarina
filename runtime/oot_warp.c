@@ -880,6 +880,16 @@ int oot_place_log_now(char *out, size_t n) {
     return 1;
 }
 
+// Whether the game loads a map now ("Sequence_IsLoadingBanc", read by oot_warp_tick): 1 it does, 0 it does not, -1
+// not known (no hero was seen yet, the flag is not there, or the last look is over a second old: the game thread
+// stands). vk_texture.c vk_texture_map_leaving tells a map change from a pause screen by it.
+static int map_loading = -1;
+static uint64_t map_loading_ns;
+int oot_map_loading(void) {
+    uint64_t at = __atomic_load_n(&map_loading_ns, __ATOMIC_RELAXED);
+    return at && plat_now_ns() - at < 1000000000ull ? __atomic_load_n(&map_loading, __ATOMIC_RELAXED) : -1;
+}
+
 static void place_watch(Cpu *c, uint64_t base, uint64_t now) {
     static uint64_t next_read, next_log, steady;
     static char said_map[64];
@@ -943,6 +953,15 @@ void oot_warp_tick(Cpu *c) {
     oot_sunfit_probe(base);
     if (plan_n < 0) plan_parse();
     place_watch(c, base, now);
+    if (now_seen_ns) {   // (once a hero was seen: the game data is there) whether the game loads a map now, ten looks a second
+        static uint64_t next_load_look;
+        if (now >= next_load_look) {
+            next_load_look = now + 100000000ull;
+            int loading = 0, known = game_flag(c, base, HASH_IS_LOADING, &loading);
+            __atomic_store_n(&map_loading, known ? loading : -1, __ATOMIC_RELAXED);
+            __atomic_store_n(&map_loading_ns, now, __ATOMIC_RELAXED);
+        }
+    }
     if (W.state != S_IDLE) {
         static uint64_t next_look;   // the state's checks read the game a few dozen times: twenty times a second is enough
         if (now < next_look) return;

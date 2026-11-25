@@ -2898,6 +2898,39 @@ static int tex_left(const Tex *e, uint64_t now) {
     return left_on() && scene_since && e->draw_frame < scene_since && now - scene_since >= COLD_SHORT;
 }
 
+// The map behind a loading screen goes whole (REKARINA_TEX_LOAD_ALL, default on; 0: as before). Behind a loading screen
+// the sweep (mode 2) took what no draw named for COLD_LOAD presents only until the room for new textures was at its
+// reserve again (512 MiB on a small card), EVICT_STEP textures per half second. On a card that is at its budget with one
+// map that leaves most of the left map in place when the next map's textures are made, 1.2 to 2 thousand of them in
+// the arrival's first frames: both maps lie in video memory for the ten seconds the "left" rule then needs, the
+// allocator's blocks are made for that sum, and they stay half empty for the rest of the stay (the 4 GB tour: 3.3 GiB
+// of allocations at the arrivals against 2.85 in the stays, 3.5 to 3.6 GiB of blocks throughout, 590 MiB of holes).
+// So when the scene that ended was tight (the driver's use over LOAD_ALL_LINE percent of the budget at a sweep in its
+// last COLD_SHORT presents) and the game says it loads a map (oot_map_loading: a pause screen or a movie draws no
+// scene either, and its scene comes back as it was), everything evictable that no draw named for COLD_LOAD presents
+// and that was made before this loading screen goes, a batch every LOAD_ALL_HOLD_MS; vk_memory.c mirror_cold_release
+// lets the buffer pools' whole mirrors go by the same test. What the next map shares with the left one (the hero,
+// the HUD) is made again in the arrival's unshown frames, as every texture of the next map is. A card that was not
+// tight keeps everything, as before.
+#define LOAD_ALL_LINE 90
+#define LOAD_ALL_HOLD_MS 125
+__attribute__((weak)) int oot_map_loading(void) { return -1; }   // oot_warp.c; a game without the flag: never
+static uint64_t tight_frame;        // gfx_counters.frames at the last sweep with a scene on screen that found it tight
+static int load_all_now;            // sweep_pressure_ for evict_cold: this mode 2 batch is of that kind
+static uint64_t n_load_all, n_load_all_bytes, n_load_all_screens;   // textures that went so, their bytes, loading screens
+static int load_all_on(void) {
+    static int on = -1;
+    if (on < 0) on = rt_knob("TEX_LOAD_ALL", "1") != 0;
+    return on;
+}
+// Any thread: no scene is on screen, the one that ended was tight, and the game loads a map.
+int vk_texture_map_leaving(void) {
+    if (!load_all_on()) return 0;
+    uint64_t now = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    uint64_t sf = __atomic_load_n(&scene_frame, __ATOMIC_RELAXED), tf = __atomic_load_n(&tight_frame, __ATOMIC_RELAXED);
+    return sf && now - sf >= COLD_LOAD && tf && (int64_t)(sf - tf) < COLD_SHORT && oot_map_loading() == 1;
+}
+
 // mode: 0 long cold, 1 short cold, 2 anything no draw named for COLD_LOAD presents (no scene is on screen), 3 over the
 // budget: anything no draw named for COLD_OVER presents (over_budget_on).
 static uint64_t evict_until_ns;   // no eviction batch before then (REKARINA_EVICT_HOLD_MS, at the end of evict_cold)
@@ -2922,6 +2955,7 @@ static uint64_t evict_cold(uint64_t want, uint64_t used, uint64_t budget, int mo
         // REKARINA_TEX_LEFT=0: as before.
         int left = (mode == 1 || mode == 3) && tex_left(e, now);
         if (mode == 2 ? now - e->draw_frame < COLD_LOAD : !left && !cold(e, now, min_age)) continue;
+        if (mode == 2 && load_all_now && e->born_gen == map_gen) continue;   // made behind this loading screen: the next map's
         if (e->hot && !left && (mode == 1 || mode == 3) && !cold(e, now, COLD_LONG)) {   // came back soon once: not for this
             n_hot_left++;
             continue;
@@ -2961,8 +2995,10 @@ static uint64_t evict_cold(uint64_t want, uint64_t used, uint64_t budget, int mo
         // sessions lost the device seconds later (2026-11-16).
         static int64_t hold_ms = -1;
         if (hold_ms < 0) { const char *e = cfg_get("REKARINA_EVICT_HOLD_MS"); hold_ms = e && *e ? atoll(e) : 500; }
-        if (hold_ms > 0) evict_until_ns = plat_now_ns() + (uint64_t)hold_ms * 1000000ull;
+        int64_t h = mode == 2 && load_all_now && hold_ms > LOAD_ALL_HOLD_MS ? LOAD_ALL_HOLD_MS : hold_ms;
+        if (h > 0) evict_until_ns = plat_now_ns() + (uint64_t)h * 1000000ull;
     }
+    if (mode == 2 && load_all_now) n_load_all += (uint64_t)n, n_load_all_bytes += freed;
     if (evict_logs < 4 || !(++evict_logs & ((rt_trace & RT_TRACE_PERF) ? 31 : 255))) {
         if (evict_logs < 4) evict_logs++;
         rt_log("vk: video memory %.0f of %.0f MiB in use: %llu textures no draw used lately evicted so far (%.2f GiB), "
@@ -3236,6 +3272,22 @@ static void sweep_pressure_(int no_scene) {   // tex_lock held
                    "evicted textures wait)", refused / 1048576.0, REFUSE_SWEEPS, used / 1048576.0, budget / 1048576.0,
                    (parked0 - parked_bytes) / 1048576.0, (unsigned)nreleased, n_cold);
     }
+    // "The map behind a loading screen goes whole" (above evict_cold)
+    if (!no_scene && exact && budget && used > budget / 100 * LOAD_ALL_LINE)
+        __atomic_store_n(&tight_frame, __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+    int leaving = no_scene && tex_evict && vk_texture_map_leaving();
+    {
+        static int was;
+        static uint64_t n0, b0;
+        if (leaving && !was) n0 = n_load_all, b0 = n_load_all_bytes, n_load_all_screens++;
+        if (!leaving && was && (n_load_all_screens <= 16 || !(n_load_all_screens & 15)))
+            rt_log("vk: a tight scene's map behind its loading screen: %llu textures no draw named for %d presents went "
+                   "whole (%.0f MiB; %llu, %.2f GiB at %llu loading screens so far; video memory %.0f of %.0f MiB now)",
+                   (unsigned long long)(n_load_all - n0), COLD_LOAD, (n_load_all_bytes - b0) / 1048576.0,
+                   (unsigned long long)n_load_all, n_load_all_bytes / 1073741824.0, (unsigned long long)n_load_all_screens,
+                   used / 1048576.0, budget / 1048576.0);
+        was = leaving;
+    }
     uint64_t freed = 0;
     if (vram_pressure && rel_head && (used > budget / 100 * (uint64_t)vram_pressure || full)) {
         uint64_t now0 = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
@@ -3287,7 +3339,7 @@ static void sweep_pressure_(int no_scene) {   // tex_lock held
             __atomic_compare_exchange_n(&room_ask, &ask0, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
         }
         ask = ask > freed ? ask - freed : 0;
-        if (room + freed < reserve || ask || full) {
+        if (room + freed < reserve || ask || full || leaving) {
             int over = exact && used > budget && over_budget_on();
             int mode = no_scene ? 2 : over ? 3 : ask || full || room < reserve / 3 || used > budget ? 1 : 0;
             if (over && !n_over_sweeps++)
@@ -3295,7 +3347,10 @@ static void sweep_pressure_(int no_scene) {   // tex_lock held
                        "are evicted (REKARINA_TEX_OVER)", used / 1048576.0, budget / 1048576.0, COLD_OVER);
             uint64_t want = room + freed < reserve ? reserve - room - freed + (64ull << 20) : 0;
             if (full && want < refused + (64ull << 20)) want = refused + (64ull << 20);
+            if (leaving) want = 1ull << 62;   // all of it
+            load_all_now = leaving;
             uint64_t got = evict_cold(want > ask ? want : ask, used, budget, mode);
+            load_all_now = 0;
             if (ask && got) {   // what is still missing (unless the pool asked anew meanwhile); its next try says it anew
                 uint64_t left = ask > got ? ask - got : 0;
                 __atomic_compare_exchange_n(&room_ask, &ask0, left, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);

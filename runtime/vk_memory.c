@@ -8246,8 +8246,14 @@ static void hot_demote_pending(void) {   // vk_mem_mirror_begin (replay thread)
 // textures' own rule for a left map (vk_texture.c evict_cold, "left") the room no longer goes to textures, which is
 // why the frames rule alone gave nothing. A 4 GB card's budget, the market town and the field by turns: the mirrors
 // stood at 310 MiB at the first stay and at 740 from the second round trip on, both maps' together.
+// And behind the loading screen of a map change that ends a tight scene (vk_texture.c vk_texture_map_leaving, "The map
+// behind a loading screen goes whole"): a whole mirror no binding named for MIRROR_LOAD_FRAMES presents goes then, at
+// every eighth submission and whatever the use is by then, so that the left map's mirrors are not there when the next
+// map's are made.
 #define MIRROR_LEFT_SCENE 600u
+#define MIRROR_LOAD_FRAMES 30u
 uint64_t vk_texture_scene_since(void);   // vk_texture.c
+int vk_texture_map_leaving(void);
 #define MIRROR_COLD_FRAMES 3600u
 #define MIRROR_COLD_LINE 90
 #define MIRROR_COLD_STEP (128ull << 20)
@@ -8264,10 +8270,12 @@ static int lz_has(const PoolRec *r) {
 static void mirror_cold_release(void) {   // vk_mem_mirror_begin (replay thread), before the submission records
     static int on = -1, left_on = -1;
     if (on < 0) on = rt_knob("MIRROR_COLD", "0") != 0, left_on = rt_knob("MIRROR_LEFT", "1") != 0;
-    if ((!on && !left_on) || (msub & 63)) return;   // every 64 submissions, some ten frames
+    if ((!on && !left_on) || (msub & 7)) return;
+    int leaving = left_on && vk_texture_map_leaving();
+    if (!leaving && (msub & 63)) return;   // every 64 submissions, some ten frames
     uint64_t used = 0, budget = 0;
     int exact = 0;
-    if (!vk_mem_vram(&used, &budget, &exact) || !budget || used <= budget / 100 * MIRROR_COLD_LINE) return;
+    if (!vk_mem_vram(&used, &budget, &exact) || !budget || (!leaving && used <= budget / 100 * MIRROR_COLD_LINE)) return;
     uint32_t now = (uint32_t)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
     uint32_t since = (uint32_t)vk_texture_scene_since();
     int left_ok = left_on && since && now - since >= MIRROR_LEFT_SCENE, nleft = 0;
@@ -8281,7 +8289,8 @@ static void mirror_cold_release(void) {   // vk_mem_mirror_begin (replay thread)
         PoolRec *r = mlist[i];
         uint64_t n = r->import_hi - r->import_lo;
         uint32_t uf = __atomic_load_n(&r->use_frame, __ATOMIC_RELAXED), idle = now - uf;
-        int left = left_ok && (int32_t)(uf - since) < 0;   // not named since the scene on screen began
+        int left = (left_ok && (int32_t)(uf - since) < 0) ||   // not named since the scene on screen began
+                   (leaving && idle >= MIRROR_LOAD_FRAMES);     // or behind the loading screen of a map change
         if (r->mstate != MS_ON || !r->mbuf || r->msparse || !(left || (on && idle >= MIRROR_COLD_FRAMES)) || r->shader_written || r->wb_sub || r->fl_n ||
             lz_has(r)) {
             i++;
