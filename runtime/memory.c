@@ -1294,14 +1294,14 @@ void mem_kernel_free(void *p, uint64_t size) {
 // The first form of this walked all of it every 2 s in play and cost 5 to 9 % of the frame rate with frames over 25 ms
 // three to five times as many (the Market and the field, 2026-11-26): pieces a frame reads were taken again and
 // again. Nothing here changes what any page holds.
-// Off unless asked for (REKARINA_COLD_TRIM=auto: by the line above; pools: the texture storage alone, by the line; 1:
-// always, a test on a PC with room; REKARINA_COLD_TRIM_MB: the line). What it frees is measured: as a 16 GB PC the
+// REKARINA_COLD_TRIM=auto (the default since 2.0.0-rc.6, on the owner's word: the testers with 16 GB are who can say
+// what it gives): by the line above; pools: the texture storage alone, by the line; 1: always, a test on a PC with
+// room; 0: never; REKARINA_COLD_TRIM_MB: the line. What it frees is measured: as a 16 GB PC the
 // process's working set in the Market was 4.7 to 4.9 GiB against 9.8, the heap's resident part 1.4 GiB against 4.1
 // and the alias region's 0.45 against 2.7 (2,646 MiB of texture storage taken in play, twelve pools came back).
 // What it costs is not: three stays of one pair read 75.7 / 81.1 / 79.9 fps against 79.3 / 88.3 / 75.1 with 11 / 7 /
 // 30 frames over 25 ms against 8 / 1 / 16 on a PC whose two runs without it differed by more than that, and a PC
-// that is really short of memory, where the gain would show, is not one a run here can stand in for. So it waits
-// for a tester with 16 GB.
+// that is really short of memory, where the gain would show, is not one a run here can stand in for.
 #define COLD_CHUNK (2ull << 20)
 #define COLD_TICK_MS 250
 #define COLD_PASS_TICKS 8         // the pools' pass and the look at what came back: every 2 s
@@ -1443,7 +1443,7 @@ static void cold_main(void *arg) {
 
 void mem_cold_start(void) {
     const char *e = cfg_get("REKARINA_COLD_TRIM");
-    if (!e || !*e || *e == '0') return;
+    if (e && *e == '0') return;
     uint64_t probe = (uint64_t)(uintptr_t)&cold_stop & ~0xfffull;
     uint8_t in;
     if (!plat_mem_resident(&probe, 1, &in)) return;   // a platform without the calls
