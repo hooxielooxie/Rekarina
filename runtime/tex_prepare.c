@@ -449,8 +449,13 @@ static void stamp_of(const TxRun *x, char *out, size_t n) {
     if (!plat_full_path(image, path, sizeof path)) snprintf(path, sizeof path, "%s", image);
     for (char *c = path; *c; c++)
         if (*c == '\\') *c = '/';
-    snprintf(out, n, "%s|%s|%llu|%llu|shapes %d|bc1 %d\n", TEX_STAMP, path, (unsigned long long)size,
-             (unsigned long long)wt, x->shapes, rt_knob("TEX_BC1", "1") != 0);
+    // The block format is part of what the cache was made from: a cache prepared as BC3 (every version before BC7)
+    // holds no .bc7 file, and with its old stamp taken as current a card that encodes to BC7 made every texture again
+    // in play at its first use (the first visit of the forest village after the change: 92 textures encoded in 55 s,
+    // 81 fps against 91, 2026-11-25). The BC3 stamp keeps its text, so a card that stays BC3 walks nothing again.
+    int bc7 = vk_astc_bc7();
+    snprintf(out, n, "%s|%s|%llu|%llu|shapes %d|bc1 %d%s\n", TEX_STAMP, path, (unsigned long long)size,
+             (unsigned long long)wt, x->shapes, rt_knob("TEX_BC1", "1") != 0 && !bc7, bc7 ? "|bc7" : "");
 }
 
 static void stamp_path(const TxRun *x, char *out, size_t n) { snprintf(out, n, "%s/prepared.txt", x->dir); }
@@ -530,6 +535,32 @@ static void stamp_write(const TxRun *x) {
     stamp_of(x, want, sizeof want);
     stamp_path(x, path, sizeof path);
     if (want[0] && !plat_file_write_atomic(path, want, strlen(want))) rt_log("tex_prepare: cannot write %s", path);
+}
+
+// A card that encodes to BC7 reads the cache's .bc3 and .bc1 files no more (what the versions before BC7 prepared,
+// about 12 GiB with the setup's whole set): they go when its walk starts, before the first .bc7 file is written, so
+// the disk never holds both sets. REKARINA_TEX_CACHE_KEEP_OLD=1 keeps them, for a card switched back and forth with
+// REKARINA_ASTC_BC7.
+typedef struct { const char *dir; int64_t bytes; int files; } OldDrop;
+static int old_drop_one(const char *name, void *ctx) {
+    OldDrop *o = ctx;
+    char path[700];
+    snprintf(path, sizeof path, "%s/%s", o->dir, name);
+    int64_t n = plat_file_size(path);
+    plat_file_delete(path);
+    if (n > 0) o->bytes += n;
+    o->files++;
+    return 1;
+}
+static void old_format_drop(const char *dir) {
+    const char *k = cfg_get("REKARINA_TEX_CACHE_KEEP_OLD");
+    if (!dir || (k && *k == '1')) return;
+    OldDrop o = {.dir = dir};
+    plat_file_list(dir, ".bc3", old_drop_one, &o);
+    plat_file_list(dir, ".bc1", old_drop_one, &o);
+    if (o.files)
+        rt_log("tex_prepare: the cache is BC7 now: %d files of the BC3 cache deleted (%.2f GiB)", o.files,
+               o.bytes / 1073741824.0);
 }
 
 // ---- the entry step's part (vk_pipeline.c vk_pipeline_prewarm)
@@ -625,6 +656,7 @@ int tex_prepare_scan_main(void) {
                "textures: 0 of 0 archives, 0 of 0 bytes\n");
         return 0;
     }
+    if (vk_astc_bc7()) old_format_drop(x.dir);   // before the walk writes: the disk never holds both sets
     size_t n = 0;
     uint64_t *rows = archives(&n);
     int all = scan_rows(&x, rows, n, &scan_stopped, -1, 1);
