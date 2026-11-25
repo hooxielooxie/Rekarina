@@ -5815,3 +5815,67 @@ Not run yet: lift, build, the Market (REKARINA_WARP_AT=25:market) at REKARINA_FA
 size (the line "vk: the texture pool left a 6144x6144 depth target (72 MiB) to its first draw"), the picture compared.
 Not known: whether a shader has the map's texel size of its own (the readers' radius is the one uniform found that
 carries it), and what the analysis program (local_depth_shadow_analyze) does with the map.
+
+2026-11-25, later: lifted, built and run. The Market at 16:00, full textures, `REKARINA_FAR_SHADOW=game` against
+`6144`: the log's "farshadow: the far shadow map at 6144 texels a side, 72 MiB" and "the readers' filter radius follows
+the 6144 map (the renderer's frame setup, main+0x478530)"; the second site's line (the fine map's pass) did not come in
+these stays. Shots side by side with the camera still and turning: the same shadows on roofs, walls and ground, nothing
+cut off. With a budget of 3,370 MiB auto takes 6144.
+
+## 2026-11-25: a 4 GB card with the release's seed; the seed by use; the commit's listeners; the DLSS model
+
+The 4 GB tours of the night used the developer's own pipeline key files and Quarter textures. A tester's PC also holds
+the release's seed (8,603 graphics and 688 mesh and geometry records), and two testers with 4 GB cards play Half
+textures with DLAA at 1080p. The tour again that way (a budget of 3,370 MiB, the Market and the field by turns, 13
+arrivals, the driver's use at each stay):
+
+- the whole seed built at the start, the far shadow map at the game's size (2.0.0-rc.4 on a player's PC): 4.03 to
+  4.47 GiB; the entry step alone leaves 1,001 MiB outside the allocator;
+- the seed by use (`REKARINA_SEED_PREBUILD`, vk_pipeline.c keys_seed) with no own key files, the first session after
+  an update, and the far map at 6144: 3.66 to 3.94 GiB; 49 MiB after the entry step; 1,342 graphics and 88 mesh
+  pipelines built in play (a seventh of the seed for two maps), 3,530 draws skipped while theirs built;
+- the next session, the own files as the first left them: 3.44 to 3.81 GiB; 503 MiB after the entry step; one
+  pipeline built in play;
+- the same with Quarter textures, what Automatic takes on such a card: 3.13 to 3.52 GiB, at the budget.
+
+So half a gigabyte comes back, the tour sits at the budget with Automatic's textures and stays 0.1 to 0.45 GiB over
+it with Half. The frame rate's fall after map round trips that the testers report does not show on the RTX 5070 with
+a capped budget (the card has the memory): only their runs can tell.
+
+Three more rules ask vk_mem_commit_tight (vk_memory.c stg_kept_tick, vk_texture.c ts_room and the sweep): within 3 GB
+of the commit limit the staging pool keeps idle blocks for a quarter of what is left past the last gigabyte, the
+texture stream holds a quarter of its staging cap while the commit is short, and the image cache keeps nothing then.
+A 16 GB tester's run ended at an arrival with 6 MB of commit left. Not measured on such a PC.
+
+One run of the tour here was void for a reason outside the game: the Windows shell host held 61 GB of GPU-committed
+memory and the system's commit stood at 98 of 102 GB, so the commit rule switched on and frames took 100 ms and more.
+A measurement run now reads the system's commit first.
+
+The DLSS model. A tester with an RTX 3060 Laptop (6 GB, 2560x1440) reports frequent crashes and slowdowns with model
+K and a stable game with E. The Market with DLAA at 1080p on the RTX 5070, three runs a model: outside the allocator
+1,025 to 1,094 MiB with K against 1,001 to 1,011 with E, NGX's own allocations 81.5 against 54.2 MiB, the frame rate
+the same. So the models differ by about 30 MiB: what E spares a small card is time, not memory. Automatic takes E
+under 7 GiB of video memory (vk_dlaa.c preset_value). His two losses in the report were with E and Full textures, the
+driver's use 0.5 to 0.8 GiB over the budget.
+
+## 2026-11-25: the depth clamp on RDNA 3 / 4 after the tester's nine places on 2.0.0-rc.4
+
+His run (RX 7900 XTX, nine places at 08:00, six states a place, the mean pixel difference of each to the clamp off
+and on): with no switch (auto: no clamp, nothing in its place) no flicker and the clamp-off picture everywhere. The
+device's clamp and rc.3's hold without a guard have no sun at whole places (the forest, the woods' entry, the castle,
+the village). The guarded hold (REKARINA_SHADOW_HOLD=3 and 15, one picture) has the sun back at those and no flicker,
+the gate at the field's drawbridge dark, the lake spot dark with no shadow of the hero and the graveyard without its
+long diagonal shadow.
+
+The same drawbridge spot on the RTX 5070: with the device's clamp the gate wall and the floor before it are dark and
+the hero has no shadow, with the clamp off they are sunlit, the shader's hold gives the dark one. The owner knows the
+place: dark is the game's picture. So the gate's shadow comes from a caster in front of a cascade's near plane, which
+the clamp keeps and its absence loses; and the dark gate in the tester's guarded runs is right, where he took it for
+the fault. At the lake spot the three states give one picture on the RTX (the hero and the cliff lit), so the dark
+lake of his guarded runs is his card's fault; the shots here have another camera than his, so that is not proven frame
+for frame.
+
+Decided: auto stays 0 (no clamp) on AMD's Windows driver for RDNA 3 and 4. It is the one state with no grossly wrong
+place there; its price is the shadow of what stands in front of a near plane (the gate at the drawbridge). Not tried:
+the hold in cascade layer 0 alone, which is orthographic and was never the lost layer on that card, with nothing in
+layers 1 and 2; whether the lake's dark spot lies in layer 0 decides that, and only a card of that family can show it.
