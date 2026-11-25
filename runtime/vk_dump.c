@@ -742,9 +742,14 @@ void vk_dump_draw(VkExec *ex, const VkPipeState *s, VkPipeline p, const VkPipeIn
         goto out;
     }
     Str b = {0};
-    sp(&b, "vs %016llx fs %016llx prog %llu prim %d depth test %d write %d func %d blend %#x t0 src %u dst %u eq %u "
+    // the shaders by SPIR-V hash (sh_<hash>.spv) and by input id, as the logs print them (a draw's pipeline wait, the
+    // lost device's pass and draw marks)
+    unsigned long long iv = 0, ifs = 0;
+    for (int i = 0; i < 8; i++)
+        iv = iv << 8 | (s->vs ? gfx_shader_input_id(s->vs)[i] : 0), ifs = ifs << 8 | (s->fs ? gfx_shader_input_id(s->fs)[i] : 0);
+    sp(&b, "vs %016llx fs %016llx in %016llx/%016llx prog %llu prim %d depth test %d write %d func %d blend %#x t0 src %u dst %u eq %u "
            "a %u/%u/%u wmask %#x\n",
-       (unsigned long long)shader_hash(s->vs), (unsigned long long)shader_hash(s->fs),
+       (unsigned long long)shader_hash(s->vs), (unsigned long long)shader_hash(s->fs), iv, ifs,
        (unsigned long long)(ex->prog ? ex->prog->serial : 0), s->prim, (int)s->ds.dt, (int)s->ds.dw, (int)s->ds.df,
        (unsigned)s->color.blend_en, (unsigned)s->blend[0].src_rgb, (unsigned)s->blend[0].dst_rgb, (unsigned)s->blend[0].eq_rgb,
        (unsigned)s->blend[0].src_a, (unsigned)s->blend[0].dst_a, (unsigned)s->blend[0].eq_a, (unsigned)s->chmask.mask);
