@@ -5952,3 +5952,40 @@ quarter textures): 0 hazards in 146 million commands; the frame rate in the fore
 against 93.9 / 95.9 and 98.8 / 95.1, with the replay's sections equal to the hundredth of a millisecond in the first
 pair (the second differs in every section alike: the machine, not the change). The integrated Radeon's village reads
 the same mean brightness on both builds in three pictures. Not run: a 16 GB PC, where the refusals were.
+
+## 2026-11-25, night: what the loss logs have in common; room for the next map; memory priorities
+
+**The loss logs.** Of 34 logs that end in a lost device (testers' and players', 1.2.6 to 2.0.0-rc.5), 28 had video
+memory over the budget in their last minute and 33 gave no fault address. On the small NVIDIA cards the pattern is
+one: a scene fills the card to 80 % or so, the next map adds 1.3 to 1.45 GiB on top (a 6 GB card: 3,904 MiB, then
+5,369 of 4,910), the evictions that follow leave 0.9 to 1.5 GiB of holes in the allocator's blocks, and the device
+goes at a loading screen within a minute. The 90 % line of the "left map goes behind its loading screen" rule asked
+how full the card was, not whether the next map fits: LOAD_ALL_ROOM_MB (vk_texture.c, 1,536; REKARINA_LOAD_ALL_ROOM_MB,
+0 = the line alone) makes a scene with less room than that under the budget tight too. On a 4,900 MiB budget the
+Market and the field by turns ran the same with and without it (frame rate, arrival holds, peak 4.6 GiB): the budget
+emulation does not reproduce the overshoot, so the rule is in by its mechanism and waits for the testers' cards.
+
+**Memory priorities.** A tester's two pictures of one spot on an RTX 3050 Laptop (4 GB), 2.0.0-rc.5: 20 fps with
+the GPU busy 48 ms a frame after a long session, 41 fps and 17 ms after a restart, video memory 3.5 and 3.4 of
+4.0 GiB. The same memory, another place for it: Windows had moved allocations the frame draws into to system memory.
+The runtime named no priority anywhere. With VK_EXT_memory_priority (REKARINA_MEM_PRIORITY, default 1; vk.h
+VK_PRIO_*) the render targets, the physical pools and their twins, the shadow maps' pool and the images of the
+upscalers and the present chain say 1.0, the mirrors 0.9, and everything else stays at the default 0.5, the textures
+with it (nothing of ours goes below what another program holds at the default). The allocator passes a zeroed
+priority field as 0, the lowest there is, for every dedicated allocation and every pool of its own: vk_device.c
+prio_alloc, the allocator's vkAllocateMemory, turns 0 into 0.5.
+
+Measured on the RTX 5070 with the process itself holding 8.7 GiB of unused memory (REKARINA_VRAM_HOG_MB=8704: the
+driver's count 11.3 to 13.4 GiB against a budget of about 10), 1080p, the Market and the field by turns
+(scratch\t7\prio_ab.sh), fps per stay and the GPU's busy time a frame (p50):
+
+| | the Market | the field | GPU busy, the Market |
+|---|---|---|---|
+| no priorities (3 runs) | 13.8-19.4 (one stay of nine 74.9) | 28.1-40.5 | 46-65 ms |
+| priorities (3 runs) | 69.9-78.5 | 81.5-87.4 | 7.4-8.3 ms |
+
+Without the hog (the card not short) the pair is equal: the Market 83.7 / 91.0 / 95.4 fps against 90.2 / 89.4 / 92.4,
+the field 97.7 / 96.2 against 98.1 / 97.7, the GPU's busy time equal to 0.02 ms. Not run: a card that is really
+small, where the textures in use and the targets compete with nothing idle beside them. Next in this line, not
+started: lowering a texture's priority when nothing has drawn with it for a while (vkSetDeviceMemoryPriorityEXT of
+VK_EXT_pageable_device_local_memory), so that the stale go first by name and not by the system's guess.
