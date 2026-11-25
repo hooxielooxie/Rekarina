@@ -300,6 +300,17 @@ static int import_lazy_on(void) {
     return on;
 }
 
+// pool_lock held: the record of the pool that holds addr, or, with a key, of that pool object (by its address first;
+// a pool that overlaps another is found by a walk of the index).
+static PoolRec *import_find(uint64_t addr, const pool_t *key) {
+    const pidx_ent *e = pidx_find(&pool_index, (uintptr_t)addr, 1);
+    PoolRec *r = e ? e->buf : NULL;
+    if (!key || (r && r->key == key)) return r;
+    for (int i = 0; i < pool_index.n; i++)
+        if (pool_index.e[i].key == key) return pool_index.e[i].buf;
+    return NULL;
+}
+
 // The pool that holds addr, imported now if it waits for its first need. No lock held by the caller: the pages are
 // thawed first (the import needs write access to them), then the record is looked up again under the shared lock.
 static void import_on_demand(uint64_t addr, const pool_t *key) {
@@ -307,16 +318,14 @@ static void import_on_demand(uint64_t addr, const pool_t *key) {
     if (!c) return;
     uint64_t lo = 0, size = 0;
     plat_mutex_lock_shared(&pool_lock);
-    const pidx_ent *e = pidx_find(&pool_index, (uintptr_t)addr, 1);
-    PoolRec *r = e ? e->buf : NULL;
-    if (r && r->kind == POOL_IMPORT && r->lazy && !r->buf && (!key || r->key == key)) lo = r->lo, size = r->size;
+    PoolRec *r = import_find(addr, key);
+    if (r && r->kind == POOL_IMPORT && r->lazy && !r->buf) lo = r->lo, size = r->size;
     plat_mutex_unlock_shared(&pool_lock);
     if (!size) return;
     mem_thaw(lo, size);
     plat_mutex_lock_shared(&pool_lock);
-    e = pidx_find(&pool_index, (uintptr_t)addr, 1);
-    r = e ? e->buf : NULL;
-    if (r && r->kind == POOL_IMPORT && r->lazy && r->lo == lo && r->size == size && (!key || r->key == key)) {
+    r = import_find(addr, key);
+    if (r && r->kind == POOL_IMPORT && r->lazy && r->lo == lo && r->size == size) {
         plat_mutex_lock(&import_lock);
         uint64_t now = plat_now_ns();
         if (!r->buf && (!r->import_fail_ns || now - r->import_fail_ns >= IMPORT_RETRY_NS)) {
