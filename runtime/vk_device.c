@@ -378,6 +378,11 @@ static int pick_device(void) {
     if (!n) { rt_log("vk: no Vulkan device"); return 0; }
     VkPhysicalDevice *pd = calloc(n, sizeof *pd);
     vk_dlssg_enumerate(g_vk.instance, &n, pd);
+    {   // DEBUG-GPULIST: REKARINA_GPU_LIST_SWAP=1 swaps this list's first two cards, the other order Streamline's
+        // interposer gives on some laptops (a test of the number-without-a-name rule below on a PC whose lists agree)
+        const char *sw = cfg_env("REKARINA_GPU_LIST_SWAP");
+        if (sw && *sw == '1' && n >= 2) { VkPhysicalDevice t = pd[0]; pd[0] = pd[1]; pd[1] = t; }
+    }
     const char *e = cfg_get("REKARINA_GPU_INDEX");   // no fixed default: the best device when unset
     int want = e && *e ? atoi(e) : -1;
     const char *name = cfg_get("REKARINA_GPU_NAME");
