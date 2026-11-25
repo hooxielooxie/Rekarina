@@ -154,6 +154,41 @@ static void addr_fault_report(uint64_t addr, uint64_t precision) {
         shown++;
         if (e->type == VK_OBJECT_TYPE_IMAGE && nwho < 24 && (!nwho || who[nwho - 1] != e->handle)) who[nwho++] = e->handle;
     }
+    {   // The live objects next to the address: the one that ends nearest below it and the one that starts nearest
+        // above. An access past the end of a live image or buffer (a copy's region, a draw's index, a viewport larger
+        // than its target) faults at an address where nothing lies, and the list above then shows only what lay there
+        // once, which reads as "used after it was destroyed" (a 4 GB card's loss of 2026-11-25: the newest object at the
+        // address had gone 72 s before). An object is live when the newest event of its handle at its base is a bind;
+        // the events are read newest first with a set of the pairs already decided.
+        uint32_t cap = 1u << 18;
+        struct { uint64_t handle, base; } *seen = calloc(cap, sizeof *seen);
+        const AddrEv *below = NULL, *above = NULL;
+        for (uint32_t k = 0; seen && k < n; k++) {
+            const AddrEv *e = &ab_ring[(ab_next - 1 - k) % AB_N];
+            if (!e->handle || !e->size) continue;
+            uint32_t h = (uint32_t)(((e->handle ^ e->base * 0x9E3779B97F4A7C15ull) * 0x9E3779B97F4A7C15ull) >> 46) & (cap - 1);
+            int old = 0;
+            while (seen[h].handle && !(old = seen[h].handle == e->handle && seen[h].base == e->base)) h = (h + 1) & (cap - 1);
+            if (old) continue;
+            seen[h].handle = e->handle, seen[h].base = e->base;
+            if (!e->bind) continue;   // its newest event is an unbind: gone
+            if (e->base + e->size <= lo && (!below || e->base + e->size > below->base + below->size)) below = e;
+            if (e->base >= hi && (!above || e->base < above->base)) above = e;
+        }
+        for (int w = 0; w < 2; w++) {
+            const AddrEv *e = w ? above : below;
+            if (!e) continue;
+            const AddrLabel *l = &ab_labels[(e->handle * 0x9E3779B97F4A7C15ull) >> 48];
+            uint64_t gap = w ? e->base - hi : lo - (e->base + e->size);
+            rt_log("vk: fault address %#llx: the nearest live object %s: %s %#llx (%s) at %#llx+%#llx, bound %.1f ms before the "
+                   "report, %s %llu bytes %s the address%s", (unsigned long long)addr, w ? "above" : "below",
+                   e->type == VK_OBJECT_TYPE_IMAGE ? "image" : e->type == VK_OBJECT_TYPE_BUFFER ? "buffer" : "object",
+                   (unsigned long long)e->handle, l->handle == e->handle ? l->text : "no label", (unsigned long long)e->base,
+                   (unsigned long long)e->size, (now - e->t_ns) / 1e6, w ? "starts" : "ends", (unsigned long long)gap,
+                   w ? "after" : "before", !w && gap < 0x10000 ? ": an access past its end would fault here" : "");
+        }
+        free(seen);
+    }
     plat_mutex_unlock(&ab_lock);
     // DEBUG-WHONAMES: REKARINA_FAULT_WHO=1: what still names an image that lay at the address (the tables take their
     // locks, which a thread stopped by the lost device may hold: off by default so the report always ends)
