@@ -1054,7 +1054,8 @@ static int create_device(void) {
         for (int i = 0; i < mb / 256; i++) {
             VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 256ull << 20,
                                      .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
-            VmaAllocationCreateInfo ci = {.usage = VMA_MEMORY_USAGE_GPU_ONLY, .flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT};
+            VmaAllocationCreateInfo ci = {.usage = VMA_MEMORY_USAGE_GPU_ONLY, .flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT,
+                                          .priority = VK_PRIO_TEXTURE};   // (it stands for textures nothing draws with)
             VkBuffer hb;
             VmaAllocation ha;
             if (vmaCreateBuffer(g_vk.vma, &bi, &ci, &hb, &ha, NULL) == VK_SUCCESS) got += 256;
