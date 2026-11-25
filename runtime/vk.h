@@ -103,7 +103,7 @@ enum { VK_CRUMB_SUBMIT = 1, VK_CRUMB_SUBMIT_END, VK_CRUMB_UPLOAD, VK_CRUMB_UPLOA
        VK_CRUMB_PRESENT_END, VK_CRUMB_CHUNK, VK_CRUMB_CHUNK_END, VK_CRUMB_AFTER_STRETCH,   // the last three: DEBUG-PARCRUMB
        // DEBUG-COPYCRUMB: the copies the replay records between passes (vk_texture.c alias_copy, vk_exec_draw.c mesh_ind_batch)
        VK_CRUMB_ALIAS, VK_CRUMB_ALIAS_END, VK_CRUMB_MESHCNT, VK_CRUMB_MESHCNT_END,
-       VK_CRUMB_DRAW };   // DEBUG-DRAWCRUMB: before every draw op (vk_exec_draw.c, REKARINA_DRAW_CRUMBS=1)
+       VK_CRUMB_DRAW };   // draw marks: before every draw op, words 4 and 5 (vk_exec_draw.c, REKARINA_DRAW_CRUMBS)
 void vk_exec_par_describe(uint32_t stretch, char *o, size_t size);   // DEBUG-PARCRUMB (vk_exec.c)
 void vk_crumbs_init(VkCtx *c);       // after the allocator exists
 void vk_crumbs_release(void);
@@ -677,6 +677,7 @@ void vk_texture_unlock(void);
 const VkTexImage *vk_texture_by_id_locked(int id, view_t *view, int *has_view);
 // The same without the texture lock when the slot's kept resolution is current (*hit 1); *hit 0: ask the locked one.
 const VkTexImage *vk_texture_by_id_fast(int id, view_t *view, int *has_view, int *hit);
+const VkTexImage *vk_texture_by_id_report(int id, int *current);   // the lost device's report: no lock, maybe not current
 VkSampler vk_sampler_compare_by_id_locked(int id);   // the slot's sampler with its compare on (vk_texture.c), for a depth-compare read
 VkSampler vk_sampler_by_id_locked(int id);
 // The slot's sampler with nearest filtering and no anisotropy: a depth texture read without a compare lands on one texel

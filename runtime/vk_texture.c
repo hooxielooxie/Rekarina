@@ -6890,6 +6890,21 @@ const VkTexImage *vk_texture_by_id_fast(int id, view_t *view, int *has_view, int
     return &e->pub;
 }
 
+// The lost device's draw report (vk_exec_draw.c draw marks): the image slot id last resolved to, without the texture
+// lock (the thread that reports may hold it, or one stopped by the lost device may), whether or not that resolution is
+// still current (*current: as vk_texture_by_id_fast would answer now). NULL when the slot holds no live entry.
+const VkTexImage *vk_texture_by_id_report(int id, int *current) {
+    *current = 0;
+    int n = __atomic_load_n(&ntslots, __ATOMIC_ACQUIRE);
+    TexSlot *arr = __atomic_load_n(&tslots, __ATOMIC_ACQUIRE);
+    if (id < 0 || !arr || id >= n) return NULL;
+    int hit = 0;
+    const VkTexImage *t = vk_texture_by_id_fast(id, NULL, NULL, &hit);
+    if (t && hit) return *current = 1, t;
+    Tex *e = arr[id].ce;
+    return arr[id].used && e && !__atomic_load_n(&e->pub.gone, __ATOMIC_ACQUIRE) ? &e->pub : NULL;
+}
+
 // vk_dump: the swizzle selectors of the descriptor registered in slot id; 0 when the slot is empty.
 int vk_texture_slot_swz(int id, uint8_t swz[4]) {
     lock();

@@ -318,6 +318,14 @@ int report_make(char *path, size_t n) {
         snprintf(p, sizeof p, "%s/%s", dir, child_logs[i]);
         zip_add_file(&z, child_logs[i], p, 1);
     }
+    // a lost graphics device's files (vk_device.c, vk_exec_draw.c draw marks): the driver's fault data and the code of
+    // the shaders of the draw the GPU did not finish; each kept only while 16 MiB or less
+    static const char *const lost[] = {"logs/" RT_FILE_STEM "-device-fault.bin", "logs/" RT_FILE_STEM "-lost-shaders.bin"};
+    for (int i = 0; i < 2; i++) {
+        snprintf(p, sizeof p, "%s/%s", dir, lost[i]);
+        int64_t size = plat_file_size(p);
+        if (size > 0 && size <= (16 << 20)) zip_add_file(&z, lost[i], p, 0);
+    }
     snprintf(p, sizeof p, "%s/" RT_INI_FILE, dir);
     zip_add_file(&z, RT_INI_FILE, p, 0);
     snprintf(p, sizeof p, "%s/" RT_FILE_STEM "-install.json", dir);
@@ -342,7 +350,8 @@ int report_make(char *path, size_t n) {
                  "system.txt   the computer (OS, CPU, memory, graphics card and driver), the build, where in the game "
                  "the hero was, the settings in effect and the state of the shader caches\n"
                  "logs/        the logs of the last five runs (the newest is " RT_FILE_STEM ".log; a crash or a lost "
-                 "graphics device is written at its end)\n"
+                 "graphics device is written at its end), and after a lost device the driver's fault data and the code of "
+                 "the shaders the graphics card stopped in\n"
                  RT_INI_FILE "  your settings file\n"
                  "met/         the graphics pipelines and shader variants this computer met that the release did not "
                  "bring (lists of keys), so a later release can prepare them for everyone\n"

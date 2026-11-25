@@ -167,6 +167,10 @@ static _Thread_local struct {
     int res_valid;                       // the graphics sets bound hold what the inputs in RS give (bind_resources)
 } B;
 
+// The draw marks (below, vk_exec_op_draw): on / off / not decided (-1), and the prepared draw's shaders into its record.
+static int dc_on;
+static void draw_crumb_shaders(const VkExec *ex, int mesh, const GfxShader *a, const GfxShader *b, const GfxShader *c);
+
 // Contents of B.ds_last: the set's packed descriptors (VkDescSlot), which with its layout determine every write. A draw
 // whose allocated set would hold the same reuses the set instead of allocating and writing one (a per-draw
 // cost). psig: the same for the last push per set number; a push equal to it under the same layout is not recorded
@@ -4114,6 +4118,7 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     const GfxShader *held = scm == 2 ? gfx_shader_near_twin(vs, ndc != NULL) : NULL;
     if (held) s.vs = held;
     else if (ndc) s.vs = ndc;
+    if (dc_on > 0) draw_crumb_shaders(ex, 0, s.vs, NULL, s.fs);   // the draw marks' record (vk_exec_op_draw)
     if (gfx_shader_debug_mark(fs)) s.chmask.mask = 0xffffffffu, s.color.blend_en = 0;   // DEBUG-UVDEBUG: its colour lands
     {   // DEBUG-DRAWLIST: REKARINA_DRAWLIST=<frame>: every draw of that frame: pass, shader hashes (as the dump), c4, depth state
         static int on = -1;
@@ -5609,6 +5614,7 @@ static int prepare_stages(VkExec *ex, int mesh, int prim, int restart) {
     else if (ndc) sh[last] = ndc;
     VkPipeState s = ex->pipe;
     s.vs = mesh == 1 ? NULL : sh[0], s.fs = sh[2];
+    if (dc_on > 0) draw_crumb_shaders(ex, mesh == 1, sh[0], sh[1], sh[2]);   // the draw marks' record (vk_exec_op_draw)
     if (mesh) foliage_shadow_cull(ex, &s);
     if (mesh == 1) vk_dlaa_pjitter(ex, NVN_STAGE_MS);
     if (mesh != 2) vk_dlaa_ubodump(ex, sh[0], sh[1], sh[2], mesh);
@@ -6579,45 +6585,111 @@ static void pool_rebase(VkExec *ex, const p_bind_handles *b, uint64_t *row, int 
 }
 #endif
 
-// DEBUG-DRAWCRUMB: REKARINA_DRAW_CRUMBS=1: a breadcrumb before every draw op and a ring of what each had bound. A lost
-// device then names the draw the GPU reached last and the one before which everything had finished: the read that
-// killed it is in a draw between the two. Each address is asked again at the report: one that resolves no more names
-// a pool that went.
+// Draw marks (DEBUG-DRAWCRUMB grown into the lost device's report): a breadcrumb before every draw op (vk_crumbs.c,
+// words 4 and 5: the top of the pipe once the GPU reaches it, the bottom once everything before it has finished) and a
+// ring of what each draw was. A lost device then names the draw the GPU could not finish (the first whose bottom mark
+// never came: everything before it had finished) and the ones it had reached beyond it, each with its shaders, its
+// arguments (an indirect draw's as the CPU's copy reads them now), its buffers (one whose memory went is marked) and
+// its textures, and writes those draws' shader code beside the log (logs/<stem>-lost-shaders.bin, which the problem
+// report carries), so one player's log is enough to read the shader that hung. Why: on AMD's drivers a hang reports no
+// fault address ("No fault detected"), and the pass marks say only the pass and the part of up to 60 draws (three
+// RX 6600 logs of a crash looking at the mountain from the village, 2026-11-25, named no draw).
+// REKARINA_DRAW_CRUMBS=1 always, 0 never; unset: the run after a lost device on AMD (vk_crumbs.c vk_draw_marks_default).
 #define DC_N (1u << 16)
 typedef struct {
-    uint32_t n, op;
-    uint64_t fence, prog, ibuf, vb[4], vbn[4], ubo[2][6], ubon[2][6], ssbo[2][4], tex[2][8];
-    int32_t count, base;
-    uint8_t worker, cond;
+    uint32_t n, op, prev, mark;          // prev: the draw recorded before it into the same command buffer (0 none);
+                                         // mark: the pass mark it was recorded under (vk_crumbs.c ring; 0 none)
+    uint64_t fence, prog, frame, ibuf, ind, vb[4], vbn[4], ubo[2][6], ubon[2][6], ssbo[2][4], tex[2][8];
+    uint8_t tslot[2][8], ntex[2];        // the textures the shaders read (vertex or mesh, fragment): slot and handle
+    const GfxShader *sh[3];              // vertex or task, geometry or mesh, fragment: set once the draw is prepared
+    int32_t count, base, first, instances;
+    uint16_t pass_w, pass_h;
+    uint8_t worker, cond, prepared;
 } DrawCrumb;
 static DrawCrumb *dc_ring;
 static volatile int32_t dc_seq;
 static int dc_on = -1;
+static _Thread_local uint32_t dc_cur, dc_last;   // the draw being prepared; the last one marked into dc_last_cb
+static _Thread_local VkCommandBuffer dc_last_cb;
+
+static int draw_marks_on(void) {
+    if (dc_on >= 0) return dc_on;
+    const char *e = cfg_get("REKARINA_DRAW_CRUMBS");
+    int vk_draw_marks_default(void), vk_draw_marks_possible(void);
+    int on = e && *e ? *e != '0' : vk_draw_marks_default();
+    if (on && !vk_draw_marks_possible()) on = 0;
+    if (on && !(dc_ring = calloc(DC_N, sizeof *dc_ring))) on = 0;
+    if (on || (e && *e))
+        rt_log("vk: draw marks %s (%s): a lost graphics device names the draw the GPU could not finish", on ? "on" : "off",
+               e && *e ? "REKARINA_DRAW_CRUMBS" : "the last run lost the graphics device, AMD's buffer marks");
+    __atomic_store_n(&dc_on, on, __ATOMIC_RELEASE);
+    return on;
+}
 
 static void draw_crumb(VkExec *ex, uint32_t op, const void *payload) {
     extern _Thread_local int vk_par_worker;
     uint32_t n = (uint32_t)__atomic_add_fetch(&dc_seq, 1, __ATOMIC_RELAXED) & 0x0fffffff;
+    if (!n) n = (uint32_t)__atomic_add_fetch(&dc_seq, 1, __ATOMIC_RELAXED) & 0x0fffffff;   // 0 means none
     DrawCrumb *d = &dc_ring[n & (DC_N - 1)];
     memset(d, 0, sizeof *d);
     d->n = n, d->op = op, d->fence = ex->fence, d->prog = ex->prog ? ex->prog->serial : 0;
+    d->prev = dc_last_cb == ex->cb ? dc_last : 0;
+    dc_last = n, dc_last_cb = ex->cb, dc_cur = n;
+    d->mark = ex->mark ? ex->mark->id : 0;
+    d->frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
+    d->pass_w = (uint16_t)ex->pass_w, d->pass_h = (uint16_t)ex->pass_h;
     d->worker = (uint8_t)vk_par_worker;
+    d->instances = 1;
 #ifdef GAME_NS2
     d->cond = (uint8_t)ex->gpu_cond;
 #endif
     if (op == OP_DRAW_IDX) {
         const p_draw_idx *p = payload;
-        d->ibuf = p->ibuf, d->count = p->count, d->base = p->base_vertex;
+        d->ibuf = p->ibuf, d->count = p->count, d->base = p->base_vertex, d->instances = p->instances > 0 ? p->instances : 1;
+        d->first = p->base_instance;
     } else if (op == OP_DRAW) {
-        d->count = ((const p_draw *)payload)->count;
+        const p_draw *p = payload;
+        d->count = p->count, d->base = p->first, d->instances = p->instances > 0 ? p->instances : 1, d->first = p->base_instance;
+    } else if (op == OP_DRAW_IDX_IND) {
+        const p_draw_idx_ind *p = payload;
+        d->ibuf = p->ibuf, d->ind = p->ind, d->count = -1;
+#ifdef GAME_NS2
+    } else if (op == OP_DRAW_MESH) {
+        const p_draw_mesh *p = payload;
+        d->count = (int32_t)p->count, d->base = (int32_t)p->first;
+    } else if (op == OP_DRAW_MESH_IND) {
+        d->ind = ((const p_draw_mesh_ind *)payload)->ind, d->count = -1;
+#endif
     }
     for (int i = 0; i < 4; i++) d->vb[i] = ex->vbuf[i].address, d->vbn[i] = ex->vbuf[i].size;
     static const int st[2] = {NVN_STAGE_VS, NVN_STAGE_FS};
     for (int s = 0; s < 2; s++) {
         for (int i = 0; i < 6; i++) d->ubo[s][i] = ex->ubo[st[s]][i].addr, d->ubon[s][i] = ex->ubo[st[s]][i].size;
         for (int i = 0; i < 4; i++) d->ssbo[s][i] = ex->ssbo[st[s]][i].addr;
-        for (int i = 0; i < 8; i++) d->tex[s][i] = ex->tex[st[s]][i];
     }
     vk_crumb(ex->cb, VK_CRUMB_DRAW, n);
+}
+
+// The prepared draw's shaders (prepare_draw, prepare_stages), into the record of the draw being prepared.
+static void draw_crumb_shaders(const VkExec *ex, int mesh, const GfxShader *a, const GfxShader *b, const GfxShader *c) {
+    if (dc_on <= 0 || !dc_cur) return;
+    DrawCrumb *d = &dc_ring[dc_cur & (DC_N - 1)];
+    if (d->n == dc_cur) {
+        d->sh[0] = a, d->sh[1] = b, d->sh[2] = c, d->prepared = 1;
+        // the textures the shaders read, at their slots (the bound handles of slots no shader reads are left out)
+        const GfxShader *rs[2] = {mesh ? b : a, c};
+        const int stage[2] = {mesh ? NVN_STAGE_MS : NVN_STAGE_VS, NVN_STAGE_FS};
+        for (int s = 0; s < 2; s++) {
+            const GfxShaderRes *res;
+            int nres = rs[s] ? gfx_shader_resources(rs[s], GFX_RES_TEX, &res) : 0, k = 0;
+            for (int r = 0; r < nres && k < 8; r++) {
+                if (res[r].slot < 0 || res[r].slot >= 128) continue;
+                d->tslot[s][k] = (uint8_t)res[r].slot, d->tex[s][k] = ex->tex[stage[s]][res[r].slot], k++;
+            }
+            d->ntex[s] = (uint8_t)k;
+        }
+    }
+    dc_cur = 0;
 }
 
 uint64_t vk_exec_draw_crumb_fence(uint32_t n) {   // DEBUG-LIVECHECK: the submission of draw crumb n, 0 unknown
@@ -6625,17 +6697,56 @@ uint64_t vk_exec_draw_crumb_fence(uint32_t n) {   // DEBUG-LIVECHECK: the submis
     return d && d->n == n ? d->fence : 0;
 }
 
+static unsigned long long dc_shader_id(const GfxShader *s) {   // the first 8 bytes of the input id (gfx.h), as the logs
+    if (!s) return 0;
+    const uint8_t *iid = gfx_shader_input_id(s);
+    unsigned long long v = 0;
+    for (int i = 0; i < 8; i++) v = v << 8 | iid[i];
+    return v;
+}
+
 void vk_exec_draw_crumb_describe(uint32_t n, char *o, size_t size) {
     const DrawCrumb *d = dc_ring ? &dc_ring[n & (DC_N - 1)] : NULL;
     if (!d || d->n != n) {
-        snprintf(o, size, "draw %u (no record)", n);
+        snprintf(o, size, "draw %u (no record: a later draw took its slot)", n);
         return;
     }
-    size_t k = (size_t)snprintf(o, size, "draw %u: %s of submission %llu, program %llu, %d elements, %s%s;", n, nvn_op_name(d->op),
-                                (unsigned long long)d->fence, (unsigned long long)d->prog, d->count,
-                                d->worker ? "recorded in a chunk" : "recorded by the replay", d->cond ? ", under a GPU condition" : "");
+    int mesh = 0;
+#ifdef GAME_NS2
+    mesh = d->op == OP_DRAW_MESH || d->op == OP_DRAW_MESH_IND;
+#endif
+    size_t k = (size_t)snprintf(o, size, "draw %u: %s of submission %llu, frame %llu, pass %ux%u (mark %u), program %llu, ", n,
+                                nvn_op_name(d->op), (unsigned long long)d->fence, (unsigned long long)d->frame, d->pass_w,
+                                d->pass_h, d->mark, (unsigned long long)d->prog);
+    if (k < size) {
+        if (!d->prepared)
+            k += (size_t)snprintf(o + k, size - k, "not drawn (left out or still being prepared)");
+        else if (mesh)
+            k += (size_t)snprintf(o + k, size - k, "ts %016llx ms %016llx fs %016llx", dc_shader_id(d->sh[0]),
+                                  dc_shader_id(d->sh[1]), dc_shader_id(d->sh[2]));
+        else
+            k += (size_t)snprintf(o + k, size - k, "vs %016llx%s fs %016llx", dc_shader_id(d->sh[0]), d->sh[1] ? " gs" : "",
+                                  dc_shader_id(d->sh[2]));
+    }
+    if (k < size && d->ind) {
+        uint32_t a[5] = {0};
+        int ok = plat_mem_read(d->ind, a, mesh ? 12 : 20);
+        if (!ok) k += (size_t)snprintf(o + k, size - k, ", indirect at %#llx (not readable)", (unsigned long long)d->ind);
+        else if (mesh)
+            k += (size_t)snprintf(o + k, size - k, ", indirect at %#llx, the CPU's copy now: %u x %u x %u groups",
+                                  (unsigned long long)d->ind, a[0], a[1], a[2]);
+        else
+            k += (size_t)snprintf(o + k, size - k, ", indirect at %#llx, the CPU's copy now: %u indices, %u instances, first %u, "
+                                  "base vertex %d, base instance %u", (unsigned long long)d->ind, a[0], a[1], a[2], (int32_t)a[3], a[4]);
+    } else if (k < size)
+        k += (size_t)snprintf(o + k, size - k, ", %d %s, %d instance%s, base %d, base instance %d", d->count,
+                              mesh ? "groups" : "elements", d->instances, d->instances == 1 ? "" : "s", d->base, d->first);
+    if (k < size)
+        k += (size_t)snprintf(o + k, size - k, ", %s%s;", d->worker ? "recorded in a chunk" : "recorded by the replay",
+                              d->cond ? ", under a GPU condition" : "");
     VkMemSpan sp;
-#define ADDR(what, a, len) do {         if ((a) && k < size) k += (size_t)snprintf(o + k, size - k, " %s %#llx+%#llx%s", what, (unsigned long long)(a),                                                    (unsigned long long)(len), vk_mem_resolve((a), 1, &sp) ? "" : " NOT BACKED NOW");     } while (0)
+#define ADDR(what, a, len) do { if ((a) && k < size) k += (size_t)snprintf(o + k, size - k, " %s %#llx+%#llx%s", what, \
+        (unsigned long long)(a), (unsigned long long)(len), vk_mem_resolve((a), 1, &sp) ? "" : " NOT BACKED NOW"); } while (0)
     ADDR("index", d->ibuf, 0);
     for (int i = 0; i < 4; i++) ADDR("vb", d->vb[i], d->vbn[i]);
     for (int s = 0; s < 2; s++) {
@@ -6644,22 +6755,143 @@ void vk_exec_draw_crumb_describe(uint32_t n, char *o, size_t size) {
     }
 #undef ADDR
     for (int s = 0; s < 2; s++)
-        for (int i = 0; i < 8; i++)
-            if (d->tex[s][i] && k < size)
-                k += (size_t)snprintf(o + k, size - k, " %s-tex%d %#llx", s ? "fs" : "vs", i, (unsigned long long)d->tex[s][i]);
+        for (int i = 0; i < d->ntex[s] && i < 8; i++) {
+            if (k >= size) break;
+            const char *sn = s ? "fs" : mesh ? "ms" : "vs";
+            int cur = 0;
+            const VkTexImage *t = d->tex[s][i] ? vk_texture_by_id_report((int)(d->tex[s][i] & 0xfffff), &cur) : NULL;
+            if (t)
+                k += (size_t)snprintf(o + k, size - k, " %s-tex%u %#llx = image %u %ux%u fmt %d, %u levels %u layers%s%s", sn,
+                                      d->tslot[s][i], (unsigned long long)d->tex[s][i], t->serial, t->width, t->height,
+                                      (int)t->format, t->levels, t->layers, cur ? "" : " (as last resolved)",
+                                      t->bound && !vk_mem_resolve(t->addr, 1, &sp) ? " ITS MEMORY NOT BACKED NOW" : "");
+            else
+                k += (size_t)snprintf(o + k, size - k, " %s-tex%u %#llx (no image now)", sn, d->tslot[s][i],
+                                      (unsigned long long)d->tex[s][i]);
+        }
+}
+
+// Writes the shaders of the listed draws, each once, to logs/<stem>-lost-shaders.bin beside the log: "RKLS", version
+// 1, the count; then per shader its 8-byte id (as the log prints it), its stage (0 vertex or task, 1 geometry or mesh,
+// 2 fragment), its word count and its SPIR-V words (gfx_shader_spirv: unpacked again if it was parked).
+static void dc_write_shaders(const uint32_t *list, int nl) {
+    const char *lp = rt_log_path();   // beside the log, or in the working folder when the log goes elsewhere
+    char path[1024];
+    snprintf(path, sizeof path, "%s", lp ? lp : "");
+    char *cut = strrchr(path, '/'), *cut2 = strrchr(path, '\\');
+    if (cut2 > cut) cut = cut2;
+    if (cut) snprintf(cut + 1, sizeof path - (size_t)(cut + 1 - path), "%s", RT_FILE_STEM "-lost-shaders.bin");
+    else snprintf(path, sizeof path, "%s", RT_FILE_STEM "-lost-shaders.bin");
+    const GfxShader *seen[48];
+    int ns = 0, nmod = 0;
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    uint32_t hdr[3] = {0x534c4b52u, 1, 0};   // "RKLS"
+    fwrite(hdr, 4, 3, f);
+    for (int i = 0; i < nl; i++) {
+        const DrawCrumb *d = &dc_ring[list[i] & (DC_N - 1)];
+        if (d->n != list[i] || !d->prepared) continue;
+        for (int s = 0; s < 3; s++) {
+            const GfxShader *sh = d->sh[s];
+            int dup = !sh;
+            for (int j = 0; j < ns && !dup; j++) dup = seen[j] == sh;
+            if (dup || ns >= 48) continue;
+            seen[ns++] = sh;
+            uint64_t w = 0;
+            const uint32_t *code = gfx_shader_spirv(sh, &w);
+            if (!code || !w) continue;
+            unsigned long long id = dc_shader_id(sh);
+            uint32_t meta[2] = {(uint32_t)s, (uint32_t)w};
+            fwrite(&id, 8, 1, f), fwrite(meta, 4, 2, f), fwrite(code, 4, (size_t)w, f);
+            nmod++;
+        }
+    }
+    hdr[2] = (uint32_t)nmod;
+    fseek(f, 0, SEEK_SET);
+    fwrite(hdr, 4, 3, f);
+    fclose(f);
+    rt_log("vk: draw marks: the code of %d shaders of those draws written to %s", nmod, path);
+}
+
+// The lost device's draws (vk_crumbs.c vk_crumbs_report): reached, the newest draw whose top mark the GPU wrote;
+// finished, the newest draw before which everything had finished: the GPU did not finish that draw. The draws from it
+// to the reached one, in the order the GPU met them (each record's prev), when they are in one command buffer.
+void vk_exec_draw_marks_report(uint32_t reached, uint32_t finished) {
+    if (dc_on <= 0 || !dc_ring) return;
+    if (!reached && !finished) {
+        rt_log("vk: draw marks: the GPU reached no marked draw");
+        return;
+    }
+    rt_log("vk: draw marks: the GPU last reached draw %u; everything before the mark of draw %u had finished, so the GPU "
+           "did not finish draw %u (the commands from its mark to the next draw's: its preparation and the draw)%s", reached,
+           finished, finished, reached == finished ? "" : "; the draws after it had begun or were queued");
+    static char t[4096];
+    uint32_t list[24];
+    int nl = 0;
+    list[nl++] = finished;
+    // the walk back from the reached draw to the unfinished one
+    uint32_t chain[24], nc = 0, x = reached;
+    while (x && x != finished && nc < 23) {
+        const DrawCrumb *d = &dc_ring[x & (DC_N - 1)];
+        if (d->n != x) break;
+        chain[nc++] = x;
+        x = d->prev;
+    }
+    int linked = x == finished;
+    vk_exec_draw_crumb_describe(finished, t, sizeof t);
+    rt_log("vk:   NOT FINISHED %s", t);
+    if (reached != finished) {
+        if (linked)
+            for (int i = (int)nc - 1; i >= 0; i--) {
+                vk_exec_draw_crumb_describe(chain[i], t, sizeof t);
+                rt_log("vk:   then %s", t);
+                if (nl < 24) list[nl++] = chain[i];
+            }
+        else {
+            vk_exec_draw_crumb_describe(reached, t, sizeof t);
+            rt_log("vk:   last reached (another command buffer; %u draws walked back) %s", nc, t);
+            if (nl < 24) list[nl++] = reached;
+        }
+    }
+    {   // the two draws before the unfinished one, for the pass's context
+        const DrawCrumb *d = &dc_ring[finished & (DC_N - 1)];
+        uint32_t p = d->n == finished ? d->prev : 0;
+        for (int i = 0; i < 2 && p; i++) {
+            const DrawCrumb *q = &dc_ring[p & (DC_N - 1)];
+            if (q->n != p) break;
+            vk_exec_draw_crumb_describe(p, t, sizeof t);
+            rt_log("vk:   finished before it: %s", t);
+            p = q->prev;
+        }
+    }
+    dc_write_shaders(list, nl);
 }
 
 void vk_exec_op_draw(VkExec *ex, uint32_t op, const void *payload) {
-    if (dc_on < 0) {
-        dc_on = cfg_env("REKARINA_DRAW_CRUMBS") != NULL;
-        if (dc_on && !(dc_ring = calloc(DC_N, sizeof *dc_ring))) dc_on = 0;
-    }
+    if (__builtin_expect(dc_on < 0, 0)) draw_marks_on();
     if (dc_on && ex->cb && (op == OP_DRAW || op == OP_DRAW_IDX || op == OP_DRAW_IDX_IND
 #ifdef GAME_NS2
                             || op == OP_DRAW_MESH || op == OP_DRAW_MESH_IND
 #endif
                             ))
         draw_crumb(ex, op, payload);
+    {   // DEBUG-DRAWMARKSTEST: REKARINA_DRAW_MARKS_TEST=<frame>: the lost device's draw report once, at that frame's
+        // first marked draw, from the words as the GPU has written them so far (no loss: a check of the report's text
+        // and of the shader file it writes)
+        extern _Thread_local int vk_par_worker;
+        static int64_t at = -2;
+        if (at == -2) { const char *e = cfg_env("REKARINA_DRAW_MARKS_TEST"); at = e && *e ? strtoll(e, NULL, 0) : -1; }
+        int64_t want = __atomic_load_n(&at, __ATOMIC_RELAXED);
+        if (want >= 0 && dc_on > 0 && !vk_par_worker &&
+            (int64_t)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) >= want &&
+            __atomic_compare_exchange_n(&at, &want, -1, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            int vk_draw_marks_read(uint32_t *reached, uint32_t *finished);
+            uint32_t r = 0, f = 0;
+            if (vk_draw_marks_read(&r, &f)) rt_log("vk: draw marks test at frame %llu (no loss: the words as they stand)",
+                                                   (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED)),
+                                            vk_exec_draw_marks_report(r, f);
+        }
+    }
     if (op == OP_DRAW || op == OP_DRAW_IDX || op == OP_DRAW_IDX_IND
 #ifdef GAME_NS2
         || op == OP_DRAW_MESH || op == OP_DRAW_MESH_IND

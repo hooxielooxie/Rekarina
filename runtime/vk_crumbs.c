@@ -19,11 +19,12 @@
 #include "nvn_api.h"
 #include "vk.h"
 #include "report.h"
+#include "hw_policy.h"
 
 static PFN_vkCmdWriteBufferMarkerAMD write_marker;
 static VkBuffer buf;
 static VmaAllocation alloc;
-static volatile uint32_t *words;   // 0, 1: crumbs; 2, 3: pass marks
+static volatile uint32_t *words;   // 0, 1: crumbs; 2, 3: pass marks; 4, 5: draw marks (vk_exec_draw.c)
 
 // Pass marks (below)
 int vk_pass_marks_on;
@@ -33,7 +34,7 @@ static void pass_marks_init(VkCtx *c);
 
 static void buffer_init(VkCtx *c) {
     write_marker = (PFN_vkCmdWriteBufferMarkerAMD)vkGetDeviceProcAddr(c->device, "vkCmdWriteBufferMarkerAMD");
-    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 16,
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 32,
                              .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
                                   .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
@@ -45,7 +46,7 @@ static void buffer_init(VkCtx *c) {
         return;
     }
     words = info.pMappedData;
-    words[0] = words[1] = words[2] = words[3] = 0;
+    for (int i = 0; i < 8; i++) words[i] = 0;
     rt_log("vk: GPU breadcrumbs on (VK_AMD_buffer_marker)");
 }
 
@@ -71,8 +72,9 @@ void vk_crumb(VkCommandBuffer cb, int kind, uint64_t n) {
 void vk_crumb_now(VkCommandBuffer cb, int kind, uint64_t n) {
     if (!write_marker || !cb) return;
     uint32_t code = (uint32_t)kind << 28 | (uint32_t)(n & 0x0fffffff);
-    write_marker(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, buf, 0, code);
-    write_marker(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, buf, 4, code);
+    VkDeviceSize at = kind == VK_CRUMB_DRAW ? 16 : 0;   // a draw's mark has words of its own: the parts' stay readable
+    write_marker(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, buf, at, code);
+    write_marker(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, buf, at + 4, code);
 }
 
 static void describe(uint32_t code, char *o, size_t size) {
@@ -130,6 +132,22 @@ void vk_crumbs_report(void) {
     describe(words[1], finished, sizeof finished);
     rt_log("vk: GPU breadcrumbs: the GPU last reached %s", reached);
     rt_log("vk: GPU breadcrumbs: everything before %s had finished", finished);
+    void vk_exec_draw_marks_report(uint32_t reached, uint32_t finished);   // vk_exec_draw.c
+    vk_exec_draw_marks_report(words[4] & 0x0fffffff, words[5] & 0x0fffffff);
+}
+
+// The draw marks' default (vk_exec_draw.c draw_marks_on): the run after a lost graphics device, where the buffer marks
+// exist, on AMD. There the end-of-pipe write is an event the hardware signals as work retires, with no wait, and a
+// lost device on AMD's drivers reports no fault address ("No fault detected": a hang, not a bad read), so the marks are
+// the only way to name the draw. On NVIDIA such a write waits for the GPU to drain (the pass marks' tenth of a frame,
+// pass_marks_init below), and its losses bring fault addresses.
+static int marks_after_loss(void);
+int vk_draw_marks_default(void) { return write_marker && words && hw_pol.amd && marks_after_loss(); }
+int vk_draw_marks_possible(void) { return write_marker && words; }
+int vk_draw_marks_read(uint32_t *reached, uint32_t *finished) {   // DEBUG-DRAWMARKSTEST: the words as they stand
+    if (!words) return 0;
+    *reached = words[4] & 0x0fffffff, *finished = words[5] & 0x0fffffff;
+    return 1;
 }
 
 // ---- pass marks
