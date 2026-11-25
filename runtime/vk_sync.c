@@ -17,6 +17,7 @@
 #include "ftrace.h"
 #include "gfx.h"
 #include "host.h"
+#include "hw_policy.h"
 #include "nvn_api.h"
 #include "vk.h"
 #include "platform/platform.h"
@@ -558,7 +559,7 @@ int vk_sync_ac_on(void) {
         rt_log("vk: async compute off: no compute-only queue family");
         return 0;
     }
-    if (c->props.vendorID != 0x10DE) {
+    if (!hw_pol.async_compute) {
         rt_log("vk: async compute off: shared resources without ownership transfers are kept only by NVIDIA's driver");
         return 0;
     }

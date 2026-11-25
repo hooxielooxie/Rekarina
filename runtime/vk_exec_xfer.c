@@ -41,6 +41,7 @@
 #include "cfg.h"
 #include "ftrace.h"
 #include "host.h"
+#include "hw_policy.h"
 #include "nvn_api.h"
 #include "nvn_tex.h"
 #include "platform/platform.h"
@@ -1149,7 +1150,7 @@ static void pred_flush(VkExec *ex) {
     static int pred_wait = -1;
     if (pred_wait < 0) {
         const char *pw = cfg_get("REKARINA_PRED_WAIT");
-        pred_wait = pw && *pw ? atoi(pw) != 0 : vk_ctx()->props.vendorID != 0x10de;
+        pred_wait = pw && *pw ? atoi(pw) != 0 : hw_pol.pred_wait;
         rt_log("vk: predicate copies %s (REKARINA_PRED_WAIT)", pred_wait ? "wait for their queries"
                : "do not wait for their queries: an unavailable one counts as visible");
     }

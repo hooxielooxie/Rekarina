@@ -1,0 +1,71 @@
+// The rules of hw_policy.h, each with the site that explains it. A rule changed here changes what that kind of PC gets;
+// tests/hw_policy_check.c pins every field on the made-up PCs it knows, so such a change shows there first.
+#include "hw_policy.h"
+
+#include <stdio.h>
+#include <string.h>
+
+HwPolicy hw_pol;
+
+static int has(const char *s, const char *sub) { return s && strstr(s, sub) != NULL; }
+
+void hw_policy_decide(const HwFacts *f, HwPolicy *p) {
+    memset(p, 0, sizeof *p);
+    // who
+    p->nvidia = f->vendor == 0x10de;
+    p->amd = f->vendor == 0x1002;
+    p->intel = f->vendor == 0x8086;
+    p->amd_prop = f->driver_id == HW_DRV_AMD_PROPRIETARY;
+    // AMD split RDNA 1 and 2 off into a driver branch of its own; its driverInfo reads "26.10.1 (AMD proprietary shader
+    // compiler)" where the RDNA 3 and 4 driver names LLPC (vk_caps.c vk_caps_driver)
+    p->amd_sc = p->amd_prop && has(f->driver_info, "shader compiler");
+    p->amd_llpc = p->amd_prop && !p->amd_sc;
+    p->mesa = f->driver_id == HW_DRV_MESA_RADV || f->driver_id == HW_DRV_INTEL_OPEN_SOURCE_MESA || f->driver_id == HW_DRV_MESA_NVK;
+    p->intel_win = p->intel && !p->mesa;
+    p->intel_legacy = p->intel && f->api_version <= ((1u << 22) | (3u << 12) | 215u);   // VK_MAKE_API_VERSION(0, 1, 3, 215)
+    p->rtx = p->nvidia && has(f->name, "RTX");
+    p->rtx_fg = p->nvidia && !has(f->name, "Quadro") &&
+                (has(f->name, "RTX 40") || has(f->name, "RTX 50") || has(f->name, "Ada") || has(f->name, "RTX PRO"));
+
+    // device creation
+    p->gpl = !p->amd_sc;                       // vk_caps.c vk_caps_gpl: RDNA 1/2 crashed linking stage libraries in play
+    p->coop_khr_allowed = !p->amd_sc;          // vk_device.c: that branch crashed building the movie network with them
+    p->fsr4_exts = p->amd;                     // vk_device.c: FSR 4's float8 and matrix extensions, AMD only
+    p->feedback_layout = p->amd;               // vk_device.c: the read without the layout showed dark blocks on AMD
+    p->nonuniform = !p->nvidia && !p->amd;     // vk_device.c: NonUniform where neither driver is known to need none
+    p->mesh_whole = !p->nvidia;                // vk_device.c: AMD's RDNA 1/2 driver loses split index stores
+    p->gather_bias = p->nvidia ? 0 : (uint8_t)f->subtexel_bits;   // vk_caps.c vk_caps_init: NVIDIA rounds as Maxwell
+    p->async_compute = p->nvidia;              // vk_sync.c: shared resources without ownership transfers, NVIDIA only
+
+    // pipelines
+    p->dyn_vertex = !p->intel_legacy;          // vk_pipeline.c: Intel's older integrated GPUs draw nothing with it
+    p->dyn_a2c = !p->amd_sc;                   // vk_pipeline.c: RDNA 2 and older apply alpha to coverage while it is off
+    p->mesh_noopt = p->amd_llpc;               // vk_pipeline.c mesh_noopt: device losses at a task shader's first draw
+    p->mesh_gpl = p->nvidia || p->amd_prop;    // vk_pipeline.c: the drivers mesh pipeline libraries were proven on
+    p->cache_fresh = p->nvidia;                // vk_pipeline.c: only NVIDIA's own disk cache holds what was skipped
+    p->warm_no_app_cache = p->nvidia;          // vk_pipeline.c: the entry step's variants in the driver's cache only
+    p->cache_reset_mb = p->amd ? 768 : 0;      // vk_pipeline.c: AMD's driver stops at about 850 MiB of cache file
+
+    // draws, memory, textures
+    p->pred_wait = !p->nvidia;                 // vk_exec_xfer.c: an unavailable query counts as visible on NVIDIA
+    p->foliage_shadow_off = p->nvidia;         // vk_exec_draw.c foliage_shadow_default: no frame time bought there
+    p->shadow_noclamp = p->amd_llpc;           // vk_exec_draw.c shadow_clamp_mode: the device clamp warps cascades
+    p->mesh_task_cond = !p->amd_prop;          // vk_exec_draw.c mesh_task_cond: lost devices under a condition
+    p->color_tail_refused = p->amd_prop;       // vk_texture.c color_tail_refused: its 64 KiB alignment
+    p->mirror_sparse = p->nvidia && !p->mesa;  // vk_memory.c: sparse buffers measured on NVIDIA's driver only
+    p->import_grace_s = p->amd_prop || p->intel_win ? 30 : 0;   // vk_memory.c: imports slow on those Windows drivers
+}
+
+size_t hw_policy_line(const HwPolicy *p, char *out, size_t n) {
+    return (size_t)snprintf(out, n,
+        "nvidia=%u amd=%u intel=%u amd_prop=%u amd_sc=%u amd_llpc=%u mesa=%u intel_win=%u intel_legacy=%u rtx=%u rtx_fg=%u "
+        "gpl=%u coop_khr_allowed=%u fsr4_exts=%u feedback_layout=%u nonuniform=%u mesh_whole=%u gather_bias=%u "
+        "async_compute=%u dyn_vertex=%u dyn_a2c=%u mesh_noopt=%u mesh_gpl=%u cache_fresh=%u warm_no_app_cache=%u "
+        "cache_reset_mb=%u pred_wait=%u foliage_shadow_off=%u shadow_noclamp=%u mesh_task_cond=%u color_tail_refused=%u "
+        "mirror_sparse=%u import_grace_s=%u",
+        p->nvidia, p->amd, p->intel, p->amd_prop, p->amd_sc, p->amd_llpc, p->mesa, p->intel_win, p->intel_legacy, p->rtx,
+        p->rtx_fg, p->gpl, p->coop_khr_allowed, p->fsr4_exts, p->feedback_layout, p->nonuniform, p->mesh_whole,
+        p->gather_bias, p->async_compute, p->dyn_vertex, p->dyn_a2c, p->mesh_noopt, p->mesh_gpl, p->cache_fresh,
+        p->warm_no_app_cache, p->cache_reset_mb, p->pred_wait, p->foliage_shadow_off, p->shadow_noclamp,
+        p->mesh_task_cond, p->color_tail_refused, p->mirror_sparse, p->import_grace_s);
+}

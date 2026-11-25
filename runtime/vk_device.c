@@ -9,6 +9,7 @@
 
 #include "cfg.h"
 #include "host.h"
+#include "hw_policy.h"
 #include "nvn_api.h"
 #include "vk.h"
 #include "platform/platform.h"
@@ -705,7 +706,7 @@ static int create_device(void) {
     // (vk_ffx.cpp fsr_version).
     int fsr4_exts = 0, fsr4_f8 = 0, fsr4_cm = 0;
 #ifdef VK_EXT_SHADER_FLOAT8_EXTENSION_NAME
-    if (g_vk.props.vendorID == 0x1002 && rt_knob("FSR4_EXTS", "1") && n_ext + 2 <= sizeof ext / sizeof *ext) {
+    if (hw_pol.fsr4_exts && rt_knob("FSR4_EXTS", "1") && n_ext + 2 <= sizeof ext / sizeof *ext) {
         fsr4_exts = 1;
         if (has_ext(ep, ne, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) {
             ext[n_ext++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
@@ -827,7 +828,7 @@ static int create_device(void) {
         // RTX 5070 took 12.2 ms of GPU time for a frame of forest village at 2560x1440 against 9.0 without (75 against
         // 90 fps, standing camera); the game has two feedback draws a frame, so the restarts cost nothing to speak of.
         // The layout mode came for AMD cards, where the read without it showed dark blocks (vk.h VkCtx.feedback).
-        if (g_vk.props.vendorID != 0x1002 && !(e && !strcmp(e, "layout"))) want_layout = 0;
+        if (!hw_pol.feedback_layout && !(e && !strcmp(e, "layout"))) want_layout = 0;
 #endif
         g_vk.feedback = e && !strcmp(e, "0") ? VK_FEEDBACK_OFF : layout_ok && want_layout ? VK_FEEDBACK_LAYOUT : VK_FEEDBACK_RESTART;
         rt_log("vk: feedback loops: %s (attachmentFeedbackLoopLayout %d, dynamicRenderingLocalRead %d)",
@@ -870,14 +871,14 @@ static int create_device(void) {
         // flicker it was meant for. Other GPUs keep 1. =1 turns it on anywhere for tests; it needs
         // shaderSampledImageArrayNonUniformIndexing.
         const char *e = cfg_get("REKARINA_NONUNIFORM");
-        int set = e && *e, nvidia = g_vk.props.vendorID == 0x10de, amd = g_vk.props.vendorID == 0x1002;
-        int mode = set ? (!strcmp(e, "all") ? 2 : strcmp(e, "0") != 0) : !nvidia && !amd;
+        int set = e && *e;
+        int mode = set ? (!strcmp(e, "all") ? 2 : strcmp(e, "0") != 0) : hw_pol.nonuniform;
         gfx_shader_nonuniform = nu_feature ? mode : 0;
         rt_log("vk: texture array accesses decorated NonUniform: %s%s",
                !mode ? "off" : !nu_feature ? "no, the device lacks the feature"
                : mode == 2 ? "every computed index" : "those with a per-invocation index",
-               set ? " (REKARINA_NONUNIFORM)" : nvidia ? " (NVIDIA: not needed; REKARINA_NONUNIFORM=1 turns it on)"
-               : amd ? " (AMD: off by default; REKARINA_NONUNIFORM=1 turns it on)"
+               set ? " (REKARINA_NONUNIFORM)" : hw_pol.nvidia ? " (NVIDIA: not needed; REKARINA_NONUNIFORM=1 turns it on)"
+               : hw_pol.amd ? " (AMD: off by default; REKARINA_NONUNIFORM=1 turns it on)"
                      : " (the default here; REKARINA_NONUNIFORM=0 turns it off)");
     }
     if (r != VK_SUCCESS) { rt_log("vk: vkCreateDevice failed (%d)", (int)r); return 0; }
@@ -913,7 +914,7 @@ static int create_device(void) {
         // AMD's Windows driver for RDNA 1 and 2 loses split stores (no mesh draw showed anything), so every other
         // device gets whole vectors, which no driver has a reason to lose.
         const char *mi = cfg_get("REKARINA_MESH_INDICES");
-        gfx_shader_mesh_whole = mi && !strcmp(mi, "whole") ? 1 : mi && !strcmp(mi, "split") ? 0 : g_vk.props.vendorID != 0x10de;
+        gfx_shader_mesh_whole = mi && !strcmp(mi, "whole") ? 1 : mi && !strcmp(mi, "split") ? 0 : hw_pol.mesh_whole;
         rt_log("vk: mesh shaders store a primitive's indices %s (REKARINA_MESH_INDICES)",
                gfx_shader_mesh_whole ? "whole, one thread a primitive" : "split, one thread an index");
     }

@@ -21,6 +21,7 @@
 
 #include "cfg.h"
 #include "host.h"
+#include "hw_policy.h"
 #include "vk.h"
 #include "vk_dlaa.h"
 #include "vk_dlssg.h"
@@ -287,8 +288,7 @@ int vk_dlssg_offered(const char **why) {
     if (S.loaded > 0) return 1;
     const VkCtx *c = vk_ctx();
     const char *name = c ? c->props.deviceName : "";
-    int rtx = c && c->props.vendorID == 0x10de && !strstr(name, "Quadro") &&
-              (strstr(name, "RTX 40") || strstr(name, "RTX 50") || strstr(name, "Ada") || strstr(name, "RTX PRO"));
+    int rtx = c && hw_pol.rtx_fg;
     if (!rtx) {
         *why = "DLSS frame generation needs an RTX 40 or 50 card";
         return 0;

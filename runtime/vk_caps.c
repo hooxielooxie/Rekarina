@@ -18,6 +18,7 @@
 #include "cfg.h"
 #include "gfx.h"
 #include "host.h"
+#include "hw_policy.h"
 #include "vk.h"
 
 VkCaps vk_caps = {.float64 = 1, .sg_size = 32};
@@ -39,14 +40,23 @@ void vk_caps_driver(VkPhysicalDevice p) {
     VkPhysicalDeviceDriverProperties drv = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
     VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &drv};
     vkGetPhysicalDeviceProperties2(p, &p2);
-    vk_caps.amd = p2.properties.vendorID == 0x1002;
-    // AMD split RDNA 1 and 2 off into a driver branch of their own; its driverInfo reads
-    // "26.10.1 (AMD proprietary shader compiler)" where the RDNA 3 and 4 driver names LLPC.
-    vk_caps.amd_sc = drv.driverID == VK_DRIVER_ID_AMD_PROPRIETARY && strstr(drv.driverInfo, "shader compiler");
-    vk_caps.amd_prop = drv.driverID == VK_DRIVER_ID_AMD_PROPRIETARY;
-    vk_caps.mesa = drv.driverID == VK_DRIVER_ID_MESA_RADV || drv.driverID == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA ||
-                   drv.driverID == VK_DRIVER_ID_MESA_NVK;
+    // What the defaults depend on, decided once (hw_policy.c) before the device is made and any site reads hw_pol
+    HwFacts f = {.vendor = p2.properties.vendorID, .device = p2.properties.deviceID,
+                 .driver_version = p2.properties.driverVersion, .api_version = p2.properties.apiVersion,
+                 .driver_id = (int)drv.driverID, .name = p2.properties.deviceName, .driver_info = drv.driverInfo,
+                 .subtexel_bits = p2.properties.limits.subTexelPrecisionBits};
+    hw_policy_decide(&f, &hw_pol);
+    vk_caps.amd = hw_pol.amd;
+    vk_caps.amd_sc = hw_pol.amd_sc;
+    vk_caps.amd_prop = hw_pol.amd_prop;
+    vk_caps.mesa = hw_pol.mesa;
 }
+_Static_assert(HW_DRV_AMD_PROPRIETARY == VK_DRIVER_ID_AMD_PROPRIETARY && HW_DRV_AMD_OPEN_SOURCE == VK_DRIVER_ID_AMD_OPEN_SOURCE &&
+               HW_DRV_MESA_RADV == VK_DRIVER_ID_MESA_RADV && HW_DRV_NVIDIA_PROPRIETARY == VK_DRIVER_ID_NVIDIA_PROPRIETARY &&
+               HW_DRV_INTEL_PROPRIETARY_WINDOWS == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS &&
+               HW_DRV_INTEL_OPEN_SOURCE_MESA == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA &&
+               HW_DRV_MESA_LLVMPIPE == VK_DRIVER_ID_MESA_LLVMPIPE && HW_DRV_MESA_NVK == VK_DRIVER_ID_MESA_NVK,
+               "hw_policy.h's driver ids are Vulkan's");
 
 // REKARINA_GPL=0 turns graphics pipeline libraries off; they are on wherever the driver has fast linking. AMD's RDNA 1/2
 // driver branch had them off for a while: its device losses at boot (issue #5) came with a cold pipeline cache, but
@@ -64,7 +74,7 @@ int vk_caps_gpl(const VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT *f,
     gpl_lib = f->graphicsPipelineLibrary;
     gpl_fast = p->graphicsPipelineLibraryFastLinking;
     const char *e = cfg_get("REKARINA_GPL");
-    int want = e && *e ? strcmp(e, "0") != 0 : !vk_caps.amd_sc;
+    int want = e && *e ? strcmp(e, "0") != 0 : hw_pol.gpl;
     vk_caps.gpl = gpl_lib && gpl_fast && want;
     return vk_caps.gpl;
 }
@@ -122,7 +132,7 @@ void vk_caps_init(VkCtx *c) {
     // two texels the other way, which draws dark lines along object edges in shadow-map filtering (docs/maxwell.md 2.10;
     // BotW and TotK on AMD). The translator biases gather coordinates by the host's sub-texel precision; NVIDIA rounds
     // as Maxwell does. REKARINA_GATHER_BIAS=<bits> forces it (0: off).
-    uint32_t gather = env_u32("REKARINA_GATHER_BIAS", c->props.vendorID == 0x10de ? 0 : l->subTexelPrecisionBits);
+    uint32_t gather = env_u32("REKARINA_GATHER_BIAS", hw_pol.gather_bias);
     // Function-local variables start at 0 (docs/maxwell.md 3.12): a register read before any write is an undefined load in
     // SPIR-V. Mesa folds such values freely and NVIDIA's compiler gives the read the value of another lane of the warp: the
     // game's clustered-light loop reads registers that only some paths write, and on NVIDIA whole warps of pixels took an
@@ -165,6 +175,11 @@ void vk_caps_init(VkCtx *c) {
            has_ext(ep, ne, "VK_EXT_graphics_pipeline_library"), depth_ok(p, VK_FORMAT_D16_UNORM),
            depth_ok(p, VK_FORMAT_D24_UNORM_S8_UINT), depth_ok(p, VK_FORMAT_X8_D24_UNORM_PACK32), depth_ok(p, VK_FORMAT_D32_SFLOAT),
            depth_ok(p, VK_FORMAT_D32_SFLOAT_S8_UINT));
+    {
+        char pl[1024];
+        hw_policy_line(&hw_pol, pl, sizeof pl);
+        rt_log("hw: policy (the defaults this PC gets, hw_policy.c; a switch that is set still wins): %s", pl);
+    }
     rt_log("vk caps: gpl %s fast-link %s (graphicsPipelineLibrary %u%s)", vk_caps.gpl ? "yes" : "no",
            gpl_fast ? "yes" : "no", (unsigned)gpl_lib, !gpl_lib || !gpl_fast || vk_caps.gpl ? ""
            : cfg_get("REKARINA_GPL") && *cfg_get("REKARINA_GPL") ? ", off by REKARINA_GPL=0"

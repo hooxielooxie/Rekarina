@@ -22,6 +22,7 @@
 #include "cfg.h"
 #include "gfx.h"
 #include "host.h"
+#include "hw_policy.h"
 #include "nvn_api.h"
 #include "nvn_hmap.h"
 #include "nvn_tex.h"
@@ -457,7 +458,7 @@ static int color_tail_refused(const Tex *e, uint64_t size, uint64_t guest_size) 
     static volatile int32_t count;
     if (on < 0) {
         const char *v = cfg_get("REKARINA_COLOR_TAIL_BIND");
-        on = v && *v ? atoi(v) == 0 : vk_caps.amd_prop;
+        on = v && *v ? atoi(v) == 0 : hw_pol.color_tail_refused;
     }
     if (!on) return 0;
     int32_t m = plat_inc32(&count);

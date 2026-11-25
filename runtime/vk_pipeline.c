@@ -49,6 +49,7 @@
 #include "cfg.h"
 #include "gfx.h"
 #include "host.h"
+#include "hw_policy.h"
 #include "nvn_api.h"
 #include "nvn_hmap.h"
 #include "prep.h"
@@ -195,7 +196,7 @@ static void cache_load(VkCtx *c) {
     size_t size = 0;
     P.cache_unloaded = !rt_knob("PIPELINE_CACHE_LOAD", "1") || warm_libraries;
     if (P.cache_unloaded) rt_log("vk_pipeline: %s not loaded and not saved (REKARINA_PIPELINE_CACHE_LOAD=0)", P.cache_path);
-    if (P.cache_fresh && c->props.vendorID != 0x10de) P.cache_fresh = 0;
+    if (P.cache_fresh && !hw_pol.cache_fresh) P.cache_fresh = 0;
     if (P.cache_fresh)
         rt_log("vk_pipeline: %s not loaded: written new from what this run builds (vk_pipeline_warm_shaders)", P.cache_path);
     double t0 = (double)plat_now_ns() / 1e6;
@@ -215,9 +216,9 @@ static void cache_load(VkCtx *c) {
     // step's pipelines again (6,500 of them, four minutes on an RX 6800). No library goes into the file any more
     // (lb_warm_prepared); a file that large starts empty once, so that it holds the entry step's pipelines from then on.
     // pipeline-cache.reset beside it says it was done. REKARINA_PIPELINE_CACHE_RESET_MB sets the size (0: never).
-    if (size && c->props.vendorID == 0x1002) {
+    if (size && hw_pol.cache_reset_mb) {
         const char *rm = cfg_get("REKARINA_PIPELINE_CACHE_RESET_MB");
-        uint64_t limit = (uint64_t)(rm && *rm ? atoi(rm) : 768) << 20;
+        uint64_t limit = (uint64_t)(rm && *rm ? atoi(rm) : hw_pol.cache_reset_mb) << 20;
         char mark[sizeof P.cache_path + 16];
         snprintf(mark, sizeof mark, "%.*s.reset", (int)(strlen(P.cache_path) - 4), P.cache_path);   // pipeline-cache.reset
         if (limit && size >= limit && !plat_file_exists(mark)) {
@@ -329,8 +330,7 @@ static int ensure_init(void) {
     // older integrated GPUs (UHD 630, Ice Lake: Vulkan 1.3.215 and older), which draws nothing with it; LAS Recomp
     // turns it off there for the same reason.
     const char *dv = cfg_get("REKARINA_VK_DYN_VERTEX");   // no fixed default: it depends on the GPU, see above
-    int intel_legacy = c->props.vendorID == 0x8086 && c->props.apiVersion <= VK_MAKE_API_VERSION(0, 1, 3, 215);
-    int dv_on = dv && *dv ? strcmp(dv, "0") != 0 : !intel_legacy;
+    int dv_on = dv && *dv ? strcmp(dv, "0") != 0 : hw_pol.dyn_vertex;
     P.dyn_vi = dv_on && c->has_vertex_input_dynamic_state && PROC(set_vi, "vkCmdSetVertexInputEXT");
     if (!dv_on && c->has_vertex_input_dynamic_state)
         rt_log("vk_pipeline: dynamic vertex input off (%s)", dv && *dv ? "REKARINA_VK_DYN_VERTEX=0" : "Intel's older Windows driver draws nothing with it");
@@ -348,7 +348,7 @@ static int ensure_init(void) {
     // dithered other surfaces into checkerboards (issue #67, RX 470/570/580). Taken out of the dynamic state, it goes
     // into the pipeline key and the characters draw.
     const char *da = cfg_get("REKARINA_VK_DYN_A2C");   // no fixed default: it depends on the driver, see above
-    int da_on = da && *da ? strcmp(da, "0") != 0 : !vk_caps.amd_sc;
+    int da_on = da && *da ? strcmp(da, "0") != 0 : hw_pol.dyn_a2c;
     if (!da_on && P.dyn_a2c) {
         P.dyn_a2c = 0;
         rt_log("vk_pipeline: dynamic alpha to coverage off (%s)", da && *da ? "REKARINA_VK_DYN_A2C=0" : "AMD's driver for RDNA 2 and older");
@@ -1753,7 +1753,7 @@ static int mesh_noopt(void) {
     if (v < 0) {
         const char *e = cfg_get("REKARINA_MESH_OPT");
         int set = e && *e && strcmp(e, "auto");
-        v = set ? atoi(e) == 0 : vk_caps.amd_prop && !vk_caps.amd_sc;
+        v = set ? atoi(e) == 0 : hw_pol.mesh_noopt;
         if (v)
             rt_log("vk_pipeline: task and mesh stages are built without the driver's optimizer (%s; REKARINA_MESH_OPT=1: with it)",
                    set ? "REKARINA_MESH_OPT=0" : "AMD's Windows driver for RDNA 3 and 4");
@@ -3362,8 +3362,7 @@ static int mesh_gpl_on(void) {   // caller holds P.lock
         // AMD's on an integrated Radeon: 461 libraries built, links of 0.9 ms on average, no failure); 1 on
         // wherever the graphics pipeline library and mesh shaders are there, 0 off
         int forced = e && *e && strcmp(e, "auto") ? atoi(e) != 0 : -1;
-        int proven = vk_ctx()->props.vendorID == 0x10de || vk_caps.amd_prop;
-        int want = forced >= 0 ? forced : proven;
+        int want = forced >= 0 ? forced : hw_pol.mesh_gpl;
         MG.on = want && P.gpl && P.indep && vk_ctx()->has_mesh_shader;
         MG.wait_ms = w && *w ? atof(w) : 4.0;
         if (MG.wait_ms < 0) MG.wait_ms = 0;
@@ -5020,7 +5019,7 @@ static void lb_warm_prepared(const char *dir, const uint32_t *pr_hist, const uin
     LB.n = n, LB.idle = 0, LB.t0 = now_ms();
     // (the entry step's go past pipeline-cache.bin on every card: a file of the libraries filled the AMD driver's
     // limit of about 850 MiB, and the entry step's own pipelines no longer fit in it)
-    warm_no_app_cache = lb_entry || (vk_ctx()->props.vendorID == 0x10de && !rt_knob("WARM_APP_CACHE", "0"));
+    warm_no_app_cache = lb_entry || (hw_pol.warm_no_app_cache && !rt_knob("WARM_APP_CACHE", "0"));
     rt_log("vk_pipeline: the prepared variants go %s", warm_no_app_cache ? "into the driver's disk cache only (build_cache)"
                                                                             : "into the driver's disk cache and pipeline-cache.bin");
     static const uint32_t no_pr[16], no_fs[4];
@@ -5800,7 +5799,7 @@ static void cache_drop_main(void *arg) {
 void vk_pipeline_cache_drop(void) {
     VkCtx *c = vk_ctx();
     // a file that was missing, empty or refused stays the game's to write, at the autosaves and at the exit as before
-    if (!P.ready || !P.cache || !c || c->props.vendorID != 0x10de || P.cache_fresh || warm_libraries || !P.cache_bytes)
+    if (!P.ready || !P.cache || !c || !hw_pol.cache_fresh || P.cache_fresh || warm_libraries || !P.cache_bytes)
         return;
     const char *keep = cfg_get("REKARINA_PIPELINE_CACHE_KEEP");
     if (keep && *keep == '1') return;

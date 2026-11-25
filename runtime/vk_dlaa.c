@@ -23,6 +23,7 @@
 #include "cfg.h"
 #include "gfx.h"
 #include "host.h"
+#include "hw_policy.h"
 #include "nvn_api.h"
 #include "platform/platform.h"
 #include "vk.h"
@@ -571,7 +572,7 @@ int vk_dlaa_dlss_offered(void) {
     if (guess < 0) {
         const VkCtx *c = vk_ctx();
         if (!c) return 1;
-        guess = c->props.vendorID == 0x10de && strstr(c->props.deviceName, "RTX") && res_dlss_model_present();
+        guess = hw_pol.rtx && res_dlss_model_present();
         rt_log("dlaa: NVIDIA DLSS %s on %s (NGX not asked at this start: by the card and %s)",
                guess ? "offered" : "not offered", c->props.deviceName, DLSS_MODEL);
     }

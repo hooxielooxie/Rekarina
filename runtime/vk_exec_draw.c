@@ -23,6 +23,7 @@
 
 #include "cfg.h"
 #include "host.h"
+#include "hw_policy.h"
 #include "nvn_api.h"
 #include "nvn_hmap.h"
 #include "tex.h"
@@ -3898,8 +3899,7 @@ static int shadow_clamp_mode(const VkExec *ex) {
     static int mode = -1;
     if (mode < 0) {
         const char *e = cfg_env("REKARINA_SHADOW_CLAMP");
-        int llpc = vk_caps.amd_prop && !vk_caps.amd_sc;
-        mode = e && !strcmp(e, "shader") ? 2 : e && *e == '0' ? 1 : e && *e == '1' ? 0 : llpc ? 1 : 0;
+        mode = e && !strcmp(e, "shader") ? 2 : e && *e == '0' ? 1 : e && *e == '1' ? 0 : hw_pol.shadow_noclamp ? 1 : 0;
     }
     if (!mode || !ex->pipe.depth_clamp) return 0;
     const VkExecTarget *z = &ex->depth;
@@ -5465,7 +5465,7 @@ static void op_draw_idx_ind(VkExec *ex, const p_draw_idx_ind *d) {
 // 10 m) on every tree's and bush's shadow lost about half its cards, lighter and full of holes (players: shorter shadow
 // distance than other ports). Off by default on NVIDIA, where it bought no measurable frame time (vk_exec_draw.c
 // foliage_shadow_default); layer 1 elsewhere. Cull mode is dynamic state, so this needs no other pipeline.
-static int foliage_shadow_default(int other) { return vk_ctx()->props.vendorID == 0x10de ? 3 : other; }
+static int foliage_shadow_default(int other) { return hw_pol.foliage_shadow_off ? 3 : other; }
 static void foliage_shadow_cull(const VkExec *ex, VkPipeState *s) {
     static int from = -1, face;
     if (from < 0) {
@@ -5513,7 +5513,7 @@ static int mesh_task_cond(void) {
     static int on = -1;
     if (on < 0) {
         const char *e = cfg_get("REKARINA_MESH_TASK_COND");
-        on = e && *e && strcmp(e, "auto") ? atoi(e) != 0 : !vk_caps.amd_prop;
+        on = e && *e && strcmp(e, "auto") ? atoi(e) != 0 : hw_pol.mesh_task_cond;
         if (!on) rt_log("vk_exec: draws through task shaders are drawn outside the game's render conditions (REKARINA_MESH_TASK_COND)");
     }
     return on;

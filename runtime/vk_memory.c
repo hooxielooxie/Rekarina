@@ -19,6 +19,7 @@
 #include "gfx.h"
 #include "ftrace.h"
 #include "host.h"
+#include "hw_policy.h"
 #include "nvn_api.h"
 #include "nvn_pool_index.h"
 #include "vk.h"
@@ -611,9 +612,7 @@ static uint64_t import_grace_ms(void) {
     static int64_t ms = -1;
     if (ms < 0) {
         const char *e = cfg_get("REKARINA_IMPORT_GRACE_S");
-        VkCtx *c = vk_ctx();
-        int intel_win = c && c->props.vendorID == 0x8086 && !vk_caps.mesa;
-        ms = e && *e ? atoll(e) * 1000 : (vk_caps.amd_prop || intel_win) ? 30000 : 0;
+        ms = e && *e ? atoll(e) * 1000 : (int64_t)hw_pol.import_grace_s * 1000;
         if (ms < 0) ms = 0;
         if (ms) rt_log("vk: an imported pool's memory goes back to the driver %lld s after the game freed the pool (%s; "
                        "REKARINA_IMPORT_GRACE_S=0: at the pools' usual time)", (long long)(ms / 1000),
@@ -3839,7 +3838,7 @@ static int sparse_on(void) {
         // arrivals with the use check, a run beside a program holding 8 GB: 666 MiB of pools kept 312 MiB resident, the
         // frame rate as before). Other drivers' sparse buffers are not measured yet: 1 turns it on there.
         const char *sm = cfg_get("REKARINA_MIRROR_SPARSE");   // (a number: rt_knob would read 2 as 1)
-        int want = sm && *sm && strcmp(sm, "auto") ? atoi(sm) : c && c->props.vendorID == 0x10de && !vk_caps.mesa;
+        int want = sm && *sm && strcmp(sm, "auto") ? atoi(sm) : c && hw_pol.mirror_sparse;
         SP.on = want && c && c->has_sparse_buffer && c->has_buffer_device_address && !mirror_verify;
         sp_zero_test = SP.on && want == 2;
         if (want)
