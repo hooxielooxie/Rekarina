@@ -138,8 +138,10 @@ static size_t host_decode(uint64_t dst, uint64_t cap, uint64_t src, uint64_t siz
     }
     if (!dctx && !(dctx = ZSTD_createDCtx())) return 0;
     *ok = 1;
-    return dd ? ZSTD_decompress_usingDDict(dctx, gp(dst), (size_t)cap, gp(src), (size_t)size, dd)
-              : ZSTD_decompressDCtx(dctx, gp(dst), (size_t)cap, gp(src), (size_t)size);
+    size_t r = dd ? ZSTD_decompress_usingDDict(dctx, gp(dst), (size_t)cap, gp(src), (size_t)size, dd)
+                  : ZSTD_decompressDCtx(dctx, gp(dst), (size_t)cap, gp(src), (size_t)size);
+    mem_wrote(dst, ZSTD_isError(r) ? cap : r);   // the soft write watch (memory.c): what the decode wrote
+    return r;
 }
 
 // Whether a decode gives the virtual core up: one that takes more than a few tens of microseconds. Its time follows
@@ -363,6 +365,7 @@ static size_t stream_piece(Cpu *c, JobWrap *e, uint64_t src, uint32_t size, uint
         if (!n && kern_preempt_pending(c->thread)) kern_host_left(c->thread);
     }
     *made = o.pos, *left = in.size - in.pos;
+    mem_wrote((uint64_t)(uintptr_t)out, o.pos);   // the soft write watch (memory.c)
     return r;
 }
 

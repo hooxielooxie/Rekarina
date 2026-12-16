@@ -286,6 +286,8 @@
     [UI_MENU_RESTART] = "Reiniciar agora",
     [UI_MENU_RESTART_DESC] = "Fecha o jogo e inicia-o de novo com os novos ícones. O progresso feito desde que "
                              "guardaste pela última vez perde-se.",
+    [UI_MENU_RESTART_SETTINGS_DESC] = "Fecha o jogo e inicia-o de novo para aplicar as definições alteradas que só "
+                                      "valem após reiniciar. O progresso desde a última gravação perde-se.",
     [UI_MENU_RESTART_CONFIRM] = "Reiniciar o jogo agora? O progresso feito desde que guardaste pela última vez perde-se.",
     [UI_MENU_RESTART_YES] = "Reiniciar",
     [UI_MENU_RESTART_SAVING] = "O jogo está a guardar: poderás reiniciar dentro de momentos.",
@@ -321,6 +323,10 @@
     [UI_MENU_GROUP_VIBRATION] = "Vibração",
     [UI_MENU_GROUP_MOUSE_KEYS] = "Rato e teclado",
     [UI_MENU_LSTICK_DEADZONE] = "Zona morta do manípulo esquerdo", [UI_MENU_RSTICK_DEADZONE] = "Zona morta do manípulo direito",
+    [UI_MENU_PAD_INVERT_X] = "Inverter câmara na horizontal",
+    [UI_MENU_PAD_INVERT_X_DESC] = "Troca esquerda e direita no manípulo direito do comando, para a câmara e para a mira. Só o comando: o rato tem a sua própria linha.",
+    [UI_MENU_PAD_INVERT_Y] = "Inverter câmara na vertical",
+    [UI_MENU_PAD_INVERT_Y_DESC] = "Troca cima e baixo no manípulo direito do comando, para a câmara e para a mira. Só o comando: o rato tem a sua própria linha.",
     [UI_MENU_STICK_DEADZONE_DESC] = "Quanto um manípulo do comando tem de se mover até o jogo dar por ele. Aumenta-a se a personagem ou a câmara se moverem sozinhas: larga o manípulo, lê «manípulo agora» e define a zona morta uns pontos percentuais acima.",
     [UI_MENU_STICK_DEADZONE_NOW] = "manípulo agora: %.0f %%",
     [UI_MENU_MOUSE_MODE] = "Câmara com o rato",

@@ -285,6 +285,8 @@
     [UI_MENU_RESTART] = "Riavvia ora",
     [UI_MENU_RESTART_DESC] = "Chiude il gioco e lo riavvia con le nuove icone. I progressi successivi all'ultimo "
                              "salvataggio andranno persi.",
+    [UI_MENU_RESTART_SETTINGS_DESC] = "Chiude il gioco e lo riavvia per applicare le impostazioni modificate che "
+                                      "richiedono un riavvio. I progressi dall'ultimo salvataggio vanno persi.",
     [UI_MENU_RESTART_CONFIRM] = "Riavviare il gioco ora? I progressi successivi all'ultimo salvataggio andranno persi.",
     [UI_MENU_RESTART_YES] = "Riavvia",
     [UI_MENU_RESTART_SAVING] = "Il gioco sta salvando: potrai riavviare tra un attimo.",
@@ -320,6 +322,10 @@
     [UI_MENU_GROUP_VIBRATION] = "Vibrazione",
     [UI_MENU_GROUP_MOUSE_KEYS] = "Mouse e tastiera",
     [UI_MENU_LSTICK_DEADZONE] = "Zona morta levetta sinistra", [UI_MENU_RSTICK_DEADZONE] = "Zona morta levetta destra",
+    [UI_MENU_PAD_INVERT_X] = "Inverti asse orizzontale della telecamera",
+    [UI_MENU_PAD_INVERT_X_DESC] = "Scambia sinistra e destra sulla levetta destra del controller, per la telecamera e per mirare. Solo il controller: il mouse ha una sua voce.",
+    [UI_MENU_PAD_INVERT_Y] = "Inverti asse verticale della telecamera",
+    [UI_MENU_PAD_INVERT_Y_DESC] = "Scambia alto e basso sulla levetta destra del controller, per la telecamera e per mirare. Solo il controller: il mouse ha una sua voce.",
     [UI_MENU_STICK_DEADZONE_DESC] = "Di quanto deve muoversi una levetta del gamepad prima che il gioco la rilevi. Aumentala se il personaggio o la telecamera si muovono da soli: lascia la levetta, leggi \"levetta ora\" e imposta la zona morta qualche punto percentuale più in alto.",
     [UI_MENU_STICK_DEADZONE_NOW] = "levetta ora: %.0f %%",
     [UI_MENU_MOUSE_MODE] = "Telecamera con mouse",

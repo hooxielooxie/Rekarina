@@ -182,6 +182,7 @@ static void wr_main(uint64_t a, const uint8_t *from, int n) {
         if (prot != PLAT_PROT_READ && prot != PLAT_PROT_RW) return;
         if (prot == PLAT_PROT_READ && !plat_mem_protect(page, 0x1000, PLAT_PROT_RW)) return;
         memcpy((void *)(uintptr_t)a, from, (size_t)k);
+        mem_wrote(a, (uint64_t)k);
         if (prot == PLAT_PROT_READ) plat_mem_protect(page, 0x1000, PLAT_PROT_READ);
         a += (uint64_t)k;
         from += k;

@@ -29,10 +29,34 @@ _Static_assert(offsetof(Cpu, fpcr) == 320, "fpcr");
 _Static_assert(offsetof(Cpu, fpsr) == 328, "fpsr");
 _Static_assert(offsetof(Cpu, v) == 512, "v");
 
+// RT_CPU: the Cpu parameter of the lifted functions and of the helpers they call. No guest load or store reaches the
+// Cpu (guest addresses are the game's memory; the Cpu is the host's), and no callee keeps the pointer, so the lifted
+// code says both to clang: restrict (LLVM's noalias) and noescape. Clang then keeps c->x[n], c->v[n] and the flags in
+// host registers across the guest's stores and writes them back only before a call that takes c, much as the Longshot
+// project's lifter keeps every guest register in a slot synced only at calls (builder/crates/llvm sync.rs; GPL-3.0,
+// read for behaviour). Before, every guest store made clang load the registers it had not kept in locals again. What
+// this needs to hold: while a lifted function runs, only a call that takes c reads or writes its Cpu. The one call of
+// the lifted code without it that can is the host's setjmp (plat_jmp_save: a guest longjmp returns there with registers
+// written through c), so recomp/gen.py puts RT_CPU_FENCE after it. RT_NOALIAS=0 compiles the same lift as before
+// (REKARINA_GEN_EXTRA=-DRT_NOALIAS=0).
+#ifndef RT_NOALIAS
+#define RT_NOALIAS 1
+#endif
+#if RT_NOALIAS
+#define RT_CPU __attribute__((noescape)) Cpu *__restrict
+#define RT_CPU_FENCE(c) __asm__ volatile("" : : "r"(c) : "memory")
+#else
+#define RT_CPU Cpu *
+#define RT_CPU_FENCE(c) ((void)0)
+#endif
+
 typedef void (*GuestFn)(Cpu *);
+// The lifted code's own indirect calls (rt_dispatch_call, RT_DISPATCH_JUMP) go through this one, which carries RT_CPU,
+// so that they do not count as the Cpu escaping; the table also holds host functions, which keep GuestFn.
+typedef void (*GuestFnNA)(RT_CPU);
 
 // ---- runtime services (runtime/*.c)
-void rt_dispatch(Cpu *c);                 // call function at c->pc
+void rt_dispatch(RT_CPU c);                 // call function at c->pc
 
 // The dispatch table of runtime/dispatch.c (one cache line), read by rt_dispatch_call below.
 typedef struct __attribute__((aligned(64))) {
@@ -51,7 +75,7 @@ extern RT_LOCAL int rt_dispatch_inline_on;   // 0: every call site goes through 
 // done at the call site, so that each site's indirect call has its own entry in the host's branch predictor instead
 // of every virtual call of the game sharing rt_dispatch's one jump. A pending preempt request, a host function or a pc
 // outside the table goes to rt_dispatch as before.
-static inline __attribute__((always_inline)) void rt_dispatch_call(Cpu *c) {
+static inline __attribute__((always_inline)) void rt_dispatch_call(RT_CPU c) {
     const RtDispatchTable *d = &rt_dispatch_table;
     uint64_t i = __builtin_rotateright64(c->pc - d->lo, 2);
     uint32_t off = i < d->slots ? d->slot[i] : 0;
@@ -59,17 +83,17 @@ static inline __attribute__((always_inline)) void rt_dispatch_call(Cpu *c) {
         rt_dispatch(c);
         return;
     }
-    ((GuestFn)(d->anchor + off))(c);
+    ((GuestFnNA)(d->anchor + off))(c);
 }
 
 // An indirect JUMP of the lifted code that leaves the function (a BR that is no jump table: the import stubs' `br x17`,
 // virtual tail calls): rt_dispatch_call's lookup as a tail jump at the site, so that each stub and tail call has its
 // own predictor entry too. A macro, because the tail calls must be the lifted function's own `return`.
-#define RT_DISPATCH_JUMP(c) do {                                                                                             const RtDispatchTable *d_ = &rt_dispatch_table;                                                                      uint64_t i_ = __builtin_rotateright64((c)->pc - d_->lo, 2);                                                          uint32_t o_ = i_ < d_->slots ? d_->slot[i_] : 0;                                                                     if (__builtin_expect(!o_ || !rt_dispatch_inline_on ||                                                                                     ((c)->thread && __atomic_load_n((const int *)(c)->thread, __ATOMIC_RELAXED)), 0))                  __attribute__((musttail)) return rt_dispatch(c);                                                                 __attribute__((musttail)) return ((GuestFn)(d_->anchor + o_))(c);                                                } while (0)
-void rt_spin_gate(Cpu *c, uint64_t head);  // a pass of a spin wait loop (kernel.c, recomp/patches.py `spin`)
-void rt_svc(Cpu *c, uint32_t imm, uint64_t pc);
-void rt_brk(Cpu *c, uint32_t imm, uint64_t pc) __attribute__((noreturn));
-void rt_udf(Cpu *c, uint64_t pc) __attribute__((noreturn));
+#define RT_DISPATCH_JUMP(c) do {                                                                                             const RtDispatchTable *d_ = &rt_dispatch_table;                                                                      uint64_t i_ = __builtin_rotateright64((c)->pc - d_->lo, 2);                                                          uint32_t o_ = i_ < d_->slots ? d_->slot[i_] : 0;                                                                     if (__builtin_expect(!o_ || !rt_dispatch_inline_on ||                                                                                     ((c)->thread && __atomic_load_n((const int *)(c)->thread, __ATOMIC_RELAXED)), 0))                  __attribute__((musttail)) return rt_dispatch(c);                                                                 __attribute__((musttail)) return ((GuestFnNA)(d_->anchor + o_))(c);                                                } while (0)
+void rt_spin_gate(RT_CPU c, uint64_t head);  // a pass of a spin wait loop (kernel.c, recomp/patches.py `spin`)
+void rt_svc(RT_CPU c, uint32_t imm, uint64_t pc);
+void rt_brk(RT_CPU c, uint32_t imm, uint64_t pc) __attribute__((noreturn));
+void rt_udf(RT_CPU c, uint64_t pc) __attribute__((noreturn));
 uint64_t rt_ticks(void);
 
 #if defined(__aarch64__)
@@ -111,31 +135,65 @@ void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0);
 #define LD16(a) (*(const u16u *)(uintptr_t)(a))
 #define LD32(a) (*(const u32u *)(uintptr_t)(a))
 #define LD64(a) (*(const u64u *)(uintptr_t)(a))
-#define ST8(a, v)  (*(u8a *)(uintptr_t)(a) = (uint8_t)(v))
-#define ST16(a, v) (*(u16u *)(uintptr_t)(a) = (uint16_t)(v))
-#define ST32(a, v) (*(u32u *)(uintptr_t)(a) = (uint32_t)(v))
-#define ST64(a, v) (*(u64u *)(uintptr_t)(a) = (uint64_t)(v))
+
+// ---- the soft write watch (runtime/memory.c, "soft write watch"). A store to guest memory marks the 4 KiB pages of
+// its first and last byte in a byte table at a fixed host address, one byte per guest page (RT_ADDRESS_LIMIT >> 12 =
+// 128 MiB of address space, committed over guest memory only), so the index is the address shifted and the mark two
+// instructions with no register of its own. The mark follows the data: the compiler keeps a char store after a
+// may_alias store it cannot tell apart, and x86 keeps stores in order, so whoever takes a mark and then reads the page
+// reads the data it marks, and a mark set after the take stays for the next one. Asking the OS instead (GetWriteWatch,
+// Linux's write protection) cost ~13-30 us a query in the TLB flushes of its reset, ~0.8 ms of the replay thread's
+// frame in the Market (2026-12-15); reading the marks costs microseconds. Stores relative to the stack pointer do not
+// mark (STS*, recomp/lifter.py): the GPU reads nothing on a guest stack. The lifter's atomics mark with RK_MARK.
+#define RK_WMARK_BASE 0x40000000ull
+// The page number masked to the table's 2^27 pages (the 39-bit guest space, host.h RT_ADDRESS_LIMIT): a store the game
+// makes to host memory above it marks some guest page too many, never a byte outside the table (an and of an imm32).
+#define RK_WMARK(a) (((uint8_t *)(uintptr_t)RK_WMARK_BASE)[((uint64_t)(a) >> 12) & 0x7ffffffull])
+#ifdef RK_NO_WMARK   // a test that runs these helpers on host memory, which no table covers (tests/excl_mt.py)
+#define RK_MARK(a, n) ((void)(a), (void)(n))
+#else
+#define RK_MARK(a, n) ((void)(RK_WMARK(a) = 1), (void)(RK_WMARK((uint64_t)(a) + (n) - 1) = 1))
+#endif
+#define RK_STM_(T, a, v, n) ({ uint64_t rk_wa_ = (uint64_t)(a); *(T *)(uintptr_t)rk_wa_ = (v); RK_MARK(rk_wa_, n); })
+#define ST8(a, v)  ({ uint64_t rk_wa_ = (uint64_t)(a); *(u8a *)(uintptr_t)rk_wa_ = (uint8_t)(v); (void)(RK_WMARK(rk_wa_) = 1); })
+#define ST16(a, v) RK_STM_(u16u, a, (uint16_t)(v), 2)
+#define ST32(a, v) RK_STM_(u32u, a, (uint32_t)(v), 4)
+#define ST64(a, v) RK_STM_(u64u, a, (uint64_t)(v), 8)
+#define STS8(a, v)  (*(u8a *)(uintptr_t)(a) = (uint8_t)(v))
+#define STS16(a, v) (*(u16u *)(uintptr_t)(a) = (uint16_t)(v))
+#define STS32(a, v) (*(u32u *)(uintptr_t)(a) = (uint32_t)(v))
+#define STS64(a, v) (*(u64u *)(uintptr_t)(a) = (uint64_t)(v))
+// A pair store (STP) or a store of several whole registers (ST1): every part stored, then one mark over all of its
+// bytes. The span is at most 64 bytes, so its first and last byte's pages hold every byte between: the parts' own
+// marks of their inner bytes marked nothing more (an STP had four marks, two of them always on those two pages).
+#define RK_STP_(T, a, v1, v2, n) ({ uint64_t rk_wa_ = (uint64_t)(a); *(T *)(uintptr_t)rk_wa_ = (v1); \
+                                    *(T *)(uintptr_t)(rk_wa_ + (n)) = (v2); RK_MARK(rk_wa_, 2 * (n)); })
+#define STP32(a, v1, v2) RK_STP_(u32u, a, (uint32_t)(v1), (uint32_t)(v2), 4)
+#define STP64(a, v1, v2) RK_STP_(u64u, a, (uint64_t)(v1), (uint64_t)(v2), 8)
 
 // ---- exclusive monitor (emulated with compare-and-swap)
 #define EXCL(N, T)                                                                         \
-    static inline uint64_t ldx##N(Cpu *c, uint64_t a) {                                    \
+    static inline uint64_t ldx##N(RT_CPU c, uint64_t a) {                                    \
         T v = __atomic_load_n((T *)(uintptr_t)a, __ATOMIC_ACQUIRE);                        \
         c->excl_addr = a;                                                                  \
         c->excl_val = v;                                                                   \
         return v;                                                                          \
     }                                                                                      \
-    static inline uint32_t stx##N(Cpu *c, uint64_t a, uint64_t v) {                        \
+    static inline uint32_t stx##N(RT_CPU c, uint64_t a, uint64_t v) {                        \
         if (c->excl_addr != a) return 1;                                                   \
         c->excl_addr = ~0ull;                                                              \
         T expected = (T)c->excl_val;                                                       \
-        return !__atomic_compare_exchange_n((T *)(uintptr_t)a, &expected, (T)v, 0,         \
-                                            __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);           \
+        int ok = __atomic_compare_exchange_n((T *)(uintptr_t)a, &expected, (T)v, 0,        \
+                                             __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);          \
+        if (ok) RK_MARK(a, sizeof(T));                                                     \
+        return !ok;                                                                        \
     }                                                                                      \
     static inline uint64_t lda##N(uint64_t a) {                                            \
         return __atomic_load_n((T *)(uintptr_t)a, __ATOMIC_ACQUIRE);                       \
     }                                                                                      \
     static inline void stl##N(uint64_t a, uint64_t v) {                                    \
         __atomic_store_n((T *)(uintptr_t)a, (T)v, __ATOMIC_RELEASE);                       \
+        RK_MARK(a, sizeof(T));                                                             \
     }
 EXCL(8, uint8_t)
 EXCL(16, uint16_t)
@@ -144,20 +202,22 @@ EXCL(64, uint64_t)
 
 // Exclusive pair of two X registers: one 16-byte-aligned 128-bit access (cmpxchg16b; x86-64-v2 has CX16).
 // A pair of two W registers is a 64-bit exclusive and uses ldx64/stx64.
-static inline __uint128_t ldxp128(Cpu *c, uint64_t a) {
+static inline __uint128_t ldxp128(RT_CPU c, uint64_t a) {
     __uint128_t v = __atomic_load_n((__uint128_t *)(uintptr_t)a, __ATOMIC_ACQUIRE);
     c->excl_addr = a;
     c->excl_val = (uint64_t)v;
     c->excl_val_hi = (uint64_t)(v >> 64);
     return v;
 }
-static inline uint32_t stxp128(Cpu *c, uint64_t a, uint64_t lo, uint64_t hi) {
+static inline uint32_t stxp128(RT_CPU c, uint64_t a, uint64_t lo, uint64_t hi) {
     if (c->excl_addr != a) return 1;
     c->excl_addr = ~0ull;
     __uint128_t expected = ((__uint128_t)c->excl_val_hi << 64) | c->excl_val;
     __uint128_t v = ((__uint128_t)hi << 64) | lo;
-    return !__atomic_compare_exchange_n((__uint128_t *)(uintptr_t)a, &expected, v, 0, __ATOMIC_SEQ_CST,
-                                        __ATOMIC_SEQ_CST);
+    int ok = __atomic_compare_exchange_n((__uint128_t *)(uintptr_t)a, &expected, v, 0, __ATOMIC_SEQ_CST,
+                                         __ATOMIC_SEQ_CST);
+    if (ok) RK_MARK(a, 16);
+    return !ok;
 }
 
 // ---- LSE atomics (ARMv8.1; the A57 lacks them, the SDK carries them behind a CPU feature check).
@@ -167,24 +227,28 @@ static inline uint32_t stxp128(Cpu *c, uint64_t a, uint64_t lo, uint64_t hi) {
         T o = __atomic_load_n((T *)(uintptr_t)a, __ATOMIC_RELAXED);                        \
         while (!__atomic_compare_exchange_n((T *)(uintptr_t)a, &o, (S)o > (S)v ? o : v, 1, \
                                             __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {}        \
+        RK_MARK(a, sizeof(T));                                                             \
         return o;                                                                          \
     }                                                                                      \
     static inline T atomic_smin##N(uint64_t a, T v) {                                      \
         T o = __atomic_load_n((T *)(uintptr_t)a, __ATOMIC_RELAXED);                        \
         while (!__atomic_compare_exchange_n((T *)(uintptr_t)a, &o, (S)o < (S)v ? o : v, 1, \
                                             __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {}        \
+        RK_MARK(a, sizeof(T));                                                             \
         return o;                                                                          \
     }                                                                                      \
     static inline T atomic_umax##N(uint64_t a, T v) {                                      \
         T o = __atomic_load_n((T *)(uintptr_t)a, __ATOMIC_RELAXED);                        \
         while (!__atomic_compare_exchange_n((T *)(uintptr_t)a, &o, o > v ? o : v, 1,       \
                                             __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {}        \
+        RK_MARK(a, sizeof(T));                                                             \
         return o;                                                                          \
     }                                                                                      \
     static inline T atomic_umin##N(uint64_t a, T v) {                                      \
         T o = __atomic_load_n((T *)(uintptr_t)a, __ATOMIC_RELAXED);                        \
         while (!__atomic_compare_exchange_n((T *)(uintptr_t)a, &o, o < v ? o : v, 1,       \
                                             __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {}        \
+        RK_MARK(a, sizeof(T));                                                             \
         return o;                                                                          \
     }
 ATOMIC_MINMAX(8, uint8_t, int8_t)
@@ -215,43 +279,43 @@ ATOMIC_MINMAX(64, uint64_t, int64_t)
 #define MKFLAGS(n, z, cy, v) \
     (((uint64_t)(n) << 31) | ((uint64_t)(z) << 30) | ((uint64_t)(cy) << 29) | ((uint64_t)(v) << 28))
 
-static inline uint64_t adds64(Cpu *c, uint64_t a, uint64_t b) {
+static inline uint64_t adds64(RT_CPU c, uint64_t a, uint64_t b) {
     uint64_t r = a + b;
     c->nzcv = MKFLAGS(r >> 63, r == 0, r < a, ((a ^ r) & (b ^ r)) >> 63);
     return r;
 }
-static inline uint64_t subs64(Cpu *c, uint64_t a, uint64_t b) {
+static inline uint64_t subs64(RT_CPU c, uint64_t a, uint64_t b) {
     uint64_t r = a - b;
     c->nzcv = MKFLAGS(r >> 63, r == 0, a >= b, ((a ^ b) & (a ^ r)) >> 63);
     return r;
 }
-static inline uint32_t adds32(Cpu *c, uint32_t a, uint32_t b) {
+static inline uint32_t adds32(RT_CPU c, uint32_t a, uint32_t b) {
     uint32_t r = a + b;
     c->nzcv = MKFLAGS(r >> 31, r == 0, r < a, ((a ^ r) & (b ^ r)) >> 31);
     return r;
 }
-static inline uint32_t subs32(Cpu *c, uint32_t a, uint32_t b) {
+static inline uint32_t subs32(RT_CPU c, uint32_t a, uint32_t b) {
     uint32_t r = a - b;
     c->nzcv = MKFLAGS(r >> 31, r == 0, a >= b, ((a ^ b) & (a ^ r)) >> 31);
     return r;
 }
-static inline uint64_t logic64(Cpu *c, uint64_t r) { c->nzcv = MKFLAGS(r >> 63, r == 0, 0, 0); return r; }
-static inline uint32_t logic32(Cpu *c, uint32_t r) { c->nzcv = MKFLAGS(r >> 31, r == 0, 0, 0); return r; }
+static inline uint64_t logic64(RT_CPU c, uint64_t r) { c->nzcv = MKFLAGS(r >> 63, r == 0, 0, 0); return r; }
+static inline uint32_t logic32(RT_CPU c, uint32_t r) { c->nzcv = MKFLAGS(r >> 31, r == 0, 0, 0); return r; }
 
 #define ADC_IMPL(N, S)                                                                     \
-    static inline uint##N##_t adc##N(Cpu *c, uint##N##_t a, uint##N##_t b) {               \
+    static inline uint##N##_t adc##N(RT_CPU c, uint##N##_t a, uint##N##_t b) {               \
         return a + b + (uint##N##_t)FLAG_C(c);                                             \
     }                                                                                      \
-    static inline uint##N##_t sbc##N(Cpu *c, uint##N##_t a, uint##N##_t b) {               \
+    static inline uint##N##_t sbc##N(RT_CPU c, uint##N##_t a, uint##N##_t b) {               \
         return a - b - 1 + (uint##N##_t)FLAG_C(c);                                         \
     }                                                                                      \
-    static inline uint##N##_t adcs##N(Cpu *c, uint##N##_t a, uint##N##_t b) {              \
+    static inline uint##N##_t adcs##N(RT_CPU c, uint##N##_t a, uint##N##_t b) {              \
         uint##N##_t cin = FLAG_C(c), r = a + b + cin;                                      \
         int carry = cin ? r <= a : r < a;                                                  \
         c->nzcv = MKFLAGS(r >> (N - 1), r == 0, carry, ((a ^ r) & (b ^ r)) >> (N - 1));    \
         return r;                                                                          \
     }                                                                                      \
-    static inline uint##N##_t sbcs##N(Cpu *c, uint##N##_t a, uint##N##_t b) {              \
+    static inline uint##N##_t sbcs##N(RT_CPU c, uint##N##_t a, uint##N##_t b) {              \
         return adcs##N(c, a, (uint##N##_t)~b);                                             \
     }
 ADC_IMPL(64, )

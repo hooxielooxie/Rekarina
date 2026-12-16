@@ -24,6 +24,7 @@ static volatile int32_t esc_held, f8_held, focused;
 static volatile int32_t mouse_dx, mouse_dy;   // relative motion since the last ikb_mouse_take, whole counts
 static float rem_x, rem_y;                    // window thread: the fractions SDL reported beyond them
 static volatile int32_t captured;             // relative mouse mode is on
+static int32_t confined;                      // window thread: the shown cursor is kept inside the window (cursor_apply)
 enum { CUR_REL = 1, CUR_ESC = 2 };            // as input_win.c: released by Esc or a click elsewhere; by Esc
 static volatile int32_t cur_rel, cur_suspend, cur_pending;
 static uint32_t wake_event;                   // SDL_RegisterEvents: wakes the window thread for a cursor change
@@ -118,20 +119,50 @@ uint32_t input_key_char(int key) {
 int input_flight_key(void) { return focused && f8_held; }
 
 // ---- the cursor (window thread)
+// REKARINA_CURSOR_CONFINE (default 1, live), read again when cfg_version changes: cursor_apply runs after every event.
+static int confine_on(void) {
+    static unsigned seen = ~0u;
+    static int on;
+    unsigned v = cfg_version();
+    if (v != seen) on = cfg_bool("REKARINA_CURSOR_CONFINE"), seen = v;
+    return on;
+}
+
+// Relative mouse mode (the cursor hidden, the camera takes the motion) while the window has the focus and the mouse
+// camera may have it. A cursor shown in full screen (the menus, Esc) is kept inside the window by a mouse grab: on a
+// second monitor beside it a click would take the focus away. oké's report on X11, 2.0.11-rc.20: from the first screen
+// on, a move or a click took the cursor out of the full-screen window, and his log shows the focus lost and gained
+// again and again.
 static void cursor_apply(void) {
     __atomic_store_n(&cur_pending, 0, __ATOMIC_RELAXED);
     if (!win) return;
-    int want = focused && !(cur_rel & CUR_REL) && !cur_suspend && input_cursor_allowed() &&
-               !(SDL_GetWindowFlags(win) & SDL_WINDOW_MINIMIZED);
-    if (want == captured) return;
-    if (!SDL_SetWindowRelativeMouseMode(win, want)) {
-        rt_log("input: relative mouse mode %s failed (%s)", want ? "on" : "off", SDL_GetError());
-        return;
+    SDL_WindowFlags fl = SDL_GetWindowFlags(win);
+    int may = focused && !cur_suspend && !(fl & SDL_WINDOW_MINIMIZED);
+    int want = may && !(cur_rel & CUR_REL) && input_cursor_allowed();
+    if (want != captured) {
+        if (SDL_SetWindowRelativeMouseMode(win, want)) {
+            plat_xchg32(&mouse_dx, 0);
+            plat_xchg32(&mouse_dy, 0);
+            rem_x = rem_y = 0;
+            plat_xchg32(&captured, want);
+        } else rt_log("input: relative mouse mode %s failed (%s)", want ? "on" : "off", SDL_GetError());
     }
-    plat_xchg32(&mouse_dx, 0);
-    plat_xchg32(&mouse_dy, 0);
-    rem_x = rem_y = 0;
-    plat_xchg32(&captured, want);
+    int confine = may && !captured && (fl & SDL_WINDOW_FULLSCREEN) && confine_on();
+    if (confine != confined) {
+        if (SDL_SetWindowMouseGrab(win, confine)) {
+            static int said;   // the first changes, for a check from the log
+            if (said < 6) {
+                said++;
+                if (confine) rt_log("input: the shown cursor is kept inside the full-screen window (cursor_confine)");
+                else rt_log("input: the shown cursor is no longer kept inside the window (%s)", captured ? "captured" : "let go");
+            }
+            confined = confine;
+        } else {
+            static int said;
+            if (said++ < 4) rt_log("input: keeping the cursor in the window %s failed (%s)", confine ? "on" : "off", SDL_GetError());
+            confined = confine;   // not asked again at every event
+        }
+    }
 }
 
 // Any thread: the window thread applies the change at its next event.

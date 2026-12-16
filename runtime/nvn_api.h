@@ -52,6 +52,8 @@ typedef struct {                                           // NVNmappingRequest 
 _Static_assert(sizeof(nvn_mapping_t) == 0x28, "NVNmappingRequest stride");
 
 const pool_t *nvn_pool_find(uint64_t addr, uint64_t len);  // GPU-visible pool holding [addr, addr+len], NULL if none
+int nvn_prog_snap_on(void);                                // nvn_api_obj.c: binds record prog_t.snap (REKARINA_PROG_SNAP)
+extern uint64_t nvn_prog_snaps;                           // nvn_api_obj.c: program copies made so far
 uint64_t nvn_new_serial(void);                             // next tex_t / prog_t serial, from 1
 uint64_t nvn_fence_last(void);                             // fence value of the newest submit (0 before the first)
 int nvn_depth_minus_w(void);                               // 1 after DeviceSetDepthMode(NEAR_IS_MINUS_W), else 0

@@ -282,7 +282,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line, 
         switch (apply_update(folder)) {
         case 1:   /* the new launcher takes over; this old exe now lies in update-old-<n> and ends */
             swprintf(python, PATH_CHARS, L"%ls\\Rekarina-Launcher.exe", folder);
-            swprintf(command, PATH_CHARS * 2 + 64, L"\"%ls\" --after-update", python);
+            /* with this start's own arguments: the window's --dest, the game folder the new window rebuilds */
+            if (wcslen(python) + wcslen(arguments) + 24 < PATH_CHARS * 2 + 64)
+                swprintf(command, PATH_CHARS * 2 + 64, L"\"%ls\" --after-update %ls", python, arguments);
+            else
+                swprintf(command, PATH_CHARS * 2 + 64, L"\"%ls\" --after-update", python);
             if (start(python, command, folder)) return 0;
             arguments = L"--after-update";
             break;

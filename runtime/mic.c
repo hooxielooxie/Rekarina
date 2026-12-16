@@ -104,6 +104,10 @@ void mic_capture_drop(int h, int frames) {
     }
 }
 
+void mic_capture_clear(int h) {
+    if (h >= 0 && h < MIC_MAX && cap[h].s) SDL_ClearAudioStream(cap[h].s);
+}
+
 int mic_device_names(const char **names, int max) {
     static char keep[16][256];
     if (!audio_up() || max <= 0) return 0;

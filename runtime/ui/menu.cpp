@@ -969,6 +969,7 @@ static void script_frame(uint64_t frame, const MenuTarget *t, const char **shot)
             if (eq) {
                 char key[80];
                 snprintf(key, sizeof key, "%s%.*s", strncmp(s.arg, "REKARINA_", 9) ? "REKARINA_" : "", (int)(eq - s.arg), s.arg);
+                opt_restart_track(key);   // as a row's change: a setting read at start shows "Restart now"
                 cfg_set(key, eq + 1);
             }
         } else if (!strcmp(s.op, "shot")) {
@@ -1554,8 +1555,20 @@ static void rows_upscale(void) {
 // The Screen tab in the order a player looks for things: the window first, then the picture (its size and shape, the
 // 3D scene's share, sharpness, the field of view), the textures and shadows, the upscalers and frame generation, the
 // colour and HDR. The performance overlay is on the Game tab, with the screenshots.
+static void restart_confirm(void);
+// "Restart now" at the top of a tab while a setting read at start was changed in this menu (Controls keeps its own
+// for the prompts); the tab opens the confirmation after opt_end, at the level BeginPopupModal looks it up.
+static bool restart_row(void) {
+    return opt_restart_pending() && opt_button("##restart_settings", UI_MENU_RESTART, UI_MENU_RESTART_SETTINGS_DESC);
+}
+static void restart_after(bool ask) {
+    if (ask) ImGui::OpenPopup("##restart_confirm");
+    restart_confirm();
+}
+
 static void tab_screen(float scale) {
     opt_begin("##screen", scale);
+    bool restart = restart_row();
     opt_group(UI_MENU_GROUP_WINDOW);
     opt_toggle("REKARINA_FULLSCREEN", UI_MENU_FULLSCREEN, UI_MENU_FULLSCREEN_DESC);
     row_window_size();
@@ -1577,10 +1590,11 @@ static void tab_screen(float scale) {
     row_output_res();
 #endif
     if (wide_available()) {   // the generated C has the widescreen patch sets (widescreen.c)
-        static const char *const pic_res[] = {"720", "900", "1080", "1440", "1800", "2160", "2880", "window"};
-        const char *pic_res_names[] = {"720p", "900p", "1080p", "1440p", "1800p", "2160p (4K)", "2880p (5K)",
+        // 800: the Steam Deck's own 1280x800 with the 16:10 shape (720 there is 1152x720, stretched to the screen)
+        static const char *const pic_res[] = {"720", "800", "900", "1080", "1440", "1800", "2160", "2880", "window"};
+        const char *pic_res_names[] = {"720p", "800p", "900p", "1080p", "1440p", "1800p", "2160p (4K)", "2880p (5K)",
                                        menu_text(UI_MENU_GAME_RES_NATIVE)};
-        opt_choice_list("REKARINA_GAME_RES", UI_MENU_GAME_RES, pic_res, pic_res_names, 8, UI_MENU_GAME_RES_DESC);
+        opt_choice_list("REKARINA_GAME_RES", UI_MENU_GAME_RES, pic_res, pic_res_names, 9, UI_MENU_GAME_RES_DESC);
         static const char *const shape[] = {"16:9", "window", "16:10", "21:9", "32:9"};
         const char *shape_names[] = {"16:9", menu_text(UI_MENU_GAME_RES_NATIVE), "16:10", "21:9", "32:9"};
         opt_choice_list("REKARINA_GAME_ASPECT", UI_MENU_GAME_ASPECT, shape, shape_names, 5, UI_MENU_GAME_ASPECT_DESC);
@@ -1645,12 +1659,14 @@ static void tab_screen(float scale) {
 #endif
     opt_slider("REKARINA_HDR_HUE", UI_MENU_HDR_HUE, 0, 100, UI_MENU_HDR_HUE_DESC, 5, "%.0f %%");
     opt_end();
+    restart_after(restart);
 }
 
 // The Game tab in groups: how fast it runs and when it stops, its text and voices, what shows on screen (the
 // performance overlay, the screenshots), its saves.
 static void tab_game(float scale) {
     opt_begin("##game", scale);
+    bool restart = restart_row();
     opt_group(UI_MENU_GROUP_PLAY);
     row_fps_limit();
     static const UiTextId mode[] = {UI_MENU_MODE_DOCKED, UI_MENU_MODE_HANDHELD};
@@ -1724,6 +1740,7 @@ static void tab_game(float scale) {
     opt_toggle("REKARINA_SKIP_TITLE", UI_MENU_SKIP_TITLE, UI_MENU_SKIP_TITLE_DESC);   // read at start (oot_title_skip.c)
 #endif
     opt_end();
+    restart_after(restart);
 }
 
 // The Microphone row (REKARINA_MIC, mic.c): Off, the system's default and the PC's recording devices now; a device the
@@ -1750,6 +1767,7 @@ static void row_microphone(void) {
 
 static void tab_sound(float scale) {
     opt_begin("##sound", scale);
+    bool restart = restart_row();
     opt_slider("REKARINA_VOLUME", UI_MENU_VOLUME, 0, 100, UI_MENU_VOLUME_DESC, 5, "%.0f %%");
     static const UiTextId channels[] = {UI_MENU_CHANNELS_AUTO, UI_MENU_CHANNELS_STEREO, UI_MENU_CHANNELS_51};
     opt_choice("REKARINA_AUDIO_CHANNELS", UI_MENU_AUDIO_CHANNELS, channels, 3, UI_MENU_AUDIO_CHANNELS_DESC);
@@ -1774,6 +1792,7 @@ static void tab_sound(float scale) {
     }
 #endif
     opt_end();
+    restart_after(restart);
 }
 
 // A confirmation is open (Controls: restart, Advanced: reset): B and Esc close it, not the menu; L / R stay on the page.
@@ -1897,6 +1916,22 @@ static const char *prompts_note(bool *restart) {
     }
 }
 
+// The text of a confirmation over the menu (Restart's, the benchmark's, Reset's): the question and, while a save is
+// written or the last write of rekarina.ini failed (save_note), the warning under it, each centred in the width of the
+// widest of them and the two buttons (opt_center). *bw: the buttons' width, one for both; returned: the width, for the
+// buttons' row.
+static float confirm_text(const char *ask, const char *yes, const char *no, bool save_note, bool saving, float *bw) {
+    const ImGuiStyle &st = ImGui::GetStyle();
+    *bw = fmaxf(ImGui::CalcTextSize(yes).x, ImGui::CalcTextSize(no).x) + st.FramePadding.x * 4;
+    const char *warn = save_note && (saving || !cfg_last_save_ok())
+                           ? menu_text(saving ? UI_MENU_RESTART_SAVING : UI_MENU_SAVE_FAILED) : nullptr;
+    float width = fmaxf(*bw * 2 + st.ItemSpacing.x, ImGui::CalcTextSize(ask).x);
+    if (warn) width = fmaxf(width, ImGui::CalcTextSize(warn).x);
+    opt_center_text(ask, width);
+    if (warn) opt_center_text(warn, width, ImVec4(0.95f, 0.45f, 0.35f, 1));
+    return width;
+}
+
 // The confirmation of "Restart now", over the menu; Cancel has the cursor first. Restart writes rekarina.ini, then closes
 // the game as Quit does and starts it again (gfx_window_request_restart). It waits while the game writes a save, and
 // the game stays when rekarina.ini cannot be written, as the new prompts would not come back. From the Cheats tab
@@ -1909,15 +1944,11 @@ static void restart_confirm(void) {
                                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize))
         return;
     g_modal = true;
-    ImGui::TextUnformatted(menu_text(UI_MENU_RESTART_CONFIRM));
     bool saving = fs_save_busy() != 0;
-    if (saving || !cfg_last_save_ok())
-        ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.35f, 1), "%s",
-                           menu_text(saving ? UI_MENU_RESTART_SAVING : UI_MENU_SAVE_FAILED));
-    ImGui::Spacing();
     const char *yes = menu_text(UI_MENU_RESTART_YES), *no = menu_text(UI_MENU_RESET_NO);
-    const ImGuiStyle &st = ImGui::GetStyle();
-    float bw = fmaxf(ImGui::CalcTextSize(yes).x, ImGui::CalcTextSize(no).x) + st.FramePadding.x * 4;
+    float bw, width = confirm_text(menu_text(UI_MENU_RESTART_CONFIRM), yes, no, true, saving, &bw);
+    ImGui::Spacing();
+    opt_center(bw * 2 + ImGui::GetStyle().ItemSpacing.x, width);
     bool close = ImGui::Button(no, ImVec2(bw, 0));
     if (ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
     ImGui::SameLine();
@@ -2043,6 +2074,8 @@ static void tab_controls(float scale) {
                pad ? stick_note[0] : nullptr, "REKARINA_STICK_DEADZONE");
     opt_slider("REKARINA_RSTICK_DEADZONE", UI_MENU_RSTICK_DEADZONE, 0, 50, UI_MENU_STICK_DEADZONE_DESC, 1, "%.0f %%",
                pad ? stick_note[1] : nullptr, "REKARINA_STICK_DEADZONE");
+    opt_toggle("REKARINA_PAD_INVERT_X", UI_MENU_PAD_INVERT_X, UI_MENU_PAD_INVERT_X_DESC);
+    opt_toggle("REKARINA_PAD_INVERT_Y", UI_MENU_PAD_INVERT_Y, UI_MENU_PAD_INVERT_Y_DESC);
 #ifndef GAME_OOT   // multiplies TotK's camera pack (camera_speed.c, romfs.c camera_overlay); a Switch 2 game has no such file
     opt_slider("REKARINA_STICK_SENS", UI_MENU_STICK_SENS, 0.1f, 3, UI_MENU_STICK_SENS_DESC, 0.05f, "%.2f");
 #else   // multiplies the stick camera's turn speeds through the patch set camspeed, live (oot_options.c)
@@ -2225,15 +2258,11 @@ static void bench_confirm(void) {
                                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize))
         return;
     g_modal = true;
-    ImGui::TextUnformatted(menu_text(UI_MENU_BENCH_CONFIRM));
     bool saving = fs_save_busy() != 0;
-    if (saving || !cfg_last_save_ok())
-        ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.35f, 1), "%s",
-                           menu_text(saving ? UI_MENU_RESTART_SAVING : UI_MENU_SAVE_FAILED));
-    ImGui::Spacing();
     const char *yes = menu_text(UI_MENU_BENCH_YES), *no = menu_text(UI_MENU_RESET_NO);
-    const ImGuiStyle &st = ImGui::GetStyle();
-    float bw = fmaxf(ImGui::CalcTextSize(yes).x, ImGui::CalcTextSize(no).x) + st.FramePadding.x * 4;
+    float bw, width = confirm_text(menu_text(UI_MENU_BENCH_CONFIRM), yes, no, true, saving, &bw);
+    ImGui::Spacing();
+    opt_center(bw * 2 + ImGui::GetStyle().ItemSpacing.x, width);
     bool close = ImGui::Button(no, ImVec2(bw, 0));
     if (ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
     ImGui::SameLine();
@@ -2262,6 +2291,7 @@ static void bench_confirm(void) {
 static void tab_advanced(float scale) {
     static ActionNote copy_note, log_note;
     opt_begin("##advanced", scale);
+    bool restart = restart_row();
     opt_text(UI_MENU_ADV_WARNING, true);
 
     opt_group(UI_MENU_GROUP_SCHED);
@@ -2354,6 +2384,7 @@ static void tab_advanced(float scale) {
     row_report();
     bool ask = opt_button("##reset", UI_MENU_RESET, UI_MENU_RESET_DESC);
     opt_end();
+    restart_after(restart);
     if (ask) ImGui::OpenPopup("##reset_confirm");   // at the level BeginPopupModal looks it up
 
     // the confirmation, over the menu; Cancel has the cursor first
@@ -2362,11 +2393,10 @@ static void tab_advanced(float scale) {
     if (ImGui::BeginPopupModal("##reset_confirm", nullptr,
                                ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize)) {
         g_modal = true;
-        ImGui::TextUnformatted(menu_text(UI_MENU_RESET_CONFIRM));
-        ImGui::Spacing();
         const char *yes = menu_text(UI_MENU_RESET_YES), *no = menu_text(UI_MENU_RESET_NO);
-        const ImGuiStyle &st = ImGui::GetStyle();
-        float bw = fmaxf(ImGui::CalcTextSize(yes).x, ImGui::CalcTextSize(no).x) + st.FramePadding.x * 4;
+        float bw, width = confirm_text(menu_text(UI_MENU_RESET_CONFIRM), yes, no, false, false, &bw);
+        ImGui::Spacing();
+        opt_center(bw * 2 + ImGui::GetStyle().ItemSpacing.x, width);
         bool close = false;
         if (ImGui::Button(no, ImVec2(bw, 0))) close = true;
         if (ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
@@ -2643,6 +2673,7 @@ static int tab_index(int tab) {
 }
 
 extern "C" double gfx_output_fps(void);
+extern "C" double gfx_game_fps(void);
 
 static void layout_menu(const MenuTarget *t, float scale) {
     const float W = (float)t->width, H = (float)t->height;
@@ -2901,7 +2932,9 @@ static void layout_menu(const MenuTarget *t, float scale) {
         ImGui::TextColored(ImVec4(1.0f, 0.62f, 0.45f, 1), "%s", menu_text(UI_MENU_SAVE_FAILED));
     }
     bool was_modal = g_modal || binds_modal() || opt_pick_open();
-    if (g_tab != TAB_ADVANCED && g_tab != TAB_CONTROLS) g_modal = false;
+    // (tabs that draw a confirmation keep the flag: it says whether theirs is open)
+    if (g_tab != TAB_ADVANCED && g_tab != TAB_CONTROLS && g_tab != TAB_SCREEN && g_tab != TAB_GAME && g_tab != TAB_SOUND)
+        g_modal = false;
     if (!was_modal && (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)))
         set_open(0);
     ImGui::End();
@@ -2920,6 +2953,7 @@ static void layout_menu(const MenuTarget *t, float scale) {
         // the picture's size and the frame rate, bottom right
         char info[96];
         double fps = gfx_output_fps();
+        if (fps <= 0) fps = gfx_game_fps();   // the game's presents: ImGui's rate is the menu's own drawing
         if (fps <= 0 && io.Framerate > 1) fps = io.Framerate;
         snprintf(info, sizeof info, "%d \xc3\x97 %d  \xc2\xb7  %.0f fps", t->image_w, t->image_h, fps);
         float iw = font->CalcTextSizeA(sfs, FLT_MAX, 0, info).x;

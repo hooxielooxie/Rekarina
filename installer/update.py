@@ -195,11 +195,33 @@ def signing_keys():
     return [bytes.fromhex(k) for k in SIGNING_KEYS]
 
 
+PORTABLE = 'portable.txt'
+
+
+def portable_home(root=None):
+    """Rekarina's folder when the player made it a portable one, else None: a file named portable.txt in it, beside
+    Rekarina.exe (installer/launcher/rekarina_single.c find_home, which then unpacks into its setup folder)
+    or in the launcher's own folder (a release zip unpacked there). The launcher's state (state_dir: the folders it
+    opens on, the test builds switch, the update check) then lives in its state folder, and the Start menu and
+    desktop shortcuts are left to the usual install (oot.ensure_shortcuts): a second Rekarina with its own version and
+    its own updates beside the player's usual one. A tester asked for it (2026-12-09): the copy he keeps for testing
+    fresh installs followed the main one's launcher and its updates."""
+    root = Path(root or net.ROOT)
+    homes = [root] + ([root.parent.parent] if root.parent.name.lower() == 'setup' else [])
+    for home in homes:
+        if (home / PORTABLE).is_file():
+            return home
+    return None
+
+
 def state_dir():
     # (under RecompLauncher its data folder, RECOMPLAUNCHER_DATA: its games write nothing outside their folder)
     data = os.environ.get('RECOMPLAUNCHER_DATA') if under_recomplauncher() else None
     if data:
         return Path(data)
+    home = portable_home()
+    if home:
+        return home / 'state'
     base = os.environ.get('APPDATA') if os.name == 'nt' else os.environ.get('XDG_CONFIG_HOME')
     return Path(base or Path.home() / '.config') / 'Rekarina'
 
@@ -943,6 +965,52 @@ def restart(root=None, arguments=()):
         return True
     except OSError:
         return False
+
+
+def prune_setups(root=None, game=None):
+    """Remove the setup folders of older versions that Rekarina.exe unpacked beside this one: <home>\\setup\\<version>,
+    each marked by unpacked.txt (installer/launcher/rekarina_single.c), one per version a player ever started, about
+    0.5 GB each and never removed before (a developer's PC held four). Only when this launcher runs from such a folder
+    itself; a folder goes only when its VERSION is older than this one's, the game folder's build-cache/rebuild.txt (the
+    command the game runs for a mod rebuild, oot.write_rebuild_command) does not name it, and it can be renamed first: a
+    folder with a file in use cannot, and a half-deleted setup is worse than an old one. Rekarina.exe of that version
+    unpacks it again when it is started. The names of the folders removed."""
+    if appimage():
+        return []
+    root = Path(root or net.ROOT).resolve()
+    parent = root.parent
+    if parent.name.lower() != 'setup' or not (root / 'unpacked.txt').is_file():
+        return []
+    try:
+        mine = (root / 'VERSION').read_text(encoding='utf-8').strip()
+    except OSError:
+        return []
+    named = ''
+    if game:
+        try:
+            named = (Path(game) / 'build-cache' / 'rebuild.txt').read_text(encoding='utf-8').lower()
+        except OSError:
+            pass
+    gone = []
+    for d in parent.iterdir():
+        try:
+            if d.resolve() == root or not d.is_dir() or d.is_symlink() or not (d / 'unpacked.txt').is_file():
+                continue
+            version = (d / 'VERSION').read_text(encoding='utf-8').strip()
+        except OSError:
+            continue
+        if not newer(mine, version) or (named and str(d.resolve()).lower() in named):
+            continue
+        doomed = d.with_name(d.name + '.removing')
+        try:
+            d.rename(doomed)
+        except OSError:
+            continue
+        shutil.rmtree(doomed, ignore_errors=True)
+        gone.append(d.name)
+    for d in parent.glob('*.removing'):   # what an earlier start renamed and could not finish removing
+        shutil.rmtree(d, ignore_errors=True)
+    return gone
 
 
 def cleanup(root=None):

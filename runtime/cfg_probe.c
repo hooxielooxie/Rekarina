@@ -34,6 +34,7 @@ int probe_cfg(void) {
         "trace = a\r\n"
         "trace = b\r\n"
         "no_such_setting = 1\r\n"
+        "vk_present = Immediate\r\n"
         "no equals sign\r\n"
         "last = no newline at the end";
     plat_setenv("REKARINA_LOCALE", NULL);
@@ -49,6 +50,7 @@ int probe_cfg(void) {
     CHECK(cfg_get("REKARINA_CLOTH_REALTIME") == NULL, "absent key is NULL");
     CHECK(cfg_get("REKARINA_comment") == NULL, "comment is not a key");
     CHECK(EQ(cfg_get("REKARINA_NO_SUCH_SETTING"), "1"), "unknown key is still readable");
+    CHECK(EQ(cfg_get("REKARINA_VK_PRESENT"), "immediate"), "a listed value in another case reads as the row lists it");
     plat_setenv("REKARINA_FPS60", "1");
     CHECK(EQ(cfg_get("REKARINA_FPS60"), "1"), "environment overrides the file");
     plat_setenv("REKARINA_FPS60", NULL);
@@ -306,6 +308,24 @@ int probe_cfg(void) {
           "pad stick: a square gate's corner stays on the unit circle");
     input_pad_stick(0, 32767 / 2 + 1, 0.2f, st);
     CHECK(abs(st[1] - 32767 * 3 / 8) <= 3, "pad stick: half deflection past a 20% zone is (0.5 - 0.2) / 0.8 of full");
+    {
+        float rim[INPUT_RIM_SECTORS] = {0};
+        double c = 2 * M_PI * 10.5 / INPUT_RIM_SECTORS;   // the middle of sector 10: toward back-left
+        int32_t bx = (int32_t)(0.9 * cos(c) * 32767), by = (int32_t)(0.9 * sin(c) * 32767);   // a stick stopped at 0.9
+        input_pad_stick_rim(bx / 2, by / 2, 0.1f, rim, st);
+        double l = sqrt((double)st[0] * st[0] + (double)st[1] * st[1]) / 32767;
+        CHECK(fabs(l - (0.45 - 0.1) / 0.9) < 0.005, "pad stick rim: before the rim is seen a direction reads as without it");
+        input_pad_stick_rim(bx, by, 0.1f, rim, st);
+        CHECK((int64_t)st[0] * st[0] + (int64_t)st[1] * st[1] >= 32700ll * 32700, "pad stick rim: a stick stopped at 0.9 reads full there");
+        input_pad_stick_rim(bx / 2, by / 2, 0.1f, rim, st);
+        l = sqrt((double)st[0] * st[0] + (double)st[1] * st[1]) / 32767;
+        CHECK(fabs(l - (0.5 - 0.1) / 0.9) < 0.005, "pad stick rim: half of the rim is half past the dead zone");
+        input_pad_stick_rim(32767, 0, 0.1f, rim, st);
+        input_pad_stick_rim(32767 / 2, 0, 0.1f, rim, st);
+        CHECK(abs(st[0] - (int32_t)lrint((0.5 - 0.1) / 0.9 * 32767)) <= 40, "pad stick rim: a stick that reaches the circle reads as without the rim");
+        input_pad_stick_rim(1000, 1000, 0.1f, rim, st);
+        CHECK(st[0] == 0 && st[1] == 0, "pad stick rim: the dead zone stays");
+    }
     plat_setenv("REKARINA_STICK_DEADZONE", "12");
     plat_setenv("REKARINA_LSTICK_DEADZONE", NULL);
     plat_setenv("REKARINA_RSTICK_DEADZONE", NULL);
@@ -474,6 +494,13 @@ int probe_cfg(void) {
     plat_setenv("REKARINA_FREE_CORES", NULL);
     CHECK(cfg_bool("REKARINA_FPS60") == 1, "default: unset FPS60 is on");
     CHECK(EQ(cfg_value("REKARINA_VK_PRESENT"), "mailbox") && cfg_int("REKARINA_SPLIT_DRAWS") == 16, "default: text and integer");
+    plat_setenv("REKARINA_VK_PRESENT", " FIFO ");
+    CHECK(EQ(cfg_value("REKARINA_VK_PRESENT"), "fifo"), "environment: blanks trimmed and the listed spelling taken");
+    plat_setenv("REKARINA_VK_PRESENT", "Immediate");
+    CHECK(EQ(cfg_value("REKARINA_VK_PRESENT"), "immediate"), "environment: a changed variable is read again");
+    plat_setenv("REKARINA_VK_PRESENT", "Bogus");
+    CHECK(EQ(cfg_value("REKARINA_VK_PRESENT"), "Bogus"), "environment: a value the row does not list stays as typed");
+    plat_setenv("REKARINA_VK_PRESENT", NULL);
     plat_setenv("REKARINA_MOUSE_SENS", "2.5");
     CHECK(cfg_double("REKARINA_MOUSE_SENS") == 2.5, "double: the environment value");
     plat_setenv("REKARINA_MOUSE_SENS", "fast");

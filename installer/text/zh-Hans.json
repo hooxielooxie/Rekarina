@@ -253,6 +253,7 @@
  "oot.compile_failed": "编译游戏失败（代码 {code}）。详情：{log}",
  "oot.prompts_failed": "绘制按键提示失败（代码 {code}）。详情：{log}",
  "oot.shaders_failed": "准备着色器失败（代码 {code}）。详情：{log}",
+ "oot.app_control": "Windows 不允许安装程序运行 {file}（智能应用控制或其他应用程序控制策略，Windows 错误 {code}）。这由 Windows 安全中心 > 应用和浏览器控制 > 智能应用控制决定；它开启时，游戏也无法运行。",
  "oot.unstable": "{tool} 失败了 {tries} 次，每次的方式都不同（最后一次代码 {code}）。同样的步骤用同一份转储在其他电脑上可以完成，说明这个进程的内存在运行时被损坏了：这是电脑不稳定的表现，最常见的原因是处理器或内存超频（包括 XMP 或 EXPO 配置文件），或第 13、14 代 Intel Core i7 / i9 没有更新修复电压问题的 BIOS。请再运行一次安装；如果仍然失败，请更新 BIOS，并让内存以标准频率运行后再试。详情：{log}",
  "oot.package_failed": "无法组装游戏文件夹（代码 {code}）。详情：{log}",
  "oot.exe_in_use": "{path} 正在使用中。请关闭游戏后重新启动安装程序。",

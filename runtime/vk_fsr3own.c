@@ -21,12 +21,15 @@
 
 #include <float.h>
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "cfg.h"
 #include "host.h"
 #include "platform/platform.h"
 #include "vk_fsr3own.h"
+uint64_t vk_exec_recording_fence(void);   // vk_exec.h
+uint64_t vk_exec_held_submit(void);
 
 #include "fsr3_accumulate_spv.h"
 #include "fsr3_accumulate_sharpen_spv.h"
@@ -46,7 +49,7 @@ enum { S, I, U };
 static const uint8_t K_PREPARE_INPUTS[] = {S, S, S, I, I, I, I, I, U};
 static const uint8_t K_PYRAMID[] = {S, S, I, I, I, I, I, I, I, I, I, U, U};               // luma pyramid
 static const uint8_t K_SHADING_PYRAMID[] = {S, S, S, S, I, I, I, I, I, I, I, U, U};
-static const uint8_t K_SHADING_CHANGE[] = {S, I, U};
+static const uint8_t K_SHADING_CHANGE[] = {I, I, I, I, U};   // our own form: the pyramid's levels 0 to 2 loaded
 static const uint8_t K_REACTIVITY[] = {S, S, S, S, S, S, S, S, S, I, I, I, U};
 static const uint8_t K_INSTABILITY[] = {S, S, S, S, S, S, S, I, I, U};
 static const uint8_t K_ACCUMULATE[] = {S, S, S, S, S, S, S, S, S, I, I, I, U};
@@ -240,6 +243,7 @@ static int init(const VkCtx *c) {
     if (vkCreateSampler(c->device, &si, NULL, &G.point) != VK_SUCCESS) return 0;
     si.magFilter = si.minFilter = VK_FILTER_LINEAR, si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
     if (vkCreateSampler(c->device, &si, NULL, &G.linear) != VK_SUCCESS) return 0;
+    vk_uc_pin((uint64_t)(uintptr_t)G.point, 1), vk_uc_pin((uint64_t)(uintptr_t)G.linear, 1);   // the use check
     uint64_t t0 = plat_now_ns();
     for (int p = 0; p < P_N; p++) {
         if (p == (G.wave ? P_PYRAMID_NW : P_PYRAMID) || p == (G.wave ? P_SHADING_PYRAMID_NW : P_SHADING_PYRAMID)) continue;
@@ -269,24 +273,49 @@ int vk_fsr3own_ready(void) {
     return G.ok;
 }
 
-static void free_images(const VkCtx *c) {
+// defer: the images may still be named by work the GPU has not done (vk_defer_image: freed once the GPU is past every
+// submission made or being recorded now); 0 for images no command named yet, or at release, after the device is idle.
+static void free_set(const VkCtx *c, Img *set, int defer) {
     for (int i = 0; i < M_N; i++) {
-        Img *m = &G.im[i];
+        Img *m = &set[i];
+        for (int l = 0; l < SPD_LEVELS; l++) vk_uc_pin((uint64_t)(uintptr_t)m->level[l], 0);   // the use check
+        vk_uc_pin((uint64_t)(uintptr_t)m->view, 0), vk_uc_pin((uint64_t)(uintptr_t)m->img, 0);
         for (int l = 0; l < SPD_LEVELS; l++)
-            if (m->level[l]) vkDestroyImageView(c->device, m->level[l], NULL);
-        if (m->view) vkDestroyImageView(c->device, m->view, NULL);
-        if (m->img) vmaDestroyImage(c->vma, m->img, m->mem);
+            if (m->level[l]) defer ? vk_defer_view(m->level[l]) : vkDestroyImageView(c->device, m->level[l], NULL);
+        if (m->view) defer ? vk_defer_view(m->view) : vkDestroyImageView(c->device, m->view, NULL);
+        if (m->img) defer ? vk_defer_image(m->img, m->mem) : vmaDestroyImage(c->vma, m->img, m->mem);
         memset(m, 0, sizeof *m);
     }
+}
+static void free_images_how(const VkCtx *c, int defer) {
+    free_set(c, G.im, defer);
     G.ow = G.oh = 0, G.bytes = 0;
 }
+static void free_images(const VkCtx *c) { free_images_how(c, 0); }
 
 static int make_images(const VkCtx *c, uint32_t ow, uint32_t oh) {
-    if (G.im[0].img && G.ow == ow && G.oh == oh) return 1;
-    if (G.im[0].img) {   // another output size: the old images may still be in flight
-        vk_queue_lock(), vkDeviceWaitIdle(c->device), vk_queue_unlock();
-        free_images(c);
+    static int every = -1;   // REKARINA_FSR3_REMAKE_EVERY=<n> (tests): the images made anew on every n-th frame at the
+    static unsigned calls;   // same size, the path an output size change takes
+    if (every < 0) {
+        const char *e = cfg_get("REKARINA_FSR3_REMAKE_EVERY");
+        every = e ? atoi(e) : 0;
     }
+    int other = G.im[0].img && (G.ow != ow || G.oh != oh || (every > 0 && ++calls % (unsigned)every == 0));
+    if (other) {   // where the GPU is when the images change: a held submission is not covered by the GPU's idle
+        static unsigned logged;
+        if (++logged <= 400)
+            rt_log("vk: FSR 3.1 passes: images remade while submission %llu records; done %llu, oldest held %llu",
+                   (unsigned long long)vk_exec_recording_fence(), (unsigned long long)vk_sync_fence_done(),
+                   (unsigned long long)vk_exec_held_submit());
+    }
+    if (other) free_images_how(c, 1);
+    if (G.im[0].img) return 1;
+    // Another output size (the player changed the output resolution or the mode in the menu). The old images go to
+    // the deferral: vkDeviceWaitIdle would cover what reached the queue but not a submission the replay holds at a wait
+    // (vk_exec.c, queues interleaved) nor the frame being recorded, and the frame does not stall on the whole GPU. The
+    // lost devices reproduced right after such changes (REKARINA_FSR3_REMAKE_EVERY, 2026-12-10) all stopped in the
+    // SDK's shading change pass, the first texture read of the new pyramid: ours loads its levels instead
+    // (vk_fsr3own_upscale).
     uint32_t hw = ow / 2 ? ow / 2 : 1, hh = oh / 2 ? oh / 2 : 1;
     uint32_t chain = 1;
     for (uint32_t m = hw > hh ? hw : hh; m > 1; m >>= 1) chain++;
@@ -321,6 +350,8 @@ static int make_images(const VkCtx *c, uint32_t ow, uint32_t oh) {
                 vi.subresourceRange.baseMipLevel = l < levels ? l : levels - 1, vi.subresourceRange.levelCount = 1;
                 ok = vkCreateImageView(c->device, &vi, NULL, &m->level[l]) == VK_SUCCESS;
             }
+        vk_uc_pin((uint64_t)(uintptr_t)m->img, 1), vk_uc_pin((uint64_t)(uintptr_t)m->view, 1);   // the use check
+        for (int l = 0; l < SPD_LEVELS; l++) vk_uc_pin((uint64_t)(uintptr_t)m->level[l], 1);
         if (!ok) {
             rt_log("vk: FSR 3.1 passes: an image view was not made");
             free_images(c);
@@ -333,6 +364,7 @@ static int make_images(const VkCtx *c, uint32_t ow, uint32_t oh) {
 }
 
 uint64_t vk_fsr3own_bytes(void) { return G.bytes; }
+const char *vk_fsr3own_pass_name(int p) { return p >= 0 && p < P_N ? PASSES[p].name : "?"; }
 
 void vk_fsr3own_release(void) {
     const VkCtx *c = vk_ctx();
@@ -344,6 +376,7 @@ void vk_fsr3own_release(void) {
         if (G.dsl[p]) vkDestroyDescriptorSetLayout(c->device, G.dsl[p], NULL);
     }
     if (G.ubo) vmaDestroyBuffer(c->vma, G.ubo, G.ubo_mem);
+    vk_uc_pin((uint64_t)(uintptr_t)G.point, 0), vk_uc_pin((uint64_t)(uintptr_t)G.linear, 0);
     if (G.point) vkDestroySampler(c->device, G.point, NULL);
     if (G.linear) vkDestroySampler(c->device, G.linear, NULL);
     memset(&G, 0, sizeof G);
@@ -374,8 +407,11 @@ static void run(VkCommandBuffer cb, int p, const Res *r, uint32_t gx, uint32_t g
         }
     }
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, G.pipe[p]);
-    G.push(cb, VK_PIPELINE_BIND_POINT_COMPUTE, G.layout[p], 0, PASSES[p].n, w);
+    rec_push(G.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, G.layout[p], 0, PASSES[p].n, w);   // in order with the recorder's calls
+    VkPassMark *m = vk_pass_mark_begin(cb, VK_MARK_UPSCALE, vk_exec_recording_fence());   // a loss names the pass
+    if (m) m->step = (uint32_t)p, m->w = gx ? gx : 1, m->h = gy ? gy : 1, m->d = 1, m->draws = 0;
     vkCmdDispatch(cb, gx ? gx : 1, gy ? gy : 1, 1);
+    vk_pass_mark_end(cb, m);
     barrier(cb, CS, VK_ACCESS_2_SHADER_WRITE_BIT, CS, RW);   // every pass reads what the ones before it wrote
 }
 
@@ -458,6 +494,7 @@ int vk_fsr3own_upscale(VkCommandBuffer cb, VkImageView color, VkImageView depth,
     // What drew the scene and the motion is written, and the previous frame's passes are done with the constants
     barrier(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, XFER | CS,
             VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT | RW);
+    rec_drain();   // the recorder (REKARINA_VK_RECORDER=1) takes no packet for this one: its calls so far first
     vkCmdUpdateBuffer(cb, G.ubo, 0, bytes, blocks);
     if (fresh) {
         VkImageMemoryBarrier2 ib[M_N];
@@ -512,7 +549,9 @@ int vk_fsr3own_upscale(VkCommandBuffer cb, VkImageView color, VkImageView depth,
     run(cb, G.wave ? P_SHADING_PYRAMID : P_SHADING_PYRAMID_NW,
         (Res[]){luma, IM(M_LUMA0 + q), IM(M_DMV), exposure, IM(M_ATOMIC), lv[0], lv[1], lv[2], lv[3], lv[4], lv[5],
                 B(O_CB), B(O_SPD)}, sx, sy);
-    run(cb, P_SHADING, (Res[]){IM(M_SPD), IM(M_SHADING), B(O_CB)}, (w / 2 + 7) / 8, (h / 2 + 7) / 8);
+    // our own shading change (runtime/shaders/fsr3_shading_change.comp): the levels through the views the pyramid
+    // passes write them through, not a texture read of the whole pyramid, which stopped NVIDIA GPUs after a remake
+    run(cb, P_SHADING, (Res[]){lv[0], lv[1], lv[2], IM(M_SHADING), B(O_CB)}, (w / 2 + 7) / 8, (h / 2 + 7) / 8);
     run(cb, P_REACTIVITY,
         (Res[]){IM(M_PREV_DEPTH), IM(M_DMV), IM(M_DDEPTH), IM(M_NO_REACTIVE), IM(M_NO_REACTIVE), IM(M_ACC0 + p),
                 IM(M_SHADING), luma, exposure, IM(M_DREACTIVE), IM(M_LOCKS), IM(M_ACC0 + q), B(O_CB)}, gx, gy);

@@ -85,6 +85,19 @@ void vk_mvprev_draw(VkExec *ex);   // vk_mvprev.c: notes the scene draw's object
 int vk_mvobj_execute(VkExec *ex, uint64_t cam, VkImageView mv, VkImageView depth, VkFormat depth_fmt, uint32_t w,
                      uint32_t h);
 int vk_dlaa_prev_camera(VkDescriptorBufferInfo *out, float jitter[2]);
+// The characters' own motion in OoT's frame (vk_actor.c): op_draw_idx hands it each indexed draw after recording it
+// (order: the draw's command, its place in the stream); mv_pass draws the skinned ones again over the camera motion
+// with last frame's bones (cur and prev: this frame's view-projection and last frame's without the jitter, row major;
+// jx, jy: the jitter in render pixels) and clears the bias mask there; evaluate ends each frame with vk_actor_end.
+// vk_dlaa_actor_scene: the draw goes into the scene DLSS takes this frame (OoT's scene context bound).
+void vk_actor_draw(VkExec *ex, int prim, int itype, int count, int base_vertex, int instances, uint64_t ibuf,
+                   uint64_t order);
+int vk_actor_record(VkCommandBuffer cb, VkImageView mv, VkImageView mask, VkImageView depth, uint32_t w, uint32_t h,
+                    const double cur[16], const double prev[16], float jx, float jy);
+void vk_actor_end(void);
+void vk_exec_draw_index_forget(void);   // vk_exec_draw.c: the index buffer the replay last bound is unknown now
+int vk_dlaa_actor_on(void);   // DLSS takes a scene this frame and it is not over yet
+int vk_dlaa_actor_scene(const VkExec *ex);
 // vk_mvcheck.c (REKARINA_MV_CHECK, test): mv_pass hands it the motion image after the camera pass and, after the object
 // pass, the motion image again and the scene light target it ran on; it measures how well the vectors fit the picture.
 void vk_mvcheck_camera(VkCommandBuffer cb, VkImage mv, uint32_t w, uint32_t h, float jx, float jy);

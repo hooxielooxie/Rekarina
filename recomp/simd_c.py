@@ -1043,6 +1043,8 @@ class SimdC:
         post, wb = mode == 1, mode in (1, 3)
         ea = base if post else (f'{base} + {off}' if off >= 0 else f'{base} - {-off}')
         ld, st = {2: ('LD32', 'ST32'), 3: ('LD64', 'ST64'), 4: ('LD128', 'ST128')}[scale]
+        if rn == 31:   # relative to the stack pointer: no write-watch mark (runtime/cpu.h)
+            st = 'STS' + st[2:]
         sz = 1 << scale
         lines = [f'uint64_t ea = {ea};']
         if L:
@@ -1051,7 +1053,10 @@ class SimdC:
         else:
             cast = {2: 'VS32', 3: 'VS64', 4: 'c->v'}[scale]
             v1, v2 = (f'c->v[{rt}]', f'c->v[{rt2}]') if scale == 4 else (f'{cast}({rt})', f'{cast}({rt2})')
-            lines.append(f'{st}(ea, {v1}); {st}(ea + {sz}, {v2});')
+            if rn == 31:
+                lines.append(f'{st}(ea, {v1}); {st}(ea + {sz}, {v2});')
+            else:   # one mark over the pair (runtime/cpu.h STP64)
+                lines.append(f'STP{8 * sz}(ea, {v1}, {v2});')
         if wb:
             dst = 'c->sp' if rn == 31 else f'c->x[{rn}]'
             if not post:
@@ -1100,7 +1105,7 @@ class SimdC:
             parts.append(f'c->v[{rt}] = {("LD8", "LD16", "LD32", "LD64", "LD128")[scale]}(ea);')
         else:
             src = (f'VS8({rt})', f'VS16({rt})', f'VS32({rt})', f'VS64({rt})', f'c->v[{rt}]')[scale]
-            parts.append(f'{("ST8", "ST16", "ST32", "ST64", "ST128")[scale]}(ea, {src});')
+            parts.append(f'{"STS" if rn == 31 else "ST"}{(8, 16, 32, 64, 128)[scale]}(ea, {src});')
         if wb:
             parts.append(f'{"c->sp" if rn == 31 else f"c->x[{rn}]"} = {wb};')
         return '{ ' + ' '.join(parts) + ' }'
@@ -1127,9 +1132,12 @@ class SimdC:
                 step = 16 if Q else 8
                 if L:
                     acc = ' '.join(f'c->v[{r}] = {"LD128" if Q else "LD64"}(ea + {i * step});' for i, r in enumerate(regs))
-                else:
+                elif rpt == 1:
                     acc = ' '.join(f'{"ST128" if Q else "ST64"}(ea + {i * step}, {"c->v[%d]" % r if Q else "VS64(%d)" % r});'
                                    for i, r in enumerate(regs))
+                else:   # the registers stored unmarked, then one mark over all of them (runtime/cpu.h STP64)
+                    acc = ' '.join(f'{"STS128" if Q else "STS64"}(ea + {i * step}, {"c->v[%d]" % r if Q else "VS64(%d)" % r});'
+                                   for i, r in enumerate(regs)) + f' RK_MARK(ea, {step * rpt});'
             else:
                 acc = f'sl_{"ldm" if L else "stm"}(c, {Q}, {sz}, {selem}, {rpt}, {rt}, ea);'
         else:  # single structure

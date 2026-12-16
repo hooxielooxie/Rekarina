@@ -38,14 +38,21 @@ int main(void) {
         CHECK(pc, mesh_noopt, 0); CHECK(pc, mesh_gpl, 1); CHECK(pc, cache_fresh, 1); CHECK(pc, warm_no_app_cache, 1);
         CHECK(pc, cache_reset_mb, 0); CHECK(pc, pred_wait, 0); CHECK(pc, foliage_shadow_off, 1); CHECK(pc, shadow_noclamp, 0);
         CHECK(pc, mesh_task_cond, 1); CHECK(pc, color_tail_refused, 0); CHECK(pc, mirror_sparse, 1); CHECK(pc, import_grace_s, 0);
-        CHECK(pc, mesh_task_emu, 0);
+        CHECK(pc, mesh_task_emu, 0); CHECK(pc, gmem_cache_off, 0);
     }
     {   // RTX 30: DLSS, and DLSS frame generation offered (from the RTX 20 series on since 2.0.0-rc.25; Streamline decides)
         const char *pc = "RTX 3060";
         HwPolicy p = run(pc, (HwFacts){.vendor = 0x10de, .device = 0x2504, .api_version = API(1, 4, 312),
                                        .driver_id = HW_DRV_NVIDIA_PROPRIETARY, .name = "NVIDIA GeForce RTX 3060",
                                        .driver_info = "591.44", .subtexel_bits = 8});
-        CHECK(pc, rtx, 1); CHECK(pc, rtx_fg, 1); CHECK(pc, async_compute, 1);
+        CHECK(pc, rtx, 1); CHECK(pc, rtx_fg, 1); CHECK(pc, async_compute, 1); CHECK(pc, gmem_cache_off, 0);
+    }
+    {   // RTX 20 (Turing): the kernels' global memory loads without the range cache
+        const char *pc = "RTX 2070 SUPER";
+        HwPolicy p = run(pc, (HwFacts){.vendor = 0x10de, .device = 0x1e84, .api_version = API(1, 4, 312),
+                                       .driver_id = HW_DRV_NVIDIA_PROPRIETARY, .name = "NVIDIA GeForce RTX 2070 SUPER",
+                                       .driver_info = "591.44", .subtexel_bits = 8});
+        CHECK(pc, rtx, 1); CHECK(pc, rtx_fg, 1); CHECK(pc, gmem_cache_off, 1);
     }
     {   // a GTX card: NVIDIA's rules, no DLSS
         const char *pc = "GTX 1660";
@@ -53,6 +60,7 @@ int main(void) {
                                        .driver_id = HW_DRV_NVIDIA_PROPRIETARY, .name = "NVIDIA GeForce GTX 1660",
                                        .driver_info = "581.80", .subtexel_bits = 8});
         CHECK(pc, rtx, 0); CHECK(pc, rtx_fg, 0); CHECK(pc, foliage_shadow_off, 1); CHECK(pc, pred_wait, 0);
+        CHECK(pc, gmem_cache_off, 1);
     }
     {   // AMD's Windows driver for RDNA 1 and 2 (its own shader compiler): RX 5000 / 6000 and RDNA 2 integrated GPUs
         const char *pc = "RX 6600";
@@ -66,6 +74,7 @@ int main(void) {
         CHECK(pc, cache_fresh, 0); CHECK(pc, warm_no_app_cache, 0); CHECK(pc, cache_reset_mb, 768); CHECK(pc, pred_wait, 0);
         CHECK(pc, foliage_shadow_off, 0); CHECK(pc, shadow_noclamp, 0); CHECK(pc, mesh_task_cond, 0);
         CHECK(pc, color_tail_refused, 1); CHECK(pc, mirror_sparse, 0); CHECK(pc, import_grace_s, 30); CHECK(pc, mesh_task_emu, 1);
+        CHECK(pc, gmem_cache_off, 0);
     }
     {   // Navi 21 on the RDNA 1/2 branch: the task draws go through the mesh emulation
         const char *pc = "RX 6800";

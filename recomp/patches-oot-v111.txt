@@ -339,6 +339,20 @@ set compturn REKARINA_COMPANION_TURN 1
 # place and the rule are from the Longshot project (as above). The function restores x30 in its epilogue.
 site compturn main 8969f0 1e2a0823 951828a4   # fmul s3, s1, s10 -> bl page+0xc80
 
+set camfollow REKARINA_CAMERA_FOLLOW 1
+
+# The follow camera's turn behind a running hero. The player camera's update (main+0x624c80), in its follow state,
+# makes the target of the speed it turns behind the hero by (+0x1bc) from how far the hero moved since its last update:
+# the horizontal distance between the hero's position and the last update's (main+0x6273f0 to +0x62740c, the square
+# root in s0) over a parameter (+0x1c0, in s4), capped at 1. Its eases of that speed and of the yaw are scaled by the
+# step, the distance is not: above 60 fps a frame's move is a part of a 60 fps frame's, so the target was too, and at
+# 120 fps the camera swung behind the hero at half the speed it has at 60. With the set the distance is divided by the
+# step while the step is under 1 (runtime/oot_fps.c camera_follow): the move of a 60 fps frame, as at 60. The site
+# keeps the square root and calls the patch page after it; the function saved x30 in its prologue. The place and the
+# rule are from the Longshot project (game/sites/sites.toml camera.followSpeed, GPL-3.0; read for behaviour, the patch
+# is ours), whose main is this one.
+site camfollow main 62740c 1e21c000 1e21c000 9521e5ed   # fsqrt s0, s0 -> the same; bl page+0xbc0
+
 set barrierwait REKARINA_BARRIER_WAIT 1
 
 # The game's parallel-for job (main+0x798a0) runs on the main thread and the job workers over one job block P (x0 at its
@@ -778,3 +792,58 @@ set notekeys REKARINA_NOTE_KEYS_PATCH 1
 # Longshot project (game/sites/sites.toml, the note-wait sites; GPL-3.0, read for behaviour), whose main is this one.
 # The function saved x30 in its prologue.
 site notekeys main 2889298 39406008 39406008 94985e66   # ldrb w8, [x0, #0x18] -> the same; bl page+0xc30
+
+set soundheld REKARINA_SOUND_HELD 1
+
+# Phase 0 of the sound job (set soundjob) runs on every frame, with a step of 0 on the frames its 60 Hz gate holds, so
+# that a sound the game queues for one frame still plays. Its tail, main+0x415860, still ran in full on those frames: the
+# sound modules' two update loops, the sound system's update (main+0x10f9c0) and what follows it. That update counts its
+# own calls and hands work to the audio thread; above about 200 fps it ran faster than the audio thread's 200 frames a
+# second, finished voices were never retired, and within a minute or two no new sound effect or voice played. With the
+# set a held frame calls only the one-frame cues' module (its vtable main+0x4bd6cb0, vt+0x30 main+0xaa6780), and the
+# sound system's update and the rest of the function wait for the next whole step: the cue waits in the engine's queue.
+# The cause and the rule are the Longshot project's (fix 601e5c09, high_fps.rs sound_module_held_rule and
+# sound_system_held_rule; GPL-3.0, read for behaviour), whose main is this one.
+# The two loops' loads of the update from the vtable: the host loads it, or a host function that returns at once.
+site soundheld main 41589c f9401529 952a2ce1   # ldr x9, [x9, #0x28] -> bl page+0xc20 (x9: the update to call)
+site soundheld main 4158d0 f9401908 952a2cd0   # ldr x8, [x8, #0x30] -> bl page+0xc10 (x8: the update to call)
+# Before the sound system's update: the host does the load and sets x22 (free after the loops; the epilogue restores
+# it) on a held frame. The update itself (main+0x10f9c0) runs: besides its timed part it carries out the commands the
+# game queued for the sound system (its call of main+0x110600 with w1 0), and a sound driven by them went silent above
+# 60 fps when held frames skipped it (the drag of a pushed block stopped after two or three pulls). After it, cbnz x22
+# jumps to the epilogue at main+0x4159ac: the engine's two calls and the third module loop wait for the next whole step.
+# The function saved x30 in its prologue.
+site soundheld main 4158e4 f9400288 952a2cc7   # ldr x8, [x20] -> bl page+0xc00 (x8 as before, x22 = held)
+site soundheld main 415928 f0025368 f0025368 b5000436   # adrp x8, ... -> the same; cbnz x22, main+0x4159ac
+# Inside the update, after the queued commands and the release of its lock (x19 the system): on a held frame, for the
+# sound system phase 0 updates (the effects' system goes through the same function), the host sets x10 = 1 and x8 = its
+# call count (+0x998) - 1, and cbnz x10 jumps to the epilogue's first load at main+0x10fc50, whose add and store keep the
+# count. The flush (main+0x110600 with w1 1), the engine's vt+0x10 and vt+0x18, the clear of +0x50 and the count's step
+# stay at 60 Hz: the step is what ran ahead of the audio thread. Otherwise the host does the two loads (x8, x9) and sets
+# x10 = 0. x10 is free there (the call before it ends its life); the function saved x30 in its prologue. Where the queued
+# commands are and which parts may run on every frame are the Longshot project's (fix 21fca99e, #3648, the sites
+# sound.systemUpdate and sound.systemHeld; GPL-3.0, read for behaviour).
+site soundheld main 10fbc4 f9404668 95364403   # ldr x8, [x19, #0x88] -> bl page+0xbd0 (x8, x9, x10 = held)
+site soundheld main 10fbc8 f9404269 b500044a   # ldr x9, [x19, #0x80] -> cbnz x10, main+0x10fc50 (the host loaded x9)
+
+set soundqueue REKARINA_SOUND_QUEUE_LOCK 1
+
+# A module of the sound manager keeps a queue of sounds to stop (count +0x128, room +0x12c, nodes +0x130, free list
+# +0x138) under its own nn::os mutex (+0x30). The queue's update (main+0x3310fc0) and its other users lock it; the adder
+# (main+0x33116a0, from an actor's teardown through main+0x3356f60) takes a node off the free list and appends it with no
+# lock. On another thread while the update walks the queue, the update read a node not yet written (a read of guest 0)
+# or the free list lost a node: a crash on entering the adult woods in the Longshot project (fix 0bedaaad, #3455; GPL-3.0,
+# read for behaviour), whose main is this one. The host runs the adder with the mutex held (oot_fps.c stop_queue_add).
+site soundqueue main 3357068 17fee98e 146d26de   # b main+0x33116a0 (the adder, a tail call) -> b page+0xbe0
+
+set shadowside REKARINA_SHADOW_SIDE 1
+
+# A character's shadow map side. Each frame a character near the camera that casts a shadow gets a square depth map
+# whose side the code before main+0x47f1f0 computes from the camera's distance (a float product made an integer, at
+# least 1) and stores at +0x5e8 of the shadow object (x27). The side drifts by a few texels from frame to frame while the
+# camera or the character moves, so the game's render target cache took a target of a new size nearly every frame and
+# the runtime made a new image with its views for it. With the set the side is rounded up to a multiple of 64 before the
+# store: it keeps one size over many frames, and the target and its image stay. 384 and 768 are multiples of 64, so no
+# side crosses them. w8 is loaded again two instructions on. The site and the rounding are the Longshot project's
+# (4c1a3ac0, the site shadow.characterSide; GPL-3.0, read for behaviour), whose main is this one.
+site shadowside main 47f1f0 b905eb68 1100fd08 121a6508 b905eb68   # str w8, [x27, #0x5e8] -> add w8, w8, #63; and w8, w8, #~63; str

@@ -39,12 +39,85 @@
 <section class="block rels">
   <div class="in">
     <h2 class="rv">Releases</h2>
-    <p class="sub rv">Every version, the newest first. The launcher offers a new version by itself; these files are for a fresh install or a look back. The same releases with their source code are in <a href="https://git.rekarina.dev/rekarina/rekarina/releases" rel="noopener">the repository</a>.</p>
+    <p class="sub rv">Every version, the newest first. The launcher offers a new version by itself; these files are for a fresh install or a look back. The same releases with their source code are in <a href="https://github.com/hooxielooxie/Rekarina/releases" rel="noopener">the repository</a>.</p>
     <div class="list">
         <!-- release:list -->
-        <article class="rel panel rv" id="v2.0.10">
-          <div class="head"><h2>Rekarina 2.0.10</h2><span class="meta">6 December 2026 &middot; the newest</span></div>
+        <article class="rel panel rv" id="v2.0.11">
+          <div class="head"><h2>Rekarina 2.0.11</h2><span class="meta">16 December 2026 &middot; the newest</span></div>
           <details class="notes" open>
+            <summary>Release notes</summary>
+            <h3>Rekarina 2.0.11: more fps in busy places, shorter loads, steadier small cards and handhelds</h3>
+            <p>Updating</p>
+            <ul>
+              <li>The launcher's home screen offers it; press "Update now", then "Restart". Your saves and settings stay.</li>
+              <li>The update compiles the game's code again, once: about 12 minutes on a 16-thread processor, up to an hour on a laptop. The shaders aren't translated again. On cards with their own video memory the first start hands the compute shaders to the driver once more (seconds to a minute), and on cards with 4.5 GB or less the launcher rebuilds the driver's cache for some shaders in the background (about 9 minutes on a 16-thread PC).</li>
+              <li>Linux and Steam Deck: the launcher updates its AppImage itself.</li>
+              <li>The sources and the releases moved to GitHub: github.com/hooxielooxie/Rekarina. Old git.rekarina.dev links lead there.</li>
+            </ul>
+            <p>Faster</p>
+            <ul>
+              <li>More frames in busy places when the processor is the limit. The game no longer asks Windows many times a frame which of its memory was written (the code marks it as it writes), and the threads that hand over drawing work no longer queue for one shared heap. In the Market on my RTX 5070 that's about 107 -&gt; 116 fps, with better lows. On Linux kernels older than 6.7 this also ends the whole-range uploads at every submit.</li>
+              <li>Shorter loads: after a new place loads, the last picture stays up only until the frames run light again, not for at least 2 seconds. Under a second in most places in my runs.</li>
+              <li>Processors with more than 12 threads: worker threads pick up new work at once and wait a few microseconds before they sleep: about 10-15 % more fps in my benchmark tour, with better 1 % lows. Six-core PCs: the texture bookkeeping no longer holds a lock for 8 ms a few times a second. Six threads or fewer: the rendering threads run at the highest priority (frames over 25 ms in the forest on four threads: 659 -&gt; 206).</li>
+              <li>Fewer short hitches: a thread Windows wakes on a briefly busy processor is moved after a millisecond instead of waiting 10 ms.</li>
+              <li>The light pass reads the game's memory with fewer lookups and keeps the light records in video memory (half the pass's time on an RTX 5070).</li>
+              <li>Cards that draw plants through the compute stand-in (GTX 900/1000, RX 5000, RX 6000 on Windows, the Steam Deck and other Radeons before the RX 9000 on Linux, Intel on Windows): faster grass and scenery, fewer GPU stops.</li>
+              <li>Faster game code: its float math runs the way the PC does it natively, and it marks the memory it writes once per group of stores. With a new compiler profile recorded on exactly this code: about 8 % more fps and 1 % lows from about 89 to 97 at 1440p in my benchmark tour, and on 4 cores without SMT 12 % more fps and 14 % higher lows.</li>
+              <li>Shorter loading: the game's loader threads no longer wait for a sleeping thread to wake up and take a lock (3-10 % shorter loads in the tour), and after an arrival the picture comes up 0.2-0.7 s sooner.</li>
+              <li>Slow disks: the game's own file reads go before the texture cache's, which now reads in smaller pieces. Thanks Crisward for the logs.</li>
+              <li>Processors with more than 12 threads: a waiting thread spins a little longer before it sleeps (1 % lows about 2.7 % higher). Cards with 10 GB or more: the GPU's memory tables no longer stop a frame for a few milliseconds when they grow.</li>
+            </ul>
+            <p>Small cards and handhelds</p>
+            <ul>
+              <li>3 to 8 GB cards use 200-450 MB less video memory in the field and the towns, let go of unused compute programs, unread textures (about 700 MB on a 4 GB card) and stale shadow copies when memory runs short. Fewer crashes and slowdowns on 4 GB cards.</li>
+              <li>Steam Deck: the game no longer keeps every prepared shader program in memory (5-7 GB of the Deck's 16 GB), no longer asks the kernel about 860 MB of memory every frame, and Mesa's shader cache holds 8 GB instead of 1. The Market no longer falls from 45 to 23 fps on a second visit.</li>
+              <li>Built-in graphics that use the PC's own memory (Intel Arc in laptops, handhelds): no crash when memory runs low; shader code is packed away within seconds when it's short.</li>
+              <li><code>deck_gyro = 1</code> in rekarina.ini: the Steam Deck's gyro reaches the game.</li>
+              <li>Long sessions on PCs with little RAM: once three quarters of memory is in use, pipelines idle for a while are let go, and the game waits longer when let-go ones keep coming back. Shader code the game hasn't used for a while goes back to Windows too. When the system refuses more memory, the game keeps asking for 12 seconds before it gives up. Thanks Crisward for the memory census and the long logs.</li>
+            </ul>
+            <p>New</p>
+            <ul>
+              <li>Invert camera horizontal and vertical for the controller's right stick (Controls).</li>
+              <li>"Restart now" on the settings tabs when a change needs a restart; 800p in Picture height (the Deck's 1280x800).</li>
+              <li>With DLSS, DLAA, FSR 3.1 and frame generation, characters get motion of their own: no more smear or trail when they move against the camera, and swinging arms and legs smear less (the limb fix comes from the Longshot project).</li>
+              <li>DLSS Quality, Balanced and Performance are sharper: the picture is sharpened before the HUD, less in the sky and far away (the way the Longshot project does it). Sharpness 0 now really means no sharpening.</li>
+              <li>The benchmark measures five heavy places with a turning camera, ignores your fps limit and shows the GPU's and the upscaler's own time per frame. Its results file says "rekarina-benchmark 3" or newer; don't compare with 2.0.10's.</li>
+              <li>DLSS Frame Generation is allowed on 4 GB NVIDIA cards.</li>
+            </ul>
+            <p>Fixed</p>
+            <ul>
+              <li>With DLSS or FSR, most of all with frame generation: the hitch at the same spots every time you ran or turned across them (the upscaler started over when the game moved its picture between buffers). Thanks Thefailsafe.</li>
+              <li>The tabs of the key items / quests / map menu no longer double with DLSS when you switch them. Thanks elCubo64.</li>
+              <li>Red dotted lines and red glow along water on Radeons, the Steam Deck and Intel. Thanks Ajirass and gallongg.</li>
+              <li>GTX 10 cards: leaf cards no longer show through the haze as squares (the Longshot project found how). Thanks sunrihui.</li>
+              <li>Movies at full speed on older AMD cards (RX 400/500 and Vega): on an RX 580 the title movie ran at 12 fps. Thanks ONizin7.</li>
+              <li>Thread priorities work again in the game's own code.</li>
+              <li>5.1 sound: positioned sounds reach the rear speakers. Thanks halobooks.</li>
+              <li>The pause screen's 3D views are no longer magnified at other fields of view, and conversations are no longer soft with a lowered field of view. Thanks gaga and Ciao.</li>
+              <li>Above 60 fps: the camera swings back behind the hero at the same speed at any frame rate; sound effects no longer go silent for good at 200 fps (found by the Longshot project); the statue scrape keeps playing.</li>
+              <li>With DLSS frame generation the movies play at their own speed with their sound. Thanks Adaminus.</li>
+              <li>A first visit after an install no longer shows the sky through roads and rocks for seconds on small cards; the hero no longer flashes white at the first jump into water or green at the fountain. Thanks auditionsanz and oké.</li>
+              <li>No 0.2-0.3 s stop when you take the instrument out with voice play on.</li>
+              <li>The picture no longer pulses brighter and darker after an arrival on 4 GB cards, nor flashes on the Steam Deck. Thanks Crisward.</li>
+              <li>DLSS no longer falls back to FSR when the driver's registry entry points at an old folder (thanks LuridLion); FSR no longer turns itself off for the wrong reason (thanks MozkoMor); HDR pause screens get DLSS (thanks Lloyd Nyannings and Noctis).</li>
+              <li>A quick gamepad tap is no longer lost, and a stick that stops short in some direction still reaches full speed. Thanks Koe.</li>
+              <li>Crashes: FSR 3.1 after a picture size change on 4 GB cards, HDR + frame generation on a non-HDR display (Linux), two sounds stopped at once (found by the Longshot project), a rare one with the asynchronous replay.</li>
+              <li>A hitch of 50-160 ms once a minute (the log's memory line), and up to 1.7 s some seconds after a load on PCs short of RAM.</li>
+              <li>Launcher: the setup stops and says so when Windows blocks its tools (thanks Apo); older setup folders are removed (thanks Televised); each game folder's shortcut opens its own folder; two launcher windows no longer fight over the shader preparation; Rekarina can be removed from Settings after its folder was deleted.</li>
+              <li>An emptied NVIDIA shader cache is noticed and the prepared shaders are handed to the driver again (thanks Crisward); about 1,900 more shaders known ahead from players' runs (thanks Roze and everyone who sent reports).</li>
+            </ul>
+            <p>Thanks to everyone on the test channel: forty-three test builds since 2.0.10, and your reports, logs and clips found most of this.</p>
+          </details>
+          <div class="files">
+          <a class="plate" href="https://dl.rekarina.dev/releases/2.0.11/Rekarina.exe">Rekarina.exe <small>160 MB</small></a>
+          <a class="plate" href="https://dl.rekarina.dev/releases/2.0.11/Rekarina-Setup-2.0.11-windows.zip">Setup as a .zip <small>159 MB</small></a>
+          <a class="plate" href="https://dl.rekarina.dev/releases/2.0.11/SHA256SUMS">SHA256SUMS</a>
+          </div>
+          <div class="sum"><b>SHA-256 of Rekarina.exe 2.0.11</b><code>98cc869edbb064a9a988e9eef7ec3fae0612038d3262291a152aa5f5723146e7</code></div>
+        </article>
+        <article class="rel panel rv" id="v2.0.10">
+          <div class="head"><h2>Rekarina 2.0.10</h2><span class="meta">6 December 2026</span></div>
+          <details class="notes">
             <summary>Release notes</summary>
             <h3>Rekarina 2.0.10: smoother play, a built-in benchmark, FSR 4 on more cards, and a lot of new options</h3>
             <p>Updating</p>
@@ -1121,7 +1194,7 @@
       <a href="/#help">Help</a>
       <a href="/releases/">Releases</a>
       <a href="/roadmap/">Big update 2.0</a>
-      <a href="https://git.rekarina.dev/rekarina/rekarina" rel="noopener">Source code</a>
+      <a href="https://github.com/hooxielooxie/Rekarina" rel="noopener">Source code</a>
     </nav>
   </div>
 </footer>

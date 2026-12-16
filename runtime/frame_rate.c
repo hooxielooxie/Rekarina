@@ -234,20 +234,35 @@ static int page_cap_hz(void) {
     return hz;
 }
 
+// The benchmark measures what the PC does, not the frame limit: while it runs the limit is the step's own (240 fps), and
+// the player's limit holds again when the game starts again for play after it (a tester's 60 fps cap on a Deck read
+// as 60 in every place). The display's own wait (vk_present = fifo) still counts: that one is the player's choice of
+// picture. oot_warp.c says whether it runs; other games have no benchmark.
+__attribute__((weak)) int oot_bench_running(void) { return 0; }
+
 uint64_t frame_step_cap_ns(void) {
     frame_limit_live();
     double hz = limit_hz ? limit_hz : gfx_window_refresh_hz() / limit_div;
     if (hz < LIMIT_MIN_HZ) hz = limit_div > 1 && hz > 0 ? LIMIT_MIN_HZ : 60;   // display rate unknown (no window yet)
     if (hz > LIMIT_MAX_HZ) hz = LIMIT_MAX_HZ;
+    if (oot_bench_running()) {
+        static int said;
+        if (!said++) rt_log("frame rate: the benchmark runs without the frame limit (%.0f fps set)", hz);
+        hz = LIMIT_MAX_HZ;
+    }
     int mhz = movie_cap_hz();
     if (mhz) hz = mhz;   // above or below: the movie's script keeps its own 60 Hz count (movie_cap_hz)
     int phz = page_cap_hz();
     if (phz && phz < hz) hz = phz;   // only lowers: a page at a 30 or 45 fps limit stays at it
     // Frame generation shows two or more frames for each the game draws, so the limit counts the frames on the screen:
     // AMD's two; DLSS's multiplier (vk_dlssg.c REKARINA_FRAMEGEN_MULT: 2, 3 or 4). Before 2.0 only AMD's was counted:
-    // with DLSS a limit of 165 had the game draw 165.
-    if (vk_fg_generating()) hz /= 2;
-    else if (vk_dlssg_generating()) hz /= vk_dlssg_divisor();
+    // with DLSS a limit of 165 had the game draw 165. Not while a movie plays: its 60 are the game's own frames, and
+    // generation pauses then (vk_dlssg.c vk_dlssg_frame, vk_fg.cpp); the frame or two before the pause shows would
+    // otherwise run at half.
+    if (!mhz) {
+        if (vk_fg_generating()) hz /= 2;
+        else if (vk_dlssg_generating()) hz /= vk_dlssg_divisor();
+    }
     return (uint64_t)(1e9 / hz + 0.5);
 }
 

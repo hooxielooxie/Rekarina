@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "memeq.h"
 #include "cfg.h"
 #include "gfx.h"
 #include "host.h"
@@ -132,10 +133,12 @@ static void pool_put(uint8_t *p, size_t size) {
     free(p);
 }
 
+static void cp_drain(void);
 static void pool_drain(void) {
     plat_mutex_lock(&pool_lock);
     while (npool) free(pool[--npool].p);
     plat_mutex_unlock(&pool_lock);
+    cp_drain();
 }
 
 // realloc that waits out a short commit shortage: Windows refuses commit beyond the current limit while it grows a
@@ -156,6 +159,7 @@ static void *realloc_wait(void *old, size_t n, const char *what) {
     }
     uint64_t t0 = plat_now_ms();
     while (plat_now_ms() - t0 < 30000) {
+        mem_commit_refused_note();   // the renderer lets idle pipelines go meanwhile (vk_memory.c vk_mem_pipes_short)
         plat_sleep_ms(10);
         if ((p = realloc(old, n))) {
             if (report)
@@ -416,9 +420,77 @@ void nvn_pins_stats(uint64_t *live, uint64_t *freed) {
 // copies per page), and the recording threads waited on it.
 // deferred: 0 unknown, 1 none, 2 some; pins: texture pins its ops name, counted in their refs (pin_refs); ho: the size of
 // the recording buffer the copy is (REKARINA_CMD_HANDOVER), which goes back to the buffer pool with it; 0 for a copy of
-// its own
-typedef struct { uint64_t magic, bytes, made_at, used_at, deferred, pins, ho, pad; } copy_prefix;
+// its own; cls: the size class of a copy from the copy pool (cp_alloc) plus 1, 0 for one from the heap
+typedef struct { uint64_t magic, bytes, made_at, used_at, deferred, pins, ho, cls; } copy_prefix;
 _Static_assert(sizeof(copy_prefix) % 8 == 0, "records stay 8-byte aligned");
+
+// ---- REKARINA_CMD_COPY_POOL (1 on, the default; 0 off): the copies of recordings under 128 KiB from free lists by size
+// The game's recording threads copy ~210 recordings a frame at EndRecording (the Market, 2026-12-15: 112 under 1 KiB, 46
+// of 1-4 KiB, 20 of 4-16 KiB and 29 of 16-64 KiB, 1 MiB a frame; larger ones hand their buffer over) and free as many
+// at AddControlMemory, from six threads at once. Blocks over 16 KiB are past the heap's low-fragmentation buckets and
+// take the process heap's lock, and the main thread waited on it inside EndRecording and AddControlMemory (ntdll's
+// RtlEnterCriticalSection under the CRT's malloc and free: 0.3-0.5 ms of its frame, the job threads as much again).
+// A copy takes a block of the next power of two from 256 bytes to 128 KiB off its class's list under one short lock
+// and gives it back there; a class keeps up to CP_KEEP bytes and frees the rest. Under memory pressure realloc_wait
+// empties the lists (cp_drain) with the buffer pool.
+#define CP_MIN_SHIFT 8
+#define CP_CLASSES 10   // 256 B .. 128 KiB
+#define CP_KEEP ((size_t)8 << 20)
+static PlatMutex cp_lock = PLAT_MUTEX_INIT;
+static void *cp_head[CP_CLASSES];   // cp_lock: each free block's first word links the next
+static size_t cp_kept[CP_CLASSES];
+static int cp_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        on = rt_knob("CMD_COPY_POOL", "1") != 0;
+        rt_log("nvn: recording copies %s (REKARINA_CMD_COPY_POOL=%d)", on ? "come from free lists by size" : "come from the heap", on);
+    }
+    return on;
+}
+static void *realloc_wait(void *old, size_t n, const char *what);
+// A block of at least sz bytes; *cls is its class plus 1, or 0 for a heap block (pool off, or too large). wait: a heap
+// allocation may wait out a commit shortage (realloc_wait); 0 under a lock, where a plain malloc's NULL is the answer.
+static void *cp_heap(size_t sz, int wait) { return wait ? realloc_wait(NULL, sz, "command copy") : malloc(sz); }
+static void *cp_alloc(size_t sz, uint64_t *cls, int wait) {
+    *cls = 0;
+    if (sz > ((size_t)1 << (CP_MIN_SHIFT + CP_CLASSES - 1)) || !cp_on()) return cp_heap(sz, wait);
+    int k = 0;
+    while (((size_t)1 << (CP_MIN_SHIFT + k)) < sz) k++;
+    plat_mutex_lock(&cp_lock);
+    void *p = cp_head[k];
+    if (p) {
+        cp_head[k] = *(void **)p;
+        cp_kept[k] -= (size_t)1 << (CP_MIN_SHIFT + k);
+    }
+    plat_mutex_unlock(&cp_lock);
+    if (!p) p = cp_heap((size_t)1 << (CP_MIN_SHIFT + k), wait);
+    if (p) *cls = (uint64_t)k + 1;
+    return p;
+}
+static void cp_put(void *p, uint64_t cls) {
+    int k = (int)cls - 1;
+    size_t size = (size_t)1 << (CP_MIN_SHIFT + k);
+    plat_mutex_lock(&cp_lock);
+    if (cp_kept[k] + size <= CP_KEEP) {
+        *(void **)p = cp_head[k];
+        cp_head[k] = p;
+        cp_kept[k] += size;
+        p = NULL;
+    }
+    plat_mutex_unlock(&cp_lock);
+    free(p);
+}
+static void cp_drain(void) {
+    plat_mutex_lock(&cp_lock);
+    for (int k = 0; k < CP_CLASSES; k++)
+        while (cp_head[k]) {
+            void *p = cp_head[k];
+            cp_head[k] = *(void **)p;
+            free(p);
+        }
+    memset(cp_kept, 0, sizeof cp_kept);
+    plat_mutex_unlock(&cp_lock);
+}
 typedef struct { uintptr_t lo, hi; uint8_t *copy; } cmd_copy;
 typedef struct { cmd_copy *v; uint32_t n, cap; } copy_bucket;
 static PlatMutex copy_lock = PLAT_MUTEX_INIT;    // guards the two maps, the counters and every prefix
@@ -442,6 +514,7 @@ static void zombie_add(copy_prefix *pf) {   // copy_lock held
 static void copy_free(copy_prefix *pf) {   // copy_lock held, or the copy is out of every index
     if (pf->pins) pin_refs((const uint8_t *)(pf + 1), -1);
     if (pf->ho) pool_put((uint8_t *)pf, (size_t)pf->ho);   // a handed-over recording buffer: back to the pool
+    else if (pf->cls) cp_put(pf, pf->cls);   // a block of the copy pool: back to its list
     else free(pf);
 }
 
@@ -529,11 +602,12 @@ static uint64_t scan_recording(const uint8_t *p, size_t n) {
 }
 
 static uint8_t *flatten_recording(const uint8_t *p, size_t n) {
-    uint8_t *out = realloc_wait(NULL, sizeof(copy_prefix) + n, "command copy");
+    uint64_t cls;
+    uint8_t *out = cp_alloc(sizeof(copy_prefix) + n, &cls, 1);
     if (!out) rt_fatal("nvn: command copy allocation");
     memcpy(out + sizeof(copy_prefix), p, n);
     uint64_t pins_named = scan_recording(out + sizeof(copy_prefix), n);
-    *(copy_prefix *)out = (copy_prefix){.magic = COPY_MAGIC, .bytes = n, .pins = pins_named};
+    *(copy_prefix *)out = (copy_prefix){.magic = COPY_MAGIC, .bytes = n, .pins = pins_named, .cls = cls};
     return out + sizeof(copy_prefix);
 }
 
@@ -616,7 +690,10 @@ static void release_copies(uintptr_t lo, uintptr_t hi) {
             else copy_free(pf);
             b->v[i] = b->v[--b->n];
         }
-        if (!b->n) {
+        // An emptied bucket stays for the next recordings in its 64 KiB of control memory (the game adds the same
+        // control memory again every frame): freeing it and allocating it again took the heap's lock under copy_lock.
+        // The buckets are bounded by the control memory the game ever used. REKARINA_CMD_COPY_POOL=0 frees them as before.
+        if (!b->n && !cp_on()) {
             nvn_hm_del(&copy_pages, &pg);
             free(b->v);
             free(b);
@@ -908,7 +985,7 @@ NVN_API(nvnCommandBufferSetScissors) {
     const int *r = arg_p(c, 3);
     if (first < 0 || n < 0 || first + n > 16) rt_fatal("nvn: SetScissors first %d n %d", first, n);
     for (int i = 1; i < n; i++)
-        if (memcmp(r + 4 * i, r, 16)) {
+        if (rk_neq(r + 4 * i, r, 16)) {
             static int once;
             if (!once++) rt_log("nvn: SetScissors: differing scissor %d ignored (single-scissor replay)", first + i);
         }
@@ -923,7 +1000,7 @@ NVN_API(nvnCommandBufferSetDepthRanges) {
     const float *r = arg_p(c, 3);
     if (first < 0 || n < 0 || first + n > 16) rt_fatal("nvn: SetDepthRanges first %d n %d", first, n);
     for (int i = 1; i < n; i++)
-        if (memcmp(r + 2 * i, r, 8)) {
+        if (rk_neq(r + 2 * i, r, 8)) {
             static int once;
             if (!once++) rt_log("nvn: SetDepthRanges: differing range %d ignored (single-range replay)", first + i);
         }
@@ -951,8 +1028,13 @@ NVN_API(nvnCommandBufferSetRenderEnableConditional) {
     r->addr = arg_x(c, 2);
 }
 // void nvnCommandBufferBindProgram(NVNcommandBuffer *cmd, const NVNprogram *program, int stages)
+// The program's copy from its SetShaders (prog_t.snap), else one without shaders when the object has none, else the
+// object itself (REKARINA_PROG_SNAP=0).
 NVN_API(nvnCommandBufferBindProgram) {
-    *REC(cmd_of(c), OP_BIND_PROGRAM, p_bind_program) = (p_bind_program){arg_p(c, 1), (int)arg_x(c, 2)};
+    static const prog_t none = {.magic = NVN_PROG_MAGIC};
+    const prog_t *p = arg_p(c, 1);
+    if (p && nvn_prog_snap_on()) p = p->snap ? p->snap : &none;
+    *REC(cmd_of(c), OP_BIND_PROGRAM, p_bind_program) = (p_bind_program){p, (int)arg_x(c, 2)};
 }
 // void nvnCommandBufferBind{Blend,Color,ChannelMask,Multisample,Polygon,DepthStencil}State(NVNcommandBuffer *cmd,
 // const NVN*State *state): the state object's bytes are copied (p_bind_state.kind order)
@@ -1363,7 +1445,7 @@ static int resolve_deferred(const uint8_t *p, int depth) {   // returns the numb
                 uint64_t cur[32];
                 memcpy(cur, (const void *)(uintptr_t)b->src, 8 * (size_t)b->n);
                 __atomic_fetch_add(&def_reads, 1, __ATOMIC_RELAXED);
-                if (memcmp(cur, b->h, 8 * (size_t)b->n)) {
+                if (rk_neq(cur, b->h, 8 * (size_t)b->n)) {
                     if (__atomic_fetch_add(&def_changed, 1, __ATOMIC_RELAXED) < 6)
                         NVN_LOG("deferred bind read new handles at submit: stage %d slot %d, %#llx at record -> %#llx",
                                 b->stage, b->first, (unsigned long long)b->h[0], (unsigned long long)cur[0]);
@@ -1398,10 +1480,11 @@ void nvn_submit_prepare_async(const uint64_t *handles, uint64_t *out, int n) {
         out[i] = handles[i];
         if (pf->used_at > replayed && pf->used_at != now && pf->deferred != 1) {
             size_t sz = sizeof *pf + pf->bytes;
-            copy_prefix *cl = malloc(sz);
+            uint64_t cls;
+            copy_prefix *cl = cp_alloc(sz, &cls, 0);   // under copy_lock: no wait
             if (!cl) rt_fatal("nvn: out of memory (recording clone, %zu bytes)", sz);
             memcpy(cl, pf, sz);
-            cl->ho = 0;   // a clone of the heap's
+            cl->ho = 0, cl->cls = cls;   // a clone of its own, from the copy pool or the heap
             if (cl->pins) pin_refs((const uint8_t *)(cl + 1), 1);
             cl->magic = 0;   // not a live handle: the game never sees it
             cl->used_at = now;

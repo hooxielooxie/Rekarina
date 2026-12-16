@@ -56,6 +56,10 @@
 #include "report.h"
 #include "sysinfo.h"
 
+void vk_passtime_request(const char *label);   // vk_crumbs.c (vk.h)
+double vk_passtime_last_ms(void);
+double vk_dlaa_bench_ms(const char **name);   // vk_dlaa.c: the upscaler's GPU time a frame since the last call
+
 void *rt_patch_page(void);
 void boot_shots_window(uint64_t first, uint64_t count, uint64_t step);   // boot.c
 void gfx_window_request_close(void);   // ui/menu.h: as the window's close button
@@ -197,8 +201,8 @@ static void places_init(void) {
 // Reads of memory the code made (the argument, the patch page) ...
 static uint64_t rd64(uint64_t a) { uint64_t v; memcpy(&v, (void *)(uintptr_t)a, 8); return v; }
 static uint32_t rd32(uint64_t a) { uint32_t v; memcpy(&v, (void *)(uintptr_t)a, 4); return v; }
-static void wr64(uint64_t a, uint64_t v) { memcpy((void *)(uintptr_t)a, &v, 8); }
-static void wr32(uint64_t a, uint32_t v) { memcpy((void *)(uintptr_t)a, &v, 4); }
+static void wr64(uint64_t a, uint64_t v) { rk_gmemcpy(a, &v, 8); }
+static void wr32(uint64_t a, uint32_t v) { rk_gmemcpy(a, &v, 4); }
 // ... and of the game's own objects, which give 0 for a pointer that is stale or not mapped (a map change frees them).
 static uint64_t g64(uint64_t a) {
     uint64_t v = 0;
@@ -342,7 +346,7 @@ static int hero_put(Cpu *c, uint64_t base, const float p[3]) {
     Cpu saved = *c;
     uint64_t at = (c->sp - 0x40) & ~0xfull;
     float q[4] = {p[0], p[1], p[2], 0};
-    memcpy((void *)(uintptr_t)at, q, sizeof q);
+    rk_gmemcpy(at, q, sizeof q);
     c->sp = at;
     rt_call(c, base + FN_CONTROLLER_MOVE, 2, k, at);
     *c = saved;
@@ -448,7 +452,7 @@ static int add_argument(uint64_t arg, const char *name, uint32_t type, uint64_t 
     uint64_t entry = rd64(arg + 8) + (uint64_t)count * ENTRY_BYTES, buf = rd64(entry + 8);
     size_t n = strlen(name) + 1;
     if (!buf || n > rd32(entry + 16)) return 0;
-    memcpy((void *)(uintptr_t)buf, name, n);
+    rk_gmemcpy(buf, name, n);
     if (type == 4) *(uint8_t *)(uintptr_t)(entry + 152) = (uint8_t)(value & 1);
     else wr64(entry + 152, value);
     wr32(entry, type);
@@ -500,7 +504,7 @@ static int warp(Cpu *c, uint64_t base, const char *label, const char *map, const
     const char *event = boot ? leave_event : carrier_event;
     uint64_t name = rd64(arg + ARG_EVENT_NAME);
     int ok = name && strlen(event) + 1 <= rd32(arg + ARG_EVENT_NAME + 8);
-    if (ok) memcpy((void *)(uintptr_t)name, event, strlen(event) + 1);
+    if (ok) rk_gmemcpy(name, event, strlen(event) + 1);
     if (boot)
         ok = ok && add_argument(arg, "NextBanc", 1, at) && add_argument(arg, "NextStartPos", 1, at + 128) &&
              add_argument(arg, "BootEventName", 1, at + 256) && add_argument(arg, "IsCheckAir", 4, 0);
@@ -552,12 +556,26 @@ static int plan_n = -1, plan_next;
 static int warps_made;
 
 static int bench_wanted(void);   // below
-#define BENCH_PLAN "0:field;0:market;0:forest2;0:village"
+// The tour: a tester's heaviest spot of each area (Crisward, 2026-12-07: at the areas' entrances, where the tour used to
+// stand, the turning camera looked at a wall or empty ground half the time), the hero put there by the warp: the
+// Market's square, the field by the ranch road, the village, the forest, the lake (in the field's map). The forest spot
+// is the tester's second: his first stood on a rupee whose message waits for a button, and with the saves held it came
+// at every run and held the next warp for two minutes (this one, 2 m off: 108 fps against 127 at the forest's arrival
+// on the RTX 5070, the next warp on time). Results file version 4.
+// Each with its map, start point and arrival event written out: a map with a position alone picks the point from the
+// place list, which only a dump makes (players have none: 2.0.11-rc.11 and rc.12 gave every such place up on a
+// tester's Deck, "no place list to pick a point of ... from"). These are the points and events that list picks.
+#define BENCH_PLAN "0:Market_Child/Market_FrontOfHyruleCastle/Dm_SY_BancChangeArrive_Market_01@-1.71,100.08,13.05,175;" \
+                   "0:HyruleField_Child/HyruleField_FrontOfMarket/Dm_SY_BancChangeArrive_HyruleField_02@35.54,162.25,189.30,167;" \
+                   "0:KakarikoVillage_Child/Kakariko_WellSide/Dm_SY_BancChangeArrive@-50.45,96.62,44.52,87;" \
+                   "0:KokiriForest_Child/KokiriForest_FrontOfLostWood/Dm_SY_BancChangeArrive_Kokiri@-26.66,115.98,-10.76,71;" \
+                   "0:HyruleField_Child/ZoraLakeHylia_FromZoraDomain/Dm_SY_BancChangeArrive_LakeHylia_01@-131.85,130.61,450.50,-44"
+static int bench_default_plan;   // plan_parse took BENCH_PLAN: the results name its places (bench_name)
 
 static void plan_parse(void) {
     plan_n = 0;
     const char *e = cfg_get("REKARINA_WARP_AT");
-    if ((!e || !*e) && bench_wanted()) e = BENCH_PLAN;
+    if ((!e || !*e) && bench_wanted()) e = BENCH_PLAN, bench_default_plan = 1;
     if (!e || !*e) return;
     places_init();
     char buf[4096];
@@ -659,14 +677,15 @@ static int plan_resolve(const Plan *p, int child, char map[64], char start[64], 
 
 enum { S_IDLE, S_LOADING, S_PLACE, S_TURN, S_TURNED, S_CAMERA, S_CHECK, S_CHECK2 };
 static struct {
-    int state, tries, turns, saw_loading, arrived;
-    uint64_t since, at, steady;
+    int state, tries, turns, saw_loading, arrived, presses;
+    uint64_t since, at, steady, ev_since, press_k;
     const Plan *p;
     char map[64], start[64];
     int carrier, child_before;
     float target[3], yaw, first[3];
 } W;
-static volatile int32_t inject_stick[2], inject_zl;
+static volatile int32_t inject_stick[2], inject_zl, inject_a;
+static volatile int32_t inject_rstick[2];   // the benchmark's camera turn while a place counts (bench_tick)
 
 // input.c poll_merged: what the warp holds on the pad (the hero turned towards the facing asked, the camera put
 // behind him), after the script's input.
@@ -679,7 +698,10 @@ void oot_warp_input(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
     }
     int32_t x = __atomic_load_n(&inject_stick[0], __ATOMIC_RELAXED), y = __atomic_load_n(&inject_stick[1], __ATOMIC_RELAXED);
     if (x || y) sl[0] = x, sl[1] = y;
+    int32_t rx = __atomic_load_n(&inject_rstick[0], __ATOMIC_RELAXED), ry = __atomic_load_n(&inject_rstick[1], __ATOMIC_RELAXED);
+    if (rx || ry) sr[0] = rx, sr[1] = ry;
     if (__atomic_load_n(&inject_zl, __ATOMIC_RELAXED)) *b |= 1ull << B_ZL;
+    if (__atomic_load_n(&inject_a, __ATOMIC_RELAXED)) *b |= 1ull << B_A;   // place_tick event_nudge
 }
 
 static void stick_set(int32_t x, int32_t y) {
@@ -794,15 +816,46 @@ static void in_place(Cpu *c, uint64_t base) {
     report_check();
 }
 
+// The benchmark holds the player's buttons while its tour runs (bench_holds_input), so an event at a warp's arrival
+// that waits for a button held the tour there: two testers' saves (2.0.11-rc.16 and earlier) showed a text in the forest
+// as it came up, the day's clock stopped and the button prompts drawn, until the 90 s for the arrival ran out, and the
+// lake after it was refused while the event still played; three places measured of five. After 8 s of an event with the
+// map shown, A goes down for 0.1 s once a second, 60 times at most. The benchmark keeps the save as it was (the save's
+// commit is held) and the game starts again after it, so what the presses answer stays in the tour. held 0: let go.
+static void event_nudge(uint64_t now, int held) {
+    int down = 0;
+    if (held && bench_holds_input()) {
+        if (!W.ev_since) W.ev_since = now;
+        uint64_t t = now - W.ev_since;
+        if (t >= 8000000000ull && W.presses < 60) {
+            uint64_t k = (t - 8000000000ull) / 1000000000ull;
+            down = (t - 8000000000ull) % 1000000000ull < 100000000ull;
+            if (down && W.press_k != k + 1) {
+                W.press_k = k + 1;
+                if (!W.presses++)
+                    rt_log("warp: frame %llu: an event holds the hero %.0f s after the map came up (%s): A once a "
+                           "second, the player's buttons being held by the benchmark", (unsigned long long)frame_now(),
+                           t / 1e9, W.p->text);
+            }
+        }
+    } else {
+        W.ev_since = 0;
+    }
+    __atomic_store_n(&inject_a, down, __ATOMIC_RELAXED);
+}
+
 static void place_tick(Cpu *c, uint64_t base, uint64_t now) {
     switch (W.state) {
     case S_LOADING: {
         int scene = perf_scene_frames_ago() <= 2, quiet = scene && !busy(base, c);
         float p[3], yaw;
         if (!scene) W.saw_loading = 1;
+        event_nudge(now, W.saw_loading && scene && !quiet);
         if (W.saw_loading && quiet && hero_pose(base, p, &yaw)) {
             if (!W.steady) W.steady = now;
             if (now - W.steady < 1500000000ull) return;
+            event_nudge(now, 0);
+            if (W.presses) rt_log("warp: the event let the hero go after %d presses of A", W.presses);
             arrival(c, base, now);
             W.arrived = 1;
             if (!W.p->pos_set) shots_arm(frame_now());
@@ -811,8 +864,9 @@ static void place_tick(Cpu *c, uint64_t base, uint64_t now) {
         }
         W.steady = 0;
         if (now - W.at > 90000000000ull) {
-            rt_log("warp: no arrival seen 90 s after the request (%s): %s", W.p->text,
-                   W.saw_loading ? "an event still plays or the hero is not found" : "no loading screen came");
+            event_nudge(now, 0);
+            rt_log("warp: no arrival seen 90 s after the request (%s): %s (A pressed %d times)", W.p->text,
+                   W.saw_loading ? "an event still plays or the hero is not found" : "no loading screen came", W.presses);
             W.state = S_IDLE, W.since = now;
         }
         return;
@@ -1012,6 +1066,14 @@ int oot_place_log_now(char *out, size_t n) {
 // stands). vk_texture.c vk_texture_map_leaving tells a map change from a pause screen by it.
 static int map_loading = -1;
 static uint64_t map_loading_ns;
+// Whether the event manager plays an event (a conversation, a cutscene, a door's walk): 1 yes, 0 no, -1 no manager
+// (before the game made it). resolution.c res_present asks it each frame for the field of view.
+int oot_event_playing(void) {
+    const RtLoaded *m = ldr_module(0);
+    uint64_t events = m ? singleton(m->base, EVENT_MGR_SLOT) : 0;
+    return !events ? -1 : g64(events + EVENT_PLAYING) != 0;
+}
+
 int oot_map_loading(void) {
     uint64_t at = __atomic_load_n(&map_loading_ns, __ATOMIC_RELAXED);
     return at && plat_now_ns() - at < 1000000000ull ? __atomic_load_n(&map_loading, __ATOMIC_RELAXED) : -1;
@@ -1108,18 +1170,48 @@ static void place_watch(Cpu *c, uint64_t base, uint64_t now) {
 //
 // REKARINA_BENCHMARK=<file>: once the hero is in play (the launcher also asks for the title's skip and noon), the warp
 // plan is a tour of four places, the field, the Market, the forest and the village, each in the hero's own age. At
-// each the hero stands still where he arrives: 5 s to settle, then 20 s of frames counted as the frame-time summary
-// counts them (perf.c perf_bench_begin). The game's saves are held meanwhile (fs_host.c fs_save_hold), so a tour leaves
+// each the hero stands still where he arrives: 5 s to settle, then 20 s of frames, the camera turning, counted as the frame-time summary
+// counts them (perf.c perf_bench_begin); halfway through the 5 s two frames are timed on the GPU pass by pass
+// (vk_crumbs.c vk_passtime_request), so each place's line also says how long the GPU works a frame. The game's saves are held meanwhile (fs_host.c fs_save_hold), so a tour leaves
 // none behind even outside the launcher's copy of the profile. Then <file> gets one line per place and the whole, the
 // log the same lines, and the game closes as by its window's button. A place the game would not go to is named so.
-enum { BENCH_PLACES = 4, B_WAIT_PLAY = 0, B_IDLE, B_LOADING, B_SETTLE, B_WINDOW, B_RESULT, B_DONE };
+enum { BENCH_PLACES = 5, B_WAIT_PLAY = 0, B_IDLE, B_LOADING, B_SETTLE, B_WINDOW, B_RESULT, B_DONE };
 #define BENCH_SETTLE_NS 5000000000ull
 #define BENCH_WINDOW_NS 20000000000ull
+// The right stick's x while a place counts: about half way, a steady turn of about 25 degrees a second (1.4 turns in
+// the count). The game's camera starts turning only once the raw stick passes a threshold: from rest a third of the
+// way (10000, rc.8) never started a turn, 16000 does and 20000 turns about 40 degrees a second (the Market, scripted
+// sticks with REKARINA_MOUSELOG, 2026-12-07). REKARINA_BENCH_TURN (test runs) gives another value.
+static int32_t bench_turn(void) {
+    const char *e = cfg_get("REKARINA_BENCH_TURN");
+    long v = e && *e ? strtol(e, NULL, 10) : 16000;
+    return (int32_t)(v < -32767 ? -32767 : v > 32767 ? 32767 : v);
+}
 static struct {
     int state, cur;
     uint64_t since, play_since, t_start;
-    struct { int tried, ok, child; char map[64]; PerfBench r; } at[BENCH_PLACES];
+    int timed;   // the GPU time profile of this place asked (vk_crumbs.c vk_passtime_request)
+    struct { int tried, ok, child; char map[64]; PerfBench r; double gpu_ms, up_ms; const char *up; } at[BENCH_PLACES];
 } B;
+
+// A place's word in the results: the default tour's own names, else the plan's text (a tour from REKARINA_WARP_AT).
+static const char *bench_name(int i) {
+    static const char *const names[BENCH_PLACES] = {"market", "field", "village", "forest", "lake"};
+    if (bench_default_plan && i >= 0 && i < BENCH_PLACES) return names[i];
+    const char *name = plan_n > i ? plan[i].text : "?";
+    return strcmp(name, "forest2") ? name : "forest";
+}
+
+// 0, off, false or no in REKARINA_BENCHMARK: no tour (a player's `benchmark = 0` ran one, its results into a file "0")
+static int bench_word_off(const char *v) {
+    static const char *const words[] = {"0", "off", "false", "no"};
+    for (size_t i = 0; v && i < sizeof words / sizeof *words; i++) {
+        size_t k = 0;
+        while (words[i][k] && v[k] && (v[k] | 0x20) == words[i][k]) k++;
+        if (!words[i][k] && !v[k]) return 1;
+    }
+    return 0;
+}
 
 // REKARINA_BENCHMARK as the game started with it, NULL without one. Asked by the title's skip (romfs.c), the day's
 // clock (oot_fps.c) and the tour; taken at the first ask, so the value stays after bench_wanted took the line out of
@@ -1133,7 +1225,7 @@ const char *oot_bench_value(void) {
         plat_mutex_lock(&lock);
         if (!(s = state)) {
             const char *e = cfg_get("REKARINA_BENCHMARK");
-            s = e && *e ? 2 : 1;
+            s = e && *e && !bench_word_off(e) ? 2 : 1;
             if (s == 2) snprintf(value, sizeof value, "%s", e);
             __atomic_store_n(&state, s, __ATOMIC_RELEASE);
         }
@@ -1170,8 +1262,10 @@ static int bench_wanted(void) {
     return on;
 }
 
-// REKARINA_BENCHMARK=1 (or on, true, yes): the results go to logs/rekarina-benchmark.txt beside the log, so a line in
-// rekarina.ini or a .bat needs no path; any other value is the file's own path.
+// REKARINA_BENCHMARK=1 (or on, true, yes, or any other value without a folder or a dot, a number say): the results go
+// to logs/rekarina-benchmark.txt beside the log, so a line in rekarina.ini or a .bat needs no path; a value with a
+// folder separator or a dot is the file's own path. A tester's `benchmark = 4` put his results into a file "4" in the
+// game's working folder, where neither the menu's row nor the problem report looks (2.0.11-rc.17).
 int bench_word_on(const char *v) {
     static const char *const words[] = {"1", "on", "true", "yes"};
     for (size_t i = 0; v && i < sizeof words / sizeof *words; i++) {
@@ -1179,7 +1273,7 @@ int bench_word_on(const char *v) {
         while (words[i][k] && v[k] && (v[k] | 0x20) == words[i][k]) k++;
         if (!words[i][k] && !v[k]) return 1;
     }
-    return 0;
+    return v && !strpbrk(v, "/\\:.");
 }
 
 static void bench_write(void) {
@@ -1198,8 +1292,7 @@ static void bench_write(void) {
     int n = 0;
     char lines[BENCH_PLACES + 1][320];
     for (int i = 0; i < BENCH_PLACES; i++) {
-        const char *name = plan_n > i ? plan[i].text : "?";
-        if (!strcmp(name, "forest2")) name = "forest";
+        const char *name = bench_name(i);
         if (!B.at[i].ok) {
             snprintf(lines[i], sizeof lines[i], "place %s: not measured (%s)", name,
                      B.at[i].tried ? "the game did not arrive there" : "the game would not go there");
@@ -1210,6 +1303,16 @@ static void bench_write(void) {
                  "0.1%% low %.1f fps, over 25 ms %llu, over 50 ms %llu", name, B.at[i].map[0] ? B.at[i].map : "?",
                  B.at[i].child ? "child" : "grown-up", r->secs, (unsigned long long)r->frames, r->mean_fps, r->low1_fps,
                  r->low01_fps, (unsigned long long)r->over25, (unsigned long long)r->over50);
+        if (B.at[i].gpu_ms > 0) {   // the GPU time in passes and dispatches a frame, from the settling's profile
+            size_t l = strlen(lines[i]);
+            snprintf(lines[i] + l, sizeof lines[i] - l, ", GPU %.1f ms a frame", B.at[i].gpu_ms);
+        }
+        // the upscaler's own GPU time a frame over the counted frames (its motion passes and its evaluation), which the
+        // passes' profile above leaves out: DLSS's transformer models take a 3050 Laptop several times E's time
+        if (B.at[i].up_ms > 0 && B.at[i].up) {
+            size_t l = strlen(lines[i]);
+            snprintf(lines[i] + l, sizeof lines[i] - l, ", %s %.1f ms a frame", B.at[i].up, B.at[i].up_ms);
+        }
         n++, secs += r->secs, frames += (double)r->frames;
         if (r->mean_fps > 0) sum_ms += r->frames * 1000.0 / r->mean_fps;
         low1 += r->low1_fps, low01 += r->low01_fps;
@@ -1225,7 +1328,7 @@ static void bench_write(void) {
         rt_log("benchmark: could not write %s", path ? path : "(no file)");
         return;
     }
-    fprintf(f, "rekarina-benchmark 1\nbuild %s\ntook %.0f s\n", rt_port_version, (plat_now_ns() - B.t_start) / 1e9);
+    fprintf(f, "rekarina-benchmark 4\nbuild %s\ntook %.0f s\n", rt_port_version, (plat_now_ns() - B.t_start) / 1e9);
     for (int i = 0; i <= BENCH_PLACES; i++) fprintf(f, "%s\n", lines[i]);
     char *info = malloc(16384);
     if (info && sysinfo_text(info, 16384) > 0) fprintf(f, "\n%s", info);   // OS, CPU, RAM, GPU, settings in effect
@@ -1256,6 +1359,7 @@ static int bench_tick(Cpu *c, uint64_t base, uint64_t now) {
         // stopped from the menu: no results, and the game starts again for play (the line already left rekarina.ini)
         // or closes (a .bat's variable, which would run the tour again at a restart); the saves stay held to the end
         if (B.state == B_WINDOW) perf_bench_end();
+        __atomic_store_n(&inject_rstick[0], 0, __ATOMIC_RELAXED);
         B.state = B_DONE;
         int again = __atomic_load_n(&bench_from_ini, __ATOMIC_RELAXED);
         rt_log("benchmark: stopped from the menu: no results; the game %s", again ? "starts again for play" : "closes");
@@ -1283,14 +1387,29 @@ static int bench_tick(Cpu *c, uint64_t base, uint64_t now) {
             B.state = B_IDLE;
             return 0;
         }
-        B.state = B_SETTLE, B.since = now;
+        B.state = B_SETTLE, B.since = now, B.timed = 0;
         return 1;
     case B_SETTLE:
+        // halfway through the settling, two frames get their GPU time per pass (GPU_PASSTIME lines in the log, the sum
+        // in the place's line): read 8 frames later, before the counting, so the counted frames keep their speed
+        if (!B.timed && now - B.since >= BENCH_SETTLE_NS / 2) {
+            char label[64];
+            snprintf(label, sizeof label, "the benchmark's %s", bench_name(B.cur));
+            vk_passtime_request(label);
+            B.timed = 1;
+        }
         if (now - B.since < BENCH_SETTLE_NS) return 1;
+        B.at[B.cur].gpu_ms = vk_passtime_last_ms();
         game_text(c, base, HASH_CURRENT_MAP, B.at[B.cur].map, sizeof B.at[B.cur].map);
         B.at[B.cur].child = 1;
         game_flag(c, base, HASH_IS_CHILD, &B.at[B.cur].child);
         perf_bench_begin();
+        vk_dlaa_bench_ms(NULL);   // the upscaler's time from here (none in base mode)
+        // the camera turns at a steady pace while the place counts (version 3 of the file; version 2 held a stick too
+        // gentle to start the camera, so its views stood still as in version 1): standing still with one
+        // view measured less than playing does, with new views coming in and the culling, streaming and draws they
+        // bring (a Steam Deck player, 2026-12-06: 48 fps in the tour against 30 held in play)
+        __atomic_store_n(&inject_rstick[0], bench_turn(), __ATOMIC_RELAXED);
         rt_log("benchmark: frame %llu: %s: counting %.0f s", (unsigned long long)frame_now(), plan[B.cur].text,
                BENCH_WINDOW_NS / 1e9);
         B.state = B_WINDOW, B.since = now;
@@ -1298,6 +1417,8 @@ static int bench_tick(Cpu *c, uint64_t base, uint64_t now) {
     case B_WINDOW:
         if (now - B.since < BENCH_WINDOW_NS) return 1;
         perf_bench_end();
+        B.at[B.cur].up_ms = vk_dlaa_bench_ms(&B.at[B.cur].up);
+        __atomic_store_n(&inject_rstick[0], 0, __ATOMIC_RELAXED);
         B.state = B_RESULT, B.since = now;
         return 1;
     case B_RESULT:

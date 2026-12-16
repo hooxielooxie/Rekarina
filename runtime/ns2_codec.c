@@ -771,8 +771,15 @@ static void read_nv12(Cpu *c) {
                uvrows, 128);
     pic_unref(p);
     // A host write into pool storage: without this the page tracking may not see it in time and a mirror keeps older bytes.
-    if (yd && yrows) nvn_guest_written((uint64_t)(uintptr_t)yd, ys * (uint64_t)yrows);
-    if (uvd && uvrows) nvn_guest_written((uint64_t)(uintptr_t)uvd, uvs * (uint64_t)uvrows);
+    // and the soft write watch (memory.c mem_wrote) learns of the pages as the OS's write watch did
+    if (yd && yrows) {
+        mem_wrote((uint64_t)(uintptr_t)yd, ys * (uint64_t)yrows);
+        nvn_guest_written((uint64_t)(uintptr_t)yd, ys * (uint64_t)yrows);
+    }
+    if (uvd && uvrows) {
+        mem_wrote((uint64_t)(uintptr_t)uvd, uvs * (uint64_t)uvrows);
+        nvn_guest_written((uint64_t)(uintptr_t)uvd, uvs * (uint64_t)uvrows);
+    }
     ret_x(c, 0);
 }
 

@@ -64,6 +64,7 @@ static struct {
     int nwr, cwr;
     // since the last summary
     uint64_t subs, regions, bytes, copy_ns, hits, drops, inflight, refused, off_subs, resnaps;
+    uint64_t walk_ns, merge_ns, mcopy_ns, dcopy_ns;   // copy_ns split: the command walk, the merge, the copies
     uint64_t captured, late_drops;   // snapshots the submitting thread took; their regions dropped at the install
 } U;
 
@@ -129,7 +130,7 @@ static Arena *arena_get(uint64_t need) {
     // Device-local through the BAR when the device has it (the GPU reads constants on every draw), else host memory.
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
                                   .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
-                                           VMA_ALLOCATION_CREATE_MAPPED_BIT};
+                                           VMA_ALLOCATION_CREATE_MAPPED_BIT | vk_mem_own_flag()};
     VmaAllocationInfo info;
     VkResult res = vmaCreateBuffer(vk_ctx()->vma, &bi, &ai, &a->buf, &a->alloc, &info);
     if (res != VK_SUCCESS) {
@@ -417,11 +418,14 @@ static void summary(void) {
     rt_log("vk_usnap: %llu submissions with a snapshot, %llu without; per submission %.0f ranges, %.1f KiB copied in "
            "%.3f ms, %.0f uniform bindings from the copy, %.1f dropped by GPU writes, %.1f left out (GPU writes in "
            "flight), %.1f refused (not an imported pool); %llu taken again after a wait for the CPU; %llu taken at the "
-           "submit call, %.1f of their regions dropped for GPU writes recorded after it",
+           "submit call, %.1f of their regions dropped for GPU writes recorded after it; ms per submission: the "
+           "command walk %.3f, the merge %.3f, the copies %.3f + %.3f into device memory",
            (unsigned long long)U.subs, (unsigned long long)U.off_subs, U.regions / s, U.bytes / s / 1024.0,
            U.copy_ns / s / 1e6, U.hits / s, U.drops / s, U.inflight / s, U.refused / s, (unsigned long long)U.resnaps,
-           (unsigned long long)U.captured, U.late_drops / (U.captured ? (double)U.captured : 1.0));
+           (unsigned long long)U.captured, U.late_drops / (U.captured ? (double)U.captured : 1.0),
+           U.walk_ns / s / 1e6, U.merge_ns / s / 1e6, U.mcopy_ns / s / 1e6, U.dcopy_ns / s / 1e6);
     U.subs = U.off_subs = U.regions = U.bytes = U.copy_ns = U.hits = U.drops = U.inflight = U.refused = U.resnaps = 0;
+    U.walk_ns = U.merge_ns = U.mcopy_ns = U.dcopy_ns = 0;
     U.captured = U.late_drops = 0;
 }
 
@@ -440,15 +444,17 @@ void vk_usnap_begin(const uint64_t *handles, int n, uint64_t fence) {
     U.ncol = 0;
     for (int i = 0; i < n; i++)
         if (handles[i]) collect(nvn_op_first(handles[i]), 0, &U.col, &U.ncol, &U.ccol);
+    U.walk_ns += kern_now_ns() - t0;
     take(t0);
 }
 
 // A snapshot being made: its regions (merged, checked, sorted by lo) and the arena that holds their bytes.
-typedef struct { Reg *reg; int nreg, creg, on; Arena *arena; uint64_t total, refused, inflight; } Snap;
+typedef struct { Reg *reg; int nreg, creg, on; Arena *arena; uint64_t total, refused, inflight, merge_ns, mcopy_ns, dcopy_ns; } Snap;
 
 // The collected ranges col (ncol of ccol) merged, checked against the GPU writes in flight wr (nwr) and copied into a
 // new arena: s->on when it worked.
 static void snap_make(Snap *s, Rng *col, int ncol, int ccol, const Wrote *wr, int nwr) {
+    uint64_t m0 = kern_now_ns();
     sort_col(col, ncol, ccol);
     // merge, keeping only what lies wholly in one imported pool and no GPU write in flight touches
     s->nreg = 0;
@@ -483,6 +489,8 @@ static void snap_make(Snap *s, Rng *col, int ncol, int ccol, const Wrote *wr, in
         s->reg[s->nreg++] = (Reg){lo, hi, total, 0};
         total += (hi - lo + ALIGN - 1) & ~(uint64_t)(ALIGN - 1);
     }
+    uint64_t m1 = kern_now_ns();
+    s->merge_ns = m1 - m0;
     if (!s->nreg) return;
     if (!(s->arena = arena_get(total))) return;
     uint8_t *dst = s->arena->map;
@@ -494,7 +502,9 @@ static void snap_make(Snap *s, Rng *col, int ncol, int ccol, const Wrote *wr, in
     }
     for (int i = 0; i < s->nreg; i++)
         memcpy(dst + s->reg[i].off, (const void *)(uintptr_t)s->reg[i].lo, s->reg[i].hi - s->reg[i].lo);
+    uint64_t m2 = kern_now_ns();
     if (dst != s->arena->map) memcpy(s->arena->map, dst, total);   // one sequential write into the device copy
+    s->mcopy_ns = m2 - m1, s->dcopy_ns = kern_now_ns() - m2;
     vmaFlushAllocation(vk_ctx()->vma, s->arena->alloc, 0, total);   // a no-op on coherent memory
     s->total = total, s->on = 1;
 }
@@ -507,6 +517,7 @@ static void take(uint64_t t0) {
     snap_make(&s, U.col, U.ncol, U.ccol, wr, nwr);
     U.reg = s.reg, U.creg = s.creg, U.nreg = s.nreg;
     U.refused += s.refused, U.inflight += s.inflight;
+    U.merge_ns += s.merge_ns, U.mcopy_ns += s.mcopy_ns, U.dcopy_ns += s.dcopy_ns;
     if (!s.on) return;
     U.arena = s.arena, U.on = 1;
     U.subs++, U.regions += (uint64_t)U.nreg, U.bytes += s.total, U.copy_ns += kern_now_ns() - t0;

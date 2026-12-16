@@ -37,7 +37,8 @@ _Static_assert(sizeof(NVNtextureView) == 16, "NVNtextureView is 16 bytes in TOTK
 _Static_assert(offsetof(cmd_t, inline_cur) == 0x20 && offsetof(cmd_t, inline_end) == 0x28, "cmd_t inline fields");
 _Static_assert(RT_GPU_VA_BASE >= RT_ADDRESS_LIMIT, "GPU address window overlaps the guest address space");
 
-// Write watch: a committed heap page and an alias page, written once, are reported once.
+// Write watch: a committed heap page and an alias page, written once, are reported once. Each write marks its page as
+// the lifted code's stores do (mem_wrote; runtime/cpu.h RK_MARK), for the soft write watch (memory.c).
 static void check_write_watch(void) {
     const RtGuestLayout *g = mem_layout();
     uint64_t heap = 0, pages[8], n;
@@ -45,6 +46,7 @@ static void check_write_watch(void) {
     mem_written_pages(heap, 0x200000, pages, 8);   // drop whatever the commit itself marked
     volatile uint8_t *p = (volatile uint8_t *)(uintptr_t)heap;
     p[0x5000] = 1;
+    mem_wrote(heap + 0x5000, 1);
     n = mem_written_pages(heap, 0x200000, pages, 8);
     CHECK(n == 1 && pages[0] == heap + 0x5000, "heap write: %llu pages reported (want 1 at %#llx)",
           (unsigned long long)n, (unsigned long long)(heap + 0x5000));
@@ -54,8 +56,11 @@ static void check_write_watch(void) {
     CHECK(n == 0, "second call reported %llu pages (want 0)", (unsigned long long)n);
     printf("write-watch: second call: %llu reported\n", (unsigned long long)n);
     p[0x7000] = 2;
+    mem_wrote(heap + 0x7000, 1);
     p[0x9000] = 3;
+    mem_wrote(heap + 0x9000, 1);
     p[0xA000] = 4;
+    mem_wrote(heap + 0xA000, 1);
     n = mem_written_pages(heap, 0x200000, pages, 2);
     uint64_t m = mem_written_pages(heap, 0x200000, pages + 2, 6);
     printf("write-watch: three pages written, max 2: %llu then %llu\n", (unsigned long long)n, (unsigned long long)m);
@@ -68,6 +73,7 @@ static void check_write_watch(void) {
     uint64_t end;
     CHECK(plat_mem_state(heap, heap + 1, &end) == PLAT_PROT_READ, "frozen region is not read-only");
     p[0x3000] = 7;
+    mem_wrote(heap + 0x3000, 1);
     CHECK(!mem_frozen(heap) && p[0x3000] == 7, "a write into a frozen region did not thaw it");
     n = mem_written_pages(heap, 0x200000, pages, 8);
     CHECK(n == 1 && pages[0] == heap + 0x3000, "write after a thaw: %llu pages reported (want 1)", (unsigned long long)n);
@@ -75,12 +81,14 @@ static void check_write_watch(void) {
     mem_thaw(heap + 0x6000, 0x1000);
     CHECK(!mem_frozen(heap) && mem_freeze(heap) == 0, "mem_thaw did not thaw and hold the region");
     p[0x6000] = 8;
+    mem_wrote(heap + 0x6000, 1);
     printf("write-watch: frozen region thawed by a write (reported once) and by mem_thaw (held)\n");
 
     uint64_t a = g->alias.base + 0x10000;
     CHECK(mem_map_physical(a, 0x4000) == 0, "MapPhysicalMemory");
     mem_written_pages(a, 0x4000, pages, 8);
     *(volatile uint8_t *)(uintptr_t)(a + 0x1000) = 1;
+    mem_wrote(a + 0x1000, 1);
     n = mem_written_pages(a, 0x4000, pages, 8);
     CHECK(n == 1 && pages[0] == a + 0x1000, "alias write: %llu pages reported (want 1)", (unsigned long long)n);
     CHECK(mem_written_pages(a, 0x4000, pages, 8) == 0, "alias: second call reported pages");
@@ -90,6 +98,7 @@ static void check_write_watch(void) {
     CHECK(mem_freeze(ra) == 1 && mem_frozen(ra), "freeze of a 2 MiB region with reserved holes");
     CHECK(plat_mem_state(a, a + 1, &end) == PLAT_PROT_READ, "its committed pages are not read-only");
     *(volatile uint8_t *)(uintptr_t)(a + 0x2000) = 9;
+    mem_wrote(a + 0x2000, 1);
     CHECK(!mem_frozen(ra) && *(volatile uint8_t *)(uintptr_t)(a + 0x2000) == 9, "a write did not thaw the region with holes");
     CHECK(plat_mem_state(a, a + 0x10000, &end) == PLAT_PROT_RW && end == a + 0x4000, "the thawed pages are not read-write");
     CHECK(plat_mem_state(a + 0x4000, a + 0x4001, &end) == PLAT_MEM_RESERVED, "a hole got committed");

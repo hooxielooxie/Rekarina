@@ -19,6 +19,7 @@ extern int ntests;
 
 #define BUF 0x7200000000ull
 #define BUF_SIZE 0x40000
+#define RT_WMARK_SPAN ((1ull << 39) >> 12)   // the mark table: a byte per 4 KiB page of the 39-bit guest space
 
 #define PTR_LO (BUF + 0x8000)
 #define PTR_SPAN 0x20000
@@ -126,6 +127,7 @@ int main(int argc, char **argv) {
         crc_tab[i] = c;
     }
     for (int i = 4; i < argc; i += 2) load_at(argv[i], strtoull(argv[i + 1], 0, 16));
+    map_at(RK_WMARK_BASE, RT_WMARK_SPAN);   // the stores' write-watch marks (runtime/cpu.h RK_MARK)
     uint8_t *buf = map_at(BUF, BUF_SIZE);
     FILE *bf = fopen(argv[1], "rb");
     if (!bf || fread(buf, 1, BUF_SIZE, bf) != BUF_SIZE) { perror(argv[1]); return 1; }

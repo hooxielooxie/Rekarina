@@ -270,6 +270,7 @@
     [UI_MENU_RESTART] = "立即重新啟動",
     [UI_MENU_RESTART_DESC] = "關閉遊戲並以新的提示重新啟動。上次存檔之後的進度"
                              "將會遺失。",
+    [UI_MENU_RESTART_SETTINGS_DESC] = "關閉遊戲並重新啟動，讓需要重新啟動才會生效的已變更設定生效。上次存檔後的進度將會遺失。",
     [UI_MENU_RESTART_CONFIRM] = "要立即重新啟動遊戲嗎？上次存檔之後的進度將會遺失。",
     [UI_MENU_RESTART_YES] = "重新啟動",
     [UI_MENU_RESTART_SAVING] = "遊戲正在存檔：稍後即可重新啟動。",
@@ -305,6 +306,10 @@
     [UI_MENU_GROUP_VIBRATION] = "震動",
     [UI_MENU_GROUP_MOUSE_KEYS] = "滑鼠與鍵盤",
     [UI_MENU_LSTICK_DEADZONE] = "左搖桿死區", [UI_MENU_RSTICK_DEADZONE] = "右搖桿死區",
+    [UI_MENU_PAD_INVERT_X] = "鏡頭水平反轉",
+    [UI_MENU_PAD_INVERT_X_DESC] = "對調手把右搖桿的左右方向，用於鏡頭與瞄準。僅影響手把：滑鼠有獨立的選項。",
+    [UI_MENU_PAD_INVERT_Y] = "鏡頭垂直反轉",
+    [UI_MENU_PAD_INVERT_Y_DESC] = "對調手把右搖桿的上下方向，用於鏡頭與瞄準。僅影響手把：滑鼠有獨立的選項。",
     [UI_MENU_STICK_DEADZONE_DESC] = "手把搖桿要移動多遠遊戲才會感應到。如果角色或鏡頭會自己移動，請調高：放開搖桿，查看「目前搖桿」的數值，再將死區設得比它高幾個百分點。",
     [UI_MENU_STICK_DEADZONE_NOW] = "目前搖桿：%.0f %%",
     [UI_MENU_MOUSE_MODE] = "滑鼠鏡頭",

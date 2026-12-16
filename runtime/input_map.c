@@ -463,6 +463,28 @@ void input_pad_stick(int32_t x, int32_t y, float dead, int32_t out[2]) {
     out[1] = (int32_t)lrint(fmax(-1, fmin(1, fy * k)) * STICK_MAX);
 }
 
+void input_pad_stick_rim(int32_t x, int32_t y, float dead, float rim[INPUT_RIM_SECTORS], int32_t out[2]) {
+    const int N = INPUT_RIM_SECTORS;
+    double fx = x / (double)STICK_MAX, fy = y / (double)STICK_MAX, m = sqrt(fx * fx + fy * fy);
+    out[0] = out[1] = 0;
+    if (m <= dead || !(m > 0)) return;
+    double a = atan2(fy, fx) / (2 * M_PI) * N;   // in sectors, 0..N
+    if (a < 0) a += N;
+    int s = (int)a % N;
+    if (m > rim[s]) rim[s] = (float)(m > 1 ? 1 : m);
+    double t = a - 0.5, w = t - floor(t);   // between the centres of sectors i0 and i1
+    int i0 = ((int)floor(t) % N + N) % N, i1 = (i0 + 1) % N;
+    // a direction not yet pushed as far as INPUT_RIM_MIN is taken to reach the circle
+    double r0 = rim[i0] >= INPUT_RIM_MIN ? rim[i0] : 1, r1 = rim[i1] >= INPUT_RIM_MIN ? rim[i1] : 1;
+    double r = r0 + (r1 - r0) * w;
+    if (r > 1) r = 1;
+    double mm = m >= r ? 1 : m / r;
+    if (mm <= dead) return;
+    double k = (mm - dead) / (1 - dead) / m;
+    out[0] = (int32_t)lrint(fmax(-1, fmin(1, fx * k)) * STICK_MAX);
+    out[1] = (int32_t)lrint(fmax(-1, fmin(1, fy * k)) * STICK_MAX);
+}
+
 float input_pad_deadzone(int stick) {
     const char *own = stick ? "REKARINA_RSTICK_DEADZONE" : "REKARINA_LSTICK_DEADZONE", *set = cfg_get(own);
     double v = cfg_double(set && *set ? own : "REKARINA_STICK_DEADZONE");

@@ -2,7 +2,7 @@
   "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
   "format": 1,
   "name": "Rekarina",
-  "repo": "git.rekarina.dev/rekarina/rekarina",
+  "repo": "hooxielooxie/Rekarina",
   "inputs": [
     {
       "id": "game",

@@ -32,6 +32,9 @@ void vk_ffx_release(void);   // before the device goes away
 // not fail). FFX_API_RETURN_ERROR_RUNTIME_ERROR (3) or _MEMORY (5) is what an allocation the driver refused gives: a
 // 3 GB card over its budget had every creation of a native-size context refused with 3 (2.0.6 to 2.0.9).
 unsigned vk_ffx_create_refused(void);
+// 1 when that failure was for want of video memory: _MEMORY, or 3 with an allocation of the library's the driver
+// refused or on a card near its budget (3 also stands for any other failure under the library).
+int vk_ffx_create_oom(void);
 
 #ifdef __cplusplus
 // The API's calls themselves, for vk_fg.cpp (0 = FFX_API_RETURN_OK): the library loaded first (vk_ffx_load).

@@ -87,6 +87,7 @@ static volatile LONG mouse_dx, mouse_dy;   // raw counts since the last frame sa
 static volatile LONG mouse_travel;          // raw counts moved in total, captured or not (ikb_mouse_travel)
 static volatile LONG mouse_wheel;           // the wheel's turn not yet taken (ikb_wheel_take), 120 a notch
 static volatile LONG cur_captured;         // cursor hidden and confined to the client area
+static volatile LONG cur_confined;         // cursor shown and confined to the client area (full screen, cursor_update)
 static volatile LONG cur_centred;          // cursor mode: cursor_take put the cursor in the middle since the capture began
 static volatile LONG cur_active;           // WM_ACTIVATEAPP: the window's application is active
 
@@ -212,23 +213,36 @@ static LONG rel_menu_closed(LONG o) { return o & CUR_ESC ? 0 : o; }
 static volatile LONG cur_suspend;          // F11 or a modal size or move loop under way
 static SRWLOCK cur_lock = SRWLOCK_INIT;    // serialises cursor_update (window thread, input_block callers)
 // Hide the cursor and confine it to the client area while the window is focused, not suspended, not behind a text entry
-// or the menu, and the mouse camera is on; release it otherwise. Safe from any thread.
+// or the menu, and the mouse camera is on; release it otherwise. A cursor shown in full screen (the menus, Esc) stays
+// confined but visible while the window is focused and not suspended (REKARINA_CURSOR_CONFINE, default 1, live): on a
+// second monitor beside the game a click would take the focus away (oké's report, input_sdl.c cursor_apply). Safe from
+// any thread.
 static void cursor_update(HWND h) {
     AcquireSRWLockExclusive(&cur_lock);
-    int want = h && cur_active && !(cur_rel & CUR_REL) && !cur_suspend && input_cursor_allowed() &&
-               GetForegroundWindow() == h && !IsIconic(h);
+    int may = h && cur_active && !cur_suspend && GetForegroundWindow() == h && !IsIconic(h);
+    int want = may && !(cur_rel & CUR_REL) && input_cursor_allowed();
+    int confine = may && !want && gfx_window_fullscreen() && cfg_bool("REKARINA_CURSOR_CONFINE");
     RECT r;
     POINT tl = {0, 0};
     // The client area may have moved or changed size: cursor_take measures its first motion from the new middle.
     InterlockedExchange(&cur_centred, 0);
-    if (want && GetClientRect(h, &r) && ClientToScreen(h, &tl)) {
+    LONG was = cur_confined;
+    if ((want || confine) && GetClientRect(h, &r) && ClientToScreen(h, &tl)) {
         RECT clip = {tl.x, tl.y, tl.x + r.right, tl.y + r.bottom};
         ClipCursor(&clip);
-        if (!cur_captured) { InterlockedExchange(&mouse_dx, 0); InterlockedExchange(&mouse_dy, 0); }
-        InterlockedExchange(&cur_captured, 1);
+        if (want && !cur_captured) { InterlockedExchange(&mouse_dx, 0); InterlockedExchange(&mouse_dy, 0); }
+        InterlockedExchange(&cur_captured, want);
+        InterlockedExchange(&cur_confined, !want);
     } else {
-        if (cur_captured) ClipCursor(NULL);
+        if (cur_captured || cur_confined) ClipCursor(NULL);
         InterlockedExchange(&cur_captured, 0);
+        InterlockedExchange(&cur_confined, 0);
+    }
+    static int said;   // the first changes, for a check from the log
+    if (cur_confined != was && said < 6) {
+        said++;
+        if (cur_confined) rt_log("input: the shown cursor is kept inside the full-screen window (cursor_confine)");
+        else rt_log("input: the shown cursor is no longer kept inside the window (%s)", cur_captured ? "captured" : "let go");
     }
     ReleaseSRWLockExclusive(&cur_lock);
 }

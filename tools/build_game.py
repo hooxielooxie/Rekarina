@@ -123,9 +123,22 @@ RT_FLAGS = ['-O2', '-g', '-Wall', '-fno-strict-aliasing', '-march=x86-64-v3']
 # such function there (-disable-machine-licm on those chunks only; the IR's own LICM still runs). They report -76 % for
 # a full build.
 FAST_COMPILE = os.environ.get('REKARINA_FAST_COMPILE', '1') != '0'
+# The capture tracking's limit there: CAPTURE_USES (REKARINA_CAPTURE_USES, default 100000) for most chunks, ReLink's 5000
+# for the giant ones (GIANT_CAPTURE). runtime/cpu.h's RT_CPU tells clang that a lifted function's Cpu does not escape,
+# and clang proves it by following the pointer's uses: past the limit it takes the Cpu as escaped and loads the
+# registers again after every guest store. At 100000 the chunks of many functions compile in the same time (main_0020,
+# 0149, 0200, 0350: within 3 %) and main_0149 takes 10 % fewer instructions where 5000 gave 7 %; one giant chunk
+# (main_0120) took 100 s instead of 14 s, so the giants keep 5000.
+CAPTURE_USES = os.environ.get('REKARINA_CAPTURE_USES', '100000')
+CAPTURE_FLAG = f'-capture-tracking-max-uses-to-explore={CAPTURE_USES}'
 if FAST_COMPILE:
-    GEN_FLAGS += ['-mllvm', '-rotation-max-header-size=0', '-mllvm', '-capture-tracking-max-uses-to-explore=5000']
+    GEN_FLAGS += ['-mllvm', '-rotation-max-header-size=0', '-mllvm', CAPTURE_FLAG]
 GIANT_EXTRA = ['-mllvm', '-disable-machine-licm'] if FAST_COMPILE else []
+
+
+def giant_capture(flags):
+    """A giant chunk's flags: the capture tracking's limit back at 5000 (CAPTURE_USES above)."""
+    return flags.replace(CAPTURE_FLAG, '-capture-tracking-max-uses-to-explore=5000')
 
 
 def set_cpu(cpu):
@@ -142,6 +155,35 @@ def set_cpu(cpu):
     extra = os.environ.get('REKARINA_GEN_EXTRA', '').split()   # A/B: more flags for the lifted code's compile
     if extra:
         GEN_FLAGS.extend(extra)
+
+
+# The cold chunks (recomp/gen.py --run-list: the functions the execution profile counted fewer than 1000 times, in
+# chunks of their own, named in each module's manifest.json as cold_chunks). With a profile the rest of the generated
+# code compiles at -O2 with it, and so did these, though they hold most of the C: in the 2.0.10 release's profile 93 %
+# of the lifted functions and 76 % of the C, for 0.003 % of the counted executions. REKARINA_COLD_CHUNKS: O1 (default)
+# or O0, the level they compile at, without the profile; same: as the rest. Measured on a 16-thread PC (2026-12-06, the
+# release's toolchain and profile, a full build each): everything at -O2 550 s (6,085 s of compile in all, 425 s of it
+# one function of 620 KB the training ran four times); cold at -O1 284 s (4,147 s); cold at -O0 553 s (7,905 s: the
+# unoptimised code of the biggest functions takes longer to emit than to optimise). An instrumented build (--pgo gen)
+# compiles them as the rest, so that a later training still sees what they hold.
+COLD_LEVEL = os.environ.get('REKARINA_COLD_CHUNKS', 'O1')
+COLD_FILES = set()   # chunk_files: the cold chunks of the modules read
+
+
+def cold_flags_of(flags):
+    """flags for a cold chunk: the level replaced, the profile's flags left out. None: compile it as the rest."""
+    if COLD_LEVEL not in ('O0', 'O1') or any(f.startswith('-fprofile-generate') for f in flags):
+        return None
+    out, i = [], 0
+    while i < len(flags):
+        f = flags[i]
+        if f == '-mllvm' and i + 1 < len(flags) and flags[i + 1] == PGO_NAMES[1]:
+            i += 2
+            continue
+        if not (f.startswith('-fprofile-use') or f.startswith('-Wno-profile-instr') or f == '-Wno-backend-plugin'):
+            out.append(f'-{COLD_LEVEL}' if f in ('-O1', '-O2') else f)
+        i += 1
+    return out
 
 
 # Profile-guided optimisation (--pgo). Both modes compile the generated code at -O2, the level the profile's inlining and
@@ -323,6 +365,8 @@ def chunk_files(gen, mod):
     table = f'{mod}_table.c'
     if table not in names:
         names.append(table)
+    if isinstance(data, dict):
+        COLD_FILES.update(d / Path(n).name for n in data.get('cold_chunks', []))
     files = [d / n for n in names]
     missing = [str(f) for f in files if not f.is_file()]
     if missing:
@@ -524,28 +568,37 @@ def ninja_file(gen, out, mods, pool_depth, skip=(), prebuilt=False, runtime_lib=
     cold_objs = {l.split()[0] for l in open(cold_list) if l.strip()} if cold_list else set()
     cold_flags = ' '.join('-O1' if f == '-O2' else f for f in GEN_FLAGS) + ' ' + inc
     gen_pgo = PGO_INPUT if PGO_INPUT and os.environ.get('REKARINA_PGO_RUNTIME_ONLY') != '1' else None
+    split = cold_flags_of(GEN_FLAGS)   # the cold chunks' flags (COLD_FILES), None: as the rest
+    split_flags = ' '.join(split) + ' ' + inc if split else None
+    n_split = 0
     gen_lines = {}   # generated C file: its build lines
     for mod, files in mods.items():
         objs[mod] = []
         for f in files:
             o = out / 'obj' / mod / (f.stem + '.o')
             if not prebuilt:
-                el = [f'build {ninja_path(o)}: cc_gen {ninja_path(f)}{"" if os.environ.get("REKARINA_PGO_RUNTIME_ONLY") == "1" else pgo_dep}']
                 hot = Path(o).name in hot_objs
                 cold = not hot and Path(o).name in cold_objs
-                if hot:   # REKARINA_HOT_OBJS: the chunks where the profile finds the game's time
-                    el.append(f'  genflags = {hot_flags}')
-                elif cold:   # REKARINA_COLD_OBJS
-                    el.append(f'  genflags = {cold_flags}')
+                never = not hot and not cold and split_flags is not None and f in COLD_FILES   # gen.py --run-list
+                n_split += never
+                dep = '' if never or os.environ.get("REKARINA_PGO_RUNTIME_ONLY") == "1" else pgo_dep
+                el = [f'build {ninja_path(o)}: cc_gen {ninja_path(f)}{dep}']
+                base = hot_flags if hot else cold_flags if cold else split_flags if never else ' '.join(GEN_FLAGS) + ' ' + inc
+                if hot or cold or never:   # REKARINA_HOT_OBJS, REKARINA_COLD_OBJS, the cold chunks
+                    el.append(f'  genflags = {base}')
                 giant_x = ' ' + ' '.join(GIANT_EXTRA) if GIANT_EXTRA and f in giants else ''
                 if giant_x:   # REKARINA_FAST_COMPILE: a giant chunk without the machine LICM pass
-                    el.append(f'  genflags = {(hot_flags if hot else cold_flags if cold else " ".join(GEN_FLAGS) + " " + inc) + giant_x}')
+                    base = giant_capture(base)
+                    el.append(f'  genflags = {base + giant_x}')
                 el.append('  pool = gen_giant' if f in giants else '  pool = gen')
                 gen_lines[f] = el
-                flags = (hot_flags if hot else cold_flags if cold else ' '.join(GEN_FLAGS) + ' ' + inc) + giant_x
+                flags = base + giant_x
                 edges[o] = (f'{cache}{cmd_arg(CLANG.as_posix())} {flags}',
-                            [f] + ([gen_pgo] if gen_pgo else []))
+                            [f] + ([gen_pgo] if gen_pgo and not never else []))
             objs[mod].append(o)
+    if n_split:
+        print(f'build_game: {n_split} cold chunks (functions the profile never saw run) at -{COLD_LEVEL} without the '
+              f'profile (REKARINA_COLD_CHUNKS)', flush=True)
     # the giants first, largest first: Ninja starts edges of equal weight in the order of the file
     for f in sorted(gen_lines, key=lambda f: -giants.get(f, 0)):
         lines += gen_lines[f]

@@ -57,7 +57,7 @@ from .events import Reporter
 from .progress_lines import ProgressLines
 from .runner import Context, InstallError, Step, run_steps
 
-EXIT = {'ok': 0, 'failed': 1, 'cancelled': 3}
+EXIT = {'ok': 0, 'failed': 1, 'cancelled': 3, 'busy': 4}   # busy: another run has the folder's background work
 WIN = os.name == 'nt'
 EXE = '.exe' if WIN else ''
 GAME_EXE = 'Rekarina' + EXE
@@ -358,6 +358,26 @@ def last_line(log):
     except OSError:
         return ''
     return lines[-1] if lines else ''
+
+
+# Windows refusing to start a program by a policy: Python's "[WinError 4551]" (an Application Control policy, Smart App
+# Control among them) or "[WinError 1260]" (a software restriction policy) when the game itself is refused, and the
+# game's own FATAL line when it is the shader translator (runtime/gfx_shader.c child_start).
+APP_CONTROL = re.compile(r'\[WinError (4551|1260)\]|Windows does not let the shader translator run \(error (\d+)\)')
+
+
+def app_control(log):
+    """After a failed step: InstallError oot.app_control when Windows refused to run one of its programs by a policy.
+    Why: Smart App Control refused the shader translator on a Windows 11 PC, and the shader step tried each of its
+    72621 translations, ~10 s a refusal, for 17 hours before the player gave up (2.0.10, 2026-12-14)."""
+    try:
+        text = Path(log).read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return
+    m = APP_CONTROL.search(text)
+    if m:
+        which = 'rekarina_xlate.exe' if m.group(2) else GAME_EXE
+        raise InstallError('oot.app_control', file=which, code=m.group(1) or m.group(2))
 
 
 class Unstable(Exception):
@@ -768,7 +788,27 @@ def lift_base_key(ctx):
     code patches still has, so nothing is built again for it."""
     # (by code since 1.2.8: an edited comment of the patch file or the lifter lifts nothing again; 'oot-lift-2' held the
     # bytes)
-    return fingerprint('oot-lift-4', ctx.keys['oot_extract'], code_stamp(ctx.layout.patches), code_stamp(ctx.layout.recomp))
+    rl = run_list_file(ctx.layout)   # (a setup without the file keeps the key it had)
+    return fingerprint('oot-lift-4', ctx.keys['oot_extract'], code_stamp(ctx.layout.patches), code_stamp(ctx.layout.recomp),
+                       *((rl,) if rl else ()))
+
+
+def run_list_file(layout):
+    """The functions the release's execution profile saw run (tools/run_list.py), for recomp/gen.py --run-list: the
+    others go into chunks of their own that the compile builds at a cheaper level (tools/build_game.py
+    REKARINA_COLD_CHUNKS). None when the setup has no such file."""
+    p = layout.tools / 'data' / 'run-oot-v111.txt.gz'
+    return p if p.is_file() else None
+
+
+def lift_rs_exe(layout):
+    """rekarina-lift (recomp-rs, tools/build_lift_rs.py) for recomp/gen.py --rust: the release's bin/ copy, a checkout's
+    build/oot one; None without it or with REKARINA_LIFT_RS=0 (the Python workers). Its C is byte for byte the Python
+    workers', so the lift's key does not name it."""
+    if os.environ.get('REKARINA_LIFT_RS') == '0':
+        return None
+    p = layout.root / ('build/oot' if layout.dev else 'bin') / ('rekarina-lift' + EXE)
+    return p if p.is_file() else None
 
 
 def compile_base_key(ctx):
@@ -832,7 +872,17 @@ class Lift(Step):
             else:
                 patches = ctx.temp / out
         args = ['--exefs', ctx.temp / 'exefs', '--out', gen]
-        code, log = run_tool(ctx, self.id, ctx.layout.recomp / 'gen.py', args + ['--patches', patches], parse)
+        rl = run_list_file(ctx.layout)
+        if rl:
+            args += ['--run-list', rl]
+        rs = lift_rs_exe(ctx.layout)
+        if rs:   # the Rust emitter, the same C in a fraction of the time; the Python workers when it fails
+            code, log = run_tool(ctx, self.id, ctx.layout.recomp / 'gen.py', args + ['--rust', rs, '--patches', patches],
+                                 parse)
+            if code:
+                code, log = run_tool(ctx, self.id, ctx.layout.recomp / 'gen.py', args + ['--patches', patches], parse)
+        else:
+            code, log = run_tool(ctx, self.id, ctx.layout.recomp / 'gen.py', args + ['--patches', patches], parse)
         if code and patches != plain:   # the lift does not take the mods' sets: without them
             for tool, out, status, warn in stages:
                 status.unlink(missing_ok=True)
@@ -1246,6 +1296,7 @@ class Prepare(Step):
         except Unstable as e:
             raise e.error() from None
         if code:
+            app_control(log)
             dump_damage(ctx, self.id, log, '--shaders')
         if code or not (build / 'shader-prepared.bin').is_file():
             raise InstallError('oot.shaders_failed', code=code, log=str(log))
@@ -1474,6 +1525,7 @@ def write_rebuild_command(ctx):
 # tex_prepare_entry_start: the walk through --scan-textures as its child); this only gives it a head start.
 BACKGROUND_FILE = Path('build-cache') / 'background.json'
 BACKGROUND_STOP = Path('build-cache') / 'background.stop'   # its appearance stops the job (REKARINA_WARM_STOP)
+BACKGROUND_LOCK = Path('build-cache') / 'background.lock'   # held by the one background run of the folder (background_lock)
 BACKGROUND_WORK = ('warm', 'textures')   # in this order: missing libraries cost stutter, a missing texture far less
 BACKGROUND_TRIES = 2       # failures under one key before the job leaves the work alone (another key tries again)
 BACKGROUND_GRACE = 1.5     # closing the launcher: seconds the job has before its tree is killed (with half a second
@@ -1664,14 +1716,50 @@ def wait_child(proc, stopped, poll=0.2):
                 return None
 
 
+def background_lock(dest):
+    """The game folder's background work is one run's: an exclusive lock on BACKGROUND_LOCK, held until this process
+    ends (the system lets go of it then, for a killed process too). The open file while it is this run's, None when
+    another run holds it, True when the lock cannot be had at all (the run goes on as before). Every launcher window
+    runs its own job, and with two windows open on one folder each took the other's preparation run for a game and
+    stopped its own, then started it again: a tester's log had five starts within 20 s, two in the same second, each
+    removing the other's stop file (2026-12-09)."""
+    path = dest / BACKGROUND_LOCK
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        f = open(path, 'a+b')
+    except OSError:
+        return True
+    try:
+        if WIN:
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
+
+
 def background_main(args):
     """`--background`: the pending work of the game folder (background.json), in order, with events on stdout for the
     launcher (step "background", phases "libraries" and "textures" with their counts) and a log in the game folder's
-    logs/launcher-background.log. Exit code 0 when everything pending is done, 3 when stopped, 1 when a work failed."""
+    logs/launcher-background.log. Exit code 0 when everything pending is done, 3 when stopped, 1 when a work failed, 4
+    when another run has the folder's background work (background_lock)."""
     dest = args.dest.resolve()
     layout = find_layout(args.root, args.toolchain)
     logs = dest / 'logs'
     log = logs / 'launcher-background.log'
+    held = background_lock(dest)
+    if held is None:
+        rep = Reporter(log_path=log)
+        rep.log(f'---- {time.strftime("%Y-%m-%d %H:%M:%S")} background work, setup {layout.release}: another '
+                f'launcher window runs it for this folder; left to that one')
+        rep.emit('end', result='busy', seconds=round(rep.elapsed(), 1))
+        rep.close()
+        return EXIT['busy']
     try:
         if log.is_file() and log.stat().st_size > (1 << 20):
             log.replace(log.with_name('launcher-background.1.log'))
@@ -1759,7 +1847,10 @@ def background_child(rep, command, cwd, env, stop, parse, journal=None):
             code = None
         if code is None:
             kill_tree(proc)
-            proc.wait(timeout=10)
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:   # still in the driver: it ends by itself; the stop is what counts here
+                rep.log(f'{Path(command[0]).name}: still running 10 s after the kill')
             if journal is not None:   # a killed build's journal names innocent variants (stop_background)
                 Path(journal).unlink(missing_ok=True)
             rep.log(f'{Path(command[0]).name}: stopped, killed after {BACKGROUND_CHILD_WAIT} s')
@@ -1776,6 +1867,13 @@ def background_child(rep, command, cwd, env, stop, parse, journal=None):
     return 'done' if code == 0 else f'failed: exit code {code}'
 
 
+# The warm run's lines that say why it starts where it does, kept in launcher-background.log: the run's own log
+# (logs/rekarina-warm-libraries.log) is written anew by every run, and a tester's report held only the last of seven
+# (2026-12-09), not the one whose list of handed variants had stopped matching (runtime/vk_pipeline.c wd_open, wd_probe).
+WARM_LOGGED = ('no longer matches (', 'prepared variants have not been handed', "the done list's check",
+               'written by another device or driver')
+
+
 def background_warm(rep, dest, exe, stop):
     env = dict(os.environ, REKARINA_WARM_STOP=str(stop))
 
@@ -1783,6 +1881,8 @@ def background_warm(rep, dest, exe, stop):
         m = LIBRARIES.search(line)
         if m:
             rep.progress('background', 'libraries', int(m.group(1)), int(m.group(2)), 'shaders')
+        elif any(s in line for s in WARM_LOGGED):
+            rep.log('  ' + line.strip()[:500])
 
     rep.progress('background', 'libraries', force=True)
     return background_child(rep, [str(exe), '--warm-libraries'], dest, env, stop, parse,
@@ -1830,15 +1930,17 @@ def desktop_folder():
     return shell_folder(0x10)
 
 
-def write_shortcut(link, target, workdir, description):
+def write_shortcut(link, target, workdir, description, args=''):
     """A Windows shortcut written by the shell's own writer (WScript.Shell through PowerShell), so no module is needed.
     The paths reach PowerShell in environment variables, not in its command, so no character of theirs can change the
-    command. The icon is the target's first one. (ok, what PowerShell said)."""
+    command. The icon is the target's first one; args are the target's command line arguments. (ok, what PowerShell
+    said)."""
     script = ('$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:REKARINA_LNK); '
-              '$s.TargetPath = $env:REKARINA_LNK_TARGET; $s.WorkingDirectory = $env:REKARINA_LNK_DIR; '
+              '$s.TargetPath = $env:REKARINA_LNK_TARGET; $s.Arguments = $env:REKARINA_LNK_ARGS; '
+              '$s.WorkingDirectory = $env:REKARINA_LNK_DIR; '
               '$s.IconLocation = $env:REKARINA_LNK_TARGET + ",0"; $s.Description = $env:REKARINA_LNK_TEXT; $s.Save()')
     env = dict(os.environ, REKARINA_LNK=str(link), REKARINA_LNK_TARGET=str(target), REKARINA_LNK_DIR=str(workdir),
-               REKARINA_LNK_TEXT=description)
+               REKARINA_LNK_TEXT=description, REKARINA_LNK_ARGS=args)
     proc = subprocess.run(['powershell', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
                           env=env, capture_output=True, text=True, timeout=60,
                           creationflags=subprocess.CREATE_NO_WINDOW if WIN else 0)
@@ -1850,23 +1952,28 @@ def launcher_shortcuts(ctx):
     alone, which players took for the launcher and then could not find where to update), "Rekarina" in the player's
     Start menu, and "Rekarina Launcher" on the desktop unless the form's desktop row says no (--no-desktop-shortcut).
     All point at the launcher of the setup that runs, in its own folder, so they are written again at every run: a
-    setup downloaded anew (another <home>/setup/<version>) moves them to its launcher. Windows only (the Linux setup has
+    setup downloaded anew (another <home>/setup/<version>) moves them to its launcher. The game folder's one opens the
+    launcher on that folder (--dest, folder_args), so two game folders each have a launcher shortcut of their own; the
+    Start menu's and the desktop's open the folder used last. Windows only (the Linux setup has
     no launcher executable); a source checkout has no launcher and gets none. A shortcut that cannot be written costs
     nothing but itself: it is logged. Returns the shortcuts written."""
     launcher = ctx.layout.root / LAUNCHER_EXE
     if not WIN or not launcher.is_file():
         return []
     made = []
-    start, desk = start_menu_folder(), desktop_folder()
+    from . import update
+    start, desk = (None, None) if update.portable_home(ctx.layout.root) else (start_menu_folder(), desktop_folder())
     if getattr(getattr(ctx, 'options', None), 'no_desktop_shortcut', False):
         desk = None
     for link in [ctx.dest / LAUNCHER_LINK] + ([start / START_LINK] if start else []) + ([desk / LAUNCHER_LINK] if desk else []):
         try:
             link.parent.mkdir(parents=True, exist_ok=True)
-            ok, said = write_shortcut(link, launcher, ctx.layout.root, 'Rekarina launcher: build, update and start the game')
+            args = folder_args(ctx.dest) if link.parent == ctx.dest else ''
+            ok, said = write_shortcut(link, launcher, ctx.layout.root, 'Rekarina launcher: build, update and start the game',
+                                      args=args)
         except (OSError, subprocess.SubprocessError) as e:
             ok, said = False, str(e)
-        ctx.reporter.log(f'shortcut {link} -> {launcher}: ' + ('written' if ok else f'not written ({said})'))
+        ctx.reporter.log(f'shortcut {link} -> {launcher} {args}'.rstrip() + ': ' + ('written' if ok else f'not written ({said})'))
         if ok:
             made.append(link)
     # The uninstaller beside the game and the Windows "Apps & features" entry (installer/uninstall.py), at every run:
@@ -1878,6 +1985,25 @@ def launcher_shortcuts(ctx):
         except (OSError, subprocess.SubprocessError) as e:
             ctx.reporter.log(f'uninstaller: not set up ({e})')
     return made
+
+
+def folder_args(dest):
+    """The launcher's arguments that open it on a game folder (installer/gui_oot.py main, --dest), quoted the way the
+    launcher's Python reads its command line. A player who keeps two game folders (a copy for test builds) opens each
+    with its own folder's shortcut; before, every shortcut opened the folder used last."""
+    return subprocess.list2cmdline(['--dest', os.path.abspath(str(dest))])
+
+
+def shortcut_args(link):
+    """A Windows shortcut's arguments (the shell's own reader through PowerShell), None when it cannot be read."""
+    script = '(New-Object -ComObject WScript.Shell).CreateShortcut($env:REKARINA_LNK).Arguments'
+    try:
+        proc = subprocess.run(['powershell', '-NoProfile', '-NonInteractive', '-Command', script],
+                              env=dict(os.environ, REKARINA_LNK=str(link)), capture_output=True, text=True, timeout=60,
+                              creationflags=subprocess.CREATE_NO_WINDOW if WIN else 0)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return proc.stdout.strip() if proc.returncode == 0 else None
 
 
 def shortcut_target(link):
@@ -1905,13 +2031,18 @@ def ensure_shortcuts(layout, dest, log=print):
     Start menu are written when they are missing, when their launcher is gone, or when it is older than this one (a
     newer setup downloaded and started, whose setup has not run yet; a setup run cancelled after an update). The
     desktop one only when it exists: whether there is one was the player's choice. A shortcut to the same launcher or
-    a newer one stays. The uninstaller's parts (installer/uninstall.py) are written when the game folder lacks its
-    script. Returns the links written."""
+    a newer one stays. The game folder's one is also written again when its arguments do not open this folder
+    (folder_args): written before they did, or a copy of another game folder (it opened the folder it was copied from,
+    a tester's two game folders). The uninstaller's parts (installer/uninstall.py) are written when the game folder
+    lacks its script. Returns the links written."""
     launcher = layout.root / LAUNCHER_EXE
     if not WIN or not launcher.is_file() or not (Path(dest) / GAME_EXE).is_file():
         return []
     dest = Path(dest)
-    start, desk = start_menu_folder(), desktop_folder()
+    from . import update
+    # a portable Rekarina (update.portable_home) keeps to its own game folder's shortcut: the Start menu's and the
+    # desktop's open the player's usual install
+    start, desk = (None, None) if update.portable_home(layout.root) else (start_menu_folder(), desktop_folder())
     links = [dest / LAUNCHER_LINK] + ([start / START_LINK] if start else [])
     if desk and (desk / LAUNCHER_LINK).is_file():
         links.append(desk / LAUNCHER_LINK)
@@ -1919,24 +2050,26 @@ def ensure_shortcuts(layout, dest, log=print):
     same = lambda a, b: os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))   # noqa: E731
     made = []
     for link in links:
+        want = folder_args(dest) if link.parent == dest else ''
         target = shortcut_target(link) if link.is_file() else None
+        use = launcher
         if target is not None and target.is_file():
-            if same(target, launcher):
-                continue
             version = target.parent / 'VERSION'
             theirs = version_key(version.read_text(encoding='utf-8', errors='replace')) if version.is_file() else None
-            if theirs and mine and theirs >= mine:
-                continue
+            if same(target, launcher) or (theirs and mine and theirs >= mine):
+                if not want or shortcut_args(link) == want:
+                    continue
+                use = target   # the same or a newer launcher, opening another folder
         try:
             link.parent.mkdir(parents=True, exist_ok=True)
-            ok, said = write_shortcut(link, launcher, layout.root, 'Rekarina launcher: build, update and start the game')
+            ok, said = write_shortcut(link, use, use.parent, 'Rekarina launcher: build, update and start the game', args=want)
         except (OSError, subprocess.SubprocessError) as e:
             ok, said = False, str(e)
-        log(f'shortcut {link} -> {launcher}: ' + ('written at the launcher\'s start' if ok else f'not written ({said})'))
+        log(f'shortcut {link} -> {use} {want}'.rstrip() + ': ' + ('written at the launcher\'s start' if ok else f'not written ({said})'))
         if ok:
             made.append(link)
     from . import uninstall
-    if not (dest / uninstall.GAME_SCRIPT).is_file():
+    if uninstall.stale(dest):
         try:
             uninstall.install(dest, getattr(layout, 'release', ''), setup=layout.root, log=log)
         except (OSError, subprocess.SubprocessError) as e:

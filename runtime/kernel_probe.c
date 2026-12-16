@@ -432,11 +432,11 @@ static void test_events(Cpu *c) {
 // ---- virtual cores: count the threads running guest code at once, and that no two of them share a core number
 // The console this title runs on has PROBE_NCORE application cores (kernel.c NCORE): three, or six on the Switch 2.
 #ifdef GAME_NS2
-#define PROBE_NCORE 6
+#define PROBE_NCORE kern_core_count()   // six unless REKARINA_GUEST_CORE_COUNT says more
 #else
 #define PROBE_NCORE 3
 #endif
-static volatile int32_t g_running, g_run_max, g_core_use[PROBE_NCORE], g_core_clash;
+static volatile int32_t g_running, g_run_max, g_core_use[8], g_core_clash;
 
 static void core_worker(Cpu *c) {
     for (int i = 0; i < CORE_RUNS; i++) {

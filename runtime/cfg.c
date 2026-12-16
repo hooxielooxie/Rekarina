@@ -45,35 +45,35 @@ static int save_ok = 1;                         // the last cfg_save_to wrote (o
 // Every name the runtime reads (and the patch sets in generated/), without the prefix. A file key outside this list is
 // logged as unknown. A new variable goes here too, or its ini key logs a harmless "unknown key" line.
 static const char *const known[] = {
-    "AB", "ACHIEVEMENTS", "ACHIEVEMENT_SOUND", "ACHIEVEMENT_TEST", "ACHIEVEMENT_TOASTS", "AMIIBO_DIR", "AMIIBO_KEY", "AMIIBO_LAST", "ANISO", "ARRIVE_HOLD", "ARRIVE_HOLD_MS", "ARRIVE_MIN_MS", "ARRIVE_FADE_MS", "ARRIVE_TRACE", "ARRIVE_POOL_MS", "TPOOL_CHECK_EVERY", "APP_POOL", "ASPECT", "ASPECT_PATCH", "ASSUME_FOCUS", "ASTC", "ASTC_BC", "ASTC_TIME", "TEX_CACHE", "TEX_CACHE_MB", "ASYNC_PREEMPT", "AUDIO", "AUDIO_CHANNELS", "AUDIO_OFF", "AUDIO_PREFILL_MS", "AUDIO_RAMP",
+    "AB", "ACHIEVEMENTS", "ACHIEVEMENT_SOUND", "ACHIEVEMENT_TEST", "ACHIEVEMENT_TOASTS", "AMIIBO_DIR", "AMIIBO_KEY", "AMIIBO_LAST", "ANISO", "ARRIVE_HOLD", "ARRIVE_HOLD_MS", "ARRIVE_WAIT_DRAWS", "ARRIVE_MIN_MS", "ARRIVE_FADE_MS", "ARRIVE_TRACE", "ARRIVE_POOL_MS", "TPOOL_CHECK_EVERY", "APP_POOL", "ASPECT", "ASPECT_PATCH", "ASSUME_FOCUS", "ASTC", "ASTC_BC", "ASTC_TIME", "TEX_CACHE", "TEX_CACHE_MB", "ASYNC_CAPTURE", "ASYNC_PREEMPT", "AUDIO", "AUDIO_CHANNELS", "AUDIO_OFF", "AUDIO_PREFILL_MS", "AUDIO_RAMP",
     "BACKGROUND_WINDOW", "BENCHMARK", "BIND_A", "BIND_B", "BIND_DOWN", "BIND_L", "BIND_LCLICK", "BIND_LEFT", "BIND_LSTICK_DOWN", "BIND_LSTICK_LEFT",
     "BIND_LSTICK_RIGHT", "BIND_LSTICK_UP", "BIND_MINUS",
     "BIND_PLUS", "BIND_R", "BIND_RCLICK", "BIND_RIGHT", "BIND_RSTICK_DOWN", "BIND_RSTICK_LEFT", "BIND_RSTICK_RIGHT", "BIND_RSTICK_UP",
     "BIND_SHAKE",
     "BIND_SKIP", "BIND_STATS", "BIND_UP", "BIND_X", "BIND_Y",
-    "BIND_ZL", "BIND_ZR", "BLOCK_VIEWS_3D", "CLOTH_REALTIME", "COLOR_BRIGHTNESS", "COLOR_CONTRAST", "COLOR_GAMMA",
-    "COLOR_PRESET", "COLOR_SATURATION", "CS_CONTRACT", "COLOR_VISION", "COLOR_VISION_STRENGTH", "CONTACT_DEBUG", "CONTACT_SHADOWS", "CORE_DIAG", "CRIT", "CRIT_OUT",
+    "BIND_ZL", "BIND_ZR", "BLOCK_VIEWS_3D", "CAMFOLLOW_TRACE", "CLOTH_REALTIME", "COLOR_BRIGHTNESS", "COLOR_CONTRAST", "COLOR_GAMMA",
+    "COLOR_PRESET", "COLOR_SATURATION", "CS_CONTRACT", "COLOR_VISION", "COLOR_VISION_STRENGTH", "CONTACT_DEBUG", "CONTACT_SHADOWS", "CORE_DIAG", "CPU_PROBE", "CRIT", "CRIT_OUT",
     "DAYTIME", "DEFER_GRACE", "POOL_QUARANTINE", "DESC_TEMPLATE", "DEVICE_PROFILE", "DISCORD_APP_ID", "DISCORD_IMAGE", "DISCORD_RPC", "DLAA", "DLAA_JITTER", "DLAA_MV", "DLAA_MASKDEBUG", "DLAA_MVDEBUG", "DLAA_OBJMV", "DLAA_PJITTER", "DLAA_PJ_YS", "DLAA_SURVEY", "DLAA_TIMES", "DLSS", "DLSSG_UNAVAILABLE", "DLSS_CHAR_MASK", "DLSS_CUT", "DLSS_PRESET", "DLSS_REACTIVE", "DLSS5", "DLSS5_SCALE", "DLSS5_DETAIL", "DLSS5_COLOR", "DLSS5_GUARD", "DLSS5_STYLE", "DLSS5_INTENSITY", "DLSS5_STRUCTURE", "DLSS5_TONE", "DLSS5_SKIN", "DLSS5_DEBUG", "DLSS5_LINUX", "DUMP", "DUMP_BUF", "DUMP_DIR",
     "DUMP_LOG", "DUMP_RETURN", "EDGE_AA", "EXEFS", "FEEDBACK", "FIX_C0", "FIX_ZERO", "FLIGHT", "FLIGHT_AT", "FLIGHT_DIR", "FLIGHT_FRAMES",
-    "FLIGHT_SPIKE_MS", "FLIGHT_THUMB", "FLIGHT_THUMBS", "PERFMON_GUARD_DIR", "ROOM_RELEASED_AGE", "TEX_MAKE_AHEAD_SHORT_MB", "FLUSH_SPAN", "FLUSH_UPLOAD", "TEX_EVICT", "FOLIAGE_SHADOW_CULL", "FOLIAGE_SHADOW_VRS", "FOV", "FOV_PATCH", "FPS60", "FPS_LIMIT", "FRAMETIMES", "FREEZE_IDLE", "FREEZE_WHOLE", "FREE_CORES",
-    "FAST_FORWARD", "FAST_FORWARD_HOLD", "FAST_RETIRE", "FAST_FORWARD_SPEED", "FAST_TEXT", "FS_CONTRACT", "FULLSCREEN", "FXAA", "GMEM_NOINLINE", "GMEM_CACHE", "PIPE_EVICT_SECS", "PIPE_EVICT_LINE", "GPL", "GPL_DRAW_BUILD", "GPU", "GPU_INDEX", "GPU_NAME", "HDR", "HDR_GAME_NITS", "HDR_HUE", "HDR_TONEMAP", "HEAP_COMMIT",
+    "FLIGHT_SPIKE_MS", "FLIGHT_THUMB", "FLIGHT_THUMBS", "PERFMON_GUARD_DIR", "ROOM_RELEASED_AGE", "TEX_MAKE_AHEAD_SHORT_MB", "FLUSH_SPAN", "FLUSH_UPLOAD", "TEX_EVICT", "FOLIAGE_SHADOW_CULL", "FOLIAGE_SHADOW_VRS", "FOV", "FOV_PATCH", "FPS60", "FPS_LIMIT", "FRAMETIMES", "FREEZE_IDLE", "FREEZE_WHOLE", "FREE_CORES", "GUEST_CORE_COUNT",
+    "FAST_FORWARD", "FAST_FORWARD_HOLD", "FAST_RETIRE", "FAST_FORWARD_SPEED", "FAST_TEXT", "FS_CONTRACT", "FULLSCREEN", "FXAA", "GMEM_NOINLINE", "GMEM_CACHE", "GMEM_READ_MIRROR", "PIPE_EVICT_SECS", "PIPE_EVICT_LINE", "ENTRY_RELEASE", "MEM_TRIM", "GPL", "GPL_DRAW_BUILD", "GPU", "GPU_INDEX", "GPU_NAME", "HDR", "HDR_GAME_NITS", "HDR_HUE", "HDR_TONEMAP", "HEAP_COMMIT",
     "HDR_PEAK_NITS", "HDR_UI_NITS", "HIGHFPS_FIX", "INPUT", "INPUT_RECORD", "INPUT_SCRIPT", "LANG", "LIB_PREBUILD",
     "LIB_PREBUILD_KEEP", "LIB_PREBUILD_THREADS", "LOCALE", "LOD_GUARD", "LSTICK_DEADZONE", "MEMORY", "LINUX_GUEST_MEMORY", "SHADOW_PAGE_PRE", "SHADOW_GMEM_PRE", "MENU_LANG", "MENU_TEST", "MESH_ASYNC",
-    "MESH_GPL", "MESH_EMULATE", "MESH_EMU_BARRIER", "MESH_EMU_BATCH", "FG_PRESENT_QUEUE", "FG_ASYNC", "FG_PACING_LINES", "FG_PRESENT_TIMES", "FG_VERSION", "DIRTY_HOT", "DIRTY_CENSUS", "GPU_CLOCK", "MESH_EMU_OPT", "MESH_EMU_DEPTH", "MESH_EMU_COND", "MESH_WAIT_MS", "MESH_KEYS_DROP", "MESH_LIB_PREPARE", "MESH_COLD", "MESH_ALT_ONLY", "MESH_FS_AHEAD",
-    "MENU_CURSOR", "MENU_CURSOR_LOG", "MENU_MOUSE_PATCH", "MENU_MOUSE_LOG", "MENU_TEST_DIR", "MENU_TEST_SET", "MIC", "MINIMAL_LAYOUT", "PAUSE_KEY", "PAUSE_TEST", "BG_PAUSE", "MIRROR_GAP", "MODS_DIR", "MODS_DISABLED", "MODS_ORDER", "MODS_REBUILD", "MOTION", "GYRO_CALIBRATION", "GYRO_BIAS", "PAD_FOLLOW", "PAD_DRIVER", "PAD_SPEAKER", "PAD_SPEAKER_VOLUME", "PAD_SPEAKER_GAIN", "PAD_SPEAKER_TRACE", "PAD_SPEAKER_VOICE", "PAD_SPEAKER_TARGET", "PAD_SPEAKER_COMPANION", "PAD_SPEAKER_MUSIC", "PAD_SPEAKER_PICKUP", "PAD_SPEAKER_HEALTH", "PAD_SPEAKER_ITEMS", "PAD_SPEAKER_CUES", "PAD_SPEAKER_MENU", "CURSOR_HIDE", "BG_MUTE", "MENU_SCRIPT", "KBM_OFF", "KEY_STATE", "MENU_GUIDE", "SCREENSHOT_KEY", "SCREENSHOT_OVERLAY", "TEST_FAULT", "TEST_RAM_MB", "TEST_RESIZE", "PIPE_AUTOSAVE", "REPORT_NO_OPEN", "NO_CRASH_BOX", "MOUSE_MODE", "MOUSE_DIRECT_PATCH", "MOUSE_SENS", "MOUSE_SENS_Y", "MOUSE_INVERT_Y", "MOUSE_RAW", "MOVIE_HOST", "MOVIE_PACE",
+    "MESH_GPL", "MESH_SEED_LIBS", "MESH_EMULATE", "MESH_EMU_BARRIER", "MESH_EMU_BATCH", "MESH_EMU_LAUNCHES", "FG_PRESENT_QUEUE", "FG_ASYNC", "FG_PACING_LINES", "FG_PRESENT_TIMES", "FG_VERSION", "DIRTY_HOT", "DIRTY_CENSUS", "GPU_CLOCK", "MESH_EMU_OPT", "MESH_EMU_DEPTH", "MESH_EMU_COND", "MESH_WAIT_MS", "MESH_KEYS_DROP", "MESH_LIB_PREPARE", "MESH_COLD", "MESH_ALT_ONLY", "MESH_FS_AHEAD",
+    "MENU_CURSOR", "MENU_CURSOR_LOG", "MENU_MOUSE_PATCH", "MENU_MOUSE_LOG", "MENU_TEST_DIR", "MENU_TEST_SET", "MIC", "MINIMAL_LAYOUT", "PAUSE_KEY", "PAUSE_TEST", "BG_PAUSE", "MIRROR_GAP", "MODS_DIR", "MODS_DISABLED", "MODS_ORDER", "MODS_REBUILD", "MOTION", "GYRO_CALIBRATION", "GYRO_BIAS", "PAD_FOLLOW", "PAD_DRIVER", "PAD_SPEAKER", "PAD_SPEAKER_VOLUME", "PAD_SPEAKER_GAIN", "PAD_SPEAKER_TRACE", "PAD_SPEAKER_VOICE", "PAD_SPEAKER_TARGET", "PAD_SPEAKER_COMPANION", "PAD_SPEAKER_MUSIC", "PAD_SPEAKER_PICKUP", "PAD_SPEAKER_HEALTH", "PAD_SPEAKER_ITEMS", "PAD_SPEAKER_CUES", "PAD_SPEAKER_MENU", "CURSOR_HIDE", "CURSOR_CONFINE", "NSHOLD_MS", "BG_MUTE", "MENU_SCRIPT", "KBM_OFF", "KEY_STATE", "MENU_GUIDE", "SCREENSHOT_KEY", "SCREENSHOT_OVERLAY", "TEST_FAULT", "TEST_RAM_MB", "TEST_RESIZE", "PIPE_AUTOSAVE", "REPORT_NO_OPEN", "NO_CRASH_BOX", "MOUSE_MODE", "MOUSE_DIRECT_PATCH", "MOUSE_SENS", "MOUSE_SENS_Y", "MOUSE_INVERT_Y", "MOUSE_RAW", "MOVIE_HOST", "MOVIE_PACE",
     "MVOBJ_ALL", "MVOBJ_BANKS", "MVOBJ_EQUAL", "MVOBJ_EXACT", "MVOBJ_EXEC", "MVOBJ_NOC4", "MVOBJ_ONLY", "MVOBJ_TIMES", "MVPREV_CHECK", "MVPREV_GROW", "MVPREV_SKIP", "MVPREV_TRUST", "MV_CHECK",
     "MV_SURVEY",
     "NV_CACHE", "NV_CACHE_DIR", "NV_CACHE_ROLL_MB",            // vk_device.c vk_nvidia_cache_beside_exe
     "ONE_PER_CORE", "OPERATION_MODE", "OUTPUT_RES", "PAD_LAYOUT", "PASS_CRUMBS", "DRAW_CRUMBS", "PATCH_OUTPUT", "PATCH_SCENE", "PCSS", "PCSS_K", "PERF_OVERLAY", "VRAM_NOTICE", "PERF_SLOW_MS", "PIPELINE_CACHE", "PIPELINE_CACHE_LOAD", "PIPELINE_CACHE_KEEP", "WARM_APP_CACHE", "WARM_FRESH_CACHE", "WARM_STOP", "ENTRY_LIBRARIES", "ENTRY_TEXTURES", "SHADER_CACHE_FLUSH", "PIPELINE_CACHE_RESET_MB", "WARM_RECORD_STATE", "PIPE_SAVE_SAME", "PIPE_BINARY", "FAST_CORES", "CACHE_CORES", "PIPE_MEMO", "PIPE_PREBUILD", "PIPE_SKIP", "PIPE_SYNC", "PIPE_WAIT",
     "SEED_PREBUILD",   // vk_pipeline.c keys_seed
-    "PREWARM_XLATE", "PREPARE_DRIVER", "PREPARE_TEXTURES_CHECK", "PREPARE_TEXTURES_LEVELS", "PREP_SCREEN", "PREP_SHOT", "PREP_SHOT_AT", "PROBE_MOVIE", "PROBE_MOVIE_SHOT", "PROFILE", "PROFILE_CHAINS", "PROFILE_DIR", "PROFILE_FRAMES",
+    "PREWARM_XLATE", "PREPARE_DRIVER", "PREPARE_TEXTURES_CHECK", "PREPARE_TEXTURES_LEVELS", "PREP_SCREEN", "PREP_SHOT", "PREP_SHOT_AT", "PROBE_MOVIE", "PROBE_MOVIE_SHOT", "PROFILE", "PROFILE_CHAINS", "PROG_SNAP", "PROFILE_DIR", "PROFILE_FRAMES",
     "PROFILE_MAIN", "PROFILE_RENDER", "PROMPTS", "PROMPT_GLYPHS", "PUSH_SKIP", "PUSH_STAGE", "RDOC", "RDOC_DIR", "RDOC_DLL", "REALTIME", "REC_END", "REEXEC",
     "RENDER_SCALE", "REPLAY_ASYNC",
     "REPLAY_CHECK", "RESOLVE_CHECK", "RESTART_WAIT", "ROMFS", "ROMFS_INDEX", "ROMFS_MMAP", "ROMFS_MODS", "ROMFS_PATCHES",
-    "REPLAY_THREADS", "ROMFS_PROOF_DIR", "ROMFS_VERIFY", "RSTICK_DEADZONE", "RUMBLE", "RUMBLE_CURVE", "RUMBLE_GAP_MS", "RUMBLE_STRENGTH", "RUMBLE_TRIGGERS", "VIBRATION", "DUALSENSE_EXTRAS", "DUALSENSE_CRISP", "DUALSENSE_GAME_TRIGGERS", "PAD_LIGHT", "RH_TEST", "SECTIONS", "SHADER_CACHE",
-    "SHADER_MEMO", "SHADOW_RANGE", "SHADOW_RES", "SHADOW_SCALE", "SHARED_FONTS", "SHARPNESS", "SOUND_JOB", "REPORT_SAME_THREAD", "ENTRY_SERIAL", "SHOTS", "SHOTS_DIR",
-    "SHOTS_FULL", "MASK_SERIES", "SUNFIT_DUMP", "SUNFIT_PATCH", "SUN_SHADOW", "SUN_STEADY", "FAR_SHADOW", "FAR_SHADOW_PATCH", "HEAP_USE_LOG", "MASK_FILTER", "DEPTH_CLEAR", "CLEAR_LOG", "COOP_MATRIX", "SPEED_PROBE", "SPIN", "SPIN_HANDOFF_US", "TEX_OVER", "TS_TEXQ_FILES", "FOLD_MAP", "FOLD_SUBMIT_SLOT", "FOLD_SLEEP", "FOLD_AP_SPIN", "AP_SPIN_US", "SUBMIT_PRIO", "SPLIT_DRAWS", "SPLIT_IN_PASS", "SPLIT_US", "SLEEP_SPIN", "GUEST_YIELD", "POLL_SLEEP_US", "TPOOL_FRAME_NEW_MS", "SHADOW_ON_DEMAND", "STICK_DEADZONE", "STICK_SENS",
-    "TEXT_SPEED", "TEXT_SIZE", "TEXT_SPEED_PATCH", "CAMERA_SPEED_PATCH", "NO_CAMERA_CENTERING", "DAMAGE_TAKEN", "DAMAGE_PATCH", "SKIP_CINEMATICS", "CINEMATIC_PATCH", "NOTE_KEYS", "NOTE_KEYS_PATCH", "NOTE_BENDS",   // OoT: oot_options.c
+    "REPLAY_THREADS", "ROMFS_PROOF_DIR", "ROMFS_VERIFY", "RSTICK_DEADZONE", "PAD_INVERT_X", "PAD_INVERT_Y", "RUMBLE", "RUMBLE_CURVE", "RUMBLE_GAP_MS", "RUMBLE_STRENGTH", "RUMBLE_TRIGGERS", "VIBRATION", "DUALSENSE_EXTRAS", "DUALSENSE_CRISP", "DUALSENSE_GAME_TRIGGERS", "PAD_LIGHT", "RH_TEST", "SECTIONS", "SHADER_CACHE",
+    "SHADER_MEMO", "SHADOW_RANGE", "SHADOW_RES", "SHADOW_SCALE", "SHARED_FONTS", "SHARPNESS", "SOUND_JOB", "REPORT_SAME_THREAD", "ENTRY_SERIAL", "SHOTS", "SHOTS_DIR", "SKIP_LOG_FROM",
+    "SHOTS_FULL", "MASK_SERIES", "SUNFIT_DUMP", "SUNFIT_PATCH", "SUN_SHADOW", "SUN_STEADY", "FAR_SHADOW", "FAR_SHADOW_PATCH", "HEAP_USE_LOG", "MASK_FILTER", "DEPTH_CLEAR", "CLEAR_LOG", "COOP_MATRIX", "HMMA_QUAD", "SPEED_PROBE", "SPIN", "SPIN_HANDOFF_US", "TEX_OVER", "TS_TEXQ_FILES", "FOLD_MAP", "FOLD_SUBMIT_SLOT", "FOLD_SLEEP", "FOLD_AP_SPIN", "AP_SPIN_US", "SUBMIT_PRIO", "SPLIT_DRAWS", "SPLIT_IN_PASS", "SPLIT_US", "SLEEP_SPIN", "GUEST_YIELD", "POLL_SLEEP_US", "TPOOL_FRAME_NEW_MS", "SHADOW_ON_DEMAND", "STICK_DEADZONE", "STICK_SENS",
+    "TEXT_SPEED", "TEXT_SIZE", "TEXT_SPEED_PATCH", "CAMERA_SPEED_PATCH", "NO_CAMERA_CENTERING", "DAMAGE_TAKEN", "DAMAGE_PATCH", "SKIP_CINEMATICS", "CINEMATIC_PATCH", "NOTE_KEYS", "NOTE_BENDS", "NOTE_KEYS_PATCH",   // OoT: oot_options.c
     "SKIP_TITLE", "GRASS_DISTANCE",                           // OoT: oot_title_skip.c; gfx_shader.c grass_reach
     "VOICE_OPTION_FOLLOW",                                    // OoT: the patch set voiceopt
     "SAVE_BACKUPS",                                           // fs_host.c save_backups
@@ -82,11 +82,65 @@ static const char *const known[] = {
     "STICK_BITS", "STICK_TRACE",                              // input.c poll_merged, stick_trace (test switches)
     "MESH_NDC", "DEPTH_NDC", "SHADOW_CLAMP", "SHADOW_HOLD", "PRESENT_HOLD", "CUBE_ARRAYS", "ASTC_BC7",
     "SWKBD_ANSWER",
-    "FSR_VERSION", "FSR_LIB", "FSR3_OWN", "CS_KEEP", "MOVIE_UNET", "MESH_INDICES", "MESH_TASK", "VRAM_BUDGET_MB", "VRAM_TRACE", "VMA_HEAP_MB", "SUBMIT_RETRY", "SUBMIT_REFUSE", "REFUSE_SWEEPS", "DLSS_RETRY", "DLSS_CREATE_REFUSE", "VMA_DUMP", "SNAP_RING_MB", "TEX_EVICT_CLASS", "TPOOL_HIDE", "POOLTAB", "VMA_BLOCK_MB", "VMA_RESERVE", "TEX_SUBALLOC_KB", "STAGING_KEEP", "TEX_HOT", "TEX_LEFT", "SQ_MEM", "SQ_SUP", "SQ_SUP_MB", "MIRROR_LEFT",
-    "SWKBD_TEST", "NO_PRELOAD", "WIDE_CAM", "FULLSCREEN_FRAMED", "WS_FLOOR_MB", "WS_HARD", "PAR_CLEAR_JOIN", "CODE_WARM", "DLAA_CAM_HOLD", "DLAA_CAM_ALT", "TEST_PAD", "UPDATE_CHECK", "TEST_PREPARE_SHADERS", "TEST_STALL", "FIXED_SCENE", "FRAMEGEN", "FRAMEGEN_MULT", "CODE_PARK", "MESH_OPT", "IMPORT_GRACE_S", "MIRROR_SPARSE", "SPARSE_WAIT", "REFLEX", "ANTILAG", "GAME_ASPECT", "GAME_RES", "HUD_EDGES", "SCENE_SCALE", "SHADOW_COMPARE", "TAA", "TEX_ALIAS", "TEX_MEMO", "TEX_QUALITY", "TEX_SAME_REG", "DLAA_WARM", "DLAA_SHARPEN", "DLAA_PAST_SCALER", "DLSS_BIAS_FOLLOW", "DLSS_BIAS_ALL", "DLSS_BIAS_FULL", "PERIODIC_FRAMES", "UPSCALER_SHARPNESS", "PLAIN_SCALER", "DLAA_BIAS", "DLAA_FEAT_CLR", "SHARPNESS_CYCLE", "UPSCALER_SHARPNESS_CYCLE", "FG_CAPTURE", "FG_LUMINANCE_FILL", "HDR_METADATA_DRIVER", "TPOOL_PUMP_MS", "TPOOL_MOVIE_MS", "MOVIE_FPS", "PAGE_FPS", "ASYNC_HOLD", "TEX_ADOPT", "TEX_VRAM_PRESSURE", "TS_POOL_ASK", "TIMER_1MS", "PROCESS_PRIORITY", "RENDER_CORE", "GPU_LOAD_ZERO", "GPU_PASSTIME", "PIPESTATS", "OQLOG", "PRED_ZERO", "RES_GUARD", "TPOOL", "TPOOL_MS", "TPOOL_REGBITS", "PAR_UB_JOIN", "PAR_FBL", "HEAP_CHECK", "EVICT_QUIET", "USNAP_HELD_LOCK", "TPOOL_OLD_MS", "EVICT_HOLD_MS", "PRESSURE_KEEP_USED", "TRACE", "TXD_TRANSPOSE", "UBO_SNAPSHOT", "UPSCALER", "VK_DYN_A2C", "VK_DYN_VERTEX", "VK_NO_FLOAT64",
+    "FSR_VERSION", "FSR_LIB", "FSR3_OWN", "CS_KEEP", "MOVIE_UNET", "MESH_INDICES", "MESH_TASK", "VRAM_BUDGET_MB", "VRAM_TRACE", "OWN_SMALL_CARD", "MIRROR_POOL", "MIRROR_PACK", "VMA_HEAP_MB", "SUBMIT_RETRY", "SUBMIT_REFUSE", "REFUSE_SWEEPS", "DLSS_RETRY", "DLSS_CREATE_REFUSE", "VMA_DUMP", "SNAP_RING_MB", "TEX_EVICT_CLASS", "PRED_WAIT", "PRED_AVAIL", "MESH_IND_COUNTERS", "PIPE_DRAW_WAIT_MS", "PIPE_MISS_DIFF", "LATE_BRIDGE_PLAY", "LATE_BRIDGE", "LATE_ONE_FRAME", "LATE_SUMS", "SYNC_SUMS", "DLSS_PAGE_RESET_MS", "TPOOL_HIDE", "POOLTAB", "VMA_BLOCK_MB", "VMA_RESERVE", "TEX_SUBALLOC_KB", "STAGING_KEEP", "TEX_HOT", "TEX_LEFT", "SQ_MEM", "SQ_SUP", "SQ_SUP_MB", "TEX_DEAD_ALIAS", "MIRROR_LEFT",
+    "SWKBD_TEST", "NO_PRELOAD", "WIDE_CAM", "FULLSCREEN_FRAMED", "WS_FLOOR_MB", "WS_HARD", "PAR_CLEAR_JOIN", "CODE_WARM", "DLAA_CAM_HOLD", "DLAA_CAM_ALT", "TEST_PAD", "UPDATE_CHECK", "TEST_PREPARE_SHADERS", "TEST_STALL", "FIXED_SCENE", "FRAMEGEN", "FRAMEGEN_MULT", "CODE_PARK", "MESH_OPT", "IMPORT_GRACE_S", "MIRROR_SPARSE", "SPARSE_WAIT", "REFLEX", "ANTILAG", "GAME_ASPECT", "GAME_RES", "HUD_EDGES", "SCENE_SCALE", "SHADOW_COMPARE", "TAA", "TEX_ALIAS", "TEX_MEMO", "TEX_QUALITY", "TEX_SAME_REG", "DLAA_WARM", "DLAA_SHARPEN", "DLSS_SHARP_HERE", "DLSS_SHARP_PASS", "DLSS_SHARP_DEPTH", "DLSS_ACTOR_MV", "DLAA_PAST_SCALER", "DLSS_BIAS_FOLLOW", "DLSS_BIAS_ALL", "DLSS_BIAS_FULL", "PERIODIC_FRAMES", "UPSCALER_SHARPNESS", "PLAIN_SCALER", "DLAA_BIAS", "DLAA_FEAT_CLR", "SHARPNESS_CYCLE", "UPSCALER_SHARPNESS_CYCLE", "FG_CAPTURE", "FG_LUMINANCE_FILL", "HDR_METADATA_DRIVER", "TPOOL_PUMP_MS", "TPOOL_MOVIE_MS", "MOVIE_FPS", "PAGE_FPS", "ASYNC_HOLD", "TEX_ADOPT", "TEX_VRAM_PRESSURE", "TS_POOL_ASK", "TIMER_1MS", "PROCESS_PRIORITY", "RENDER_CORE", "GPU_LOAD_ZERO", "GPU_PASSTIME", "PIPESTATS", "OQLOG", "PRED_ZERO", "RES_GUARD", "TPOOL", "TPOOL_MS", "TPOOL_REGBITS", "PAR_UB_JOIN", "PAR_FBL", "HEAP_CHECK", "EVICT_QUIET", "EVICT_BY_TIME", "USNAP_HELD_LOCK", "TPOOL_OLD_MS", "EVICT_HOLD_MS", "PRESSURE_KEEP_USED", "TRACE", "TXD_TRANSPOSE", "UBO_SNAPSHOT", "UPSCALER", "VK_DYN_A2C", "VK_DYN_VERTEX", "VK_NO_FLOAT64",
     "VK_PRESENT", "VK_RECORDER", "VK_SSBO_ALIGN", "VK_SUBGROUP", "VK_SUBGROUP_PIN", "VK_VALIDATION", "VOICE_LANG", "VOLUME", "VRAM_HEADROOM", "VS_OUTS",
     "WALK_KEY", "WALK_SCALE", "WARP_AT", "WARP_PLACES", "WARP_REPORT", "WARP_SHOTS", "WARP_TRACE", "PLACE_LOG_S", "STICK_DASH", "DASH_KEY", "DASH_PATCH", "DASH_LOG", "WB_EXACT", "WB_FENCE_LIMIT", "WB_MERGE", "WINDOW_SIZE", "XLATE", "XLATE_ID", "XLATE_KEEP", "XLATE_PROCS",
     "ZSTD_CHECK", "ZSTD_NATIVE",
+    "UNSTICK", "UNSTICK_LOG",                                 // kernel.c unstick_main
+    "BENCH_TURN",                                             // oot_warp.c bench_turn (a test switch)
+    "PAR_EMU",                                                // vk_exec_draw.c vk_exec_par_emu (a Deck test: par_emu = 0)
+    "DECK_GYRO",                                              // input.c deck_gyro_prepare (Linux)
+    "PAR_EMU_NARROW",                                         // vk_exec_draw.c par_emu_narrow
+    "PAR_EMU_BATCH",                                          // vk_exec_draw.c ceb_want (emulated draws in chunks in batches)
+    // Test and debug switches (DEBUG- blocks, A/B switches handed to testers): read from the ini as from the
+    // environment, so a tester's line takes effect and must not log as unknown.
+    "ALIASLOG", "ALIASLOG_EMPTY", "ALLOC_TEST_REFUSE_TYPE", "ARRIVE_STALL", "ARRIVE_STEP", "ASYNC_SUMS",
+    "ASYNC_WB_MIN_KB", "AUDIO_DUMP", "AV1_THREADS", "BARRIER_EXPERIMENT", "BARRIER_SPIN_WATCH", "FG_CTX_FAIL", "BIGLOG", "BIGLOG_ARM_API", "BLOCK_SPIN_US",
+    "BOX_LIGHT_RESET", "C0_DIM_AT", "CAMLOG", "CAMSCAN", "CASLOG", "CHUNK_ASOF", "CHUNK_STATE", "CODE_PARK_DELAY_S",
+    "COLD_TRIM", "COLD_TRIM_MB", "COLD_SWEEP_MB", "HOLE_HOLD", "COLOR_TAIL_BIND", "COMMIT_TIGHT_MB", "COMMIT_WALK", "COMPACT_LOG", "COMPACT_STRESS",
+    "COMPACT_TIGHT_PCT", "CONSOLE", "CPUPAGES", "CS_BUILD_DELAY_MS", "DEBUG_DPI_AWARENESS", "DEBUG_SC_EXTENT",
+    "DEPTH_EQ", "DISPATCH_BARRIER", "DISPLOG", "DISPLR", "DLAA_CAM_DROP", "DLAA_FEAT_OR", "DLAA_JSIGN",
+    "DLAA_PATHLOG", "DLAA_PJLOG", "DLAA_PJ_KINDS", "DLSSG_DLL", "DLSS_BIAS_EXTRA", "DLSS_RELOAD", "DOF_LOG", "DRAWIN",
+    "DRAWLIST", "DRAWTIME", "DRAWTIME_DIR", "DUMP_AFTER_CLEARS", "DUMP_CLEARS", "DUMP_EMPTY", "DUMP_ON_DARK",
+    "DUMP_SKIP_RUNS", "DUMP_TEX", "DUMP_UBO", "EMU_GAP", "EVENT_EARLY", "EVENT_LAG", "EVENT_WAIT_MS", "EVICT_HOLD_FREE_PCT", "EVLOG",
+    "EVLOG2", "EXPTRAP", "FIRST_NIGHT_FIX", "FITLOG", "FLIGHT_FLASH_DARK", "FNWATCH", "FOLLOW_ANY", "FOLLOW_SHAPE",
+    "FRAME_CLOCK", "FRAME_START", "FRAME_START_PCT", "FREEZE_FRAME_US", "FSR_WORK", "FTRACE", "GAME_BARRIER",
+    "GMEM_DEMOTE_MAX", "GMEM_DUMP", "GMEM_HOT_NOSYNC", "GMEM_MARKS_UNTIL", "GMEM_MERGE_SMALL", "GMEM_MIRROR_ALL",
+    "GMEM_MIRROR_ALL_MAX_KIB", "GMEM_MIRROR_ALL_MIN_KIB", "GMEM_REFUSE_FRAMES", "GMEM_SNAP_GAP", "GMEM_WRITEBACK",
+    "GMEM_WRITEBACK_FROM", "GPL_FBL", "GPL_KEEP_FAST", "GRAPHICS_SCALE", "GRAPH_PROBE", "GRASSLOG", "GRASSLOG_FROM",
+    "HANG_DUMP", "HANG_MS", "HEADROOM_PRIO", "HEAP_GROWTH_MIN_MB", "HELDLOG", "HL_SHOT", "HT_TAKE_US", "HWWATCH",
+    "HWWATCH_CHANGES", "HWWATCH_FRAME", "HWWATCH_RW", "IMGWATCH", "INI_READONLY", "KSIG_FAST", "KWAKE", "LAZY_K",
+    "LISTLOG", "LISTLOG_DUMP", "LISTLOG_DUMP_AT", "LISTLOG_GRID", "LOAD_ALL_ROOM_MB", "LUMLOG", "MEMSCAN",
+    "MEMSCAN_FADE", "MERGELOG", "MERGE_ALL", "MERGE_EMPTY", "MERGE_GROUP", "MERGE_IDLE_FRAMES", "MERGE_MAX_MB",
+    "MERGE_PER_RANGE", "MERGE_POOL", "MERGE_VRAM_DST", "MESHCOUNT", "MESHLOG", "MESH_EMU_BIAS", "MESH_EMU_LOG",
+    "MESH_EMU_LOGN", "MESH_EMU_PEEK", "MESH_EMU_SAVE", "MESH_EMU_SKIP", "MESH_STRICT_FMUL", "MESH_TASK_COND",
+    "MIRROR_OWN_MB", "MOUSELOG", "MOUSE_INJECT", "MOUSE_STICK_RATE", "NGX_COUNT", "NONUNIFORM", "NOTE_WAIT_LOG",
+    "NO_SUCH_SETTING", "NP_FIX", "OQSTAT", "OWNED_SKIP", "PACELOG", "PADS_DEFER", "PADS_FILE", "PADS_FRESH",
+    "PAD_PICTURE", "PAD_PICTURE_AT", "PAGECHK_SAVE", "PAR_CHUNKS", "PAR_CRUMBS", "PAR_IDLE", "PAR_JOIN_SPIN",
+    "PAR_MIN", "PAR_PER", "PAR_SPIN", "PASSLIST", "PASSLIST_AT", "PASSTIME_DRAINED", "PASS_BARRIER", "PASS_PROBE",
+    "PASS_PROBE_MINW", "PEEK", "PEEK_CPU", "PIN_SWEEP", "PIPESTATS_DUMP", "PIPE_BINARY_MAX_MB", "PIPE_DROP_SH",
+    "PIPE_MEM_TRACE", "POOL_BIG_MB", "POOL_END", "POOL_HISTORY", "POOL_IMAGE_HOLD_DEPTH_MS", "POOL_IMAGE_HOLD_MS",
+    "POOL_TWIN", "POOL_TWIN_CHUNK_MB", "PRESENT_FINISH", "PRESENT_SLEEP_US", "PRESENT_SYNC", "PRESENT_TIMING",
+    "PRESNAP_ASYNC", "PRESNAP_MIN_KB", "PRESNAP_WINDOW", "PRESSURE_GRACE", "PRIVATE_SHRINK", "PROBE_CODEC_SHOT",
+    "PROBE_CS", "PROBE_FS", "PROBE_SKIP", "PROBE_VS", "PROFILE_GUEST", "PROFILE_PAR", "PROFILE_RUNNING",
+    "PROFILE_SLOW", "PROFILE_SLOWSUB", "PROMPTS_AT", "QUAR_STEP_MB", "R8LOG", "READBACK_FRAMES", "READWATCH",
+    "READ_MIRROR_LINE", "REC_DELAY_US", "REL_DEPTH_MAX", "REPLAY_HANDSHAKE", "REPLAY_PRIO", "REPORT_LAG", "RESFENCE",
+    "RESULTS_FENCE", "RESULTS_HOST", "RESULT_WATCH", "RESULT_WATCH_FROM", "RESULT_WATCH_HOLD", "RESULT_WATCH_MAX",
+    "RESULT_WATCH_MIN", "ROB2", "ROUND_PEAK", "RTWHO", "RUNLOG", "SC_SHOT", "SDR_TONEMAP", "SHADOW",
+    "SHADOW_PLAIN_FRAMES", "SHARPNESS_AT", "SHOTS_ARM", "SKIP_SH", "SLEEP_SITES", "SLOT_CACHE", "SLOWCALL_US",
+    "SNAPLOG", "SNAP_POOL_MB", "SNAP_SKIP_POOL", "SPARSE_REFUSE", "SPIKE_MS", "SSBOLOG", "STAGING_REFUSE",
+    "STALL_WATCH", "STALL_WATCH_CENSUS", "STALL_WATCH_CPUS", "STEP_MAX_FPS", "SUBLOG", "SUBMIT_WAIT", "SVCTRACE_US",
+    "SYNCLOG", "SYNCLOG_FROM", "SYNCREMAP", "SYNCWLOG", "SYNCWTIME", "TC_SLOW", "TEST_FOCUS", "TEST_LIB_DELAY_MS",
+    "TEST_MOUSE", "TEST_PAD_GYRO", "TEST_SLOW_BUILD", "TEXLIST_AT", "TEXNEW", "TEXWATCH", "TEXWATCH_FROM",
+    "TEXWATCH_KEYS", "TEX_CACHE_KEEP_OLD", "TEX_DROP_AGE", "TEX_HOLD", "TEX_MAKE_AHEAD_MB", "TEX_POOL",
+    "TEX_PREMAKE_OWN", "TEX_PREMAKE_THREADS", "TEX_QUALITY_BC", "TEX_QUALITY_BY", "TEX_READ_DELAY_MS", "TEX_SPIN", "TEX_STREAM_MB",
+    "TEX_STREAM_THREADS", "TEX_STREAM_WAIT_MS", "TPOOL_BURST_MIN", "TPOOL_COPIES", "TPOOL_DEFER_OLD", "UBODUMP",
+    "UPLOG", "USNAP_HI", "USNAP_LIVE_SIZE", "USNAP_LO", "USNAP_RANGES", "USNAP_SCHED", "USNAP_STAGES", "VALOG",
+    "VIDEO", "VIDEO_AFTER", "VIDEO_BITRATE", "VIDEO_ENCODER", "VIDEO_FPS", "VIDEO_FULL", "VIEWWATCH",
+    "VK_ADDR_REPORT", "VRAM_COMPACT", "VRAM_HOG_MB", "VRAM_LOG_EVERY", "VRAM_MARGIN_PCT", "VRAM_UMA_RAM", "WAIT_OFF_CORE", "WATCHBUF",
+    "WATCHIN", "WATCHPX", "WATCHPX_AT", "WATCHPX_BLIT", "WATCHPX_BOX", "WATCHPX_FRAMES", "WBLOG", "WBWHO",
+    "WB_EARLY_KB", "WB_SKIP_OVER_KB", "WB_SKIP_POOLS", "YIELD_BUDGET_US", "ZSTD_JOBS",
 };
 
 // The rekarina.ini section a key cfg_set may write goes to when the file lacks it (rekarina.ini.example's sections).
@@ -112,9 +166,9 @@ static const struct { const char *key, *section; } sections[] = {
     {"MENU_LANG", "language"}, {"LANG", "language"}, {"VOICE_LANG", "language"}, {"FAST_TEXT", "language"}, {"TEXT_SPEED", "language"}, {"TEXT_SIZE", "language"}, {"DAMAGE_TAKEN", "cheats"}, {"SKIP_CINEMATICS", "cheats"}, {"OPERATION_MODE", "language"},
     {"VOLUME", "audio"}, {"AUDIO_CHANNELS", "audio"}, {"BG_MUTE", "audio"}, {"BG_PAUSE", "audio"}, {"MIC", "audio"}, {"PAD_SPEAKER", "audio"}, {"PAD_SPEAKER_VOLUME", "audio"}, {"PAD_SPEAKER_VOICE", "audio"}, {"PAD_SPEAKER_TARGET", "audio"}, {"PAD_SPEAKER_COMPANION", "audio"}, {"PAD_SPEAKER_MUSIC", "audio"}, {"PAD_SPEAKER_PICKUP", "audio"}, {"PAD_SPEAKER_HEALTH", "audio"}, {"PAD_SPEAKER_ITEMS", "audio"}, {"PAD_SPEAKER_CUES", "audio"}, {"PAD_SPEAKER_MENU", "audio"}, {"PAUSE_KEY", "input"}, {"FAST_FORWARD", "input"}, {"FAST_FORWARD_SPEED", "input"},
     {"MOTION", "input"}, {"GYRO_CALIBRATION", "input"}, {"GYRO_BIAS", "input"}, {"VIBRATION", "input"}, {"DUALSENSE_EXTRAS", "input"}, {"PAD_LIGHT", "input"}, {"DUALSENSE_CRISP", "input"}, {"DUALSENSE_GAME_TRIGGERS", "input"}, {"RUMBLE_STRENGTH", "input"}, {"RUMBLE_CURVE", "input"}, {"RUMBLE_TRIGGERS", "input"},
-    {"PAD_LAYOUT", "input"}, {"PROMPTS", "input"}, {"PROMPT_GLYPHS", "input"}, {"STICK_DEADZONE", "input"}, {"LSTICK_DEADZONE", "input"}, {"RSTICK_DEADZONE", "input"},
+    {"PAD_LAYOUT", "input"}, {"PROMPTS", "input"}, {"PROMPT_GLYPHS", "input"}, {"STICK_DEADZONE", "input"}, {"LSTICK_DEADZONE", "input"}, {"RSTICK_DEADZONE", "input"}, {"PAD_INVERT_X", "input"}, {"PAD_INVERT_Y", "input"},
     {"STICK_SENS", "input"}, {"NO_CAMERA_CENTERING", "input"},
-    {"MENU_CURSOR", "input"}, {"PAD_FOLLOW", "input"}, {"PAD_DRIVER", "input"}, {"KBM_OFF", "input"}, {"MENU_GUIDE", "input"}, {"SCREENSHOT_KEY", "input"}, {"SCREENSHOT_OVERLAY", "input"}, {"CURSOR_HIDE", "input"}, {"MOUSE_MODE", "input"}, {"MOUSE_SENS", "input"}, {"MOUSE_SENS_Y", "input"},
+    {"MENU_CURSOR", "input"}, {"PAD_FOLLOW", "input"}, {"PAD_DRIVER", "input"}, {"KBM_OFF", "input"}, {"MENU_GUIDE", "input"}, {"SCREENSHOT_KEY", "input"}, {"SCREENSHOT_OVERLAY", "input"}, {"CURSOR_HIDE", "input"}, {"CURSOR_CONFINE", "input"}, {"MOUSE_MODE", "input"}, {"MOUSE_SENS", "input"}, {"MOUSE_SENS_Y", "input"},
     {"MOUSE_INVERT_Y", "input"}, {"MOUSE_RAW", "input"}, {"WALK_KEY", "input"}, {"WALK_SCALE", "input"}, {"STICK_DASH", "input"}, {"DASH_KEY", "input"}, {"NOTE_KEYS", "input"}, {"NOTE_BENDS", "input"}, {"INPUT_RECORD", "input"},
     {"BIND_A", "input"}, {"BIND_B", "input"}, {"BIND_X", "input"}, {"BIND_Y", "input"}, {"BIND_LCLICK", "input"},
     {"BIND_RCLICK", "input"}, {"BIND_L", "input"}, {"BIND_R", "input"}, {"BIND_ZL", "input"}, {"BIND_ZR", "input"},
@@ -122,13 +176,13 @@ static const struct { const char *key, *section; } sections[] = {
     {"BIND_RIGHT", "input"}, {"BIND_DOWN", "input"}, {"BIND_LSTICK_LEFT", "input"}, {"BIND_LSTICK_UP", "input"},
     {"BIND_LSTICK_RIGHT", "input"}, {"BIND_LSTICK_DOWN", "input"}, {"BIND_RSTICK_LEFT", "input"},
     {"BIND_RSTICK_UP", "input"}, {"BIND_RSTICK_RIGHT", "input"}, {"BIND_RSTICK_DOWN", "input"}, {"BIND_SHAKE", "input"},
-    {"ASYNC_PREEMPT", "performance"}, {"REPLAY_ASYNC", "performance"}, {"FREE_CORES", "performance"},
+    {"ASYNC_PREEMPT", "performance"}, {"REPLAY_ASYNC", "performance"}, {"FREE_CORES", "performance"}, {"GUEST_CORE_COUNT", "performance"},
     {"TIMER_1MS", "performance"}, {"WS_HARD", "performance"}, {"PROCESS_PRIORITY", "performance"}, {"PIPE_WAIT", "performance"}, {"PIPE_SKIP", "performance"},
     {"LIB_PREBUILD", "performance"}, {"LIB_PREBUILD_THREADS", "performance"}, {"PIPE_PREBUILD", "performance"}, {"PIPE_BINARY", "performance"}, {"FAST_CORES", "performance"}, {"CACHE_CORES", "performance"},
     {"ZSTD_NATIVE", "performance"}, {"ZSTD_CHECK", "performance"},
     {"PREWARM_XLATE", "performance"}, {"PREP_SCREEN", "performance"}, {"GPL", "performance"}, {"ASTC", "performance"}, {"MEMORY", "performance"},
     {"TEX_ALIAS", "performance"}, {"TEX_VRAM_PRESSURE", "performance"}, {"TEX_QUALITY", "performance"}, {"ASTC_BC", "performance"}, {"TEX_CACHE", "performance"}, {"TEX_CACHE_MB", "performance"}, {"LOD_GUARD", "performance"}, {"FIX_C0", "performance"}, {"FIX_ZERO", "performance"},
-    {"BIND_SKIP", "performance"}, {"SHADER_MEMO", "performance"}, {"PIPE_MEMO", "performance"}, {"TEX_MEMO", "performance"}, {"DESC_TEMPLATE", "performance"}, {"FAST_RETIRE", "performance"}, {"GMEM_NOINLINE", "performance"}, {"GMEM_CACHE", "performance"}, {"CS_CONTRACT", "performance"}, {"FS_CONTRACT", "performance"}, {"PIPE_EVICT_SECS", "performance"}, {"PIPE_EVICT_LINE", "performance"},
+    {"BIND_SKIP", "performance"}, {"SHADER_MEMO", "performance"}, {"PIPE_MEMO", "performance"}, {"TEX_MEMO", "performance"}, {"DESC_TEMPLATE", "performance"}, {"FAST_RETIRE", "performance"}, {"GMEM_NOINLINE", "performance"}, {"GMEM_CACHE", "performance"}, {"GMEM_READ_MIRROR", "performance"}, {"GMEM_CACHE_GFX", "performance"}, {"CS_CONTRACT", "performance"}, {"FS_CONTRACT", "performance"}, {"PIPE_EVICT_SECS", "performance"}, {"PIPE_EVICT_LINE", "performance"},
     {"PUSH_SKIP", "performance"}, {"SPLIT_DRAWS", "performance"}, {"REPLAY_THREADS", "performance"}, {"SPLIT_IN_PASS", "performance"}, {"SPLIT_US", "performance"}, {"VK_VALIDATION", "performance"},
     {"VK_DYN_VERTEX", "performance"}, {"VK_DYN_A2C", "performance"}, {"VK_SUBGROUP_PIN", "performance"},
     {"TRACE", "diagnostics"}, {"FLIGHT", "diagnostics"}, {"PASS_CRUMBS", "diagnostics"}, {"DRAW_CRUMBS", "diagnostics"}, {"FLIGHT_SPIKE_MS", "diagnostics"},
@@ -249,6 +303,8 @@ static const CfgMeta metas[] = {
     {"STICK_DEADZONE", "8", "0..50", LIVE}, {"STICK_SENS", "1", "0.1..3", RESTART},
 #endif
     {"LSTICK_DEADZONE", "", "0..50", LIVE}, {"RSTICK_DEADZONE", "", "0..50", LIVE},
+    // the gamepad's right stick turned over left-right / up-down (input.c pad_invert)
+    {"PAD_INVERT_X", "0", "0|1", LIVE}, {"PAD_INVERT_Y", "0", "0|1", LIVE},
     {"MOUSE_MODE", "direct", "stick|direct|off", LIVE},
     {"MOUSE_SENS", "1", "0..10", LIVE}, {"MENU_CURSOR", "1", "0|1", LIVE},
     // the mouse camera's vertical counts: times MOUSE_SENS_Y, turned over by MOUSE_INVERT_Y (input.c mouse_take_camera);
@@ -262,6 +318,8 @@ static const CfgMeta metas[] = {
     {"PAD_FOLLOW", "1", "0|1", LIVE}, {"PAD_DRIVER", "auto", "auto|compat", RESTART},
     // the cursor over the window hides after this many seconds without moving (input_win.c, input_sdl.c); 0 never
     {"CURSOR_HIDE", "3", "0|1|3|5|10", LIVE},
+    // a cursor shown in full screen stays inside the window (input_win.c cursor_update, input_sdl.c cursor_apply)
+    {"CURSOR_CONFINE", "1", "0|1", LIVE},
     // keyboard and mouse ignored while a gamepad is connected (input.c kbm_off); the screenshot key and whether the
     // picture keeps the menu and the overlays (input.c screenshot_key, gfx_present.c screenshot_path)
     {"KBM_OFF", "0", "0|1", LIVE}, {"MENU_GUIDE", "1", "0|1", LIVE}, {"SCREENSHOT_KEY", "f12", "none|f12|f9|f7|f6|f5", LIVE},
@@ -312,11 +370,13 @@ static const CfgMeta metas[] = {
     {"LOD_GUARD", "1", "0|1", RESTART}, {"FIX_C0", "1", "0|1", RESTART}, {"FIX_ZERO", "1", "0|1", RESTART},
     // TAA: no fixed default, the device's own: unset runs as dlss did, DLSS where it runs and AMD FSR in its place
     // elsewhere (vk_dlaa.c vk_dlaa_init); the menu shows and marks that one (ui/menu.cpp rows_upscale)
-    {"TAA", "", "dlss|fsr3|fsr1", RESTART}, {"GAME_ASPECT", "16:9", "16:9|window|16:10|21:9|32:9", RESTART}, {"HUD_EDGES", "1", "0|1", RESTART}, {"GAME_RES", "1440", "720|900|1080|1440|1800|2160|2880|window", RESTART}, {"FRAMEGEN", "off", "off|fsr3|dlss", RESTART}, {"FRAMEGEN_MULT", "2", "2|3|4", LIVE}, {"REFLEX", "0", "0|1|2", RESTART}, {"ANTILAG", "0", "0|1", RESTART}, {"BIND_SKIP", "1", "0|1", RESTART}, {"SHADER_MEMO", "1", "0|1", RESTART}, {"PIPE_MEMO", "1", "0|1", RESTART}, {"TEX_MEMO", "1", "0|1", RESTART},
+    {"TAA", "", "dlss|fsr3|fsr1", RESTART}, {"GAME_ASPECT", "16:9", "16:9|window|16:10|21:9|32:9", RESTART}, {"HUD_EDGES", "1", "0|1", RESTART}, {"GAME_RES", "1440", "720|800|900|1080|1440|1800|2160|2880|window", RESTART}, {"FRAMEGEN", "off", "off|fsr3|dlss", RESTART}, {"FRAMEGEN_MULT", "2", "2|3|4", LIVE}, {"REFLEX", "0", "0|1|2", RESTART}, {"ANTILAG", "0", "0|1", RESTART}, {"BIND_SKIP", "1", "0|1", RESTART}, {"SHADER_MEMO", "1", "0|1", RESTART}, {"PIPE_MEMO", "1", "0|1", RESTART}, {"TEX_MEMO", "1", "0|1", RESTART},
     {"DESC_TEMPLATE", "1", "0|1", RESTART},
     {"FAST_RETIRE", "1", "0|1", RESTART},
     {"GMEM_NOINLINE", "0", "0..4096", RESTART},
-    {"GMEM_CACHE", "0", "0|1", RESTART},
+    {"GMEM_CACHE", "2", "0|1|2", RESTART},
+    {"GMEM_READ_MIRROR", "1", "0|1", RESTART},
+    {"GMEM_CACHE_GFX", "0", "0|1", RESTART},
     {"CS_CONTRACT", "0", "0|1", RESTART},
     {"FS_CONTRACT", "0", "0|1", RESTART},
     {"PIPE_EVICT_SECS", "120", "0..3600", RESTART},
@@ -359,38 +419,78 @@ static const char *key_of(const char *name) {
     return NULL;
 }
 
-// A value from the environment without the blanks around it. `set REKARINA_X=0 ` in a .bat file keeps the space after the
-// 0, and a switch that compares with "0" (rt_knob) then read "0 " as on: two players' test runs changed nothing and
-// the log could not say why (2026-11-21). The trimmed copy is kept, as callers keep the pointer they get; said once
-// per variable.
-static const char *env_trim(const char *var, const char *e) {
+// The spelling the settings table lists for a value typed in another letter case. A row that lists its values
+// ("mailbox|fifo|immediate") was read with the listed spelling only: "Immediate" typed into rekarina.ini by hand was no
+// value the present mode knew, it fell back to VSync, and a tester's benchmark of "Immediate" measured VSync
+// (2.0.11-rc.21). Writes the listed spelling over value (the same length) and returns 1 when the two differed only in
+// case; 0 for an exact match, no match, or a row that lists no values.
+static int listed_case(const char *key, char *value) {
+    const CfgMeta *m = NULL;
+    for (size_t i = 0; i < sizeof metas / sizeof *metas && !m; i++)
+        if (!strcasecmp(metas[i].key, key)) m = &metas[i];
+    if (!m || !m->values || !strchr(m->values, '|')) return 0;
+    size_t n = strlen(value);
+    for (int pass = 0; pass < 2; pass++)   // an exact match first: it is never rewritten
+        for (const char *p = m->values;;) {
+            const char *q = strchr(p, '|');
+            size_t l = q ? (size_t)(q - p) : strlen(p);
+            if (l == n && (pass ? !strncasecmp(p, value, n) : !memcmp(p, value, n))) {
+                if (!pass) return 0;
+                memcpy(value, p, n);
+                return 1;
+            }
+            if (!q) break;
+            p = q + 1;
+        }
+    return 0;
+}
+
+// A value from the environment without the blanks around it, in the spelling its row lists (listed_case). `set
+// REKARINA_X=0 ` in a .bat file keeps the space after the 0, and a switch that compares with "0" (rt_knob) then read
+// "0 " as on: two players' test runs changed nothing and the log could not say why (2026-11-21). The changed copy is
+// kept, as callers keep the pointer they get (a new one when the variable changes); said once per variable and value.
+static const char *env_trim(const char *var, const char *key, const char *e) {
     size_t n = e ? strlen(e) : 0;
-    if (!n || !(isspace((unsigned char)e[0]) || isspace((unsigned char)e[n - 1]))) return e;
-    static struct { char var[128]; char *value; } kept[32];
+    if (!n) return e;
+    const char *a = e, *z = e + n;
+    while (a < z && isspace((unsigned char)*a)) a++;
+    while (z > a && isspace((unsigned char)z[-1])) z--;
+    int blanks = a != e || z != e + n, recase = 0;
+    char probe[64];
+    if ((size_t)(z - a) < sizeof probe) {
+        memcpy(probe, a, (size_t)(z - a));
+        probe[z - a] = 0;
+        recase = listed_case(key, probe);
+    }
+    if (!blanks && !recase) return e;
+    static struct { char var[128]; char *orig, *value; } kept[32];
     static int nkept;
     static PlatMutex lock = PLAT_MUTEX_INIT;
     const char *r = e;
     plat_mutex_lock(&lock);
     int i = 0, said = 0;
     while (i < nkept && strcmp(kept[i].var, var)) i++;
-    if (i == nkept && nkept < 32) {
-        const char *a = e, *z = e + n;
-        while (a < z && isspace((unsigned char)*a)) a++;
-        while (z > a && isspace((unsigned char)z[-1])) z--;
-        char *v = malloc((size_t)(z - a) + 1);
-        if (v) {
+    if (i < nkept ? strcmp(kept[i].orig, e) != 0 : nkept < 32) {   // new, or the variable changed (old strings stay)
+        char *v = malloc((size_t)(z - a) + 1), *o = strdup(e);
+        if (v && o) {
             memcpy(v, a, (size_t)(z - a));
             v[z - a] = 0;
+            if (recase) listed_case(key, v);
             snprintf(kept[i].var, sizeof kept[i].var, "%s", var);
+            kept[i].orig = o;
             kept[i].value = v;
-            nkept++;
+            if (i == nkept) nkept++;
             said = 1;
+        } else {
+            free(v), free(o);
         }
     }
     if (i < nkept) r = kept[i].value;
     plat_mutex_unlock(&lock);
     // outside the lock: the log may read a setting itself
-    if (said) rt_log("cfg: %s is \"%s\" in the environment, with blanks around the value: read as \"%s\"", var, e, r);
+    if (said)
+        rt_log("cfg: %s is \"%s\" in the environment%s: read as \"%s\"%s", var, e, blanks ? ", with blanks around the value" : "",
+               r, recase ? ", the spelling the setting lists" : "");
     return r;
 }
 
@@ -399,9 +499,9 @@ static const char *env_of(const char *key) {
     char var[128];
     snprintf(var, sizeof var, PREFIX "%s", key);
     const char *e = getenv(var);
-    if (e) return env_trim(var, e);
+    if (e) return env_trim(var, key, e);
     snprintf(var, sizeof var, OLD_PREFIX "%s", key);
-    return env_trim(var, getenv(var));
+    return env_trim(var, key, getenv(var));
 }
 
 const char *cfg_env(const char *name) {
@@ -423,6 +523,10 @@ static void add(char *key, char *value, int line) {
     if (!*key) return;
     if (!is_known(key)) rt_log("cfg: " RT_INI_FILE " line %d: unknown key '%s'", line, key);
     if (!*value) return;   // "key =" leaves the setting at its default
+    char typed[64];
+    snprintf(typed, sizeof typed, "%s", value);
+    if (listed_case(key, value))
+        rt_log("cfg: " RT_INI_FILE " line %d: %s = %s read as \"%s\", the spelling the setting lists", line, key, typed, value);
     for (int i = 0; i < n_entries; i++)
         if (!strcmp(entries[i].key, key)) {   // a repeated key: the later line wins
             free(entries[i].value);

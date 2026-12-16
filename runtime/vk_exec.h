@@ -152,6 +152,8 @@ void vk_exec_dispatch_barrier(VkExec *ex);
 extern uint64_t vk_exec_op_window;
 extern const op_hdr *vk_exec_cur_op;
 int vk_exec_op_quiet(uint32_t op);   // 1: the op neither writes memory nor ends the stretch
+// 1: a reset or report of the samples-passed counter, which leaves the window open (vk_exec.c vk_exec_op_counter_only)
+int vk_exec_op_counter_only(const op_hdr *h);
 // vk_texture.c (REKARINA_TEX_ALIAS): commands that must run at the replay's current position. vk_exec_inline_begin returns
 // the command buffer being recorded after a full barrier (an open pass is ended; *reopen says so), or VK_NULL_HANDLE
 // when this thread is not recording a replay. vk_exec_inline_end begins the pass again when it was open.
@@ -175,16 +177,34 @@ void vk_exec_oq_scan(int on);
 int vk_exec_oq_scan_open(void);
 int vk_exec_oq_scan_draw(void);
 void vk_exec_oq_scan_cut(VkExec *ex);
+// 1 between a samples-passed reset and its report (the count a report hands the game); vk_exec_oq_cut_harms: also a
+// draw of it began a query, so a pass ending now cuts that count into several queries (comment at oq_close)
+int vk_exec_oq_in_segment(void);
+int vk_exec_oq_cut_harms(void);
 void vk_exec_oq_worker(int on);
 void vk_exec_oq_worker_slot(int q);
+void vk_exec_oq_worker_slot_back(int q);   // a slot taken back with vk_exec_oq_worker_pend_take, given back
 int vk_exec_oq_worker_pend_take(void);   // the slot the next draw would begin, taken back (-1: none)
-void vk_exec_oq_worker_close(VkExec *ex);
+void vk_exec_oq_worker_close(VkExec *ex);   // a pass restart inside a chunk: the open query ends, a pending slot stays
+void vk_exec_oq_worker_end(VkExec *ex);     // a reset, a report, the chunk's end: the slot's query ends
 // vk_exec_draw.c: emulated mesh draws are recorded inside the stretches' chunks (REKARINA_PAR_EMU, vk_exec_draw.c
 // vk_exec_par_emu), not ending the stretch.
 int vk_exec_par_emu(void);
+// vk_exec_draw.c: batches of emulated mesh draws inside a chunk (REKARINA_PAR_EMU_BATCH): whether the walk gives each
+// chunk of a stretch with emulated draws two command buffers ahead of its own (vk_exec.c par_try), the chunk's thread
+// hands them over at its start and ends them at its end (vk_exec.c par_run).
+int vk_exec_draw_chunk_emu_on(void);
+void vk_exec_draw_chunk_emu_set(VkCommandBuffer pre0, VkCommandBuffer pre1);
+void vk_exec_draw_chunk_emu_end(void);
+// vk_exec_draw.c: at a samples-passed reset, the indirect mesh draws' count batch of the window made before the reset's
+// draws begin their query (vk_exec_xfer.c reset_counter)
+void vk_exec_mesh_ind_ahead(VkExec *ex);
 // vk_exec_draw.c: forget what the command buffer being recorded has bound (pipeline, sets, dynamic state, vertex
 // buffers): the replay continues in a new one (vk_sync_split).
 void vk_exec_draw_new_cb(void);
+// vk_exec_draw.c: a pipeline and sets of the runtime's own were bound on the compute bind point (vk_exec_xfer.c
+// pred_or_run): the next dispatch binds its pipeline and the texture pool's set again
+void vk_exec_compute_forget(void);
 // vk_exec.c: render pass instances ended so far (vk_exec_pass_end), on the replay thread.
 extern uint64_t vk_exec_pass_ends;
 // vk_exec_draw.c: the command buffers that hold the kernels of a batch of emulated mesh draws get their last barriers

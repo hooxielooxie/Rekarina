@@ -40,6 +40,8 @@ extern "C" {
 #include "vk_fg.h"
 #include "hw_policy.h"
 #include "ui/menu.h"
+
+extern "C" int codec_movie_live(void);   // ns2_codec.c (frame_rate.c's weak one answers 0 where no codec is built)
 }
 
 namespace {
@@ -281,8 +283,18 @@ void fail(const char *what, unsigned r) {
 
 // A failed context creation: generation pauses (the swapchain presents the game's frames alone) and the creation is
 // tried again after 600, 1200, 2400 ... frames, or at once for a new window size; past CTX_TRIES generation is off for
-// the run as before.
+// the run as before. With the PC's own memory short (vk_memory.c vk_mem_pipes_short: nearly full, or the commit short
+// on an integrated GPU) generation is off for the run at once and the window gets a plain swapchain back: a laptop with
+// a built-in GPU on 24 GB of shared memory (2.0.11-rc.29) failed three tries with 4 MB free, each try reaching for the
+// memory the game's own allocations then lacked, and the run ended at a refused descriptor pool.
 void ctx_failed(VkExtent2D ext, unsigned r) {
+    if (vk_mem_pipes_short()) {
+        rt_log("fg: the frame generation context for %ux%u could not be made (%u) with the PC's memory short: frame "
+               "generation off for this run, its swapchain given back", ext.width, ext.height, r);
+        stop_running();
+        F.why = "the PC's memory was too full for frame generation (the fg lines of the log say more)";
+        return;
+    }
     if (++F.ctx_fails >= CTX_TRIES) return fail("the frame generation context", r);
     uint64_t wait = 600ull << (F.ctx_fails - 1);
     F.retry_at = F.calls + wait;
@@ -682,7 +694,9 @@ extern "C" void vk_fg_frame(VkCommandBuffer cb, VkSwapchainKHR sc, VkFormat fmt,
         uint64_t u0 = 0, u1 = 0, bud = 0;
         int ex = 0;
         vk_mem_vram(&u0, &bud, &ex);
-        ffxReturnCode_t r = vk_ffx_fg_create(&F.fg, &d.header);
+        static int test_fail = -1;   // DEBUG-FGCTXFAIL: REKARINA_FG_CTX_FAIL=1, every creation fails (a test of ctx_failed)
+        if (test_fail < 0) test_fail = rt_knob("FG_CTX_FAIL", "0") != 0;
+        ffxReturnCode_t r = test_fail ? (ffxReturnCode_t)FFX_API_RETURN_ERROR_RUNTIME_ERROR : vk_ffx_fg_create(&F.fg, &d.header);
         if (r != FFX_API_RETURN_OK) {
             F.fg = nullptr, F.fg_ext = ext;   // (the size tried: another one is tried at once)
             __atomic_store_n(&F.on, 0, __ATOMIC_RELAXED);
@@ -707,7 +721,9 @@ extern "C" void vk_fg_frame(VkCommandBuffer cb, VkSwapchainKHR sc, VkFormat fmt,
                    depth.height, F.fg_max.width, F.fg_max.height);
         have = 0;
     }
-    int on = have && !menu_is_open();
+    // Off while a movie plays, as DLSS's is (vk_dlssg.c vk_dlssg_frame): the movie moves on with the game's own frames
+    // at 60 (frame_rate.c movie_cap_hz), and generation on had the limit halve them.
+    int on = have && !menu_is_open() && !codec_movie_live();
     __atomic_store_n(&F.on, on, __ATOMIC_RELAXED);
     if (!have) F.no_inputs++;
     else if (!on) F.paused++;

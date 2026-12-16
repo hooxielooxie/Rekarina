@@ -253,6 +253,7 @@
  "oot.compile_failed": "Compiling the game failed (code {code}). Details: {log}",
  "oot.prompts_failed": "Drawing the button prompts failed (code {code}). Details: {log}",
  "oot.shaders_failed": "Preparing the shaders failed (code {code}). Details: {log}",
+ "oot.app_control": "Windows did not let the setup run {file} (Smart App Control or another application control policy, Windows error {code}). Windows Security > App & browser control > Smart App Control decides this; with it on, the game cannot run either.",
  "oot.unstable": "{tool} failed {tries} times, each time in a different way (the last time with code {code}). The same step works on other computers with the same dump, so the memory of this process was damaged while it ran: that is what an unstable computer does, most often a processor or memory overclock (an XMP or EXPO profile too) or a 13th or 14th generation Intel Core i7 or i9 without the BIOS update for its voltage fault. Run the setup again; if it fails again, update the BIOS and try with the memory at its standard speed. Details: {log}",
  "oot.package_failed": "The game folder could not be put together (code {code}). Details: {log}",
  "oot.exe_in_use": "{path} is in use. Close the game and start the setup again.",

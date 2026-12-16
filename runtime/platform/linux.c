@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <malloc.h>
 #include <link.h>
 #include <linux/fs.h>
 #include <linux/futex.h>
@@ -524,7 +525,34 @@ int plat_thread_cache_cores(void) {
     return m && plat_thread_affinity(NULL, m) ? 1 : 0;
 }
 
-uint64_t plat_thread_cycles(void) { return 0; }   // the sections' off-CPU split is Windows only
+// The calling thread's CPU time in ticks of the section clock (host.h sec_clock: the TSC on x86-64), from the kernel's
+// clock of the thread (a system call, a few tenths of a microsecond). Before, 0: the chunk joins' report (vk_exec.c
+// DEBUG-PARSLOW) said every slow chunk ran 0.0 ms on the processor and the rest off it, and the long frames had no
+// SUB_OFFCPU, so a Steam Deck's log could not tell work from preemption or paging. The TSC's rate against the monotonic
+// clock is measured once, over a millisecond (two threads that ask at once both measure; the same value either way).
+uint64_t plat_thread_cycles(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts)) return 0;
+    uint64_t ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+#if defined(__x86_64__)
+    static volatile double per_ns;   // TSC ticks a nanosecond
+    double r = per_ns;
+    if (r <= 0) {
+        struct timespec a, z;
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        uint64_t t0 = __builtin_ia32_rdtsc(), n0 = (uint64_t)a.tv_sec * 1000000000ull + (uint64_t)a.tv_nsec, n1;
+        do {
+            clock_gettime(CLOCK_MONOTONIC, &z);
+            n1 = (uint64_t)z.tv_sec * 1000000000ull + (uint64_t)z.tv_nsec;
+        } while (n1 - n0 < 1000000);
+        r = (double)(__builtin_ia32_rdtsc() - t0) / (double)(n1 - n0);
+        per_ns = r;
+    }
+    return (uint64_t)((double)ns * r);
+#else
+    return ns;   // sec_clock is the ns clock there
+#endif
+}
 int plat_heap_check(uint64_t *at, uint64_t *n) { *at = 0, *n = 0; return 1; }   // DEBUG-HEAPCHECK: not checked here
 
 uint32_t plat_cpu_count(void) {
@@ -558,6 +586,14 @@ uint32_t plat_cpu_fast(uint32_t *slow) {
 }
 
 void plat_thread_background(void) {}   // the scheduler places by load; nothing asked
+
+int plat_cpu_now(void) { return sched_getcpu(); }
+uint64_t plat_process_mask(void) { return 0; }
+// kernel.c unstick_main moves threads on Windows only: Linux's scheduler pulls ready threads to idle processors itself.
+uint64_t plat_thread_unstick(uint32_t tid, int cpu, uint64_t mask) {
+    (void)tid, (void)cpu, (void)mask;
+    return 0;
+}
 
 // The processors of the process's affinity mask (taskset, a launcher's CPU set), every online one when it is unknown.
 uint32_t plat_cpu_usable(void) {
@@ -1453,6 +1489,9 @@ static int bk_keep_open(uint64_t pg, uint64_t *kept, uint64_t *heated) {
     return 0;
 }
 
+_Static_assert(PB_DIRTY == 2, "scan_dirty tests bit 1 of eight pages' bytes at once");
+#define PB_DIRTY8 0x0202020202020202ull
+
 static void scan_dirty(uint64_t at, uint64_t end, uint64_t *pages, uint64_t *got, uint64_t max, int reset) {
     uint64_t t0 = reset ? ds_now() : 0, kept = 0, heated = 0;
     int hot = reset && bk_hot_after > 0 && pcount;
@@ -1460,6 +1499,23 @@ static void scan_dirty(uint64_t at, uint64_t end, uint64_t *pages, uint64_t *got
     uint64_t r0 = 0, rn = 0;   // the run of reported read-write pages closed together
     for (uint64_t a = at; a < end && *got < max; a += PG) {
         uint64_t pg = a / PG;
+        // Eight clean pages at once where pback lines up, as bk_run_end does: a Steam Deck's frame walked 622 MiB of
+        // driver-backed guest memory here one page at a time, most of it not written (a tester's Market, 2.0.11-rc.17:
+        // 275 queries, 1.8 ms a frame with the kernel's scans).
+        if (!(pg & 7) && end - a >= 8 * PG) {
+            uint64_t w;
+            memcpy(&w, pback + pg, 8);
+            if (!(w & PB_DIRTY8)) {
+                if (hot) {   // not written since the last reset: their runs end (never hot pages), as below
+                    uint64_t c;
+                    memcpy(&c, pcount + pg, 8);
+                    if (c) memset(pcount + pg, 0, 8);
+                }
+                bk_close_run(r0, rn), rn = 0;
+                a += 7 * PG;   // and the loop's own step
+                continue;
+            }
+        }
         if (!(pback[pg] & PB_DIRTY)) {
             if (hot && pcount[pg]) pcount[pg] = 0;   // not written since the last reset: its run ends (never a hot page)
             bk_close_run(r0, rn), rn = 0;
@@ -1491,6 +1547,54 @@ static void scan_dirty(uint64_t at, uint64_t end, uint64_t *pages, uint64_t *got
     }
 }
 
+_Static_assert(PB_BACKED == 1, "bk_run_end and plat_mem_backed_any test bit 0 of eight pages' bytes at once");
+#define PB_BACKED8 0x0101010101010101ull
+
+// The end of the run of pages from `at` (below end and PS_LIMIT) that are all driver-backed (backed) or all not, eight
+// pages a step where pback lines up. A Steam Deck's frame asked about 860 MiB (220,000 pages) of guest memory, most of
+// it not backed, one byte at a time (2.0.11-rc.14, a tester's benchmark: 339 queries, 2.7 ms a frame).
+static uint64_t bk_run_end(uint64_t at, uint64_t end, int backed) {
+    uint64_t lim = end < PS_LIMIT ? end : PS_LIMIT;
+    if (at >= lim) return at;
+    uint64_t p0 = at / PG, k = 0, nk = (lim - at + PG - 1) / PG;
+    const uint64_t want = backed ? PB_BACKED8 : 0;
+    while (k < nk) {
+        if (!((p0 + k) & 7) && k + 8 <= nk) {
+            uint64_t w;
+            memcpy(&w, pback + p0 + k, 8);
+            if ((w & PB_BACKED8) == want) {
+                k += 8;
+                continue;
+            }
+        }
+        if (!!(pback[p0 + k] & PB_BACKED) != backed) break;
+        k++;
+    }
+    return at + k * PG;
+}
+
+int plat_mem_backed_any(uint64_t addr, uint64_t n) {
+    if (!pback || !n || addr >= PS_LIMIT) return 0;
+    if (!__atomic_load_n(&nbacked, __ATOMIC_ACQUIRE) && !__atomic_load_n(&bk_hold, __ATOMIC_ACQUIRE)) return 0;
+    uint64_t end = addr + n < PS_LIMIT ? addr + n : PS_LIMIT;
+    int any = 0;
+    bk_spin();
+    if (bk_hold && addr < bk_hi && end > bk_lo) any = 1;
+    for (uint64_t p = addr / PG, e = (end + PG - 1) / PG; !any && p < e;) {
+        if (!(p & 7) && p + 8 <= e) {
+            uint64_t w;
+            memcpy(&w, pback + p, 8);
+            any = (w & PB_BACKED8) != 0;
+            p += 8;
+        } else {
+            any = (pback[p] & PB_BACKED) != 0;
+            p++;
+        }
+    }
+    bk_unspin();
+    return any;
+}
+
 uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset) {
     if (!max || !n) return 0;
     if (ww_fd < 0) return UINT64_MAX;
@@ -1499,9 +1603,11 @@ uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
         uint64_t stop = end;
         int backed = nbacked && at < PS_LIMIT && (pback[at / PG] & PB_BACKED);
         if (nbacked) {   // the run of pages of one kind from `at`
-            uint64_t x = at;
-            while (x < end && x < PS_LIMIT && !!(pback[x / PG] & PB_BACKED) == backed) x += PG;
-            stop = x;
+            stop = bk_run_end(at, end, backed);
+            if (stop == at) {
+                if (at < PS_LIMIT) continue;   // the page changed kind since `backed` was read (a back or unback): again
+                stop = end;                    // past PS_LIMIT: none is backed
+            }
         }
         if (backed) scan_dirty(at, stop, pages, &got, max, reset);
         else if (!scan_written(at, stop, pages, &got, max, reset)) return UINT64_MAX;
@@ -1708,6 +1814,8 @@ static void fault_install(void) {
     sigaction(SIGILL, &sa, NULL);
     sigaction(SIGFPE, &sa, NULL);
 }
+
+uint64_t plat_fault_caller_rva(void) { return ~0ull; }
 
 void plat_mem_access_hook(int (*fn)(uint64_t addr, int kind, uint64_t rva)) {
     exe_lo = plat_exe_base(), exe_hi = (uintptr_t)_end;
@@ -2019,6 +2127,108 @@ int plat_temp_dir(char *out, size_t cap) {
     size_t n = strlen(t);
     while (n > 1 && t[n - 1] == '/') n--;
     return snprintf(out, cap, "%.*s", (int)n, t) < (int)cap;
+}
+
+uintptr_t plat_code_func_start(uintptr_t addr) { (void)addr; return 0; }
+
+// The executable's .eh_frame_hdr (PT_GNU_EH_FRAME): a table of (function start, FDE) pairs sorted by start, both as
+// 32-bit offsets from the header, as lld and ld write it (version 1, the count udata4, the table datarel|sdata4). The
+// function's length is in its FDE, in the pointer format its CIE names ('R').
+static const uint8_t *ct_hdr;
+static const int32_t *ct_tab;
+static size_t ct_n;
+
+static int ct_phdr(struct dl_phdr_info *info, size_t size, void *arg) {
+    (void)size;
+    (void)arg;
+    for (int k = 0; k < info->dlpi_phnum; k++)
+        if (info->dlpi_phdr[k].p_type == PT_GNU_EH_FRAME) {
+            ct_hdr = (const uint8_t *)(info->dlpi_addr + info->dlpi_phdr[k].p_vaddr);
+            break;
+        }
+    return 1;   // the first object is the executable
+}
+
+size_t plat_code_table_init(void) {
+    if (ct_n) return ct_n;
+    dl_iterate_phdr(ct_phdr, NULL);
+    const uint8_t *h = ct_hdr;
+    if (!h || h[0] != 1 || (h[1] & 0x0f) != 0x0b || h[2] != 0x03 || h[3] != 0x3b) return 0;
+    uint32_t n;
+    memcpy(&n, h + 8, 4);
+    ct_tab = (const int32_t *)(h + 12);
+    ct_n = n;
+    return ct_n;
+}
+
+static uint64_t ct_uleb(const uint8_t **p) {   // (an SLEB128 is skipped the same way)
+    uint64_t v = 0;
+    int s = 0;
+    uint8_t b;
+    do {
+        b = *(*p)++;
+        if (s < 64) v |= (uint64_t)(b & 0x7f) << s;
+        s += 7;
+    } while (b & 0x80);
+    return v;
+}
+
+static int ct_size(int enc) {   // bytes of a pointer in DWARF encoding enc; 0 if not one we read
+    switch (enc & 0x0f) {
+    case 0x00: case 0x04: case 0x0c: return 8;
+    case 0x02: case 0x0a: return 2;
+    case 0x03: case 0x0b: return 4;
+    default: return 0;
+    }
+}
+
+// The pointer encoding of fde's CIE ('R' in a "z" augmentation; absptr without one), -1 if unreadable.
+static int ct_fde_enc(const uint8_t *fde) {
+    uint32_t len, cp;
+    memcpy(&len, fde, 4);
+    memcpy(&cp, fde + 4, 4);
+    if (len == 0xffffffffu || !cp) return -1;
+    const uint8_t *cie = fde + 4 - cp, *p = cie + 8;
+    uint8_t ver = *p++;
+    const char *aug = (const char *)p;
+    p += strlen(aug) + 1;
+    if (aug[0] != 'z') return aug[0] ? -1 : 0;
+    ct_uleb(&p);   // code alignment
+    ct_uleb(&p);   // data alignment
+    if (ver == 1) p++;
+    else ct_uleb(&p);   // return address register
+    ct_uleb(&p);        // augmentation data length
+    for (const char *a = aug + 1; *a; a++) {
+        if (*a == 'R') return *p;
+        if (*a == 'L') p++;
+        else if (*a == 'P') {
+            int s = ct_size(*p++);
+            if (!s) return -1;
+            p += s;
+        } else if (*a != 'S' && *a != 'B')
+            return -1;
+    }
+    return 0;
+}
+
+uintptr_t plat_code_table_start(uintptr_t pc) {
+    if (!ct_n) return 0;
+    intptr_t r = (intptr_t)(pc - (uintptr_t)ct_hdr);
+    if (r < INT32_MIN || r > INT32_MAX) return 0;
+    size_t lo = 0, hi = ct_n;   // the first function that starts after pc
+    while (lo < hi) {
+        size_t m = lo + (hi - lo) / 2;
+        if (ct_tab[2 * m] <= r) lo = m + 1;
+        else hi = m;
+    }
+    if (!lo) return 0;
+    uintptr_t start = (uintptr_t)ct_hdr + (intptr_t)ct_tab[2 * (lo - 1)];
+    const uint8_t *fde = ct_hdr + (intptr_t)ct_tab[2 * (lo - 1) + 1];
+    int enc = ct_fde_enc(fde), s = enc < 0 ? 0 : ct_size(enc);
+    if (!s) return 0;
+    uint64_t range = 0;
+    memcpy(&range, fde + 8 + s, (size_t)s);   // pc_range: the format of enc, not applied
+    return pc < start + range ? start : 0;
 }
 
 uintptr_t plat_exe_base(void) {
@@ -2500,6 +2710,34 @@ void plat_process_memory(uint64_t *resident, uint64_t *private_bytes) {
         else if (sscanf(line, "RssAnon: %llu kB", &k) == 1) *private_bytes = (uint64_t)k << 10;
     }
     fclose(f);
+}
+
+// glibc keeps what was freed in its arenas, one per thread that allocated, and gives it back to the system only from
+// the top of the main heap: the entry step's builds on every core leave the driver's compile memory there. A Deck
+// tester's logs, the same 18,049 graphics and 3,256 compute pipelines built every time: 5.4 to 7.3 GB of resident
+// anonymous memory after the entry step from one start to the next (2.0.11-rc.8 to rc.11), and in play with the system
+// at 12.3 of 14.8 GB the kernel swapped 4 GB of it out, the Market at 23 fps. malloc_trim returns every arena's free
+// pages (MADV_DONTNEED), wherever they sit in the heap.
+void plat_heap_trim(uint64_t *gave) {
+    uint64_t r0, p0, r1, p1;
+    plat_process_memory(&r0, &p0);
+    malloc_trim(0);
+    plat_process_memory(&r1, &p1);
+    *gave = p0 > p1 ? p0 - p1 : 0;
+}
+
+// Unknown here: mallinfo2 needs glibc 2.33 and the game is built against 2.31 (the sniper sysroot); mallinfo's int
+// fields wrap past 2 GiB.
+void plat_heaps_committed(uint64_t *own, uint64_t *other, int *n_other) {
+    *own = *other = 0;
+    *n_other = 0;
+}
+
+int plat_private_allocations(uint64_t *base, uint64_t *bytes, uint32_t *regions, int cap, uint64_t split,
+                             uint64_t *total, uint64_t *below, int *n_all) {
+    (void)base, (void)bytes, (void)regions, (void)cap, (void)split;
+    *total = *below = 0, *n_all = 0;
+    return 0;
 }
 
 // Linux overcommits by default, so CommitLimit binds only with vm.overcommit_memory = 2; Committed_AS is what the

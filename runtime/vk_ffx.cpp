@@ -153,6 +153,34 @@ uint64_t listed(const char *want) {
 // library refused FSR 4's context or its dispatch on this device (fsr4_refused).
 int fsr4_refused;
 unsigned create_refused;   // vk_ffx_create_refused
+int create_oom;            // vk_ffx_create_oom
+
+// The library's allocations while a context is made: the device's functions reach it through ffx_gdpa (the backend
+// descriptors' vkDeviceProcAddr, vk_ffx_backend), whose vkAllocateMemory counts the calls and the driver's refusals.
+// FFX_API_RETURN_ERROR_RUNTIME_ERROR is the library's answer for any failure of the runtime under it, an allocation
+// the driver refused or a pipeline it could not build alike: a player's own Linux FSR 4 library failed every context
+// with it on an RX 6800 with 9 of its 15 GB free (2026-12-05), and each failure was taken for want of video memory,
+// so the texture cache gave memory back 13 times for nothing.
+struct { int on, calls, refused; } M;
+PFN_vkAllocateMemory real_alloc;
+VKAPI_ATTR VkResult VKAPI_CALL ffx_alloc(VkDevice d, const VkMemoryAllocateInfo *i, const VkAllocationCallbacks *a,
+                                         VkDeviceMemory *m) {
+    VkResult r = real_alloc(d, i, a, m);
+    if (__atomic_load_n(&M.on, __ATOMIC_RELAXED)) {
+        __atomic_add_fetch(&M.calls, 1, __ATOMIC_RELAXED);
+        if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY)
+            __atomic_add_fetch(&M.refused, 1, __ATOMIC_RELAXED);
+    }
+    return r;
+}
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL ffx_gdpa(VkDevice d, const char *name) {
+    PFN_vkVoidFunction f = vkGetDeviceProcAddr(d, name);
+    if (f && name && !strcmp(name, "vkAllocateMemory")) {
+        __atomic_store_n(&real_alloc, (PFN_vkAllocateMemory)f, __ATOMIC_RELEASE);
+        return (PFN_vkVoidFunction)ffx_alloc;
+    }
+    return f;
+}
 // FSR 4 can run on this device: an AMD card with what it needs, or another one with the Lite model standing in
 // (Windows), or one the Linux FSR 4 library lists FSR 4 for (fsr4up-vk offers its INT8 network to any card with what
 // it takes: vk_device.c fsr4_lite_ready).
@@ -242,9 +270,21 @@ Up *context_for(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh) {
     // said before the library runs: a crash inside it then names the context it was making
     rt_log("ffx: making an FSR context at %ux%u -> %ux%u (%s)", w, h, ow, oh,
            ver ? "the version chosen here" : "the library's choice");
+    __atomic_store_n(&M.calls, 0, __ATOMIC_RELAXED), __atomic_store_n(&M.refused, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&M.on, 1, __ATOMIC_RELEASE);
     ffxReturnCode_t r = A.create(&slot->ctx, &d.header, nullptr);
+    __atomic_store_n(&M.on, 0, __ATOMIC_RELEASE);
     if (r != FFX_API_RETURN_OK) {
-        rt_log("ffx: FSR context creation at %ux%u -> %ux%u failed (%u)", w, h, ow, oh, (unsigned)r);
+        // for want of video memory: the library's own answer, or a runtime error with a refused allocation, or one on
+        // a card within 256 MiB of nine tenths of its budget (a library may allocate past ffx_gdpa)
+        uint64_t used = 0, budget = 0;
+        int exact = 0;
+        const int tight = vk_mem_vram(&used, &budget, &exact) && used + (256ull << 20) > budget - budget / 10;
+        const int calls = __atomic_load_n(&M.calls, __ATOMIC_RELAXED), refused = __atomic_load_n(&M.refused, __ATOMIC_RELAXED);
+        create_oom = r == FFX_API_RETURN_ERROR_MEMORY || (r == FFX_API_RETURN_ERROR_RUNTIME_ERROR && (refused || tight));
+        rt_log("ffx: FSR context creation at %ux%u -> %ux%u failed (%u; the library's allocations %d, the driver refused %d; "
+               "video memory %.0f of %.0f MiB): %s", w, h, ow, oh, (unsigned)r, calls, refused, used / 1048576.0,
+               budget / 1048576.0, create_oom ? "for want of video memory" : "not for want of video memory");
         if (slot->ctx) A.destroy(&slot->ctx, nullptr);   // (a handle a failed creation left)
         slot->ctx = nullptr;
         create_refused = (unsigned)r;
@@ -276,12 +316,12 @@ extern "C" ffxCreateContextDescHeader *vk_ffx_backend(void) {
     static ffxCreateBackendVKDesc_DEPRECATED old;
     old = {};
     old.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK_DEPRECATED;
-    old.vkDevice = c->device, old.vkPhysicalDevice = c->phys, old.vkDeviceProcAddr = vkGetDeviceProcAddr;
+    old.vkDevice = c->device, old.vkPhysicalDevice = c->phys, old.vkDeviceProcAddr = ffx_gdpa;
     if (A.v2) {
         static ffxCreateBackendVKDesc be;
         be = {};
         be.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
-        be.deviceContext = {c->device, c->phys, vkGetDeviceProcAddr};
+        be.deviceContext = {c->device, c->phys, ffx_gdpa};
 #ifndef _WIN32
         // A Linux build of FSR 4 (fsr4-vk, fsr4up-vk) finds the device in the older description only: given the new one
         // alone, its context creation answers FFX_API_RETURN_ERROR_PARAMETER and FSR 4 never ran (an RX 6800 on Mesa,
@@ -428,10 +468,11 @@ extern "C" int vk_ffx_load(void) {
 }
 
 extern "C" unsigned vk_ffx_create_refused(void) { return create_refused; }
+extern "C" int vk_ffx_create_oom(void) { return create_oom; }
 
 extern "C" int vk_ffx_upscale(VkCommandBuffer cb, const VkFfxImage *color, const VkFfxImage *depth, const VkFfxImage *mv,
                               const VkFfxImage *out, float jx, float jy, int reset, float dt_ms, float fov_y) {
-    create_refused = 0;
+    create_refused = 0, create_oom = 0;
     if (!vk_ffx_load()) return 0;
     Up *u = context_for(color->width, color->height, out->width, out->height);
     if (!u) return 0;

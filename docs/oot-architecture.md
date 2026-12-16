@@ -143,6 +143,22 @@ are the latency columns.
   update early and waits for the presenting thread; holding its update start back by that wait takes 0.3-2.8 ms off
   the input latency and costs 2-4 fps. It stays an option: a latency-for-rate trade is not a default.
 
+### The soft write watch (2.0.11-rc.38)
+
+- The lifted code's stores and atomics set a byte per 4 KiB page in a table at a fixed address (`runtime/cpu.h`
+  `RK_MARK`, `RK_WMARK_BASE`); stores relative to SP set none (no pool lies on a stack). Host code that writes guest
+  memory calls `mem_wrote` (`rk_gmemcpy` and `rk_gmemset` in `runtime/host.h`). The mirrors' and the texture checks'
+  write-watch queries read and clear those marks (`runtime/memory.c` `sww_collect`) instead of asking the OS
+  (`GetWriteWatch`; on Linux userfaultfd write protection with `PAGEMAP_SCAN`, which needs Linux 6.7). In the Market
+  the queries took 0.8 ms a frame and take 0.03 ms; the benchmark tour at 1440 gained about 3 % in fps and 4 % in the
+  1 % lows. Frozen regions are off by default with it (`REKARINA_FREEZE_IDLE`).
+- `REKARINA_SOFT_WW=check` runs the OS's watch beside the marks and logs the pages the OS saw written without a mark
+  (`SWWCHECK`), and a trap names the next writer of such a page (`SWWTRAP`, by its address in the exe's map). After the
+  fixes it found, on the benchmark tour, ~300 unmarked pages of 29.8 million reported, all in small shader-code pools
+  without a mirror that nothing in the game's code or the runtime wrote (first touched outside them, by all signs the
+  driver's import of the pool). The OS also reports a page as written at its first touch after a commit, a read too:
+  committed pages are marked (`sww_committed`). `REKARINA_SOFT_WW=0`: the OS's watch.
+
 ### Tried and not kept
 
 - A resolver thread walking the submitted buffers ahead of the replay (shader, pipeline and descriptor resolution as

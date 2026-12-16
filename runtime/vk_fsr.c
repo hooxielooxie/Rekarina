@@ -4,8 +4,9 @@
 // both apply at the next frame.
 //
 // Per frame: EASU reads the source through a view of its own format (the same colour conversion the blit does) and
-// writes an RGBA16F image of the picture's size on the swapchain (all of it, or the part between black bars,
-// gfx_window.c fit_rect); RCAS reads that and writes a second one; a 1:1 blit converts the result into its place in
+// writes an image of the picture's size on the swapchain (all of it, or the part between black bars,
+// gfx_window.c fit_rect); RCAS reads that and writes a second one (work_format: A2B10G10R10 for an 8-bit source, else
+// RGBA16F); a 1:1 blit converts the result into its place in
 // the swapchain image, which the caller left in TRANSFER_DST. The shaders (runtime/shaders/fsr_*.comp)
 // compute AMD's constants from the push constants. Cost: two compute passes over the swapchain size and one copy per
 // present; nothing on the game's draws.
@@ -33,10 +34,19 @@ static struct {
     VkPipelineLayout layout;
     VkPipeline easu, rcas;
     VkSampler sampler;
-    VkImage img[2];                // EASU output, RCAS output
-    VmaAllocation alloc[2];
-    VkImageView view[2];
-    uint32_t w, h;                 // their size
+    // The work images, a set per work format (work_format: 0 A2B10G10R10, 1 RGBA16F). Frame generation's HUD-less
+    // picture and the screen's picture both pass here in one frame, and their formats can differ (an 8-bit picture and a
+    // 16-bit one, 2.0.11-rc.32, a tester's Linux log with DLAA, FSR and frame generation): with one set the images were
+    // made again at every pass, two 40 MiB allocations and a wait for the whole GPU per frame, and the pass recorded first
+    // kept naming images the second one had destroyed before the frame was submitted. The GPU then wrote where they had
+    // been and the device was lost seconds after the hero started to move.
+    struct {
+        VkImage img[2];            // EASU output, RCAS output
+        VmaAllocation alloc[2];
+        VkImageView view[2];
+        uint32_t w, h;             // their size
+        VkFormat work;             // their format (work_format)
+    } set[2];
     VkImageView src_view[SLOTS];   // the source view each slot's last frame read
     int logged;
 } F;
@@ -53,6 +63,61 @@ static VkPipeline make_pipeline(VkCtx *c, const uint32_t *code, size_t size) {
     if (vk_create_compute(c->device, VK_NULL_HANDLE, &ci, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
     vkDestroyShaderModule(c->device, m, NULL);
     return p;
+}
+
+// A copy of a compute shader whose storage images take any format (malloc'd; NULL when out of memory): each OpTypeImage
+// with Sampled 2 gets the format Unknown and the module the capability StorageImageWriteWithoutFormat, which the device
+// has (vk_device.c requires it). EASU's and RCAS's one storage image is write-only (GLSL writeonly: NonReadable), so
+// one pipeline writes the RGBA16F work images and the A2B10G10R10 ones alike (work_format).
+static uint32_t *spv_write_any(const uint32_t *code, size_t size, size_t *out_size) {
+    size_t n = size / 4;
+    uint32_t *o = malloc(size + 8);
+    if (!o || n < 5) { free(o); return NULL; }
+    memcpy(o, code, 5 * 4);
+    size_t k = 5;
+    int cap = 0;
+    for (size_t i = 5; i < n;) {
+        uint32_t wc = code[i] >> 16, op = code[i] & 0xffff;
+        if (!wc || i + wc > n) { free(o); return NULL; }
+        memcpy(o + k, code + i, wc * 4);
+        if (op == 25 && wc >= 9 && o[k + 7] == 2) o[k + 8] = 0;              // OpTypeImage, a storage image: Unknown
+        k += wc;
+        if (op == 17 && !cap) o[k++] = (2u << 16) | 17, o[k++] = 56, cap = 1;   // OpCapability StorageImageWriteWithoutFormat
+        i += wc;
+    }
+    *out_size = k * 4;
+    return o;
+}
+
+// The work images' format for a source of format src. An 8-bit UNORM source (the game's SDR picture; its values are
+// display-encoded, the view converts nothing) fits A2B10G10R10: its 10-bit steps are finer than the 8 bits the picture
+// and the swapchain hold, and EASU's and RCAS's results stay within the source's range (their deringing), so the
+// picture is the same while each pass moves half the bytes of RGBA16F (two writes and two reads of the window's size a
+// frame: 59 MB less at 2560x1440, 133 MB at 3840x2160; the bandwidth weak cards run short of). Any other source (HDR's
+// RGBA16F or 10-bit PQ) keeps RGBA16F. REKARINA_FSR_WORK=16f (a test knob, live: an input script's SET compares both
+// on one paused picture) keeps RGBA16F for every source.
+static VkFormat work_format(VkCtx *c, VkFormat src) {
+    static int narrow = -1, can = -1;
+    static unsigned seen = ~0u;
+    if (can < 0) {
+        VkFormatProperties fp;
+        vkGetPhysicalDeviceFormatProperties(c->phys, VK_FORMAT_A2B10G10R10_UNORM_PACK32, &fp);
+        const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                          VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT;
+        can = (fp.optimalTilingFeatures & need) == need;
+    }
+    if (cfg_version() != seen) {
+        seen = cfg_version();
+        const char *k = cfg_get("REKARINA_FSR_WORK");
+        int was = narrow;
+        narrow = can && !(k && !strcmp(k, "16f"));
+        if (narrow != was)
+            rt_log("vk: FSR's work images for an 8-bit picture: %s (REKARINA_FSR_WORK%s)",
+                   narrow ? "A2B10G10R10, half the bytes of RGBA16F" : can ? "RGBA16F" : "RGBA16F (the card cannot store A2B10G10R10)",
+                   k && !strcmp(k, "16f") ? "=16f" : "");
+    }
+    return narrow && (src == VK_FORMAT_R8G8B8A8_UNORM || src == VK_FORMAT_B8G8R8A8_UNORM)
+               ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R16G16B16A16_SFLOAT;
 }
 
 static int init(VkCtx *c) {
@@ -80,9 +145,16 @@ static int init(VkCtx *c) {
                               .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = 0};
     if (vkCreateDescriptorSetLayout(c->device, &dci, NULL, &F.dsl) != VK_SUCCESS ||
         vkCreatePipelineLayout(c->device, &li, NULL, &F.layout) != VK_SUCCESS ||
-        vkCreateSampler(c->device, &si, NULL, &F.sampler) != VK_SUCCESS ||
-        !(F.easu = make_pipeline(c, fsr_easu_spv, sizeof fsr_easu_spv)) ||
-        !(F.rcas = make_pipeline(c, fsr_rcas_spv, sizeof fsr_rcas_spv))) {
+        vkCreateSampler(c->device, &si, NULL, &F.sampler) != VK_SUCCESS) {
+        rt_log("vk: FSR off: its pipelines could not be created; the present scales bilinearly");
+        return 0;
+    }
+    size_t es = 0, rs = 0;
+    uint32_t *e = spv_write_any(fsr_easu_spv, sizeof fsr_easu_spv, &es), *r = spv_write_any(fsr_rcas_spv, sizeof fsr_rcas_spv, &rs);
+    F.easu = e ? make_pipeline(c, e, es) : VK_NULL_HANDLE;
+    F.rcas = r ? make_pipeline(c, r, rs) : VK_NULL_HANDLE;
+    free(e), free(r);
+    if (!F.easu || !F.rcas) {
         rt_log("vk: FSR off: its pipelines could not be created; the present scales bilinearly");
         return 0;
     }
@@ -90,48 +162,60 @@ static int init(VkCtx *c) {
     return F.ok = 1;
 }
 
-static void free_images(VkCtx *c) {
+static void free_set(VkCtx *c, int k) {
     for (int i = 0; i < 2; i++) {
-        if (F.view[i]) vkDestroyImageView(c->device, F.view[i], NULL);
-        if (F.img[i]) vmaDestroyImage(c->vma, F.img[i], F.alloc[i]);
-        F.view[i] = VK_NULL_HANDLE;
-        F.img[i] = VK_NULL_HANDLE;
+        if (F.set[k].view[i]) vkDestroyImageView(c->device, F.set[k].view[i], NULL);
+        if (F.set[k].img[i]) vmaDestroyImage(c->vma, F.set[k].img[i], F.set[k].alloc[i]);
+        F.set[k].view[i] = VK_NULL_HANDLE;
+        F.set[k].img[i] = VK_NULL_HANDLE;
     }
-    F.w = F.h = 0;
+    F.set[k].w = F.set[k].h = 0;
 }
 
-static int ensure_images(VkCtx *c, uint32_t w, uint32_t h) {
-    if (F.img[0] && F.w == w && F.h == h) return 1;
-    // A swapchain size change: earlier presents may still read the old images. vkDeviceWaitIdle needs every queue
-    // externally synchronized, so it holds the queue lock like a submission.
-    vk_queue_lock();
-    vkDeviceWaitIdle(c->device);
-    vk_queue_unlock();
-    free_images(c);
+// The set for format f at w x h, made when missing or of another size; NULL when it cannot be made.
+static __typeof__(F.set[0]) *ensure_images(VkCtx *c, uint32_t w, uint32_t h, VkFormat f) {
+    int k = f == VK_FORMAT_R16G16B16A16_SFLOAT;
+    __typeof__(F.set[0]) *t = &F.set[k];
+    if (t->img[0] && t->w == w && t->h == h && t->work == f) return t;
+    // A swapchain size change (or the picture's format: HDR on or off): earlier presents may still read the old images.
+    // vkDeviceWaitIdle needs every queue externally synchronized, so it holds the queue lock like a submission. The frame
+    // being recorded names no image of this set: its passes all have the same size, and the other format has its own set.
+    if (t->img[0]) {
+        vk_queue_lock();
+        vkDeviceWaitIdle(c->device);
+        vk_queue_unlock();
+        free_set(c, k);
+    }
     for (int i = 0; i < 2; i++) {
         VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
-                                .format = VK_FORMAT_R16G16B16A16_SFLOAT, .extent = {w, h, 1}, .mipLevels = 1,
+                                .format = f, .extent = {w, h, 1}, .mipLevels = 1,
                                 .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
                                 .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, .priority = VK_PRIO_FRAME};
-        if (vmaCreateImage(c->vma, &ci, &ai, &F.img[i], &F.alloc[i], NULL) != VK_SUCCESS) {
-            F.img[i] = VK_NULL_HANDLE;
-            free_images(c);
-            return 0;
+        if (vmaCreateImage(c->vma, &ci, &ai, &t->img[i], &t->alloc[i], NULL) != VK_SUCCESS) {
+            t->img[i] = VK_NULL_HANDLE;
+            free_set(c, k);
+            return NULL;
         }
-        VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = F.img[i],
-                                    .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+        VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = t->img[i],
+                                    .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = f,
                                     .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-        if (vkCreateImageView(c->device, &vi, NULL, &F.view[i]) != VK_SUCCESS) {
-            F.view[i] = VK_NULL_HANDLE;
-            free_images(c);
-            return 0;
+        if (vkCreateImageView(c->device, &vi, NULL, &t->view[i]) != VK_SUCCESS) {
+            t->view[i] = VK_NULL_HANDLE;
+            free_set(c, k);
+            return NULL;
         }
     }
-    F.w = w;
-    F.h = h;
-    return 1;
+    t->w = w;
+    t->h = h;
+    t->work = f;
+    {   // DEBUG-FSRSETS: how often the work images are made (each time after the first per format: a size change)
+        static int made;
+        if (++made <= 8)
+            rt_log("vk: FSR's work images made at %ux%u, format %d (%d so far)", w, h, (int)f, made);
+    }
+    return t;
 }
 
 static void barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, VkImageLayout to, VkPipelineStageFlags2 ss,
@@ -174,7 +258,8 @@ int vk_fsr_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, 
     if (strcmp(cfg_value("REKARINA_UPSCALER"), "fsr") || ((dw <= (uint32_t)cw && dh <= (uint32_t)ch) && !rcas_only) || !fmt) return 0;
     VkCtx *c = vk_ctx();
     if (!F.tried) init(c);
-    if (!F.ok || !ensure_images(c, dw, dh)) return 0;
+    __typeof__(F.set[0]) *t = F.ok ? ensure_images(c, dw, dh, work_format(c, fmt)) : NULL;
+    if (!t) return 0;
     slot %= SLOTS;
     if (F.src_view[slot]) vkDestroyImageView(c->device, F.src_view[slot], NULL);
     VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = src,
@@ -199,38 +284,38 @@ int vk_fsr_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, 
     barrier(cb, src, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
             VK_ACCESS_2_MEMORY_WRITE_BIT, CS, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     for (int i = 0; i < 2; i++)
-        barrier(cb, F.img[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, CS | XF, 0, CS,
+        barrier(cb, t->img[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, CS | XF, 0, CS,
                 VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     uint32_t gx = (dw + 15) / 16, gy = (dh + 15) / 16;
     if (rcas_only) {
         // A picture of the window's size from DLSS: RCAS alone, at the slider's strength (vk_dlaa_sharpens). 2: no scaling
         // happened, for the overlay. RCAS's stops: 0 the strongest, each stop halves it.
         float pc[8] = {(float)dw, (float)dh, (float)(100 - sharp) / 50.0f, 0, 0, 0, 0, 0};
-        bind_pass(cb, F.rcas, F.src_view[slot], F.view[1], pc);
+        bind_pass(cb, F.rcas, F.src_view[slot], t->view[1], pc);
         vkCmdDispatch(cb, gx, gy, 1);
-        barrier(cb, F.img[1], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, CS, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        barrier(cb, t->img[1], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, CS, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                 XF, VK_ACCESS_2_TRANSFER_READ_BIT);
         barrier(cb, src, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, CS, 0, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
         VkImageBlit r1 = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                           .srcOffsets = {{0, 0, 0}, {(int)dw, (int)dh, 1}},
                           .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                           .dstOffsets = {{out[0], out[1], 0}, {out[0] + (int)dw, out[1] + (int)dh, 1}}};
-        vkCmdBlitImage(cb, F.img[1], VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r1, VK_FILTER_NEAREST);
+        vkCmdBlitImage(cb, t->img[1], VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r1, VK_FILTER_NEAREST);
         return 2;
     }
     float easu[8] = {(float)cw, (float)ch, (float)sw, (float)sh, (float)dw, (float)dh, (float)crop[0], (float)crop[1]};
-    bind_pass(cb, F.easu, F.src_view[slot], F.view[0], easu);
+    bind_pass(cb, F.easu, F.src_view[slot], t->view[0], easu);
     vkCmdDispatch(cb, gx, gy, 1);
     int last = 0;
     if (sharp > 0) {
-        barrier(cb, F.img[0], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, CS, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        barrier(cb, t->img[0], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, CS, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                 CS, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         float rcas[8] = {(float)dw, (float)dh, (float)(100 - sharp) / 50.0f, 0, 0, 0, 0, 0};
-        bind_pass(cb, F.rcas, F.view[0], F.view[1], rcas);
+        bind_pass(cb, F.rcas, t->view[0], t->view[1], rcas);
         vkCmdDispatch(cb, gx, gy, 1);
         last = 1;
     }
-    barrier(cb, F.img[last], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, CS, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+    barrier(cb, t->img[last], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, CS, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
             XF, VK_ACCESS_2_TRANSFER_READ_BIT);
     // later submissions that write the source wait for the compute read
     barrier(cb, src, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, CS, 0, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
@@ -238,7 +323,7 @@ int vk_fsr_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, 
                           .srcOffsets = {{0, 0, 0}, {(int)dw, (int)dh, 1}},
                           .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                           .dstOffsets = {{out[0], out[1], 0}, {out[0] + (int)dw, out[1] + (int)dh, 1}}};
-    vkCmdBlitImage(cb, F.img[last], VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region,
+    vkCmdBlitImage(cb, t->img[last], VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region,
                    VK_FILTER_NEAREST);
     return 1;
 }
@@ -606,7 +691,7 @@ void vk_fsr_release(void) {
         memset(&S, 0, sizeof S);
     }
     if (!c || !F.tried) return;
-    free_images(c);
+    for (int k = 0; k < 2; k++) free_set(c, k);
     for (int i = 0; i < SLOTS; i++)
         if (F.src_view[i]) vkDestroyImageView(c->device, F.src_view[i], NULL);
     if (F.easu) vkDestroyPipeline(c->device, F.easu, NULL);

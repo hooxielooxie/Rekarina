@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "memeq.h"
 #include "cfg.h"
 #include "host.h"
 #include "hw_policy.h"
@@ -72,8 +73,13 @@ static void warn_once(int key, const char *fmt, ...) {
 // first of each kind in a frame gets a log line naming the program, at most 400 in a session. A frame where the
 // game's grass or its culling dispatch is left out shows the grass missing: these lines say which frames.
 enum { LO_MESH_SHADER, LO_MESH_PIPE, LO_CS_SHADER, LO_CS_PIPE, LO_N };
+// Scene draws left out so far while their shader or pipeline is made (mesh and geometry draws here, the others at
+// "a background worker is building it" below): the arrival hold stays while a frame it holds leaves any out
+// (vk_arrive.c), so the first picture shown has the place's road and rocks.
+volatile uint64_t vk_exec_draws_building;
 static void left_out(int kind, uint64_t prog, const GfxShader *sh) {
     perf_count(kind <= LO_MESH_PIPE ? PERF_CNT_MESH_SKIP : PERF_CNT_CS_SKIP);
+    if (kind <= LO_MESH_PIPE) __atomic_add_fetch(&vk_exec_draws_building, 1, __ATOMIC_RELAXED);
     static volatile uint64_t last[LO_N];
     static volatile int32_t logs;
     uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
@@ -317,7 +323,9 @@ static void cb_done(void *arg) {   // completion thread
 // this thread last compared (RS.body) are another chunk's, changed by bind ops this thread never ran. Without the bump
 // the chunk's first draw took them for current and left them stale, and a later draw whose slots equalled the stale
 // ones skipped its build and drew with the first draw's sets: another object's textures and uniforms for that draw.
-void vk_exec_draw_new_cb(void) { memset(&B, 0, sizeof B); vk_exec_slot_cache_drop(); bind_gen++; }
+static void chunk_ring_reset(void);
+void vk_exec_draw_new_cb(void) { memset(&B, 0, sizeof B); vk_exec_slot_cache_drop(); bind_gen++; chunk_ring_reset(); }
+void vk_exec_compute_forget(void) { B.pipe[1] = VK_NULL_HANDLE, B.pool_layout[1] = VK_NULL_HANDLE; }
 
 static void dummies_init(void);
 static void limits_init(void);
@@ -886,7 +894,7 @@ void vk_watchin_draw(VkExec *ex, const GfxShader *vs, const GfxShader *fs) {   /
     if (!watchin_on() || !fs) return;
 #ifdef GAME_NS2
     unsigned long long f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
-    if (f < win_lo || f > win_hi || memcmp(gfx_shader_input_id(fs), win_fs, 8)) return;
+    if (f < win_lo || f > win_hi || rk_neq(gfx_shader_input_id(fs), win_fs, 8)) return;
     watchbuf_draw(ex, f);
     for (int st = 0; st < 2; st++) {   // the vertex stage's textures (logged as slot 100 + n, whole) and the fragment stage's
     const GfxShader *sh = st ? fs : vs;
@@ -1335,7 +1343,7 @@ void vk_exec_views_adopt(const VkTexImage *img, VkViewsAhead *va) {
         VkImageViewUsageCreateInfo use;
         memcpy(&made, va->key[w], sizeof made);
         made.serial = img->serial;   // the record's serial is given when the image is taken
-        if (!ahead_setup(img, w, &k, &ci, &use) || memcmp(&k, &made, sizeof k) || nvn_hm_get(&view_of, &k)) continue;
+        if (!ahead_setup(img, w, &k, &ci, &use) || rk_neq(&k, &made, sizeof k) || nvn_hm_get(&view_of, &k)) continue;
         view_cache_put(img, &k, va->view[w]);
         va->view[w] = VK_NULL_HANDLE;
         __atomic_fetch_add(&n_views_adopted, 1, __ATOMIC_RELAXED);
@@ -1681,7 +1689,7 @@ static const GfxShader *shader_for(VkExec *ex, int st, int *present, int *pendin
         set = shader_tab[(h ^ h >> 29) & (SHADER_SETS - 1)];
         for (int w = 0; w < SHADER_WAYS && set[w].used; w++) {
             ShaderEnt *e = &set[w];
-            if (e->serial != serial || e->stage != stk || memcmp(&e->a, &a, sizeof a)) continue;
+            if (e->serial != serial || e->stage != stk || rk_neq(&e->a, &a, sizeof a)) continue;
             if (w) {   // to the front
                 ShaderEnt hit = *e;
                 memmove(&set[1], &set[0], w * sizeof *set);
@@ -1738,7 +1746,11 @@ static VkDescriptorBufferInfo zero_info(uint64_t max) {
 // banks) and sampled textures while no image is in the feedback layout and DLSS swaps no light target. Not kept:
 // storage buffers and images (they note their writes), a range copied into transient memory (RS.volatile_), per-object
 // motion's overrides. A hit repeats the census count and takes no texture lock.
-// check: every hit is resolved again and compared; a difference stops the run.
+// Off by default. Measured 2026-12-09 (ABBA of the benchmark tour on the RTX 5070): with a 4 GB card's settings (1080
+// DLSS Quality, quarter textures, a 3370 MiB budget) the chunk threads waited for the texture lock 170 times a frame,
+// mostly in the lookups a hit skips, and 63 with the cache (the replay's waits 0.30 -> 0.13 ms a frame), +0.8 % fps; in
+// base mode, where the lock is seldom contended, -1.1 % fps (the stamp and the stores cost more than the hits save).
+// 1 turns it on; check: every hit is resolved again and compared; a difference stops the run (slot_cache_moved).
 typedef struct { uint64_t stamp, h; uint16_t type; uint8_t separate; VkDescriptorImageInfo out; } ScTex;
 typedef struct { uint64_t stamp, addr, size; VkDescriptorBufferInfo out; int cls, use; uint64_t n; } ScBuf;
 static _Thread_local struct {
@@ -1759,12 +1771,31 @@ static int slot_cache_on(void) {
 }
 
 // The stamp of this build's generations; a change of any makes every kept descriptor stale.
+static void slot_cache_key(const VkExec *ex, uint64_t k[4]) {
+    k[0] = (uint64_t)vk_texture_slots_gen() << 32 | vk_texture_epoch(), k[1] = vk_sampler_gen();
+    k[2] = vk_mem_gen() + vk_usnap_gen(), k[3] = (uint64_t)(uintptr_t)ex->cb ^ ex->fence << 1;
+}
+static _Thread_local uint64_t sc_raced;   // check mode: differences after a generation moved during the draw
 static void slot_cache_stamp(const VkExec *ex) {
-    uint64_t k[4] = {(uint64_t)vk_texture_slots_gen() << 32 | vk_texture_epoch(), vk_sampler_gen(), vk_mem_gen() + vk_usnap_gen(),
-                     (uint64_t)(uintptr_t)ex->cb ^ ex->fence << 1};
-    if (memcmp(k, SC.key, sizeof k)) memcpy(SC.key, k, sizeof k), SC.stamp++;
+    uint64_t k[4];
+    slot_cache_key(ex, k);
+    if (rk_neq(k, SC.key, sizeof k)) memcpy(SC.key, k, sizeof k), SC.stamp++;
     if (!((SC.hits + SC.misses + 1) & 0x3fffff))
-        rt_log("vk_exec: slot descriptors: %llu taken again, %llu made", (unsigned long long)SC.hits, (unsigned long long)SC.misses);
+        rt_log("vk_exec: slot descriptors: %llu taken again, %llu made%s", (unsigned long long)SC.hits,
+               (unsigned long long)SC.misses, SC.on == 2 && sc_raced ? " (check: some differed after a generation moved)" : "");
+}
+
+// Check mode: whether a generation moved since this draw's stamp. Another thread can move one while the draw binds:
+// a chunk of a draw stretch that binds a range a shader writes drops the snapshot's copy of it (bind_range,
+// vk_usnap_drop), and a lookup after that gives the pool's buffer where one before it gave the copy. Without the cache
+// the binding takes whichever the lookup meets at that moment as well, so such a difference is counted, not fatal;
+// one with every generation as the stamp saw it is a descriptor the stamp failed to cover.
+static int slot_cache_moved(const VkExec *ex) {
+    uint64_t k[4];
+    slot_cache_key(ex, k);
+    if (!rk_neq(k, SC.key, sizeof k)) return 0;
+    if (!sc_raced++) rt_log("vk_exec: slot descriptor check: a kept descriptor differed after a generation moved during the draw (counted, not an error)");
+    return 1;
 }
 
 static void vk_exec_slot_cache_drop(void) { SC.stamp++; }
@@ -1890,8 +1921,8 @@ static VkDescriptorBufferInfo c0_info(VkExec *ex, int st) {
 #ifdef GAME_NS2
     if (st == NVN_STAGE_TS || st == NVN_STAGE_MS) dim0 = c0_mesh_first;   // the mesh draw's first workgroup
 #endif
-    int same = B.c0_valid[k] && !memcmp(pin->ssbo, ex->ssbo[st], sizeof pin->ssbo) && pin->dim[0] == dim0 &&
-               (cs ? !memcmp(pin->ubo, ex->ubo[st], sizeof pin->ubo) && pin->dim[1] == c0_dim[1] && pin->dim[2] == c0_dim[2]
+    int same = B.c0_valid[k] && !rk_neq(pin->ssbo, ex->ssbo[st], sizeof pin->ssbo) && pin->dim[0] == dim0 &&
+               (cs ? !rk_neq(pin->ubo, ex->ubo[st], sizeof pin->ubo) && pin->dim[1] == c0_dim[1] && pin->dim[2] == c0_dim[2]
                    : pin->binst == c0_binst);
     if (same) return (VkDescriptorBufferInfo){B.c0_buf[k], B.c0_off[k], VK_C0_BYTES};
     return c0_refill(ex, st, k, pin, cs, dim0);
@@ -1910,7 +1941,7 @@ static __attribute__((noinline)) VkDescriptorBufferInfo c0_refill(VkExec *ex, in
 #ifdef GAME_NS2
     if (st == NVN_STAGE_TS || st == NVN_STAGE_MS) memcpy(tmp + VK_C0_MESH_FIRST, &c0_mesh_first, 4);
 #endif
-    if (!B.c0_valid[k] || memcmp(tmp, B.c0[k], VK_C0_BYTES)) {
+    if (!B.c0_valid[k] || rk_neq(tmp, B.c0[k], VK_C0_BYTES)) {
         memcpy(scratch(ex, VK_C0_BYTES, &B.c0_buf[k], &B.c0_off[k]), tmp, VK_C0_BYTES);
         memcpy(B.c0[k], tmp, VK_C0_BYTES);
         B.c0_valid[k] = 1;
@@ -2116,6 +2147,13 @@ typedef struct GmemBuf {
     uint8_t *map;
     uint64_t cap;                        // bytes
     uint32_t *nz, nnz, nzcap;
+    // the host-read marks of its table (gmem_marks_buf): GMEM_MARK_PIECES words per entry in system memory, their
+    // device address
+    VkBuffer mk;
+    VmaAllocation mk_alloc;
+    uint32_t *mk_map;
+    VkDeviceAddress mk_addr;
+    int mk_failed;
 } GmemBuf;
 static PlatMutex gmem_free_lock = PLAT_MUTEX_INIT;
 static GmemBuf *gmem_free;               // kept buffers (gmem_unref, any thread)
@@ -2127,6 +2165,8 @@ typedef struct GmemSnap {                // one table: its buffer, and its entri
     struct GmemSnap *next;               // in gmem_snap_free
     uint64_t gen;
     int n;
+    int marks;                           // its host-memory entries carry read marks (gmem_read_marks)
+    uint32_t rep[GMEM_ENTRIES / 32];     // with marks: the entries already reported once (gmem_read_marks)
     volatile int32_t refs;               // the current table's own reference, plus one per submission using it
     GmemBuf *gb;
     uint64_t tbytes;                     // the entries and the index
@@ -2134,6 +2174,10 @@ typedef struct GmemSnap {                // one table: its buffer, and its entri
     VkMemGmemEnt e[GMEM_ENTRIES];
 } GmemSnap;
 typedef struct { uint32_t slot; GmemSnap *snap; VkBuffer sbuf; VkDeviceSize soff; } GmemUse;
+// DEBUG-GMEMFAULT: the tables a submission may still read (built, refs not yet 0), for the lost device's report
+// (vk_exec_gmem_fault); under gmem_free_lock. Beyond GMEM_LIVE_N at once the newest go unlisted.
+#define GMEM_LIVE_N 64
+static GmemSnap *gmem_live[GMEM_LIVE_N];
 typedef struct { int n, cap; GmemUse *v; uint64_t fence; } GmemPend;   // the tables and logs of one submission, read at its fence
 
 static struct {
@@ -2149,17 +2193,47 @@ static struct {
     uint64_t logs, writes, dev_writes, full;   // statistics (completion thread for writes)
 } GM;
 
+// On a card of 9.5 GiB or more (no memory of its own: vk_mem_own_flag) the tables came from VMA's own blocks of
+// host-visible video memory, and VMA gave a block back once it went empty and made a new one at the next growth: in the
+// benchmark tour the replay thread made 2 to 5 blocks of 16 MiB at arrivals, 4 to 17 ms each, one of them a 42 ms frame
+// in the village (RTX 5070, 2.0.11-rc.41, scratch n58 la3). A pool of their own keeps GMEM_POOL_MIN blocks from the
+// first table on, made while the game loads. REKARINA_GMEM_POOL=0: VMA's own blocks, as before.
+#define GMEM_POOL_BLOCK (32ull << 20)
+#define GMEM_POOL_MIN 3
+static VmaPool gmem_pool_for(const VkBufferCreateInfo *bi, const VmaAllocationCreateInfo *ai) {   // replay thread
+    static int state;   // 0 not tried yet, 1 made, -1 none
+    static VmaPool pool;
+    if (state) return state > 0 ? pool : NULL;
+    if (vk_mem_own_flag() || !rt_knob("GMEM_POOL", "1")) return state = -1, NULL;
+    VkCtx *c = vk_ctx();
+    uint32_t t;
+    VmaPoolCreateInfo pi = {.blockSize = GMEM_POOL_BLOCK, .minBlockCount = GMEM_POOL_MIN};
+    if (vmaFindMemoryTypeIndexForBufferInfo(c->vma, bi, ai, &t) != VK_SUCCESS ||
+        (pi.memoryTypeIndex = t, vmaCreatePool(c->vma, &pi, &pool)) != VK_SUCCESS) {
+        rt_log("vk: the global memory pool tables' own VMA pool could not be made: VMA's own blocks (REKARINA_GMEM_POOL)");
+        return state = -1, NULL;
+    }
+    rt_log("vk: the global memory pool tables have a VMA pool of their own in memory type %u: %d blocks of %llu MiB "
+           "kept (REKARINA_GMEM_POOL)", t, GMEM_POOL_MIN, (unsigned long long)(GMEM_POOL_BLOCK >> 20));
+    state = 1;
+    return pool;
+}
+
 // A mapped storage buffer, device-local where the device has host-visible VRAM, else in host memory. *where: which.
 static VkBuffer gmem_buffer(VkDeviceSize size, VmaAllocation *a, uint8_t **map, const char **where) {
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
                              .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
-                                  .flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
+                                  .flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                                           (size >= (1u << 20) ? vk_mem_own_flag() : 0),
                                   .requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT};
     VmaAllocationInfo info;
     VkBuffer b = VK_NULL_HANDLE;
     VmaAllocator vma = vk_ctx()->vma;
-    if (vmaCreateBuffer(vma, &bi, &ai, &b, a, &info) != VK_SUCCESS) return VK_NULL_HANDLE;
+    VmaAllocationCreateInfo pai = ai;
+    pai.pool = size <= GMEM_POOL_BLOCK / 2 ? gmem_pool_for(&bi, &ai) : NULL;
+    if ((!pai.pool || vmaCreateBuffer(vma, &bi, &pai, &b, a, &info) != VK_SUCCESS) &&
+        vmaCreateBuffer(vma, &bi, &ai, &b, a, &info) != VK_SUCCESS) return VK_NULL_HANDLE;
     if (!info.pMappedData) {
         vmaDestroyBuffer(vma, b, *a);
         return VK_NULL_HANDLE;
@@ -2171,6 +2245,48 @@ static VkBuffer gmem_buffer(VkDeviceSize size, VmaAllocation *a, uint8_t **map, 
     return b;
 }
 
+// Host-read marks (spv_gmem_cache.c "Host-read marks", vk_memory.c "Mirrors for loads from host memory"): each table
+// buffer has GMEM_MARK_PIECES words per entry in system memory, host-cached, one per 64 KiB piece of the entry's range,
+// which a kernel's load helper sets through their device address (the entry's words 6 and 7 name the first) when it
+// reads that piece in host memory (1 MiB for the 8,192 entries). Read on the completion thread
+// (gmem_read_marks) from cached memory: the table itself lies in video memory, where the CPU's reads cross PCIe one by
+// one. Made at the buffer's first table; none (no marks) when it cannot be.
+#define GMEM_MARK_PIECES 32   // an entry in host memory spans 2 MiB at most (the table's split): 32 pieces of 64 KiB
+static int gmem_marks_buf(GmemBuf *gb) {
+    if (gb->mk_map) return 1;
+    if (gb->mk_failed) return 0;
+    VkCtx *c = vk_ctx();
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = GMEM_ENTRIES * GMEM_MARK_PIECES * 4,
+                             .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT};
+    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                                  .flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT,
+                                  .requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                  .preferredFlags = VK_MEMORY_PROPERTY_HOST_CACHED_BIT};
+    VmaAllocationInfo info;
+    static PFN_vkGetBufferDeviceAddress bda;
+    if (!bda) bda = (PFN_vkGetBufferDeviceAddress)vkGetDeviceProcAddr(c->device, "vkGetBufferDeviceAddress");
+    if (!c->has_buffer_device_address || !bda ||
+        vmaCreateBuffer(c->vma, &bi, &ai, &gb->mk, &gb->mk_alloc, &info) != VK_SUCCESS || !info.pMappedData) {
+        if (gb->mk) vmaDestroyBuffer(c->vma, gb->mk, gb->mk_alloc);
+        gb->mk = VK_NULL_HANDLE, gb->mk_alloc = NULL, gb->mk_failed = 1;
+        static int said;
+        if (!said++) rt_log("vk: the global memory table's read marks could not be allocated: loads from host memory stay there");
+        return 0;
+    }
+    VkBufferDeviceAddressInfo ba = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = gb->mk};
+    gb->mk_addr = bda(c->device, &ba);
+    gb->mk_map = info.pMappedData;
+    return 1;
+}
+
+static void gmem_buf_destroy(GmemBuf *gb) {
+    VmaAllocator vma = vk_ctx()->vma;
+    vmaDestroyBuffer(vma, gb->buf, gb->alloc);
+    if (gb->mk) vmaDestroyBuffer(vma, gb->mk, gb->mk_alloc);
+    free(gb->nz);
+    free(gb);
+}
+
 static void gmem_unref(GmemSnap *s) {
     if (!s || __atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL)) return;
     GmemBuf *gb = s->gb;
@@ -2179,15 +2295,50 @@ static void gmem_unref(GmemSnap *s) {
         if (gmem_nfree < 8) gb->next = gmem_free, gmem_free = gb, gmem_nfree++, gb = NULL;
         plat_mutex_unlock(&gmem_free_lock);
     }
-    if (gb) {
-        vmaDestroyBuffer(vk_ctx()->vma, gb->buf, gb->alloc);
-        free(gb->nz);
-        free(gb);
-    }
+    if (gb) gmem_buf_destroy(gb);
     plat_mutex_lock(&gmem_free_lock);
+    for (int i = 0; i < GMEM_LIVE_N; i++)   // DEBUG-GMEMFAULT
+        if (gmem_live[i] == s) gmem_live[i] = NULL;
     if (gmem_snap_nfree < 8) s->next = gmem_snap_free, gmem_snap_free = s, gmem_snap_nfree++, s = NULL;
     plat_mutex_unlock(&gmem_free_lock);
     free(s);
+}
+
+// DEBUG-GMEMFAULT: a lost device's fault address against the pool tables still in use. An entry whose range lands on
+// the address names the guest range a shader reached it through (its pool buffer gone, or a delta that was never right);
+// a guest address below an entry, in the entry's first 2 MiB chunk, that its delta moves onto the address would get
+// there only through an index word naming that entry, since the shaders test only the end of the entry they find
+// (translator patch 0017, GlobalToStorage.TryGenerateRawStorageOp). Called from vk_device.c's fault report.
+void vk_exec_gmem_fault(uint64_t addr, uint64_t precision) {
+    if (!precision) precision = 1;
+    uint64_t lo = addr & ~(precision - 1), hi = lo + precision, now = plat_now_ns();
+    int locked = plat_mutex_trylock(&gmem_free_lock), tables = 0, said = 0;
+    for (int i = 0; i < GMEM_LIVE_N; i++) {
+        const GmemSnap *s = gmem_live[i];
+        if (!s) continue;
+        tables++;
+        for (int k = 1; k < s->n && k < GMEM_ENTRIES && said < 24; k++) {
+            const VkMemGmemEnt *e = &s->e[k];
+            uint64_t a = e->lo + e->delta, b = e->hi + e->delta, g = lo - e->delta;
+            if (a < hi && b > lo) {
+                said++;
+                rt_log("vk: fault address %#llx: the pool table built %.1f ms before the report%s (refs %d) sends guest %#llx-%#llx "
+                       "(entry %d, %s) to %#llx-%#llx, which holds the address (guest %#llx)", (unsigned long long)addr,
+                       (now - s->built_ns) / 1e6, s == GM.cur ? ", the current one" : "", (int)s->refs,
+                       (unsigned long long)e->lo, (unsigned long long)e->hi, k, e->cpu ? "host memory" : e->mirror ? "a mirror" : "device memory",
+                       (unsigned long long)a, (unsigned long long)b, (unsigned long long)g);
+            } else if (g < e->lo && g >= (e->lo & ~((1ull << GMEM_HINT_SHIFT) - 1))) {
+                said++;
+                rt_log("vk: fault address %#llx: guest %#llx, below entry %d (%#llx-%#llx) in its first chunk, would land there "
+                       "through that entry (a table built %.1f ms before the report%s)", (unsigned long long)addr,
+                       (unsigned long long)g, k, (unsigned long long)e->lo, (unsigned long long)e->hi, (now - s->built_ns) / 1e6,
+                       s == GM.cur ? ", the current one" : "");
+            }
+        }
+    }
+    rt_log("vk: fault address %#llx: %d pool tables still in use looked at%s%s", (unsigned long long)addr, tables,
+           said ? "" : ": none of their entries sends a guest address there", locked ? "" : " (without their lock)");
+    if (locked) plat_mutex_unlock(&gmem_free_lock);
 }
 
 static GmemSnap *gmem_snapshot_build(uint64_t gen);
@@ -2307,6 +2458,15 @@ static GmemSnap *gmem_snapshot_build(uint64_t gen) {
             if (raw[k].cpu || raw[k].mirror) c += (raw[k].hi - 1) / g - raw[k].lo / g;
         if (c <= GMEM_ENTRIES) piece = g;
     }
+    // What the ranges point at: the GPU's own memory (a device pool's memory, or a mirror: mirror 1) or host memory (an
+    // import buffer, cpu 1), whose every access crosses PCIe. Logged with the first table and again each time the host
+    // share has grown by 64 MiB (the first 24 times), so a player's log shows how much of what the kernels can reach lies
+    // in host memory.
+    uint64_t kb[3] = {0}, kn[3] = {0};   // device pools, mirrors, import buffers
+    for (int k = 1; k < n; k++) {
+        int kind = raw[k].cpu ? 2 : raw[k].mirror ? 1 : 0;
+        kn[kind]++, kb[kind] += raw[k].hi - raw[k].lo;
+    }
     s->e[0] = raw[0];
     s->n = 1;
     for (int k = 1; k < n; k++)
@@ -2373,6 +2533,12 @@ static GmemSnap *gmem_snapshot_build(uint64_t gen) {
     if (!gb) {
         if (!(gb = calloc(1, sizeof *gb))) rt_fatal("vk: out of memory (global memory pool table)");
         gb->cap = s->tbytes + 256ull * GMEM_L2_WORDS * 4;
+        // With memory of its own (a card under 9.5 GiB, vk_mem_own_flag) a new buffer is a vkAllocateMemory on the
+        // replay thread, 5 to 6 ms for 4 MiB of host-visible video memory, and the tables grow a few KiB with the
+        // pools: a 4 GB tour made 34 of them (3.5 to 4.4 MiB), the kept ones each a little too small. Whole MiB plus
+        // one more, so a kept buffer takes the next tables; on a larger card too, where each new one took room in the
+        // tables' pool (gmem_pool_for) while the kept ones too small for it held theirs.
+        gb->cap = ((gb->cap + (1ull << 20) - 1) & ~((1ull << 20) - 1)) + (1ull << 20);
         if (!(gb->buf = gmem_buffer(gb->cap, &gb->alloc, &gb->map, &where))) {
             // refused: the kept buffers too small for this table go first (the GPU is done with them: gmem_unref), as
             // memory of the same kind, then what vk_mem_give_back frees
@@ -2383,8 +2549,7 @@ static GmemSnap *gmem_snapshot_build(uint64_t gen) {
             int dropped = 0;
             for (GmemBuf *k = kept, *next; k; k = next, dropped++) {
                 next = k->next;
-                vmaDestroyBuffer(vk_ctx()->vma, k->buf, k->alloc);
-                free(k->nz), free(k);
+                gmem_buf_destroy(k);
             }
             if (dropped || vk_mem_give_back("the global memory pool table", gb->cap))
                 gb->buf = gmem_buffer(gb->cap, &gb->alloc, &gb->map, &where);
@@ -2406,6 +2571,24 @@ static GmemSnap *gmem_snapshot_build(uint64_t gen) {
         memset(gb->map + (size_t)GMEM_L1_BASE * 4, 0, (size_t)GMEM_L1_WORDS * 4);   // every chunk word: none
     }
     uint32_t *m = (uint32_t *)gb->map;
+    // the host-memory entries' read marks: their words cleared, their device addresses in words 6 and 7
+    s->marks = 0;
+    static int64_t marks_until = -2;   // DEBUG-MARKS-UNTIL: REKARINA_GMEM_MARKS_UNTIL=<frame>: tables built after it carry no marks
+    if (marks_until == -2) {
+        const char *e = cfg_get("REKARINA_GMEM_MARKS_UNTIL");
+        marks_until = e && *e ? atoll(e) : -1;
+    }
+    if (kn[2] && vk_mem_gmem_read_marks() && gmem_marks_buf(gb) &&
+        (marks_until < 0 || __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) <= (uint64_t)marks_until)) {
+        memset(s->rep, 0, sizeof s->rep);
+        for (int k = 1; k < s->n; k++)
+            if (s->e[k].cpu) {   // only these entries' words are read (gmem_read_marks)
+                memset(gb->mk_map + (size_t)k * GMEM_MARK_PIECES, 0, GMEM_MARK_PIECES * 4);
+                VkDeviceAddress a = gb->mk_addr + (VkDeviceAddress)k * GMEM_MARK_PIECES * 4;
+                ew[k * GMEM_ENTRY_WORDS + 6] = (uint32_t)a, ew[k * GMEM_ENTRY_WORDS + 7] = (uint32_t)(a >> 32);
+            }
+        s->marks = 1;
+    }
     uint64_t gt3 = plat_now_ns();   // DEBUG-GMEMTIME
     memcpy(m, ew, GMEM_TABLE_BYTES);
     for (uint32_t i = 0; i < gb->nnz; i++) m[GMEM_L1_BASE + gb->nz[i]] = 0;   // the chunk words of its last table
@@ -2415,6 +2598,37 @@ static GmemSnap *gmem_snapshot_build(uint64_t gen) {
         rt_fatal("vk: out of memory (global memory pool table)");
     memcpy(gb->nz, nz, sizeof *nz * nnz);
     gb->nnz = nnz;
+    {   // DEBUG-GMEMVERIFY: REKARINA_GMEM_VERIFY=1: the first 400 tables walked as the shaders walk them (the chunk word,
+        // then the page word of a shared chunk) at every page of every entry and at its last byte; an address whose
+        // walk names another entry is logged (the first 24). REKARINA_GMEM_CACHE=2 keeps a range by the entry's start
+        // and end, which holds only if every address inside them walks to that entry.
+        static int on = -1, tables, said;
+        if (on < 0) on = rt_knob("GMEM_VERIFY", "0");
+        if (on && tables < 400) {
+            tables++;
+            uint64_t walked = 0, wrong = 0;
+            for (int k = 1; k < s->n; k++) {
+                uint64_t lo = s->e[k].lo, hi = s->e[k].hi < GMEM_INDEX_END ? s->e[k].hi : GMEM_INDEX_END;
+                for (uint64_t a = lo, next; a < hi; a = next) {
+                    next = ((a >> 12) + 1) << 12;   // the next page's start, and the last byte after the last page
+                    if (next >= hi) next = a < hi - 1 ? hi - 1 : hi;
+                    uint32_t wd = l1[a >> GMEM_HINT_SHIFT];
+                    if (wd & GMEM_SPLIT) wd = pt[(size_t)(wd & ~GMEM_SPLIT) * GMEM_L2_WORDS + ((a >> 12) & (GMEM_L2_WORDS - 1))];
+                    walked++;
+                    if (wd != (uint32_t)k) {
+                        wrong++;
+                        if (said++ < 24)
+                            rt_log("GMEMVERIFY table %d: address %#llx in entry %d [%#llx, %#llx) walks to entry %u [%#llx, %#llx)",
+                                   tables, (unsigned long long)a, k, (unsigned long long)s->e[k].lo,
+                                   (unsigned long long)s->e[k].hi, wd, wd < (uint32_t)s->n ? (unsigned long long)s->e[wd].lo : 0ull,
+                                   wd < (uint32_t)s->n ? (unsigned long long)s->e[wd].hi : 0ull);
+                    }
+                }
+            }
+            if (tables <= 4 || wrong) rt_log("GMEMVERIFY table %d: %d entries, %llu addresses walked, %llu to another entry",
+                                            tables, s->n - 1, (unsigned long long)walked, (unsigned long long)wrong);
+        }
+    }
     for (uint32_t i = 0; i < nnz; i++) l1[nz[i]] = 0;
     s->gb = gb;
     {   // DEBUG-GMEMTIME: where a rebuild's time goes
@@ -2435,6 +2649,10 @@ static GmemSnap *gmem_snapshot_build(uint64_t gen) {
             if (f) fwrite(m, 1, s->tbytes, f), fclose(f), done = 1;
         }
     }
+    plat_mutex_lock(&gmem_free_lock);   // DEBUG-GMEMFAULT
+    for (int i = 0; i < GMEM_LIVE_N; i++)
+        if (!gmem_live[i]) { gmem_live[i] = s; break; }
+    plat_mutex_unlock(&gmem_free_lock);
     if (GM.cur) gmem_unref(GM.cur);
     GM.cur = s;
     static int said;
@@ -2443,6 +2661,15 @@ static GmemSnap *gmem_snapshot_build(uint64_t gen) {
                "%llu), %u chunks shared by entries, %llu boundaries inside a page, %s; rebuilt when the pools change",
                s->n - 1, n - 1, (unsigned long long)(piece >> 10), (unsigned long long)s->gen, nsplit,
                (unsigned long long)unaligned, where);
+    static uint64_t host_said;
+    static int host_lines;
+    if (host_lines < 24 && (host_lines == 0 || kb[2] >= host_said + (64ull << 20))) {
+        host_lines++, host_said = kb[2];
+        rt_log("vk: global memory pool table kinds: device pools %llu (%llu MiB), mirrors in video memory %llu (%llu MiB), "
+               "host memory %llu (%llu MiB)%s", (unsigned long long)kn[0], (unsigned long long)(kb[0] >> 20),
+               (unsigned long long)kn[1], (unsigned long long)(kb[1] >> 20), (unsigned long long)kn[2],
+               (unsigned long long)(kb[2] >> 20), s->marks ? ", read marks on the host memory ones" : "");
+    }
     return s;
 }
 
@@ -2472,6 +2699,7 @@ static void gmem_report(GmemSnap *s, const uint32_t acc[GMEM_ENTRIES / 32], uint
             if (hi) {
                 if (shadow) vk_mem_shadow_gmem_written(lo, hi, fence);
                 else vk_gpu_written(lo, hi - lo);
+                vk_mem_gmem_host_written(lo, hi);
                 __atomic_fetch_add(&GM.writes, 1, __ATOMIC_RELAXED);
                 static int logged;   // the first ones always, more with REKARINA_TRACE=gfx
                 if (logged++ < ((rt_trace & RT_TRACE_GFX) ? 256 : 16))
@@ -2481,6 +2709,47 @@ static void gmem_report(GmemSnap *s, const uint32_t acc[GMEM_ENTRIES / 32], uint
             lo = hi = 0;
             if (e > 0 && e < s->n) lo = s->e[e].lo, hi = s->e[e].hi;
         }
+}
+
+// Completion thread: the host-memory entries of table s whose read marks a kernel set ask for mirrors
+// (vk_mem_gmem_host_read), each once per table: an entry whose pool stays in host memory (refused for room, or left
+// there by host_read_drain's rules) would be marked again by every submission that reads it, and the replay thread
+// would look it up at every one. So a reported entry's mark address is cleared in the table itself (words 6 and 7 of
+// the buffer the GPU reads, two writes into video memory): the walks of later dispatches into it store nothing, where
+// each would otherwise write across PCIe; a submission already running may still mark it (rep counts those). The next
+// table, built when the pools change, gives it a mark again. A mark is cleared once read. What is reported is the
+// runs of marked 64 KiB pieces from the entry's start (the last one to the entry's end), not the whole entry.
+static void gmem_read_marks(GmemSnap *s) {
+    if (!s->marks || !s->gb || !s->gb->mk_map) return;
+    uint64_t t0 = plat_now_ns();
+    volatile uint32_t *mk = s->gb->mk_map, *tw = (volatile uint32_t *)s->gb->map;
+    int asked = 0, again = 0;
+    for (int k = 1; k < s->n; k++) {
+        if (!s->e[k].cpu) continue;
+        volatile uint32_t *pw = mk + (size_t)k * GMEM_MARK_PIECES;
+        uint32_t set = 0;
+        for (int j = 0; j < GMEM_MARK_PIECES; j++)
+            if (pw[j]) pw[j] = 0, set |= 1u << j;
+        if (!set) continue;
+        uint32_t bit = 1u << (k & 31);
+        if (__atomic_fetch_or(&s->rep[k >> 5], bit, __ATOMIC_RELAXED) & bit) {
+            again++;
+            continue;
+        }
+        tw[k * GMEM_ENTRY_WORDS + 6] = 0, tw[k * GMEM_ENTRY_WORDS + 7] = 0;
+        uint64_t lo = s->e[k].lo, hi = s->e[k].hi;
+        while (set) {   // each run of marked pieces as one range
+            int a = __builtin_ctz(set), b = a;
+            while (b + 1 < GMEM_MARK_PIECES && (set >> (b + 1) & 1)) b++;
+            set &= ~((2u << b) - (1u << a));   // bits a..b (2u << 31 is 0: a..31)
+            uint64_t plo = lo + ((uint64_t)a << 16), phi = b == GMEM_MARK_PIECES - 1 ? hi : lo + ((uint64_t)(b + 1) << 16);
+            if (phi > hi) phi = hi;
+            if (plo >= phi) continue;
+            asked++;
+            vk_mem_gmem_host_read(plo, phi);
+        }
+    }
+    vk_mem_gmem_marks_read(asked, again, plat_now_ns() - t0);
 }
 
 // Completion thread: the logs of one submission, one per table it used; then they go back to the ring.
@@ -2494,6 +2763,7 @@ static void gmem_done(void *arg) {
             gmem_report(u->snap, acc, p->fence);
             __atomic_store_n(&GM.busy[u->slot], 0, __ATOMIC_RELEASE);
         }
+        gmem_read_marks(u->snap);
         gmem_unref(u->snap);
     }
     vk_mem_shadow_gmem_done(p->fence);   // shadow storage: the pieces recorded as pending that no log showed written
@@ -2746,7 +3016,7 @@ static uint32_t feedback_scan(VkExec *ex, const GfxShader *fs) {
                 if (memo == 2) {
                     if (!locked) vk_texture_lock(), locked = 1;
                     SubRange c = sampled_sub(h);
-                    if (memcmp(&c, &f->r, sizeof c))
+                    if (rk_neq(&c, &f->r, sizeof c))
                         rt_fatal("vk_exec: feedback memo of handle %#llx differs from a lookup", (unsigned long long)h);
                 }
                 m |= attached_as(ex, &f->r);
@@ -3356,7 +3626,7 @@ static void tex_info(VkExec *ex, const GfxShaderRes *r, uint64_t h, int storage,
     if (h && !ex->in_pass && vk_dlaa_pathlog()) {   // DEBUG-PATHLOG: a dispatch's large images
         TD_LOCK();
         const VkTexImage *img = vk_texture_by_id_locked((int)(h & 0xfffff), NULL, NULL);
-        if (img && img->width >= 1200)
+        if (img && img->width >= 600)   // (600: the 720-line pictures and their 5/6 and 3/4 intermediates too)
             rt_log("PATHLOG   dispatch %s handle %#llx: %llx %ux%u vkfmt %d", storage ? "STORAGE" : "samples", (unsigned long long)h,
                    (unsigned long long)img->addr, img->width, img->height, (int)img->format);
     }
@@ -3552,9 +3822,9 @@ static void repeat_stats(const VkExec *ex, const VkPipeInfo *info) {
     }
     memcpy(cur.vp, ex->vp[0], sizeof cur.vp), cur.point_size = ex->point_size;
     size_t prog_part = offsetof(typeof(cur), info);
-    if (!memcmp(&cur, &last, prog_part)) {
+    if (!rk_neq(&cur, &last, prog_part)) {
         BS.same_prog++;
-        if (!memcmp((const char *)&cur + prog_part, (const char *)&last + prog_part, sizeof cur - prog_part)) BS.same_all++;
+        if (!rk_neq((const char *)&cur + prog_part, (const char *)&last + prog_part, sizeof cur - prog_part)) BS.same_all++;
     }
     last = cur;
 }
@@ -3704,7 +3974,7 @@ static int bind_sig(const VkExec *ex, const VkPipeInfo *info) {
     int bd = 0;
     for (uint32_t i = 0; i < l->n; i++) {
         const RsRange *r = &l->r[i];
-        if (!bd && memcmp(d, e + r->off, r->len)) bd = 1;
+        if (!bd && rk_neq(d, e + r->off, r->len)) bd = 1;
         if (bd) memcpy(d, e + r->off, r->len);
         d += r->len;
     }
@@ -3836,11 +4106,11 @@ static void bind_resources_(VkExec *ex, const VkPipeInfo *info) {
         if (b->kind == VK_PIPE_SUPPORT) {
             float in[3];
             support_in(ex, in);
-            if (!B.sup_valid || memcmp(in, B.sup_in, sizeof in)) {   // support_fill reads only these
+            if (!B.sup_valid || rk_neq(in, B.sup_in, sizeof in)) {   // support_fill reads only these
                 uint8_t tmp[SUPPORT_BYTES];
                 support_fill(tmp, in[0], in[1], in[2]);
                 memcpy(B.sup_in, in, sizeof in);
-                if (!B.sup_valid || memcmp(tmp, B.support, SUPPORT_BYTES)) {   // a new buffer only when the contents changed
+                if (!B.sup_valid || rk_neq(tmp, B.support, SUPPORT_BYTES)) {   // a new buffer only when the contents changed
                     VkBuffer sb;
                     VkDeviceSize so;
                     memcpy(scratch(ex, SUPPORT_BYTES, &sb, &so), tmp, SUPPORT_BYTES);
@@ -3864,7 +4134,7 @@ static void bind_resources_(VkExec *ex, const VkPipeInfo *info) {
                     SC.hits++;
                     if (sc == 2) {
                         VkDescriptorBufferInfo x = ubo_info(ex, st, slot);
-                        if (x.buffer != e->out.buffer || x.offset != e->out.offset || x.range != e->out.range)
+                        if ((x.buffer != e->out.buffer || x.offset != e->out.offset || x.range != e->out.range) && !slot_cache_moved(ex))
                             rt_fatal("vk_exec: slot descriptor check: uniform slot %d of stage %d (%#llx + %#llx) kept as offset %#llx "
                                      "range %#llx, a lookup gives offset %#llx range %#llx%s", slot, st, (unsigned long long)u->addr,
                                      (unsigned long long)u->size, (unsigned long long)e->out.offset, (unsigned long long)e->out.range,
@@ -3930,7 +4200,8 @@ static void bind_resources_(VkExec *ex, const VkPipeInfo *info) {
                             VkDescriptorImageInfo x;
                             if (!tlocked) vk_texture_lock(), tlocked = 1;
                             tex_info(ex, r, h, img, r->separate, &x);
-                            if (x.sampler != e->out.sampler || x.imageView != e->out.imageView || x.imageLayout != e->out.imageLayout)
+                            if ((x.sampler != e->out.sampler || x.imageView != e->out.imageView || x.imageLayout != e->out.imageLayout) &&
+                                !slot_cache_moved(ex))
                                 rt_fatal("vk_exec: slot descriptor check: texture slot %d of stage %d (handle %#llx, type %#x) "
                                          "kept with another %s than a lookup gives", slot, st, (unsigned long long)h, r->type,
                                          x.imageView != e->out.imageView ? "view" : x.sampler != e->out.sampler ? "sampler" : "layout");
@@ -4014,7 +4285,7 @@ static void bind_resources_(VkExec *ex, const VkPipeInfo *info) {
         }
         if (s ? info->push1 : info->push) {
             uint32_t n = gfx && push_skip_on() ? dbytes : 0;
-            if (n && B.ds_pushed[s] && DS.pn[s] == n && !memcmp(DS.psig[s], ds, n)) {
+            if (n && B.ds_pushed[s] && DS.pn[s] == n && !rk_neq(DS.psig[s], ds, n)) {
                 BS.push_skip++;
                 continue;
             }
@@ -4035,7 +4306,7 @@ static void bind_resources_(VkExec *ex, const VkPipeInfo *info) {
         } else {
             VkDescriptorSetLayout sl = s ? info->set_layout1 : info->set_layout;
             VkDescriptorSet set = B.ds_last[s];
-            if (!set || B.ds_last_layout[s] != sl || DS.n[s] != dbytes || memcmp(DS.sig[s], ds, dbytes)) {
+            if (!set || B.ds_last_layout[s] != sl || DS.n[s] != dbytes || rk_neq(DS.sig[s], ds, dbytes)) {
                 set = alloc_set(ex, sl);
                 write_set(info, s, set, ds, w, i0, i1);
                 B.ds_last[s] = set, B.ds_last_layout[s] = sl, DS.n[s] = dbytes;
@@ -4079,8 +4350,8 @@ static void bind_resources_(VkExec *ex, const VkPipeInfo *info) {
             if (hi[s] > lo[s] && (s ? info->push1 : info->push) && !B.ds_pushed[s]) valid = 0;
         if (skip == 2) {   // with the pipeline info equal (bind_sig), the packed descriptors determine every write
             uint32_t n = (uint32_t)(nd * sizeof *d);
-            int wr = n != RS.ckn || memcmp(RS.ck, d, n);
-            int cn = RS.ncnt != RS.pncnt || memcmp(RS.cnt, RS.pcnt, sizeof RS.cnt[0] * (size_t)RS.ncnt);
+            int wr = n != RS.ckn || rk_neq(RS.ck, d, n);
+            int cn = RS.ncnt != RS.pncnt || rk_neq(RS.cnt, RS.pcnt, sizeof RS.cnt[0] * (size_t)RS.ncnt);
             if (same && was_valid && (wr || cn || RS.cmds)) {   // DEBUG-SKIPCHECK: which descriptor differs
                 const uint64_t *a = (const uint64_t *)RS.ck, *b2 = (const uint64_t *)d;
                 uint32_t words = sizeof *d / 8, dn = n < RS.ckn ? n : RS.ckn;
@@ -4089,7 +4360,7 @@ static void bind_resources_(VkExec *ex, const VkPipeInfo *info) {
                     const VkPipeBinding *pb = &info->bindings[i];
                     uint32_t cnt = pb->count ? pb->count : 1;
                     for (uint32_t k = 0; k < cnt && shown < 6; k++, at++) {
-                        if ((at + 1) * sizeof *d > dn || !memcmp(&a[at * words], &b2[at * words], sizeof *d)) continue;
+                        if ((at + 1) * sizeof *d > dn || !rk_neq(&a[at * words], &b2[at * words], sizeof *d)) continue;
                         rt_log("skip check: binding %u[%u] kind %d type %d stage %d slot %d: was %#llx %#llx %#llx, is %#llx %#llx %#llx",
                                i, k, (int)pb->kind, (int)pb->type, (int)pb->nst, (int)pb->slot + (int)k,
                                (unsigned long long)a[at * words], (unsigned long long)a[at * words + 1],
@@ -4195,8 +4466,8 @@ static void bind_vertex_buffers(VkExec *ex) {
     memcpy(B.vcls, vcls, sizeof vcls), memcpy(B.vpool, vpool, sizeof vpool);
     memcpy(B.vin, ex->vbuf, sizeof B.vin);
     B.vgen = gen;
-    if (B.vb_valid && !memcmp(B.vb, vb, sizeof vb) && !memcmp(B.vo, vo, sizeof vo) && !memcmp(B.vsz, vsz, sizeof vsz) &&
-        (dyn || !memcmp(B.vstr, vstr, sizeof vstr)))
+    if (B.vb_valid && !rk_neq(B.vb, vb, sizeof vb) && !rk_neq(B.vo, vo, sizeof vo) && !rk_neq(B.vsz, vsz, sizeof vsz) &&
+        (dyn || !rk_neq(B.vstr, vstr, sizeof vstr)))
         return;
     vkCmdBindVertexBuffers2(ex->cb, 0, 17, vb, vo, vsz, dyn ? NULL : vstr);
     ex->recorded++;
@@ -4258,11 +4529,11 @@ static void memo_key(const VkExec *ex, uint32_t gen, MemoKey *k) {
 }
 
 static int memo_match(const VkExec *ex, uint32_t gen, MemoKey *k) {
-    if (k->prog != ex->prog || k->serial != ex->prog->serial || k->gen != gen || memcmp(&k->pipe, &ex->pipe, sizeof k->pipe))
+    if (k->prog != ex->prog || k->serial != ex->prog->serial || k->gen != gen || rk_neq(&k->pipe, &ex->pipe, sizeof k->pipe))
         return 0;
     if (k->tex_serial == ex->tex_serial) return 1;
-    if (memcmp(k->tex[0], ex->tex[NVN_STAGE_VS], sizeof k->tex[0]) || memcmp(k->tex[1], ex->tex[NVN_STAGE_FS], sizeof k->tex[1]) ||
-        memcmp(k->img[0], ex->img[NVN_STAGE_VS], sizeof k->img[0]) || memcmp(k->img[1], ex->img[NVN_STAGE_FS], sizeof k->img[1]))
+    if (rk_neq(k->tex[0], ex->tex[NVN_STAGE_VS], sizeof k->tex[0]) || rk_neq(k->tex[1], ex->tex[NVN_STAGE_FS], sizeof k->tex[1]) ||
+        rk_neq(k->img[0], ex->img[NVN_STAGE_VS], sizeof k->img[0]) || rk_neq(k->img[1], ex->img[NVN_STAGE_FS], sizeof k->img[1]))
         return 0;
     k->tex_serial = ex->tex_serial;
     return 1;
@@ -4618,12 +4889,12 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     // A draw of at most 6 vertices over half the render area or more (a full-screen triangle or quad, a tile) waits for
     // its pipeline: skipping it can leave a black tile. The waits share 50 ms per presented frame
     // (REKARINA_PIPE_SKIP=fullscreen skips them instead). A one-shot draw waits without that budget. Every other draw
-    // whose pipeline is being built is skipped. REKARINA_PIPE_DRAW_WAIT_MS=<ms> (a test; default 0, off) makes such a
-    // draw wait for its shader libraries and their link instead, within <ms> a frame shared by them (vk_pipeline.c
-    // graphics counts only those waits), and skips it past that. Skipped, an object's depth from the depth prepass can
-    // stay while its lit draw is missing for a frame: a guess at a player's one-frame bright green hero at his first fall
-    // into the Market's fountain (a laptop on Linux, 2026-12-05), which did not show on the developer's PC with or
-    // without the wait. Its price on a cold start into the Market (an empty pipeline cache folder, RTX 5070, 1080p, 120
+    // whose pipeline is being built is skipped. REKARINA_PIPE_DRAW_WAIT_MS=<ms> (default 4: vk_pipeline.c
+    // vk_pipeline_draw_wait_default) makes such a draw wait for its shader libraries and their link instead, within
+    // <ms> a frame shared by them (vk_pipeline.c graphics counts only those waits), and skips it past that. Skipped, an object's depth from the depth prepass can
+    // stay while its lit draw is missing for a frame: a player's one-frame bright green hero at his falls into the
+    // Market's fountain (a laptop on Linux, 2026-12-05), which did not show on the developer's PC with or without the
+    // wait, went with 4. Its price on a cold start into the Market (an empty pipeline cache folder, RTX 5070, 1080p, 120
     // fps cap): with 4, 136 of 244 such draws made their frame for 595 ms of waits, and the 1 % low fell from 46.5 to
     // 42.6 fps.
     static uint64_t wait_frame;
@@ -4631,7 +4902,8 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     static int draw_wait = -1;
     if (draw_wait < 0) {
         const char *e = cfg_get("REKARINA_PIPE_DRAW_WAIT_MS");
-        draw_wait = e && *e ? atoi(e) : 0;
+        int vk_pipeline_draw_wait_default(void);   // vk_pipeline.c: 4
+        draw_wait = e && *e ? atoi(e) : vk_pipeline_draw_wait_default();
         draw_wait = draw_wait < 0 ? 0 : draw_wait > 100 ? 100 : draw_wait;
         rt_log("vk_exec: a scene draw whose pipeline is being built waits for its libraries within %d ms a frame "
                "(REKARINA_PIPE_DRAW_WAIT_MS)", draw_wait);
@@ -4655,7 +4927,7 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     uint64_t w0 = 0;
     // (an entry whose pipeline went while video memory was short, vk_pipeline_graphics_evict, reads VK_NULL_HANDLE: the
     // lookup has it built again)
-    if (pipe_memo_on() && PM.valid && !memcmp(&PM.s, &s, sizeof s) && (p = __atomic_load_n(&PM.info->pipeline, __ATOMIC_ACQUIRE))) {
+    if (pipe_memo_on() && PM.valid && !rk_neq(&PM.s, &s, sizeof s) && (p = __atomic_load_n(&PM.info->pipeline, __ATOMIC_ACQUIRE))) {
         info = PM.info, pending = 0;
         vk_pipe_mark(info);
     } else {
@@ -4691,10 +4963,43 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
                "pass %ux%u, %s", (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1,
                waited / 1e6, why, pending ? ", skipped after all" : "", count, ia, iz, ex->pass_w, ex->pass_h, tg);
     }
-    if (pending) return vk_exec_oq_draw_lost(ex), 0;   // a background worker is building it: the draw is skipped until it is ready
+    if (pending) {   // a background worker is building it: the draw is skipped until it is ready
+        __atomic_add_fetch(&vk_exec_draws_building, 1, __ATOMIC_RELAXED);
+        // Over a depth prepass (its depth tested, not written, under the prepass's render condition or EQUAL) the skip
+        // leaves the object as the prepass made it (the white hero): the next start builds that pipeline ahead.
+        // When such a draw blends into no target (an object's lit surface, not an effect laid over it), its frame is not
+        // shown (vk_arrive.c vk_arrive_hole). A blended draw missing for a frame leaves no hole: a frame held for one
+        // would cost a repeated picture for nothing seen.
+        if (s.ds.dt && !s.ds.dw && (ex->has_render_cond || s.ds.df == NVN_DEPTH_FUNC_EQUAL)) {
+            vk_pipeline_note_hole(&s);
+            void vk_arrive_hole(uint64_t frame);
+            if (!s.color.blend_en) vk_arrive_hole(__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1);
+        }
+        // The first 300 such draws of a run, with their depth state: a skipped draw that tests against a depth prepass
+        // without writing (EQUAL, LEQUAL, GEQUAL) leaves the prepass's depth with nothing lit over it, the one-frame white
+        // or green hero at a fall into water on a card that builds its pipelines in play (seed by use or none).
+        // REKARINA_SKIP_LOG_FROM=<frame>: from that frame on (a field's arrival can use up the 300 first).
+        static volatile int32_t skip_logs;
+        static int64_t skip_from = -1;
+        if (skip_from < 0) { const char *e = cfg_get("REKARINA_SKIP_LOG_FROM"); skip_from = e && *e ? atoll(e) : 0; }
+        uint64_t sf = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
+        if (sf >= (uint64_t)skip_from && __atomic_fetch_add(&skip_logs, 1, __ATOMIC_RELAXED) < 300) {
+            const char *vk_pipeline_skip_why(void);
+            char tg[512];
+            const uint8_t *a = gfx_shader_input_id(s.vs), *z = s.fs ? gfx_shader_input_id(s.fs) : NULL;
+            unsigned long long ia = 0, iz = 0;
+            for (int i = 0; i < 8; i++) ia = ia << 8 | a[i], iz = iz << 8 | (z ? z[i] : 0);
+            vk_exec_targets_describe(ex, tg, sizeof tg);
+            rt_log("vk_exec: frame %llu: skipped a draw while its pipeline builds (%s): %u vertices, vs %016llx fs %016llx, "
+                   "depth test %d write %d func %d, blend %d, condition %d, pass %ux%u, %s", (unsigned long long)sf,
+                   vk_pipeline_skip_why(), count, ia, iz, (int)s.ds.dt, (int)s.ds.dw, (int)s.ds.df, (int)s.color.blend_en,
+                   ex->has_render_cond, ex->pass_w, ex->pass_h, tg);
+        }
+        return vk_exec_oq_draw_lost(ex), 0;
+    }
     if (!p || !info) return vk_exec_oq_draw_lost(ex), warn_once(W_PIPELINE, "a graphics pipeline could not be created: draws with it are skipped"), 0;
     bind_pipeline(ex, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
-    if (!B.st_valid || memcmp(&B.st, &s, sizeof s)) {
+    if (!B.st_valid || rk_neq(&B.st, &s, sizeof s)) {
         uint64_t sec1 = sec_begin();
         vk_pipeline_set_dynamic(ex->cb, &s);
         sec_end(SEC_SET_DYN, sec1);
@@ -4968,7 +5273,7 @@ static int mo_desc(VkExec *ex, const VkPipeInfo *info, MoDraw *q) {
         if (b->kind == VK_PIPE_SUPPORT) {
             float in[3];
             support_in(ex, in);
-            if (!MQ.sup.buffer || memcmp(in, MQ.sup_in, sizeof in)) {
+            if (!MQ.sup.buffer || rk_neq(in, MQ.sup_in, sizeof in)) {
                 VkBuffer sb;
                 VkDeviceSize so;
                 support_fill(scratch(ex, SUPPORT_BYTES, &sb, &so), in[0], in[1], in[2]);
@@ -5001,7 +5306,7 @@ static int mo_desc(VkExec *ex, const VkPipeInfo *info, MoDraw *q) {
         if (i1 > i0 && !(s ? info->push1 : info->push)) {
             VkDescriptorSetLayout sl = s ? info->set_layout1 : info->set_layout;
             if (MQ.aset[s] && MQ.aset_layout[s] == sl && MQ.aset_n[s] == k1 - k0 &&
-                !memcmp(MQ.aset_d[s], d + k0, (k1 - k0) * sizeof *d)) {
+                !rk_neq(MQ.aset_d[s], d + k0, (k1 - k0) * sizeof *d)) {
                 q->set[s] = MQ.aset[s];
                 MO.e_setreuse++;
             } else {
@@ -5026,7 +5331,7 @@ static int mo_desc(VkExec *ex, const VkPipeInfo *info, MoDraw *q) {
 // ranges and vk_mem_gen are the same (most motion draws in a row are one model's parts).
 static uint32_t mo_vertex_buffers(VkExec *ex) {
     uint64_t gen = vk_mem_gen();
-    if (MQ.nvb && MQ.vgen == gen && !memcmp(MQ.vin, ex->vbuf, sizeof MQ.vin)) {
+    if (MQ.nvb && MQ.vgen == gen && !rk_neq(MQ.vin, ex->vbuf, sizeof MQ.vin)) {
         const MoVb *l = &MQ.vb[MQ.nvb - 1];
         int same = 1;
         if (!vk_pipeline_vertex_input_dynamic())
@@ -5069,9 +5374,9 @@ static void mo_emit(VkCommandBuffer cb) {
         const VkPipeInfo *info = q->info;
         if (q->pipe != pipe) vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, q->pipe), pipe = q->pipe, MO.e_pipe++;
         if (q->st != st) vk_pipeline_set_dynamic(cb, &MQ.st[q->st]), st = q->st, MO.e_dyn++;
-        if (!p || memcmp(&q->v, &p->v, sizeof q->v)) vkCmdSetViewportWithCount(cb, 1, &q->v);
-        if (!p || memcmp(&q->sc, &p->sc, sizeof q->sc)) vkCmdSetScissorWithCount(cb, 1, &q->sc);
-        if (!p || memcmp(q->bias, p->bias, sizeof q->bias)) vkCmdSetDepthBias(cb, q->bias[0], q->bias[1], q->bias[2]);
+        if (!p || rk_neq(&q->v, &p->v, sizeof q->v)) vkCmdSetViewportWithCount(cb, 1, &q->v);
+        if (!p || rk_neq(&q->sc, &p->sc, sizeof q->sc)) vkCmdSetScissorWithCount(cb, 1, &q->sc);
+        if (!p || rk_neq(q->bias, p->bias, sizeof q->bias)) vkCmdSetDepthBias(cb, q->bias[0], q->bias[1], q->bias[2]);
         uint32_t n_sets = info->n_sets ? info->n_sets : 1;
         const VkDescSlot *d = MQ.desc + q->desc;
         for (uint32_t s = 0, i0 = 0, k0 = 0; s < n_sets && s < 2; s++) {
@@ -5087,7 +5392,7 @@ static void mo_emit(VkCommandBuffer cb) {
                     uint32_t nw = 0;
                     for (uint32_t i = i0, k = k0; i < i1; i++) {
                         uint32_t cnt = info->bindings[i].count ? info->bindings[i].count : 1;
-                        if (!same || memcmp(d + k, pd + k, cnt * sizeof *d)) w[nw++] = mo_write(&info->bindings[i], d + k);
+                        if (!same || rk_neq(d + k, pd + k, cnt * sizeof *d)) w[nw++] = mo_write(&info->bindings[i], d + k);
                         k += cnt;
                     }
                     if (nw) rec_push(vk_pipeline_push_fn(), cb, VK_PIPELINE_BIND_POINT_GRAPHICS, info->layout, s, nw, w);
@@ -5150,7 +5455,7 @@ static void mvobj_banks(VkExec *ex) {
             char line[700];
             int o = 0, nd = 0;
             for (int j = 0; j < tab[k].n && j < (int)n && o < 600; j++)
-                if (memcmp(&tab[k].w[j], &now[j], 4)) nd++, o += snprintf(line + o, sizeof line - o, " [%d] %g>%g", j, tab[k].w[j], now[j]);
+                if (rk_neq(&tab[k].w[j], &now[j], 4)) nd++, o += snprintf(line + o, sizeof line - o, " [%d] %g>%g", j, tab[k].w[j], now[j]);
             if (nd) logged++, rt_log("mvbanks: vs %p c%d size %#llx: %d words%s", (const void *)B.st.vs, bank,
                                      (unsigned long long)u->size, nd, line);
             tab[k].frame = 0;
@@ -5163,7 +5468,7 @@ static void mvobj_banks(VkExec *ex) {
 // units away pass as this one moved; nothing moves 4 units in a frame.
 static int mo_similar(const uint8_t *cur, const uint8_t *old, uint64_t n, int *changed) {
     *changed = 0;
-    if (!memcmp(cur, old, n)) return 1;
+    if (!rk_neq(cur, old, n)) return 1;
     // word by word as integers; float arithmetic only on two normal floats (the blocks hold integers too, and
     // denormal arithmetic took this loop 1.9 million cycles a block)
     const uint32_t *x = (const uint32_t *)cur, *y = (const uint32_t *)old;
@@ -5219,7 +5524,7 @@ static int mo_prev_block(int index, const p_bind_buf *u, VkDescriptorBufferInfo 
         trust = e && *e ? strtol(e, NULL, 16) : 0;
     }
     if (trust >> (index + 3) & 1) {
-        *changed = memcmp(cur, old, n) != 0;
+        *changed = rk_neq(cur, old, n) != 0;
         return 1;
     }
     int r = mo_similar(cur, old, n, changed);
@@ -5390,7 +5695,7 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
     static struct { VkPipeState st; VkPipeline p; const VkPipeInfo *info; int used; } pmemo[64];
     static int plast = -1;   // the entry of the last draw: a model's parts in a row share the state, no hash then
     uint32_t pi;
-    if (plast >= 0 && pmemo[plast].used && !memcmp(&pmemo[plast].st, &ms, sizeof ms)) {
+    if (plast >= 0 && pmemo[plast].used && !rk_neq(&pmemo[plast].st, &ms, sizeof ms)) {
         pi = (uint32_t)plast;
     } else {
         uint64_t ph = 0xcbf29ce484222325ull;
@@ -5404,7 +5709,7 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
     const VkPipeInfo *info = NULL;
     VkPipeline pipe;
     int pending = 0;
-    if (pmemo[pi].used && !memcmp(&pmemo[pi].st, &ms, sizeof ms) &&
+    if (pmemo[pi].used && !rk_neq(&pmemo[pi].st, &ms, sizeof ms) &&
         (pipe = __atomic_load_n(&pmemo[pi].info->pipeline, __ATOMIC_ACQUIRE))) {   // its optimised build once swapped in
         info = pmemo[pi].info;   // (VK_NULL_HANDLE: it went while video memory was short; the lookup builds it again)
         vk_pipe_mark(info);
@@ -5424,7 +5729,7 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
     MQ.d = mo_grow(MQ.d, &MQ.cap, MQ.n + 1, sizeof *MQ.d);
     MoDraw *q = &MQ.d[MQ.n];
     float par_in[4] = {(float)z->width, (float)z->height, jit[0], jit[1]};
-    if (!MQ.par.buffer || memcmp(par_in, MQ.par_in, sizeof par_in)) {
+    if (!MQ.par.buffer || rk_neq(par_in, MQ.par_in, sizeof par_in)) {
         VkBuffer pbuf;
         VkDeviceSize poff;
         memcpy(scratch(ex, 16, &pbuf, &poff), par_in, sizeof par_in);
@@ -5443,7 +5748,7 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
         return;
     }
     q->pipe = pipe, q->info = info;
-    if (!MQ.nst || memcmp(&MQ.st[MQ.nst - 1], &ms, sizeof ms)) {
+    if (!MQ.nst || rk_neq(&MQ.st[MQ.nst - 1], &ms, sizeof ms)) {
         MQ.st = mo_grow(MQ.st, &MQ.cst, MQ.nst + 1, sizeof *MQ.st);
         MQ.st[MQ.nst++] = ms;
     }
@@ -5574,6 +5879,10 @@ static _Thread_local VkBuffer ibs_buf;
 static _Thread_local VkIndexType ibs_type;
 static _Thread_local uint64_t ibs_serial;
 static _Thread_local VkCommandBuffer ibs_cb;
+
+// Another index buffer was bound into the replay's command buffer (vk_actor.c, the characters' motion pass): the
+// next indexed draw binds its own.
+void vk_exec_draw_index_forget(void) { ibs_buf = VK_NULL_HANDLE; }
 
 static void bind_index(VkExec *ex, const void *data, uint64_t bytes, VkIndexType type) {
     VkBuffer b;
@@ -5951,6 +6260,7 @@ static void op_draw_idx(VkExec *ex, const p_draw_idx *d) {
     GPU_COND_END(ex);
     ex->recorded++;
     if (d->itype != NVN_INDEX_TYPE_UNSIGNED_BYTE) mvobj_draw(ex, d, sp.buffer, sp.offset);
+    vk_actor_draw(ex, d->prim, d->itype, d->count, d->base_vertex, d->instances, d->ibuf, (uint64_t)(uintptr_t)d);
 }
 
 // DrawElementsIndirect: the arguments are read by the GPU from the pool buffer (they are often written by an earlier
@@ -6163,12 +6473,15 @@ static int prepare_stages(VkExec *ex, int mesh, int prim, int restart) {
     if (!p || !info) return vk_exec_oq_draw_lost(ex), warn_once(W_PIPELINE, "a geometry or mesh pipeline could not be created: draws with it are skipped"), 0;
     bind_pipeline(ex, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
     if (mesh == 2) {   // its vertex input and topology are static: the dynamic state is set without them, and forgotten after
+        extern _Thread_local int vk_pipeline_topo_static;   // vk_pipeline.c vk_pipeline_set_dynamic
         VkPipeState d = s;
         d.vs = NULL;
+        vk_pipeline_topo_static = 1;
         vk_pipeline_set_dynamic(ex->cb, &d);
+        vk_pipeline_topo_static = 0;
         ex->recorded++;
         B.st_valid = 0;
-    } else if (!B.st_valid || memcmp(&B.st, &s, sizeof s)) {
+    } else if (!B.st_valid || rk_neq(&B.st, &s, sizeof s)) {
         uint64_t sec1 = sec_begin();
         vk_pipeline_set_dynamic(ex->cb, &s);
         sec_end(SEC_SET_DYN, sec1);
@@ -6271,17 +6584,31 @@ static void mc_record(VkExec *ex, VkBuffer src, VkDeviceSize off, uint64_t ind, 
 // the GPU three times per draw (~60 foliage draws a frame in the forest: ~180 full barriers). The counts cannot change
 // within a stretch of the command stream that writes no memory (vk_exec_op_quiet: a culling dispatch that fills them
 // comes with the game's barrier, which ends the stretch), so the first indirect mesh draw of a stretch copies the counts
-// of every indirect mesh draw up to the stretch's end at once and the others draw without leaving the pass.
-// REKARINA_MESH_BATCH=0: one copy per draw.
+// of every indirect mesh draw up to the stretch's end at once and the others draw without leaving the pass. The
+// samples-passed counter's resets and reports between the draws record no write of memory and leave the stretch open
+// (vk_exec.c vk_exec_op_counter_only). REKARINA_MESH_BATCH=0: one copy per draw.
+// The batch has no fixed size: it holds every indirect mesh draw of the stretch. It held 256 records at most, and a
+// stretch that stays open across the counter's resets and reports can hold more; the draw after them then missed it
+// and started a batch of its own, which ends the pass in the middle of an occlusion query's draws. The query was cut
+// in two, a render condition taken from such a query is unknown, and an unknown condition draws. A tester's GTX 1650
+// (2.0.11-rc.21) had "several queries" at 0.1 to 0.5 a frame in an indoor place, and a bright fog over the field for
+// a frame or two every few seconds that went with REKARINA_MESH_IND_COUNTERS=0; the field's 300-frame averages stayed
+// at 0.0, which a cut once in a few seconds does not move. The draws run in the order the batch walked them, so the
+// lookup starts after the last one found. A record that is not backed is kept too, without a buffer: its draw is
+// skipped without a batch of its own.
 typedef struct { uint64_t ind; VkBuffer b; VkDeviceSize o; } MeshInd;
-static MeshInd mesh_ind[256];
-static int nmesh_ind;
+static MeshInd *mesh_ind;
+static int nmesh_ind, cmesh_ind, mesh_ind_next, mesh_ind_most;
 static uint64_t mesh_ind_window;
 
 static int mesh_ind_find(uint64_t ind, VkBuffer *b, VkDeviceSize *o) {
     if (mesh_ind_window != vk_exec_op_window) return 0;
-    for (int i = 0; i < nmesh_ind; i++)
-        if (mesh_ind[i].ind == ind) { *b = mesh_ind[i].b, *o = mesh_ind[i].o; return 1; }
+    for (int k = 0, i = mesh_ind_next; k < nmesh_ind; k++, i = i + 1 < nmesh_ind ? i + 1 : 0)
+        if (mesh_ind[i].ind == ind) {
+            mesh_ind_next = i + 1 < nmesh_ind ? i + 1 : 0;
+            *b = mesh_ind[i].b, *o = mesh_ind[i].o;
+            return 1;
+        }
     return 0;
 }
 
@@ -6302,23 +6629,36 @@ static int mesh_ind_copy(VkExec *ex, uint64_t ind, VkBuffer *ib, VkDeviceSize *i
 }
 
 // The counts of the indirect mesh draws from the current op to the end of its stretch, behind one barrier pair.
+// A record that two draws of the stretch share is copied twice (the same count): looking for it among the copies made
+// would cost the walk a search per draw.
 static void mesh_ind_batch(VkExec *ex) {
-    nmesh_ind = 0;
+    nmesh_ind = mesh_ind_next = 0;
     mesh_ind_window = vk_exec_op_window;
     vk_crumb(ex->cb, VK_CRUMB_MESHCNT, vk_exec_frame.mesh_batches);   // DEBUG-COPYCRUMB
-    for (const op_hdr *h = vk_exec_cur_op; h && nmesh_ind < 256;) {
+    for (const op_hdr *h = vk_exec_cur_op; h;) {
         if (h->op == OP_JUMP) { h = (const op_hdr *)(uintptr_t)((const p_jump *)nvn_op_payload(h))->target; continue; }
-        if (!vk_exec_op_quiet(h->op)) break;
+        if (!vk_exec_op_quiet(h->op) && !vk_exec_op_counter_only(h)) break;   // (the window stays open across counters)
         if (h->op == OP_DRAW_MESH_IND) {
+            if (nmesh_ind == cmesh_ind) {
+                cmesh_ind = cmesh_ind ? cmesh_ind * 2 : 512;
+                mesh_ind = realloc(mesh_ind, sizeof *mesh_ind * (size_t)cmesh_ind);
+                if (!mesh_ind) rt_fatal("vk: out of memory (indirect mesh draw counts)");
+            }
             uint64_t ind = ((const p_draw_mesh_ind *)nvn_op_payload(h))->ind;
-            VkBuffer b;
-            VkDeviceSize o;
-            if (!mesh_ind_find(ind, &b, &o) && mesh_ind_copy(ex, ind, &b, &o)) mesh_ind[nmesh_ind++] = (MeshInd){ind, b, o};
+            VkBuffer b = VK_NULL_HANDLE;
+            VkDeviceSize o = 0;
+            if (!mesh_ind_copy(ex, ind, &b, &o)) b = VK_NULL_HANDLE;
+            mesh_ind[nmesh_ind++] = (MeshInd){ind, b, o};
         }
         h = nvn_op_next(h);
     }
     vk_crumb(ex->cb, VK_CRUMB_MESHCNT_END, vk_exec_frame.mesh_batches);   // DEBUG-COPYCRUMB
     vk_exec_frame.mesh_batches++;
+    if (nmesh_ind > 256 && nmesh_ind > mesh_ind_most + mesh_ind_most / 4) {   // more than the old batch held; again at +25 %
+        mesh_ind_most = nmesh_ind;
+        rt_log("vk_exec: indirect mesh draws: a count batch of %d draws, the most so far (one stretch of draws between barriers)",
+               nmesh_ind);
+    }
 }
 
 // ---- mesh draws on a GPU without VK_EXT_mesh_shader
@@ -6417,14 +6757,92 @@ static int mesh_task_emulated(const prog_t *p) {
 // For the parallel recording's stretches (vk_exec.c par_try): whether a mesh draw under program p runs emulated.
 int vk_exec_mesh_draw_emulated(const prog_t *p) { return mesh_emu_wanted() || mesh_task_emulated(p); }
 
+// A samples-passed reset on the replay thread (vk_exec_xfer.c reset_counter): the window's count batch is made at its
+// first indirect mesh draw and ends the pass there. Between the reset and its report, once a draw of theirs began a
+// query, that pass end cuts the report's count into two queries, a condition on it is unknown and its object is drawn
+// (vk_exec_xfer.c vk_exec_oq_cut_harms). At the reset no query of its own is open yet: when the window has an indirect
+// mesh draw still to come, the batch is made here and the draws find their counts in it. Each window is walked once.
+void vk_exec_mesh_ind_ahead(VkExec *ex) {
+    static int batch = -1;
+    static uint64_t looked;
+    if (batch < 0) batch = rt_knob("MESH_BATCH", "1");
+    if (!batch || vk_par_walk || vk_par_worker || !vk_exec_cur_op || mesh_ind_window == vk_exec_op_window ||
+        looked == vk_exec_op_window || mesh_emu_wanted() || !vk_pipeline_mesh_on() || !vk_exec_op_counter_only(vk_exec_cur_op))
+        return;
+    looked = vk_exec_op_window;
+    const prog_t *prog = ex->prog;
+    for (const op_hdr *h = nvn_op_next(vk_exec_cur_op);;) {
+        if (h->size < sizeof *h || (h->size & 7) || h->op >= OP_COUNT_) return;
+        if (h->op == OP_JUMP) { h = (const op_hdr *)(uintptr_t)((const p_jump *)nvn_op_payload(h))->target; continue; }
+        if (!vk_exec_op_quiet(h->op) && !vk_exec_op_counter_only(h)) return;
+        if (h->op == OP_BIND_PROGRAM) {
+            const p_bind_program *b = nvn_op_payload(h);
+            if (b->stages & ~NVN_SHADER_STAGE_COMPUTE_BIT) prog = b->prog;
+        } else if (h->op == OP_DRAW_MESH_IND && !mesh_task_emulated(prog)) {
+            break;
+        }
+        h = nvn_op_next(h);
+    }
+    vk_exec_pass_end(ex);
+    cb_res(ex);
+    vk_exec_barrier(ex);   // earlier writes of the records are visible to the copies
+    mesh_ind_batch(ex);    // (from the reset: the walk passes it and the ops up to the draw, as quiet as the draw's own)
+    vk_exec_barrier(ex);   // the counts are visible to the draws' indirect reads
+}
+
 
 static int mesh_emu_batch_n(void);
+static int ceb_want(void);
+static VkDeviceSize ceb_buffer_bytes(void);   // the batches in chunks: their windows of slots (chunk_batch_take)
 #define EMU_PLANE_BYTES (65ull << 20)   // a batch's draw writes its arguments, meshlets and indices in a plane of its own
+
+// The mesh kernel's dispatch under a task, cut down to the launches the tasks asked for (runtime/shaders/
+// mesh_emu_launches.comp, run by emu_launches_fix between the task kernel and the mesh kernel). The task kernel (translator
+// patch 0043) asks for {64, tasks, 1} mesh workgroups, and workgroup (j, t) returns at once past task t's launch count.
+// The ground cover's tasks launch 1 to 4, so nearly every workgroup only started and stopped; each still takes its
+// workgroup memory while it runs, which on a Steam Deck limits how many run at once, and its marks showed the ground
+// cover's mesh kernels as the field's costliest GPU work (1.5 ms a draw, 2.0.11-rc.23). The kernel puts the most
+// launches of any of the draw's tasks in place of the 64: the same workgroups do work, in the same order (j and t keep
+// their meaning, as nothing past a task's own count ran). Longshot's compute fallback counts the started mesh workgroups
+// in its task epilogue instead (refs/longshot-now emit_spirv_mesh.cpp TaskEpilogue): that is a change of the
+// translation, and of every player's shader cache with it, where this one is the runtime's own. Made with the buffer,
+// before any chunk records an emulated draw. REKARINA_MESH_EMU_LAUNCHES=0 (mesh_emu_launches in rekarina.ini): the 64.
+#include "mesh_emu_launches_spv.h"
+static VkPipelineLayout emu_lfix_layout;
+static VkPipeline emu_lfix_pipe;
+static uint64_t emu_lfix_runs;
+static void emu_launches_make(VkCtx *c) {
+    if (!rt_knob("MESH_EMU_LAUNCHES", "1")) {
+        rt_log("vk_exec: emulated draws under a task run 64 mesh workgroups a task (REKARINA_MESH_EMU_LAUNCHES=0)");
+        return;
+    }
+    VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+    VkPipelineLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .pushConstantRangeCount = 1,
+                                     .pPushConstantRanges = &pr};
+    VkShaderModuleCreateInfo mi = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof mesh_emu_launches_spv,
+                                   .pCode = mesh_emu_launches_spv};
+    VkShaderModule m = VK_NULL_HANDLE;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (vkCreatePipelineLayout(c->device, &li, NULL, &emu_lfix_layout) == VK_SUCCESS &&
+        vkCreateShaderModule(c->device, &mi, NULL, &m) == VK_SUCCESS) {
+        VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                                          .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                                                    .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"},
+                                          .layout = emu_lfix_layout};
+        if (vk_create_compute(c->device, VK_NULL_HANDLE, &ci, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
+    }
+    if (m) vkDestroyShaderModule(c->device, m, NULL);
+    __atomic_store_n(&emu_lfix_pipe, pipe, __ATOMIC_RELEASE);
+    rt_log(pipe ? "vk_exec: emulated draws under a task run only the mesh workgroups their tasks launch (the most of any task)"
+                : "vk_exec: the launch count kernel could not be made: emulated draws under a task run 64 mesh workgroups a task");
+}
+
 static int mesh_emu_buffer(void) {
     if (emu_addr || emu_failed) return emu_addr != 0;
     VkCtx *c = vk_ctx();
-    VkDeviceSize size = VK_MESH_EMU_BYTES + VK_MESH_EMU_RING_BYTES;
+    VkDeviceSize size = VK_MESH_EMU_BYTES + 2 * VK_MESH_EMU_RING_BYTES;   // the replay thread's ring, the chunks' ring
     if (mesh_emu_batch_n() > 1) size = EMU_PLANE_BYTES * (VkDeviceSize)mesh_emu_batch_n();   // planes 0 to n - 1 (mesh_emu_batch_take)
+    if (ceb_want() && size < ceb_buffer_bytes()) size = ceb_buffer_bytes();
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
                              .usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
@@ -6445,6 +6863,7 @@ static int mesh_emu_buffer(void) {
                 (c->mem_props.memoryTypes[ainf.memoryType].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     rt_log("vk_exec: mesh emulation buffer: %llu MiB at device address %#llx, %s memory", (unsigned long long)(size >> 20),
            (unsigned long long)emu_addr, local ? "device-local" : "HOST");
+    emu_launches_make(c);
     return emu_addr != 0;
 }
 
@@ -6569,7 +6988,7 @@ static int emu_kernel_fixed(const GfxShader *s) {
     plat_mutex_lock(&lock);
     for (uint32_t i = 0; i < N; i++) {
         uint32_t k = (h + i) & (N - 1);
-        if (memo[k].s == s && !memcmp(memo[k].key, key, 8)) {
+        if (memo[k].s == s && !rk_neq(memo[k].key, key, 8)) {
             fixed = memo[k].fixed;
             break;
         }
@@ -6642,10 +7061,25 @@ static struct {
     VkCommandBuffer cur;           // the replay's command buffer they precede
     uint64_t pass_ends;            // vk_exec_pass_ends when the batch began
     uint32_t used;                 // planes handed out (used is the next)
+    uint32_t tmask;                // the planes of draws under a task (emu_launches_fix)
     VkPipeline pipe[2];            // the compute pipeline bound in pre[i]
     VkPipelineLayout pool[2];      // the layout the texture pool's set is bound with in pre[i]
+    VkPassMark *mark;              // the batch's kernels while a GPU pass-time profile records (emu_mark_begin)
     uint64_t batches, draws, no_room;
 } EB;
+
+// The kernels of an emulated draw, or of a batch, as a mark of their own (VK_MARK_EMU) while a GPU pass-time profile
+// records (vk_crumbs.c): its report then has their GPU time apart from the passes' and from the gaps between marks,
+// where it fell before (a Steam Deck spent 9 ms of a 24 ms frame outside its marks, 2.0.11-rc.17). None otherwise.
+static VkPassMark *emu_mark_begin(const VkExec *ex, VkCommandBuffer cb, const GfxShader *msc, const GfxShader *tsc, int batch) {
+    if (!vk_passtime_active()) return NULL;
+    VkPassMark *m = vk_pass_mark_begin(cb, VK_MARK_EMU, ex->fence);
+    if (m) {
+        m->step = 1, m->w = (uint32_t)batch, m->h = m->d = 0, m->chunk = (uint16_t)(vk_par_worker != 0), m->ncolor = 0;
+        m->first[0] = msc, m->first[1] = tsc, m->last[0] = m->last[1] = NULL;
+    }
+    return m;
+}
 
 // REKARINA_MESH_EMU_BATCH / mesh_emu_batch: draws a batch takes; unset or 0 off, the one-by-one path. Off by default
 // since 2.0.5: an RX 6600 (Windows, AMD's driver, 2.0.5-rc.8, the_artspear) played the village 3 to 5 fps slower with
@@ -6673,13 +7107,38 @@ static void emu_barrier_on(VkCommandBuffer cb, VkPipelineStageFlags2 src, VkAcce
     vkCmdPipelineBarrier2(cb, &dep);
 }
 
+// The launch count kernel (emu_launches_make) after the task kernels and their barrier, before the mesh kernels read
+// their dispatch arguments: one workgroup a plane, so the planes stride bytes apart from so, the task draws' planes in
+// mask. The commands it recorded (4), or 0 with the kernel off. The caller's bound compute pipeline is this one after
+// it (vk_exec_compute_forget where the replay's binding cache tracks cb).
+static int emu_launches_fix(VkCommandBuffer cb, VkDeviceSize so, uint32_t stride, uint32_t mask, uint32_t planes) {
+    VkPipeline pipe = __atomic_load_n(&emu_lfix_pipe, __ATOMIC_ACQUIRE);
+    if (!pipe || !mask || !planes) return 0;
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    uint64_t a = __atomic_load_n(&emu_addr, __ATOMIC_ACQUIRE) + so;
+    uint32_t w[4] = {(uint32_t)a, (uint32_t)(a >> 32), stride, mask};
+    vkCmdPushConstants(cb, emu_lfix_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof w, w);
+    vkCmdDispatch(cb, planes, 1, 1);
+    emu_barrier_on(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+                   VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+    __atomic_fetch_add(&emu_lfix_runs, 1, __ATOMIC_RELAXED);
+    return 4;
+}
+
 void vk_exec_draw_emu_seal(void) {
     if (!EB.open) return;
     EB.open = 0;
     emu_barrier_on(EB.pre[0], VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
                    VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+    emu_launches_fix(EB.pre[0], 0, (uint32_t)EMU_PLANE_BYTES, EB.tmask, EB.used);
     vkEndCommandBuffer(EB.pre[0]);
+    if (EB.mark) {   // from the first task kernel to the last mesh kernel (the barrier after them is the draws')
+        EB.mark->step = EB.used;
+        vk_pass_mark_end(EB.pre[1], EB.mark);
+        EB.mark = NULL;
+    }
     emu_barrier_on(EB.pre[1], VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT, EMU_VERTEX_READS,
                    VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
                        VK_ACCESS_2_SHADER_READ_BIT);
@@ -6712,6 +7171,7 @@ static int mesh_emu_batch_take(VkExec *ex, const GfxShader *msc, const GfxShader
     ex->dirty = VK_EXEC_DIRTY_ALL;
     vk_exec_draw_new_cb();
     EB.open = 1, EB.pre[0] = pre[0], EB.pre[1] = pre[1], EB.cur = next, EB.pass_ends = vk_exec_pass_ends, EB.used = 0;
+    EB.tmask = 0;
     EB.pipe[0] = EB.pipe[1] = VK_NULL_HANDLE, EB.pool[0] = EB.pool[1] = VK_NULL_HANDLE;
     emu_barrier_on(pre[0], VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                    VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
@@ -6719,12 +7179,14 @@ static int mesh_emu_batch_take(VkExec *ex, const GfxShader *msc, const GfxShader
     emu_barrier_on(pre[0], VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
                    VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+    EB.mark = emu_mark_begin(ex, pre[0], msc, tsc, 1);
     if (!EB.batches++)
         rt_log("vk_exec: emulated mesh draws run in batches of up to %u: their kernels before the pass, the pass unbroken "
                "(REKARINA_MESH_EMU_BATCH)", n);
     if ((rt_trace & RT_TRACE_PERF) && !(EB.batches & 4095))
-        rt_log("perf: emulated mesh batches %llu, draws in them %llu, no room in the part %llu", (unsigned long long)EB.batches,
-               (unsigned long long)(EB.draws + EB.batches), (unsigned long long)EB.no_room);
+        rt_log("perf: emulated mesh batches %llu, draws in them %llu, no room in the part %llu, launch count runs %llu",
+               (unsigned long long)EB.batches, (unsigned long long)(EB.draws + EB.batches), (unsigned long long)EB.no_room,
+               (unsigned long long)__atomic_load_n(&emu_lfix_runs, __ATOMIC_RELAXED));
     EB.used = 1;
     *so = 0;
     return 1;
@@ -6739,19 +7201,230 @@ typedef struct {
     VkPipelineLayout pool;
     int recorded, barrier_at, pass_end_at, dispatch_end_at, relaxed_at, emu_ready_at, xfer_at;
 } EmuSaved;
-static void emu_batch_enter(VkExec *ex, int i, EmuSaved *s) {
+// While a kernel is recorded into a batch's command buffer, a command the texture cache records at the replay's place
+// (vk_texture.c alias_copy, through vk_exec_inline_begin) goes into that command buffer, which is outside any pass: the
+// pass it would end is in another command buffer (vk_exec.c vk_exec_inline_begin).
+extern _Thread_local VkCommandBuffer vk_exec_pre_cb;
+static void emu_batch_enter_(VkExec *ex, VkCommandBuffer cb, VkPipeline pipe, VkPipelineLayout pool, EmuSaved *s) {
     *s = (EmuSaved){ex->cb, B.pipe[1], B.pool_layout[1], ex->recorded, ex->barrier_at, ex->pass_end_at, ex->dispatch_end_at,
                     ex->relaxed_at, ex->emu_ready_at, ex->xfer_at};
-    ex->cb = EB.pre[i];
-    B.pipe[1] = EB.pipe[i], B.pool_layout[1] = EB.pool[i];
+    ex->cb = cb;
+    vk_exec_pre_cb = cb;
+    B.pipe[1] = pipe, B.pool_layout[1] = pool;
 }
-static void emu_batch_leave(VkExec *ex, int i, const EmuSaved *s) {
-    EB.pipe[i] = B.pipe[1], EB.pool[i] = B.pool_layout[1];
+static void emu_batch_leave_(VkExec *ex, VkPipeline *pipe, VkPipelineLayout *pool, const EmuSaved *s) {
+    *pipe = B.pipe[1], *pool = B.pool_layout[1];
     ex->cb = s->cb;
+    vk_exec_pre_cb = VK_NULL_HANDLE;
     B.pipe[1] = s->pipe, B.pool_layout[1] = s->pool;
     ex->recorded = s->recorded, ex->barrier_at = s->barrier_at, ex->pass_end_at = s->pass_end_at;
     ex->dispatch_end_at = s->dispatch_end_at, ex->relaxed_at = s->relaxed_at, ex->emu_ready_at = s->emu_ready_at;
     ex->xfer_at = s->xfer_at;
+}
+static void emu_batch_enter(VkExec *ex, int i, EmuSaved *s) { emu_batch_enter_(ex, EB.pre[i], EB.pipe[i], EB.pool[i], s); }
+static void emu_batch_leave(VkExec *ex, int i, const EmuSaved *s) { emu_batch_leave_(ex, &EB.pipe[i], &EB.pool[i], s); }
+
+// ---- Batches of emulated draws inside a chunk (REKARINA_PAR_EMU_BATCH, par_emu_batch in rekarina.ini: 1 by default, 0 off)
+// Where every triangle mesh draw runs emulated (no mesh shaders: GTX 9 and 10, RX 5000, the Steam Deck, the ROG Ally
+// under RADV; AMD's Windows driver for Navi 21 to 23 and Intel's: the draws with a task), each emulated draw a chunk
+// records ends its pass, runs its task and mesh kernels between full barriers and begins the pass again: three drains
+// of the GPU a draw. The ground cover's draws are small (a task or two, a few mesh workgroups), so the GPU sat nearly
+// idle through each: a Steam Deck spent 9 of a 24 ms frame outside its pass marks (2.0.11-rc.17). The batches of the
+// replay thread (REKARINA_MESH_EMU_BATCH, mesh_emu_batch_take) cannot run in chunks and so put every stretch with an
+// emulated draw back on the replay thread, which an RX 6600 paid for in frame time (its frames waited on the replay).
+// Longshot measured the GPU's side of the same idea on an RX 580: its fallback draws 10.3 -> 5 ms a frame, +27 % fps
+// (its PR 3490, RX_VK_FALLBACK_OVERLAP: the stages of up to 8 draws side by side, 4 barriers a batch; ideas only).
+// Here the walk gives each chunk of a stretch that may hold an emulated draw two more command buffers ahead of its own
+// in the part (vk_exec.c par_try): the chunk records its emulated draws' task kernels into the first and their mesh
+// kernels into the second, each draw into a slot of the emulation buffer of its own, and the draws themselves stay in
+// its pass, unbroken. The GPU then runs, per chunk:
+// - a full barrier (the chunks before it in the part are done with every slot; the game's dispatches before the
+//   stretch, whose results the kernels read, are done), the task draws' arguments cleared,
+// - the task kernels side by side, a barrier, the launch counts (emu_launches_fix), the mesh kernels side by side,
+// - a barrier to the vertex input, then the chunk's own command buffer: its pass and its draws in order.
+// Moving a kernel ahead of the draws before it in its pass changes nothing it reads: a stretch holds no op that writes
+// memory (they end the walk), as for the replay thread's batches.
+// The slots: windows of CEB_WINDOW_SLOTS slots of CEB_SLOT_BYTES, a draw taking as many of one window as its regions
+// need at most. A kernel puts its arguments and payloads at its base, its vertices VK_MESH_EMU_VERTEX_OFFSET and its
+// indices VK_MESH_EMU_INDEX_OFFSET past it (translator patch 0043); a meshlet takes at most 40 MiB / max_meshlets bytes
+// of the vertex region (and less of the index one), so a draw of m meshlets stays inside its slots in every region if
+// they hold m times that, and its arguments and payloads (64 KiB and 16 KiB a task at most). A window's 8 MiB of slots
+// keep every draw's arguments under its vertices and every vertex under its indices; window w starts 16 MiB times w
+// into the buffer, so its arguments and vertices fill [16w, 16w + 16) MiB and its indices [16w + 48, 16w + 56) MiB:
+// three windows never overlap and take 88 MiB (against 64 MiB for draws one by one). A card of less than 4.5 GiB keeps
+// one window, 32 slots in 56 MiB, and the buffer its 64 MiB (ceb_windows): a 3 GiB card ran over its budget in the
+// village (Roze, 2026-12-02).
+// A draw under a task takes 64 meshlets a task at most (MeshStage.EmuTaskLaunches); batched up to CEB_TASKS_MAX tasks
+// (8 at first: an eighth of the forest's emulated draws in chunks had more, and every draw of the chunk after them went
+// one by one; the slots' size decides now, as it does for a draw without a task).
+// The slots overlap where an emulated draw one by one (base 0, or the chunks' ring) puts its regions: after such a
+// draw no draw of the chunk joins its batch (CEB.closed), so every batched draw comes before it in the chunk and its
+// full barrier waits for their reads. A draw in pieces, an indirect one, a kernel with the buffer's address in
+// constants, targets in the feedback layout: one by one, as before.
+#define CEB_SLOT_BYTES (256ull << 10)
+#define CEB_WINDOW_SLOTS 32u   // the launch count kernel's mask is 32 bits; 32 x 256 KiB = 8 MiB = VK_MESH_EMU_VERTEX_OFFSET
+#define CEB_WINDOWS 3u
+#define CEB_WINDOW_BYTES (16ull << 20)
+#define CEB_BUFFER_MAX (88ull << 20)   // three windows
+#define CEB_TASKS_MAX 64u
+#define CEB_PAYLOAD_MAX (16ull << 10)
+_Static_assert(CEB_SLOT_BYTES * CEB_WINDOW_SLOTS <= VK_MESH_EMU_VERTEX_OFFSET, "a window's arguments stay under its vertices");
+_Static_assert(VK_MESH_EMU_VERTEX_OFFSET + CEB_SLOT_BYTES * CEB_WINDOW_SLOTS <= CEB_WINDOW_BYTES, "and its vertices in the window");
+_Static_assert(VK_MESH_EMU_VERTEX_OFFSET + CEB_SLOT_BYTES * CEB_WINDOW_SLOTS <= VK_MESH_EMU_INDEX_OFFSET, "vertices under indices");
+_Static_assert(CEB_WINDOW_BYTES * (CEB_WINDOWS - 1) + CEB_WINDOW_BYTES <= VK_MESH_EMU_INDEX_OFFSET, "windows under the indices");
+_Static_assert(CEB_WINDOW_BYTES * (CEB_WINDOWS - 1) + VK_MESH_EMU_INDEX_OFFSET + CEB_SLOT_BYTES * CEB_WINDOW_SLOTS <= CEB_BUFFER_MAX,
+               "the last window's indices inside the buffer");
+static _Thread_local struct {
+    VkCommandBuffer pre[2];        // the chunk's command buffers for the task kernels, the mesh kernels (NULL: none)
+    int open;                      // the batch began (its first barrier is recorded)
+    int closed;                    // an emulated draw went one by one: no later draw of the chunk joins
+    uint32_t used;                 // slots handed out (window used / CEB_WINDOW_SLOTS)
+    uint32_t tmask[CEB_WINDOWS];   // per window, the first slots of draws under a task (emu_launches_fix)
+    uint32_t draws;
+    VkPipeline pipe[2];            // the compute pipeline bound in pre[i]
+    VkPipelineLayout pool[2];      // the layout the texture pool's set is bound with in pre[i]
+    VkPassMark *mark;              // the batch's kernels while a GPU pass-time profile records
+} CEB;
+static uint64_t ceb_batches, ceb_draws, ceb_alone, ceb_full, ceb_said;
+
+static int ceb_want(void) {
+    static int want = -1;
+    if (want < 0) want = rt_knob("PAR_EMU_BATCH", "1");
+    return want;
+}
+static uint32_t ceb_windows(void) {   // the device exists (the emulation buffer is made after it)
+    static uint32_t n;
+    if (!n) {
+        double gib = vk_mem_card_gib();
+        n = gib > 0 && gib < 4.5 ? 1u : CEB_WINDOWS;
+    }
+    return n;
+}
+static VkDeviceSize ceb_buffer_bytes(void) {
+    return CEB_WINDOW_BYTES * (ceb_windows() - 1) + VK_MESH_EMU_INDEX_OFFSET + CEB_SLOT_BYTES * CEB_WINDOW_SLOTS;
+}
+
+int vk_exec_draw_chunk_emu_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        int want = ceb_want();
+        on = want && vk_exec_par_emu() && (mesh_emu_wanted() || mesh_emu_tasks()) && mesh_emu_buffer();
+        if (want)
+            rt_log("vk_exec: emulated mesh draws in chunks %s", on ? "run in batches: their kernels ahead of the chunk, its pass "
+                                                                     "unbroken (par_emu_batch = 0 turns them off)"
+                                                                   : "stay one by one (par_emu_batch needs par_emu and emulated draws)");
+    }
+    return on;
+}
+
+void vk_exec_draw_chunk_emu_set(VkCommandBuffer pre0, VkCommandBuffer pre1) {
+    memset(&CEB, 0, sizeof CEB);
+    CEB.pre[0] = pre0, CEB.pre[1] = pre1;
+}
+
+void vk_exec_draw_chunk_emu_end(void) {
+    if (!CEB.pre[0]) return;
+    if (CEB.open) {
+        // the clears and the task kernels' writes for the launch counts and the mesh kernels (their dispatch arguments)
+        emu_barrier_on(CEB.pre[0], VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                       VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+                       VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+        for (uint32_t w = 0; w < CEB_WINDOWS && w * CEB_WINDOW_SLOTS < CEB.used; w++) {
+            uint32_t n = CEB.used - w * CEB_WINDOW_SLOTS;
+            emu_launches_fix(CEB.pre[0], w * CEB_WINDOW_BYTES, (uint32_t)CEB_SLOT_BYTES, CEB.tmask[w],
+                             n < CEB_WINDOW_SLOTS ? n : CEB_WINDOW_SLOTS);   // (each binds its pipeline: nothing follows in pre[0])
+        }
+        if (CEB.mark) {
+            CEB.mark->step = CEB.draws;
+            vk_pass_mark_end(CEB.pre[1], CEB.mark);
+        }
+        emu_barrier_on(CEB.pre[1], VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT, EMU_VERTEX_READS,
+                       VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+                           VK_ACCESS_2_SHADER_READ_BIT);
+        __atomic_fetch_add(&ceb_batches, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&ceb_draws, CEB.draws, __ATOMIC_RELAXED);
+    }
+    vkEndCommandBuffer(CEB.pre[0]);
+    vkEndCommandBuffer(CEB.pre[1]);
+    CEB.pre[0] = CEB.pre[1] = VK_NULL_HANDLE;
+    if ((rt_trace & RT_TRACE_PERF) && __atomic_load_n(&ceb_batches, __ATOMIC_RELAXED) >= 4096 &&
+        !__atomic_exchange_n(&ceb_said, 1, __ATOMIC_RELAXED)) {
+        uint64_t nb = __atomic_exchange_n(&ceb_batches, 0, __ATOMIC_RELAXED), nd = __atomic_exchange_n(&ceb_draws, 0, __ATOMIC_RELAXED);
+        uint64_t na = __atomic_exchange_n(&ceb_alone, 0, __ATOMIC_RELAXED), nf = __atomic_exchange_n(&ceb_full, 0, __ATOMIC_RELAXED);
+        rt_log("perf: emulated draws in chunks: %llu batches, %.1f draws each; %llu draws one by one, %llu of them for want of slots",
+               (unsigned long long)nb, nb ? (double)nd / (double)nb : 0.0, (unsigned long long)na, (unsigned long long)nf);
+        __atomic_store_n(&ceb_said, 0, __ATOMIC_RELAXED);
+    }
+}
+
+// 1 and the base of this draw's slots (*so) in the chunk's batch; 0: the draw goes one by one (and closes the batch).
+// count: the task workgroups under a task, else the mesh workgroups.
+// Why the emulated draws of chunks went into a batch or not (CEB_WHY_*), told once after CEB_WHY_TELL draws: which
+// draws the batches miss (an indirect draw's count is the GPU's, so it has no slots of a known size).
+enum { CEB_WHY_TAKEN, CEB_WHY_NO_CB, CEB_WHY_CLOSED, CEB_WHY_FBL, CEB_WHY_EMPTY, CEB_WHY_FIXED, CEB_WHY_TASKS, CEB_WHY_FULL,
+       CEB_WHY_INDIRECT, CEB_WHY_PIECES, CEB_WHY_N, CEB_WHY_TELL = 20000 };
+static uint64_t ceb_why[CEB_WHY_N], ceb_why_all;
+static int ceb_note(int why) {
+    __atomic_fetch_add(&ceb_why[why], 1, __ATOMIC_RELAXED);
+    if (__atomic_add_fetch(&ceb_why_all, 1, __ATOMIC_RELAXED) == CEB_WHY_TELL) {
+        uint64_t w[CEB_WHY_N];
+        for (int i = 0; i < CEB_WHY_N; i++) w[i] = __atomic_load_n(&ceb_why[i], __ATOMIC_RELAXED);
+        rt_log("vk_exec: emulated draws in chunks, the first %u: batched %llu; one by one: no batch buffers %llu, after a "
+               "draw one by one %llu, feedback layout %llu, empty %llu, kernel with a fixed address %llu, over %u tasks %llu, "
+               "slots full %llu, indirect %llu, in pieces %llu", (unsigned)CEB_WHY_TELL, (unsigned long long)w[0],
+               (unsigned long long)w[1], (unsigned long long)w[2], (unsigned long long)w[3], (unsigned long long)w[4],
+               (unsigned long long)w[5], CEB_TASKS_MAX, (unsigned long long)w[6], (unsigned long long)w[7],
+               (unsigned long long)w[8], (unsigned long long)w[9]);
+    }
+    return 0;
+}
+static int ceb_gate(const void *di, int pieces) {
+    if (!ceb_want()) return 0;
+    if (di) return ceb_note(CEB_WHY_INDIRECT);
+    if (pieces) return ceb_note(CEB_WHY_PIECES);
+    return 1;
+}
+
+static int chunk_batch_take(VkExec *ex, const GfxShader *msc, const GfxShader *tsc, uint32_t count, uint32_t max_meshlets,
+                            VkDeviceSize *so) {
+    if (!CEB.pre[0]) return ceb_note(CEB_WHY_NO_CB);
+    if (CEB.closed) return ceb_note(CEB_WHY_CLOSED);
+    if (ex->nfbl) return ceb_note(CEB_WHY_FBL);
+    if (!max_meshlets || !count) return ceb_note(CEB_WHY_EMPTY);
+    if (emu_kernel_fixed(msc) || (tsc && emu_kernel_fixed(tsc))) return ceb_note(CEB_WHY_FIXED);
+    if (tsc && count > CEB_TASKS_MAX) return ceb_note(CEB_WHY_TASKS);
+    uint64_t meshlets = tsc ? (uint64_t)count * 64u : count;   // MeshStage.EmuTaskLaunches launches a task at most
+    if (meshlets > max_meshlets) meshlets = max_meshlets;
+    uint64_t bytes = meshlets * (((40ull << 20) + max_meshlets - 1) / max_meshlets);   // the vertex region's share
+    uint64_t head = tsc ? (64ull << 10) + count * CEB_PAYLOAD_MAX : 64;              // arguments, launches, payloads
+    if (bytes < head) bytes = head;
+    uint32_t k = (uint32_t)((bytes + CEB_SLOT_BYTES - 1) / CEB_SLOT_BYTES), at = CEB.used;
+    if (at % CEB_WINDOW_SLOTS + k > CEB_WINDOW_SLOTS) at = (at / CEB_WINDOW_SLOTS + 1) * CEB_WINDOW_SLOTS;   // the next window
+    if (k > CEB_WINDOW_SLOTS || at + k > CEB_WINDOW_SLOTS * ceb_windows()) {
+        __atomic_fetch_add(&ceb_full, 1, __ATOMIC_RELAXED);
+        return ceb_note(CEB_WHY_FULL);
+    }
+    if (!CEB.open) {   // everything before the chunk done: the earlier chunks' reads of the slots, the game's writes
+        CEB.open = 1;
+        emu_barrier_on(CEB.pre[0], VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+        CEB.mark = emu_mark_begin(ex, CEB.pre[0], msc, tsc, 1);
+        static uint8_t first;
+        if (!__atomic_exchange_n(&first, 1, __ATOMIC_RELAXED))
+            rt_log("vk_exec: the first batch of emulated mesh draws in a chunk (slots of %llu KiB, %u a batch in %u windows)",
+                   (unsigned long long)(CEB_SLOT_BYTES >> 10), CEB_WINDOW_SLOTS * ceb_windows(), ceb_windows());
+    }
+    *so = (VkDeviceSize)(at / CEB_WINDOW_SLOTS) * CEB_WINDOW_BYTES + (VkDeviceSize)(at % CEB_WINDOW_SLOTS) * CEB_SLOT_BYTES;
+    if (tsc) {   // the index count and the meshlet counter start at zero (not the mesh kernel's arguments, the task kernel's)
+        CEB.tmask[at / CEB_WINDOW_SLOTS] |= 1u << (at % CEB_WINDOW_SLOTS);
+        vkCmdFillBuffer(CEB.pre[0], emu_buf, *so, 20, 0);
+        vkCmdFillBuffer(CEB.pre[0], emu_buf, *so + VK_MESH_EMU_COUNTER_OFFSET, 4, 0);
+    }
+    CEB.used = at + k;
+    CEB.draws++;
+    ceb_note(CEB_WHY_TAKEN);
+    return 1;
 }
 
 // The game shades its plants with an EQUAL depth test against a depth pass drawn before it by ANOTHER mesh shader of the
@@ -6768,6 +7441,13 @@ static void emu_batch_leave(VkExec *ex, int i, const EmuSaved *s) {
 // to 16 units (2026-11-30), the ground's plants shimmering: a tester's RX 6000 saw the white gone and the plants flicker
 // and look wrong. So EQUAL is the default again, and the white is the compilers' to fix (vk_pipeline.c
 // REKARINA_MESH_EMU_OPT). REKARINA_MESH_EMU_DEPTH=exact is the default's name.
+// Except on NVIDIA cards whose mesh draws run emulated (no mesh shaders: GTX 10 and older; 2026-12-07): a GTX 1060
+// 3GB showed whole leaves white for a frame or two all over the forest with EQUAL, fewer with relax at -4 units,
+// slope -1, and none in its clips at -16 units, slope -2; on the RTX through the same path that bias flickered no
+// more than -4/-1 (0.19 against 0.21 % of pixels flipping back, 0.10 % with EQUAL). There, unset (or auto) relaxed
+// with -16/-2 (emu_relax_auto); AMD keeps EQUAL, where a tester saw the relaxed plants flicker. Since 2026-12-15 the
+// strict multiplies (gfx_shader.c strict_fmul_on) are auto there instead, which make the two kernels' positions agree,
+// and the relax let leaf cards show through the haze on a GTX 1050 Ti: auto relaxes only with them turned off.
 #define MESH_EMU_BIAS_UNITS (-4.0f)
 #define MESH_EMU_BIAS_SLOPE (-1.0f)
 extern _Thread_local int vk_pipeline_emu_relax;   // vk_pipeline.c vk_pipeline_set_dynamic
@@ -6780,15 +7460,20 @@ static int mesh_emu_cond(void) {   // REKARINA_MESH_EMU_COND (default 1): the em
     }
     return on;
 }
+static int emu_relax_auto;   // the relax is the default here (NVIDIA, mesh draws emulated): bias -16 units, slope -2
 static int mesh_emu_depth_relax(const VkExec *ex) {
     static int on = -1;
     if (on < 0) {
         const char *e = cfg_get("REKARINA_MESH_EMU_DEPTH");
-        on = e && !strcmp(e, "relax") ? 1 : e && !strcmp(e, "alt") ? 2 : 0;   // DEBUG-EMUALT: alt, odd frames only
+        int unset = !e || !*e || !strcmp(e, "auto");
+        extern int gfx_shader_strict_fmul(void);
+        emu_relax_auto = unset && hw_pol.nvidia && mesh_emu_wanted() && !gfx_shader_strict_fmul();
+        on = e && !strcmp(e, "relax") ? 1 : e && !strcmp(e, "alt") ? 2 : emu_relax_auto ? 1 : 0;   // DEBUG-EMUALT: alt
         if (on)
             rt_log("vk_exec: emulated mesh draws that test depth EQUAL without writing it test LESS_OR_EQUAL with a small "
                    "bias toward the camera%s", on == 2 ? " in odd frames only (REKARINA_MESH_EMU_DEPTH=alt)"
-                                                     : " (REKARINA_MESH_EMU_DEPTH=relax)");
+                   : emu_relax_auto ? " (the default on an NVIDIA card without mesh shaders; mesh_emu_depth = exact "
+                                      "turns it off)" : " (REKARINA_MESH_EMU_DEPTH=relax)");
     }
     if (on == 2 && !(__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) & 1)) return 0;
     return on && ex->pipe.ds.dt && ex->pipe.ds.df == NVN_DEPTH_FUNC_EQUAL && !ex->pipe.ds.dw;
@@ -6879,14 +7564,61 @@ int vk_exec_par_emu(void) {
 
 static int mesh_emu_ready(void) { return vk_exec_par_emu() && (mesh_emu_wanted() || mesh_emu_tasks()) ? mesh_emu_buffer() : 0; }
 
+// REKARINA_PAR_EMU_NARROW=1 (par_emu_narrow in rekarina.ini; off by default until a Steam Deck and an RX 6000 measure
+// it). An emulated draw a chunk records ends its pass behind a full barrier, runs its kernels with a full barrier
+// between them and begins the pass again behind another (vk_exec_inline_end 2): three drains of the GPU a draw, on the
+// paths where every triangle mesh draw runs emulated. A Steam Deck's GPU was busy ~25 ms a frame with ~15 ms in its
+// passes (a tester's rc.8 log, 2026-12-07; the RTX shows no such gap). With the switch the draws of a chunk take
+// argument slots of a ring of their own (VK_MESH_EMU_RING_BYTES past the replay thread's ring, the regions behind
+// each slot moving with it as there): cleared behind a full barrier at the chunk's first such draw, and again when it is
+// used up or when the chunk recorded anything else between its passes since the last such draw (a copy, whose transfer
+// writes a narrow barrier would have to wait for; vk_exec.c vk_exec_chunk_inlines counts). The barriers then:
+// - before the kernels: the earlier kernels' writes done and the earlier emulated draws' vertex reads (their regions
+//   overlap the next slot's), not the fragment work, which runs on beside the kernels;
+// - after the task kernel: its writes for the mesh kernel and its indirect arguments;
+// - before the draw: the kernels' writes for the vertex input, and the attachments written before the pass ended for
+//   the pass begun again: one wait for the fragment work, where there were three.
+// Kernels of an older translation (emu_kernel_fixed) and images in the feedback layout keep the full barriers.
+static int par_emu_narrow(void) {
+    static int on = -1;
+    if (on < 0) {
+        on = rt_knob("PAR_EMU_NARROW", "0");
+        if (on) rt_log("vk_exec: emulated mesh draws in chunks: narrow barriers and a ring of their own (par_emu_narrow)");
+    }
+    return on;
+}
+static _Thread_local uint32_t cring_next = VK_MESH_EMU_SLOTS, cring_inl;
+static void chunk_ring_reset(void) { cring_next = VK_MESH_EMU_SLOTS; }
+extern _Thread_local uint32_t vk_exec_chunk_inlines;
+// After the chunk's pass ended for this draw: the ring has a cleared head left and only the previous emulated draw
+// went between the passes since.
+static int chunk_ring_live(void) { return cring_next < VK_MESH_EMU_SLOTS && vk_exec_chunk_inlines == cring_inl + 1; }
+static void emu_barrier_on(VkCommandBuffer cb, VkPipelineStageFlags2 src, VkAccessFlags2 sa, VkPipelineStageFlags2 dst,
+                           VkAccessFlags2 da);
+// The draw's argument slot in the chunks' ring; live 0: a full barrier was just recorded, so no earlier work reads a
+// head and the ring is cleared first.
+static VkDeviceSize chunk_ring_slot(VkExec *ex, int live) {
+    if (!live) {
+        vkCmdFillBuffer(ex->cb, emu_buf, VK_MESH_EMU_RING_BYTES, VK_MESH_EMU_RING_BYTES, 0);
+        emu_barrier_on(ex->cb, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+                       VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+        ex->recorded += 2;
+        cring_next = 0;
+    }
+    cring_inl = vk_exec_chunk_inlines;
+    return VK_MESH_EMU_RING_BYTES + (VkDeviceSize)(cring_next++) * VK_MESH_EMU_SLOT_BYTES;
+}
+
 static void mesh_emulate_(VkExec *ex, const p_draw_mesh *d, const p_draw_mesh_ind *di);
 static void mesh_emulate(VkExec *ex, const p_draw_mesh *d, const p_draw_mesh_ind *di) {
     if (!vk_par_worker) return mesh_emulate_(ex, d, di);
     if (ex->render_disabled || !ex->prog || di) return;   // (the walk cut nothing and gave no slot for it; di: never in a chunk)
     emu_chunk_q = vk_exec_oq_worker_pend_take();
-    vk_exec_oq_worker_close(ex);
+    vk_exec_oq_worker_end(ex);
     mesh_emulate_(ex, d, di);
-    if (emu_chunk_q != -2) vk_exec_oq_worker_slot(emu_chunk_q);   // skipped before its kernels: the next draw begins it
+    // skipped before its kernels: the next draw begins it, or it stays unbegun when it was left out (vk_exec_xfer.c OW)
+    if (emu_chunk_q != -2) vk_exec_oq_worker_slot_back(emu_chunk_q);
     emu_chunk_q = -2;
 }
 
@@ -7020,7 +7752,7 @@ static void mesh_emulate_(VkExec *ex, const p_draw_mesh *d, const p_draw_mesh_in
             mesh_ind_batch(ex);
             vk_exec_barrier(ex);
         }
-        if (!mesh_ind_find(di->ind, &ib, &io))
+        if (!mesh_ind_find(di->ind, &ib, &io) || !ib)
             return warn_once(W_INDIRECT, "mesh draw arguments at %#llx are not backed or not aligned: skipped", (unsigned long long)di->ind);
         c0_mesh_first = 0;
     }
@@ -7049,6 +7781,7 @@ static void mesh_emulate_(VkExec *ex, const p_draw_mesh *d, const p_draw_mesh_in
             EmuSaved sv;
             if (task) {
                 emu_step = "the task kernel (batched)";
+                EB.tmask |= 1u << (uint32_t)(so / EMU_PLANE_BYTES);
                 emu_batch_enter(ex, 0, &sv);
                 bind_pipeline(ex, VK_PIPELINE_BIND_POINT_COMPUTE, tp);
                 twin_dispatch = 1;
@@ -7071,7 +7804,39 @@ static void mesh_emulate_(VkExec *ex, const p_draw_mesh *d, const p_draw_mesh_in
             else vkCmdDispatch(ex->cb, n, 1, 1);
             emu_batch_leave(ex, 1, &sv);
             if (!ex->in_pass) ex->emu_ready_at = ex->recorded;   // the pass begins again on the batch's barriers
+        } else if (chunk && ceb_gate(di, total > piece) && chunk_batch_take(ex, msc, tsc, task ? d->count : n, max_meshlets, &so)) {
+            // A batch in a chunk (chunk_batch_take): the kernels into the chunk's two command buffers ahead of its own,
+            // the draw in the chunk's pass, which goes on.
+            EmuSaved sv;
+            if (task) {
+                emu_step = "the task kernel (batched in a chunk)";
+                emu_batch_enter_(ex, CEB.pre[0], CEB.pipe[0], CEB.pool[0], &sv);
+                bind_pipeline(ex, VK_PIPELINE_BIND_POINT_COMPUTE, tp);
+                twin_dispatch = 1;
+                bind_resources(ex, tinfo);
+                twin_dispatch = 0;
+                emu_push_address(ex, tinfo, so);
+                vkCmdDispatch(ex->cb, d->count, 1, 1);
+                emu_batch_leave_(ex, &CEB.pipe[0], &CEB.pool[0], &sv);
+            }
+            emu_step = "the mesh kernel (batched in a chunk)";
+            emu_batch_enter_(ex, CEB.pre[1], CEB.pipe[1], CEB.pool[1], &sv);
+            bind_pipeline(ex, VK_PIPELINE_BIND_POINT_COMPUTE, cp);
+            twin_dispatch = 1;
+            bind_resources(ex, info);
+            twin_dispatch = 0;
+            emu_push_address(ex, info, so);
+            if (task) vkCmdDispatchIndirect(ex->cb, emu_buf, VK_MESH_EMU_MESH_ARGS_OFFSET + so);
+            else vkCmdDispatch(ex->cb, n, 1, 1);
+            emu_batch_leave_(ex, &CEB.pipe[1], &CEB.pool[1], &sv);
+            // the draws before this one ended their query in mesh_emulate; its own slot begins at the draw (prepare_stages)
+            vk_exec_oq_worker_slot_back(emu_chunk_q);
+            emu_chunk_q = -2;
         } else {
+            if (chunk && CEB.pre[0]) {   // one by one: its regions overlap the slots, so no later draw of the chunk joins
+                CEB.closed = 1;
+                __atomic_fetch_add(&ceb_alone, 1, __ATOMIC_RELAXED);
+            }
             emu_step = "end the pass";
             // A full barrier: it ends the pass, and the previous emulated draw's reads and every earlier write are done before
             // the kernels run. Not vk_exec_dispatch_barrier: after one of the game's dispatches that records nothing (dispatch
@@ -7081,16 +7846,27 @@ static void mesh_emulate_(VkExec *ex, const p_draw_mesh *d, const p_draw_mesh_in
             // results while the game's dispatch still wrote them: the grass flashing white in patches on RX 6600 to 6950,
             // where every triangle mesh draw runs emulated, gone with REKARINA_MESH_EMULATE=0 (2026-11-27). Narrowed to what the
             // kernels need (mesh_emu_before_kernels).
+            int cnar = 0, clive = 0;   // par_emu_narrow: this chunk draw's narrow barriers, and its ring's state
             if (chunk) {   // the chunk's pass ends (its draws' query ended in mesh_emulate) behind a full barrier
                 int reopen = 0;
                 if (!vk_exec_inline_begin(&reopen)) return;
-                emu_chunk_full(ex);
+                cnar = par_emu_narrow() && !ex->nfbl && !emu_kernel_fixed(msc) && !(tsc && emu_kernel_fixed(tsc));
+                clive = cnar && chunk_ring_live();
+                if (clive) {   // the earlier kernels' writes and emulated draws' vertex reads done, not the fragment work
+                    emu_barrier_on(ex->cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | EMU_VERTEX_READS, VK_ACCESS_2_SHADER_WRITE_BIT,
+                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                   VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+                    ex->recorded++;
+                } else {
+                    emu_chunk_full(ex);
+                }
             } else {
                 mesh_emu_before_kernels(ex);
             }
             int ring = !chunk && mesh_emu_ring() && !emu_kernel_fixed(msc) && !(tsc && emu_kernel_fixed(tsc));
-            so = ring ? mesh_emu_slot(ex) : 0;
-            if (!ring && (di || task)) {
+            so = ring ? mesh_emu_slot(ex) : cnar ? chunk_ring_slot(ex, clive) : 0;
+            VkPassMark *em = emu_mark_begin(ex, ex->cb, msc, tsc, 0);   // behind the barrier: the kernels' own time
+            if (!ring && !cnar && (di || task)) {
                 emu_step = "clear the arguments";
                 // An indirect count of 0 (the game's own culling hid the object) runs no workgroup, so nothing writes this draw's
                 // arguments and the draw took the previous emulated draw's, with that draw's vertices read at this one's
@@ -7115,8 +7891,20 @@ static void mesh_emulate_(VkExec *ex, const p_draw_mesh *d, const p_draw_mesh_in
                 if (di) vkCmdDispatchIndirect(ex->cb, ib, io);
                 else vkCmdDispatch(ex->cb, d->count, 1, 1);
                 ex->dispatch_end_at = ++ex->recorded;
-                if (chunk) emu_chunk_full(ex);
-                else mesh_emu_after_task(ex);
+                if (chunk && cnar) {
+                    emu_barrier_on(ex->cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+                                   VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+                                       VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+                    ex->recorded++;
+                } else if (chunk) {
+                    emu_chunk_full(ex);
+                } else {
+                    mesh_emu_after_task(ex);
+                }
+                emu_step = "the launch count kernel";
+                int fixn = emu_launches_fix(ex->cb, so, 0, 1, 1);
+                if (fixn) ex->recorded += fixn, vk_exec_compute_forget();
             }
             emu_step = "the mesh kernel";
             bind_pipeline(ex, VK_PIPELINE_BIND_POINT_COMPUTE, cp);
@@ -7128,13 +7916,31 @@ static void mesh_emulate_(VkExec *ex, const p_draw_mesh *d, const p_draw_mesh_in
             else if (di) vkCmdDispatchIndirect(ex->cb, ib, io);
             else vkCmdDispatch(ex->cb, n, 1, 1);
             ex->dispatch_end_at = ++ex->recorded;
+            if (em) vk_pass_mark_end(ex->cb, em);
             if (chunk) {   // a full barrier and the chunk's pass again; the draw's query begins at it (prepare_stages)
-                vk_exec_inline_end(2);
+                if (cnar) {   // the kernels' writes for the vertex input; the attachments for the pass begun again
+                    emu_barrier_on(ex->cb,
+                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                       VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                                   VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                                   EMU_VERTEX_READS | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                       VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                                   VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT |
+                                       VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT |
+                                       VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+                    ex->recorded++;
+                    vk_exec_inline_end(3);
+                } else {
+                    vk_exec_inline_end(2);
+                }
                 // A draw in pieces: each piece ends the pass again, which ends the query, and the walk gave the draw one
                 // slot. The slot begins at the last piece, so the draws after it in the stretch are counted; the pieces
                 // before it are not (no run has logged a draw in pieces in a chunk so far: said once).
                 if (done + n >= total) {
-                    vk_exec_oq_worker_slot(emu_chunk_q);
+                    vk_exec_oq_worker_slot_back(emu_chunk_q);
                     emu_chunk_q = -2;
                 } else {
                     static uint8_t said;
@@ -7158,7 +7964,7 @@ static void mesh_emulate_(VkExec *ex, const p_draw_mesh *d, const p_draw_mesh_in
             static float bu = 1.0f, bs;   // DEBUG-EMUBIAS: REKARINA_MESH_EMU_BIAS=<units>[,<slope>] (a test)
             if (bu > 0.5f) {
                 const char *e = cfg_get("REKARINA_MESH_EMU_BIAS");
-                bu = MESH_EMU_BIAS_UNITS, bs = MESH_EMU_BIAS_SLOPE;
+                bu = emu_relax_auto ? -16.0f : MESH_EMU_BIAS_UNITS, bs = emu_relax_auto ? -2.0f : MESH_EMU_BIAS_SLOPE;
                 if (e && *e) {
                     bu = strtof(e, NULL);
                     const char *k = strchr(e, ',');
@@ -7231,7 +8037,7 @@ static void op_draw_mesh(VkExec *ex, const p_draw_mesh *d, const p_draw_mesh_ind
             mesh_ind_batch(ex);
             vk_exec_barrier(ex);   // the counts are visible to the draws' indirect reads
         }
-        if (!mesh_ind_find(di->ind, &ib, &io))
+        if (!mesh_ind_find(di->ind, &ib, &io) || !ib)
             return warn_once(W_INDIRECT, "mesh draw arguments at %#llx are not backed or not aligned: skipped", (unsigned long long)di->ind);
         c0_mesh_first = 0;
     } else if (di) {
@@ -7549,16 +8355,28 @@ static void op_dispatch(VkExec *ex, const p_dispatch *d) {
         if (cs_wait) left_out(LO_CS_SHADER, ex->prog->serial, NULL);
         return;
     }
+    // The movies' U-Net where a movie frame does not fit its time (vk_movienet.c) is left out before its pipeline is
+    // asked for, and pass 12, which then adds nothing of it, asks for its own pipeline alone: the whole ones were built
+    // first and not used, and on a driver cache without them one such build ran beside the game for minutes, the
+    // whole session long (a tester's GTX 1650 SUPER, 2.0.11-rc.20). Where pass 12's own cannot be built, the whole one.
+    if (vk_movienet_skip(cs)) return;
+    // The pending flag is the thread's answer from its last call, so it is read only after a call made for this
+    // dispatch: read before one, a dispatch left out earlier on this thread left every later one out too until some
+    // other call cleared it (2.0.11-rc.21 and rc.22: 27 dispatches of a frame in the field, the haze gone for that
+    // frame and the next ones far too bright for a second; two testers' 4 GB cards, which build compute in play).
     const VkPipeInfo *info = NULL;
-    VkPipeline p = vk_pipeline_compute(cs, &info);
-    if (vk_pipeline_compute_pending()) return left_out(LO_CS_PIPE, ex->prog->serial, cs);   // being compiled beside (vk_pipeline.c)
-    if (!p || !info) return warn_once(W_PIPELINE, "a compute pipeline could not be created: dispatches with it are skipped");
-    if (vk_movienet_skip(cs)) return;   // the movies' U-Net where a movie frame does not fit its time (vk_movienet.c)
-    if (vk_movienet_on() && vk_movienet_is_pass12(cs)) {   // and pass 12 then adds nothing of it
-        const VkPipeInfo *pi = NULL;
-        VkPipeline pp = vk_pipeline_compute_passthrough(cs, &pi);
-        if (pp && pi) p = pp, info = pi;
+    VkPipeline p = VK_NULL_HANDLE;
+    int pending = 0;
+    if (vk_movienet_on() && vk_movienet_is_pass12(cs)) {
+        p = vk_pipeline_compute_passthrough(cs, &info);
+        pending = vk_pipeline_compute_pending();
     }
+    if (!p && !pending) {
+        p = vk_pipeline_compute(cs, &info);
+        pending = vk_pipeline_compute_pending();
+    }
+    if (pending) return left_out(LO_CS_PIPE, ex->prog->serial, cs);   // being compiled beside (vk_pipeline.c)
+    if (!p || !info) return warn_once(W_PIPELINE, "a compute pipeline could not be created: dispatches with it are skipped");
     {   // DEBUG-SKIPCS: REKARINA_SKIP_CS=<input id prefix, 16 hex>[,...]: these dispatches are not run, to measure what they cost
         static const char *want;
         static int want_read;
@@ -7570,15 +8388,9 @@ static void op_dispatch(VkExec *ex, const p_dispatch *d) {
             if (strstr(want, id)) return;
         }
     }
-    {   // DEBUG-DISPLOG: REKARINA_DISPLOG=<first frame>:<frames>: one line per dispatch with the compute program's input id and size
-        static int on = -1;
-        static uint64_t from, cnt;
-        if (on < 0) { const char *e = cfg_get("REKARINA_DISPLOG"); on = e && sscanf(e, "%llu:%llu", (unsigned long long *)&from, (unsigned long long *)&cnt) == 2; }
-        uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
-        if (on && f >= from && f < from + cnt) {
-            const uint8_t *iid = gfx_shader_input_id(cs);
-            rt_log("DISPLOG %llu %02x%02x%02x%02x%02x%02x%02x%02x %d %d %d lr %#llx", (unsigned long long)f, iid[0], iid[1], iid[2], iid[3], iid[4], iid[5], iid[6], iid[7], (int)d->x, (int)d->y, (int)d->z, (unsigned long long)d->caller);
-        }
+    if (vk_displog_frame()) {   // DEBUG-DISPLOG: one line per dispatch with the compute program's input id and size
+        const uint8_t *iid = gfx_shader_input_id(cs);
+        rt_log("DISPLOG %llu %02x%02x%02x%02x%02x%02x%02x%02x %d %d %d lr %#llx", (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), iid[0], iid[1], iid[2], iid[3], iid[4], iid[5], iid[6], iid[7], (int)d->x, (int)d->y, (int)d->z, (unsigned long long)d->caller);
     }
     if (vk_dlaa_dispatch(ex, cs)) return;   // the game's scaling dispatch: DLSS wrote its picture instead
     vk_exec_dispatch_barrier(ex);   // ends the pass; earlier writes are visible to the shader
@@ -7693,8 +8505,23 @@ static void op_dispatch_ind(VkExec *ex, const p_dispatch_ind *d) {
     vk_probe_dispatch(ex, cs, info);   // DEBUG-PROBE
 }
 
+// DEBUG-DISPLOG: REKARINA_DISPLOG=<first frame>:<frames>: in those frames a line per dispatch (op_dispatch), per inline
+// uniform update (op_update_ub), per game barrier and per barrier decision before a dispatch (vk_exec.c), to read what
+// stands between the dispatches of a frame.
+int vk_displog_frame(void) {
+    static int on = -1;
+    static uint64_t from, cnt;
+    if (on < 0) { const char *e = cfg_get("REKARINA_DISPLOG"); on = e && sscanf(e, "%llu:%llu", (unsigned long long *)&from, (unsigned long long *)&cnt) == 2; }
+    if (!on) return 0;
+    uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    return f >= from && f < from + cnt;
+}
+
 static void op_update_ub(VkExec *ex, const p_update_ub *u) {
     if (!u->size) return;
+    if (vk_displog_frame())
+        rt_log("DISPLOG ub %#llx %llu bytes, in pass %d, %u since the last dispatch", (unsigned long long)u->dst,
+               (unsigned long long)u->size, ex->in_pass, (unsigned)(ex->recorded - ex->dispatch_end_at));
     VkMemSpan sp;
     if (!vk_mem_resolve(u->dst, u->size, &sp)) return warn_once(W_UB, "UpdateUniformBuffer to %#llx is not backed: dropped", (unsigned long long)u->dst);
     cb_res(ex);

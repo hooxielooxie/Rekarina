@@ -253,6 +253,7 @@
  "oot.compile_failed": "Das Kompilieren des Spiels ist fehlgeschlagen (Code {code}). Details: {log}",
  "oot.prompts_failed": "Das Zeichnen der Knopfsymbole ist fehlgeschlagen (Code {code}). Details: {log}",
  "oot.shaders_failed": "Das Vorbereiten der Shader ist fehlgeschlagen (Code {code}). Details: {log}",
+ "oot.app_control": "Windows hat dem Setup nicht erlaubt, {file} auszuführen (Smart App Control oder eine andere Richtlinie zur Anwendungssteuerung, Windows-Fehler {code}). Das entscheidet Windows-Sicherheit > App- & Browsersteuerung > Smart App Control; solange es an ist, startet auch das Spiel nicht.",
  "oot.unstable": "{tool} ist {tries}-mal fehlgeschlagen, jedes Mal anders (zuletzt mit Code {code}). Derselbe Schritt funktioniert auf anderen Computern mit demselben Dump, also wurde der Speicher dieses Prozesses während der Ausführung beschädigt: So verhält sich ein instabiler Computer, meist wegen Übertaktung von Prozessor oder Arbeitsspeicher (auch ein XMP- oder EXPO-Profil) oder eines Intel Core i7 oder i9 der 13. oder 14. Generation ohne das BIOS-Update für seinen Spannungsfehler. Starte das Setup erneut; schlägt es wieder fehl, aktualisiere das BIOS und versuche es mit dem Arbeitsspeicher im Standardtakt. Details: {log}",
  "oot.package_failed": "Der Spielordner ließ sich nicht zusammenstellen (Code {code}). Details: {log}",
  "oot.exe_in_use": "{path} wird gerade verwendet. Schließe das Spiel und starte das Setup erneut.",

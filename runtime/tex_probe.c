@@ -351,6 +351,7 @@ static int test_import(pool_t *pool) {
 
     // CPU writes: reported exactly, and the GPU reads them through the same buffer
     for (int i = 0; i < 0x4000; i++) m[0x30000 + i] = rnd8();
+    mem_wrote(a + 0x30000, 0x4000);   // as the lifted code's stores mark them (the soft write watch)
     n = mem_written_peek(a, pool->size, pages, 64);
     GCHECK(n == 4 && pages[0] == a + 0x30000 && pages[3] == a + 0x33000, "CPU writes to 4 pages: %llu reported",
            (unsigned long long)n);

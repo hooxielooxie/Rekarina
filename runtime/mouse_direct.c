@@ -144,7 +144,7 @@ static int orbit_sample_once(uint64_t object, uint64_t generation) {
 }
 
 static float guest_float(uint64_t at) { float f; memcpy(&f, (void *)(uintptr_t)at, sizeof f); return f; }
-static void guest_float_store(uint64_t at, float f) { memcpy((void *)(uintptr_t)at, &f, sizeof f); }
+static void guest_float_store(uint64_t at, float f) { rk_gmemcpy(at, &f, sizeof f); }
 static uint64_t guest_pointer(uint64_t at) { uint64_t p; memcpy(&p, (void *)(uintptr_t)at, sizeof p); return p; }
 static MouseSample sample_read(void) {
     plat_mutex_lock(&sample_lock);
@@ -223,7 +223,7 @@ static void camera_input(Cpu *c) {
     sample = next;
     plat_mutex_unlock(&sample_lock);
     uint32_t original = (uint32_t)c->v[9];
-    memcpy((void *)(uintptr_t)(c->x[20] + 0x420), &original, sizeof original);
+    rk_gmemcpy((c->x[20] + 0x420), &original, sizeof original);
 }
 
 // Free camera has another signed-square curve for its vertical axis, plus mode-dependent velocity filters.
@@ -329,7 +329,7 @@ static void hand_input(Cpu *c) {
         }
     }
     uint32_t original = (uint32_t)c->x[8];
-    memcpy((void *)(uintptr_t)(c->sp + 0x48), &original, sizeof original);
+    rk_gmemcpy((c->sp + 0x48), &original, sizeof original);
 }
 
 // The game also uses a 10% activity threshold after processing the stick. A one-count mouse movement must count
@@ -437,7 +437,7 @@ static int oot_inject(Cpu *c, uint64_t self, uint32_t flags, uint32_t sx, uint64
     memcpy(&st[1], &y0, 4);
     in[0] = st[0] + (float)(turn_x / (rate * dt));
     in[1] = st[1] + (float)(turn_y / (rate * dt));
-    memcpy((void *)(uintptr_t)(self + 0x538), &in[0], sizeof in[0]);
+    rk_gmemcpy((self + 0x538), &in[0], sizeof in[0]);
     uint32_t yb;
     memcpy(&yb, &in[1], sizeof yb);
     c->v[0] = yb;   // the caller's next instruction stores it at +0x53c
@@ -459,7 +459,7 @@ static void oot_camera_input(Cpu *c) {
     uint64_t self = c->x[20];
     oot_moved = 0;
     uint32_t sx = (uint32_t)c->v[1];
-    memcpy((void *)(uintptr_t)(self + 0x538), &sx, sizeof sx);
+    rk_gmemcpy((self + 0x538), &sx, sizeof sx);
     uint32_t flags = (uint32_t)c->x[21];
     int accept = !(flags & 1) && !(guest_float(self + 0x5e0) > 0) && !input_direct_mouse_selector_active();
     uint64_t now = plat_now_ns();
@@ -637,7 +637,7 @@ static void oot_camera_flags(Cpu *c) {
     uint32_t w = (uint32_t)c->x[8];
     if (oot_moved && oot_moved == c->x[20]) w = (w | 0x9u) & ~0x10u;
     oot_moved = 0;
-    memcpy((void *)(uintptr_t)(c->x[20] + 0x530), &w, sizeof w);
+    rk_gmemcpy((c->x[20] + 0x530), &w, sizeof w);
 }
 #endif
 

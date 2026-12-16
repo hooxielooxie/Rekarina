@@ -52,7 +52,9 @@ typedef u128 __attribute__((aligned(1), may_alias)) u128u;
 #define VSF64(n) (*(saf64 *)&c->v[n])
 #define VHI64(n) (((sa64 *)&c->v[n])[1])
 #define LD128(a) (*(const u128u *)(uintptr_t)(a))
-#define ST128(a, v) (*(u128u *)(uintptr_t)(a) = (u128)(v))
+#define ST128(a, v) RK_STM_(u128u, a, (u128)(v), 16)   // marks its pages (cpu.h, the soft write watch)
+#define STS128(a, v) (*(u128u *)(uintptr_t)(a) = (u128)(v))   // relative to the stack pointer: no mark
+#define STP128(a, v1, v2) RK_STP_(u128u, a, (u128)(v1), (u128)(v2), 16)   // a pair, one mark over its 32 bytes (cpu.h)
 #define SHUF __builtin_shufflevector
 #define CVT __builtin_convertvector
 
@@ -239,6 +241,10 @@ SI void simd_rm_leave(unsigned old) {
 
 // The thread's MXCSR mirrors the guest FPCR.FZ with RC = nearest whenever guest code runs (cpu.h rt_fpcr_sync), so
 // plain host FP gives the ARM result unless FPCR.RMode asks for directed rounding, which the slow paths handle.
+// RT_FP_NATIVE (default 1; -DRT_FP_NATIVE=0 builds the exact path): simd_fp.h FNATIVE.
+#ifndef RT_FP_NATIVE
+#define RT_FP_NATIVE 1
+#endif
 SI int simd_directed(const Cpu *c) { return __builtin_expect((c->fpcr & FPCR_RM) != 0, 0); }
 
 #define F s
@@ -285,7 +291,7 @@ SI int simd_directed(const Cpu *c) { return __builtin_expect((c->fpcr & FPCR_RM)
 #undef NL
 
 // ---- precision conversions (FCVT, FCVTL/N, FCVTXN); FZ flushes single/double inputs, never halves
-SI double simd_s2d(Cpu *c, float x) {
+SI double simd_s2d(RT_CPU c, float x) {
     uint32_t u = fb_s(fz_s(c, x));
     if (isnan_s(u)) {
         if (c->fpcr & FPCR_DN) return fv_d(0x7ff8000000000000ull);
@@ -293,7 +299,7 @@ SI double simd_s2d(Cpu *c, float x) {
     }
     return (double)fv_s(u);
 }
-SN float simd_d2s_slow(Cpu *c, double x) {
+SN float simd_d2s_slow(RT_CPU c, double x) {
 #pragma STDC FENV_ACCESS ON
     unsigned old = simd_rm_enter(c->fpcr);
     volatile double vx = x;
@@ -301,7 +307,7 @@ SN float simd_d2s_slow(Cpu *c, double x) {
     simd_rm_leave(old);
     return r;
 }
-SI float simd_d2s(Cpu *c, double x) {
+SI float simd_d2s(RT_CPU c, double x) {
     uint64_t u = fb_d(fz_d(c, x));
     if (isnan_d(u)) {
         if (c->fpcr & FPCR_DN) return fv_s(0x7fc00000u);
@@ -314,7 +320,7 @@ SI float simd_d2s(Cpu *c, double x) {
     return (float)x;
 }
 // round to odd (FCVTXN)
-SI float simd_d2s_odd(Cpu *c, double x) {
+SI float simd_d2s_odd(RT_CPU c, double x) {
     uint64_t u = fb_d(fz_d(c, x));
     if (isnan_d(u)) return simd_d2s(c, x);
     x = fv_d(u);
@@ -336,7 +342,7 @@ SI uint64_t simd_rnd_shift(uint64_t m, int sh, int rm, int neg) {
     return q;
 }
 // double (exact image of the single/double source, NaN payload left-aligned) -> half, FPCR rounding
-SI uint16_t simd_d2h(Cpu *c, uint64_t u) {
+SI uint16_t simd_d2h(RT_CPU c, uint64_t u) {
     uint64_t fpcr = c->fpcr;
     int ahp = !!(fpcr & FPCR_AHP), rm = (fpcr >> 22) & 3, neg = (int)(u >> 63);
     uint16_t s = (uint16_t)(neg << 15);
@@ -365,14 +371,14 @@ SI uint16_t simd_d2h(Cpu *c, uint64_t u) {
     }
     return (uint16_t)(s | bits);
 }
-SI uint16_t simd_s2h(Cpu *c, float x) {
+SI uint16_t simd_s2h(RT_CPU c, float x) {
     uint32_t u = fb_s(fz_s(c, x));
     uint64_t d = isnan_s(u) ? ((uint64_t)(u >> 31) << 63) | 0x7ff0000000000000ull | ((uint64_t)(u & 0x7fffff) << 29)
                             : fb_d((double)fv_s(u));
     return simd_d2h(c, d);
 }
-SI uint16_t simd_dd2h(Cpu *c, double x) { return simd_d2h(c, fb_d(fz_d(c, x))); }
-SI uint64_t simd_h2dbits(Cpu *c, uint16_t h) {
+SI uint16_t simd_dd2h(RT_CPU c, double x) { return simd_d2h(c, fb_d(fz_d(c, x))); }
+SI uint64_t simd_h2dbits(RT_CPU c, uint16_t h) {
     uint64_t s = (uint64_t)(h >> 15) << 63;
     int e = (h >> 10) & 31, f = h & 0x3ff;
     if (e == 31 && !(c->fpcr & FPCR_AHP)) {
@@ -383,8 +389,8 @@ SI uint64_t simd_h2dbits(Cpu *c, uint16_t h) {
     if (!e) return fb_d((s ? -1.0 : 1.0) * f * 0x1p-24);
     return s | ((uint64_t)(e - 15 + 1023) << 52) | ((uint64_t)f << 42);
 }
-SI double simd_h2d(Cpu *c, uint16_t h) { return fv_d(simd_h2dbits(c, h)); }
-SI float simd_h2s(Cpu *c, uint16_t h) {
+SI double simd_h2d(RT_CPU c, uint16_t h) { return fv_d(simd_h2dbits(c, h)); }
+SI float simd_h2s(RT_CPU c, uint16_t h) {
     uint64_t d = simd_h2dbits(c, h);
     if (isnan_d(d)) return fv_s((uint32_t)(d >> 63) << 31 | 0x7fc00000u | (uint32_t)((d >> 29) & 0x3fffff));
     return (float)fv_d(d);
@@ -393,16 +399,16 @@ SI float simd_h2s(Cpu *c, uint16_t h) {
 // ---- scalar FP instructions (FP data processing)
 #define FP_SETS(d, x) (c->v[d] = fb_s(x))
 #define FP_SETD(d, x) (c->v[d] = fb_d(x))
-SI void fp_op_s(Cpu *c, int op, int d, int n, int m) { FP_SETS(d, op_s(c, op, VSF32(n), VSF32(m), 0)); }
-SI void fp_op_d(Cpu *c, int op, int d, int n, int m) { FP_SETD(d, op_d(c, op, VSF64(n), VSF64(m), 0)); }
+SI void fp_op_s(RT_CPU c, int op, int d, int n, int m) { FP_SETS(d, op_s(c, op, VSF32(n), VSF32(m), 0)); }
+SI void fp_op_d(RT_CPU c, int op, int d, int n, int m) { FP_SETD(d, op_d(c, op, VSF64(n), VSF64(m), 0)); }
 // FMADD family: neg_a / neg_n negate the addend / first factor before the fused op
-SI void fp_fma_s(Cpu *c, int na, int nn, int d, int n, int m, int a) {
+SI void fp_fma_s(RT_CPU c, int na, int nn, int d, int n, int m, int a) {
     float x = VSF32(a), y = VSF32(n);
     if (na) x = neg_s(x);
     if (nn) y = neg_s(y);
     FP_SETS(d, op_s(c, FOP_MADD, x, y, VSF32(m)));
 }
-SI void fp_fma_d(Cpu *c, int na, int nn, int d, int n, int m, int a) {
+SI void fp_fma_d(RT_CPU c, int na, int nn, int d, int n, int m, int a) {
     double x = VSF64(a), y = VSF64(n);
     if (na) x = neg_d(x);
     if (nn) y = neg_d(y);
@@ -568,7 +574,7 @@ SI uint64_t lop(int op, int sz, uint64_t a, uint64_t b, uint64_t d) {
 // Generic lane loop: ne lanes; result lane i (size szd) goes to lane offd+i of d (other lanes kept when keep,
 // else zero); a = n lane offn+i (size szn), b = m lane offm+i (size szm), or lane bidx of m when bidx >= 0,
 // or the constant bimm when m < 0; the accumulator is d's old lane offd+i.
-SI void sl_gen(Cpu *c, int op, int sz, int ne, int d, int szd, int offd, int keep, int n, int szn, int offn, int m,
+SI void sl_gen(RT_CPU c, int op, int sz, int ne, int d, int szd, int offd, int keep, int n, int szn, int offn, int m,
                int szm, int offm, int bidx, uint64_t bimm) {
     u128 a = c->v[n], b = m >= 0 ? c->v[m] : 0, o = c->v[d], r = keep ? o : 0;
     for (int i = 0; i < ne; i++) {
@@ -578,7 +584,7 @@ SI void sl_gen(Cpu *c, int op, int sz, int ne, int d, int szd, int offd, int kee
     c->v[d] = r;
 }
 // SADDLP/UADDLP/SADALP/UADALP
-SI void sl_addlp(Cpu *c, int u, int acc, int Q, int sz, int d, int n) {
+SI void sl_addlp(RT_CPU c, int u, int acc, int Q, int sz, int d, int n) {
     u128 a = c->v[n], o = c->v[d], r = 0;
     for (int i = 0; i < (4 << Q) >> sz; i++) {
         uint64_t x = lget(&a, sz, 2 * i), y = lget(&a, sz, 2 * i + 1);
@@ -589,7 +595,7 @@ SI void sl_addlp(Cpu *c, int u, int acc, int Q, int sz, int d, int n) {
 }
 // SDOT/UDOT (vector, ARMv8.2 dot product; Switch 2 code): each 32-bit lane of d accumulates the sum of the four
 // products of the matching bytes of n and m, signed or unsigned.
-SI void sl_dot(Cpu *c, int u, int Q, int d, int n, int m) {
+SI void sl_dot(RT_CPU c, int u, int Q, int d, int n, int m) {
     u128 a = c->v[n], b = c->v[m], o = c->v[d], r = 0;
     for (int i = 0; i < (2 << Q); i++) {
         uint32_t s = (uint32_t)lget(&o, 2, i);
@@ -602,7 +608,7 @@ SI void sl_dot(Cpu *c, int u, int Q, int d, int n, int m) {
     c->v[d] = r;
 }
 // ADDV, SADDLV/UADDLV, SMAXV/UMAXV, SMINV/UMINV (op 0..3; u = unsigned)
-SI void sl_across(Cpu *c, int op, int u, int Q, int sz, int d, int n) {
+SI void sl_across(RT_CPU c, int op, int u, int Q, int sz, int d, int n) {
     u128 a = c->v[n];
     int ne = (8 << Q) >> sz;
     int64_t acc = u ? (int64_t)lget(&a, sz, 0) : lsx(lget(&a, sz, 0), sz);
@@ -615,7 +621,7 @@ SI void sl_across(Cpu *c, int op, int u, int Q, int sz, int d, int n) {
     c->v[d] = (uint64_t)acc & lmask(op == 1 ? sz + 1 : sz);
 }
 // PMULL2/PMULL 1Q (64x64 -> 128 carry-less)
-SI void sl_pmull64(Cpu *c, int part, int d, int n, int m) {
+SI void sl_pmull64(RT_CPU c, int part, int d, int n, int m) {
     uint64_t hi, lo = pmul64(((sa64 *)&c->v[n])[part], ((sa64 *)&c->v[m])[part], &hi);
     c->v[d] = ((u128)hi << 64) | lo;
 }
@@ -627,25 +633,25 @@ SI vf64 vsplat_d(vf64 v, int i, int Q) { double x = v[i]; (void)Q; return (vf64)
 #define SV_FOP_D(op, Q, d, n, m, a) VW(vf64, Q, d, vop_d(c, op, n, m, a))
 SI vf32 vneg_s(vf32 v) { return (vf32)((vu32)v ^ 0x80000000u); }
 SI vf64 vneg_d(vf64 v) { return (vf64)((vu64)v ^ 0x8000000000000000ull); }
-SI float pair_s(Cpu *c, int op, float a, float b) { return op_s(c, op, a, b, 0); }
-SI double pair_d(Cpu *c, int op, double a, double b) { return op_d(c, op, a, b, 0); }
+SI float pair_s(RT_CPU c, int op, float a, float b) { return op_s(c, op, a, b, 0); }
+SI double pair_d(RT_CPU c, int op, double a, double b) { return op_d(c, op, a, b, 0); }
 // FMAXV/FMINV/FMAXNMV/FMINNMV (4S): pairwise tree
-SI void sv_fred_s(Cpu *c, int op, int d, int n) {
+SI void sv_fred_s(RT_CPU c, int op, int d, int n) {
     vf32 v = VREG(vf32, n);
     c->v[d] = fb_s(pair_s(c, op, pair_s(c, op, v[0], v[1]), pair_s(c, op, v[2], v[3])));
 }
 // lane-wise FP conversions
-SI vu32 vtoint_s(Cpu *c, vf32 v, int rm, int fbits, int uns) {
+SI vu32 vtoint_s(RT_CPU c, vf32 v, int rm, int fbits, int uns) {
     vu32 r;
     for (int i = 0; i < 4; i++) r[i] = (uint32_t)toint_s(c, v[i], rm, fbits, 32, uns);
     return r;
 }
-SI vu64 vtoint_d(Cpu *c, vf64 v, int rm, int fbits, int uns) {
+SI vu64 vtoint_d(RT_CPU c, vf64 v, int rm, int fbits, int uns) {
     vu64 r;
     for (int i = 0; i < 2; i++) r[i] = toint_d(c, v[i], rm, fbits, 64, uns);
     return r;
 }
-SI vf32 vfromint_s(Cpu *c, vu32 v, int fbits, int uns) {
+SI vf32 vfromint_s(RT_CPU c, vu32 v, int fbits, int uns) {
     vf32 r;
     if (!(c->fpcr & FPCR_RM)) {
         r = uns ? CVT(v, vf32) : CVT((vs32)v, vf32);
@@ -655,18 +661,18 @@ SI vf32 vfromint_s(Cpu *c, vu32 v, int fbits, int uns) {
     for (int i = 0; i < 4; i++) r[i] = fromint_s(c, v[i], 32, uns, fbits);
     return r;
 }
-SI vf64 vfromint_d(Cpu *c, vu64 v, int fbits, int uns) {
+SI vf64 vfromint_d(RT_CPU c, vu64 v, int fbits, int uns) {
     vf64 r;
     for (int i = 0; i < 2; i++) r[i] = fromint_d(c, v[i], 64, uns, fbits);
     return r;
 }
-SI vf32 vrecpe_s(Cpu *c, vf32 v) { for (int i = 0; i < 4; i++) v[i] = recpe_s(c, v[i]); return v; }
-SI vf64 vrecpe_d(Cpu *c, vf64 v) { for (int i = 0; i < 2; i++) v[i] = recpe_d(c, v[i]); return v; }
-SI vf32 vrsqrte_s(Cpu *c, vf32 v) { for (int i = 0; i < 4; i++) v[i] = rsqrte_s(c, v[i]); return v; }
-SI vf64 vrsqrte_d(Cpu *c, vf64 v) { for (int i = 0; i < 2; i++) v[i] = rsqrte_d(c, v[i]); return v; }
+SI vf32 vrecpe_s(RT_CPU c, vf32 v) { for (int i = 0; i < 4; i++) v[i] = recpe_s(c, v[i]); return v; }
+SI vf64 vrecpe_d(RT_CPU c, vf64 v) { for (int i = 0; i < 2; i++) v[i] = recpe_d(c, v[i]); return v; }
+SI vf32 vrsqrte_s(RT_CPU c, vf32 v) { for (int i = 0; i < 4; i++) v[i] = rsqrte_s(c, v[i]); return v; }
+SI vf64 vrsqrte_d(RT_CPU c, vf64 v) { for (int i = 0; i < 2; i++) v[i] = rsqrte_d(c, v[i]); return v; }
 
 // FCVTL/FCVTL2 (h->s, s->d), FCVTN/FCVTN2 (s->h, d->s), FCVTXN/FCVTXN2
-SI void sv_fcvtl(Cpu *c, int sz, int part, int d, int n) {
+SI void sv_fcvtl(RT_CPU c, int sz, int part, int d, int n) {
     u128 a = c->v[n], r = 0;
     if (sz == 0) {
         vf32 o;
@@ -679,7 +685,7 @@ SI void sv_fcvtl(Cpu *c, int sz, int part, int d, int n) {
     }
     c->v[d] = r;
 }
-SI void sv_fcvtn(Cpu *c, int sz, int part, int odd, int d, int n) {
+SI void sv_fcvtn(RT_CPU c, int sz, int part, int odd, int d, int n) {
     u128 a = c->v[n], r = part ? (uint64_t)c->v[d] : 0;
     if (sz == 0) {
         for (int i = 0; i < 4; i++) lset(&r, 1, 4 * part + i, simd_s2h(c, fv_s((uint32_t)lget(&a, 2, i))));
@@ -693,7 +699,7 @@ SI void sv_fcvtn(Cpu *c, int sz, int part, int odd, int d, int n) {
 }
 
 // TBL / TBX with len+1 table registers
-SI void sv_tbl(Cpu *c, int Q, int len, int tbx, int d, int n, int m) {
+SI void sv_tbl(RT_CPU c, int Q, int len, int tbx, int d, int n, int m) {
 #if defined(__SSSE3__)
     // One PSHUFB per table register: an index k picks byte k - 16 * i of register i where that is 0..15 (the
     // unsigned min test), and an index past the whole table gives 0 (TBL) or keeps the destination's byte (TBX).
@@ -740,7 +746,7 @@ SI uint8_t aes_mul(uint8_t x, int k) { // k in {9, 11, 13, 14}
     uint8_t x2 = aes_xt(x), x4 = aes_xt(x2), x8 = aes_xt(x4);
     return (uint8_t)(x8 ^ (k & 4 ? x4 : 0) ^ (k & 2 ? x2 : 0) ^ (k & 1 ? x : 0));
 }
-SI void sv_aes(Cpu *c, int op, int d, int n) { // 0 AESE, 1 AESD, 2 AESMC, 3 AESIMC
+SI void sv_aes(RT_CPU c, int op, int d, int n) { // 0 AESE, 1 AESD, 2 AESMC, 3 AESIMC
     uint8_t s[16], r[16];
     u128 v = op < 2 ? c->v[d] ^ c->v[n] : c->v[n];
     memcpy(s, &v, 16);
@@ -763,7 +769,7 @@ SI void sv_aes(Cpu *c, int op, int d, int n) { // 0 AESE, 1 AESD, 2 AESMC, 3 AES
 }
 SI uint32_t rol32_(uint32_t x, int s) { return (x << s) | (x >> (32 - s)); }
 SI uint32_t ror32_(uint32_t x, int s) { return (x >> s) | (x << (32 - s)); }
-SI void sv_sha1hash(Cpu *c, int op, int d, int n, int m) { // 0 SHA1C, 1 SHA1P, 2 SHA1M
+SI void sv_sha1hash(RT_CPU c, int op, int d, int n, int m) { // 0 SHA1C, 1 SHA1P, 2 SHA1M
     uint32_t x[4], w[4], y = (uint32_t)c->v[n];
     memcpy(x, &c->v[d], 16);
     memcpy(w, &c->v[m], 16);
@@ -777,7 +783,7 @@ SI void sv_sha1hash(Cpu *c, int op, int d, int n, int m) { // 0 SHA1C, 1 SHA1P, 
     }
     memcpy(&c->v[d], x, 16);
 }
-SI void sv_sha256hash(Cpu *c, int part1, int d, int n, int m) { // SHA256H (part1), SHA256H2
+SI void sv_sha256hash(RT_CPU c, int part1, int d, int n, int m) { // SHA256H (part1), SHA256H2
     uint32_t x[4], y[4], w[4];
     memcpy(part1 ? x : y, &c->v[d], 16);
     memcpy(part1 ? y : x, &c->v[n], 16);
@@ -794,7 +800,7 @@ SI void sv_sha256hash(Cpu *c, int part1, int d, int n, int m) { // SHA256H (part
     }
     memcpy(&c->v[d], part1 ? x : y, 16);
 }
-SI void sv_sha_misc(Cpu *c, int op, int d, int n, int m) { // 0 SHA1SU0, 1 SHA1SU1, 2 SHA256SU0, 3 SHA256SU1, 4 SHA1H
+SI void sv_sha_misc(RT_CPU c, int op, int d, int n, int m) { // 0 SHA1SU0, 1 SHA1SU1, 2 SHA256SU0, 3 SHA256SU1, 4 SHA1H
     uint32_t a[4], b[4], k[4], r[4], t[4];
     memcpy(a, &c->v[d], 16);
     memcpy(b, &c->v[n], 16);
@@ -846,7 +852,7 @@ SI void simd_st(uint64_t a, int sz, uint64_t v) {
     }
 }
 // LDn/STn (multiple structures): selem interleaved registers, rpt repeats (LD1 with 2-4 registers)
-SI void sl_ldm(Cpu *c, int Q, int sz, int selem, int rpt, int t, uint64_t ea) {
+SI void sl_ldm(RT_CPU c, int Q, int sz, int selem, int rpt, int t, uint64_t ea) {
     u128 r[4] = {0, 0, 0, 0};
     int ne = (8 << Q) >> sz;
     for (int k = 0; k < rpt; k++)
@@ -854,7 +860,7 @@ SI void sl_ldm(Cpu *c, int Q, int sz, int selem, int rpt, int t, uint64_t ea) {
             for (int s = 0; s < selem; s++, ea += 1 << sz) lset(&r[k + s], sz, e, simd_ld(ea, sz));
     for (int i = 0; i < rpt + selem - 1; i++) c->v[(t + i) & 31] = r[i];
 }
-SI void sl_stm(Cpu *c, int Q, int sz, int selem, int rpt, int t, uint64_t ea) {
+SI void sl_stm(RT_CPU c, int Q, int sz, int selem, int rpt, int t, uint64_t ea) {
     u128 r[4];
     int ne = (8 << Q) >> sz;
     for (int i = 0; i < rpt + selem - 1; i++) r[i] = c->v[(t + i) & 31];
@@ -863,17 +869,17 @@ SI void sl_stm(Cpu *c, int Q, int sz, int selem, int rpt, int t, uint64_t ea) {
             for (int s = 0; s < selem; s++, ea += 1 << sz) simd_st(ea, sz, lget(&r[k + s], sz, e));
 }
 // single structure: lane idx of selem registers; LDnR replicates into every lane
-SI void sl_lds(Cpu *c, int sz, int selem, int idx, int t, uint64_t ea) {
+SI void sl_lds(RT_CPU c, int sz, int selem, int idx, int t, uint64_t ea) {
     for (int s = 0; s < selem; s++) {
         u128 v = c->v[(t + s) & 31];
         lset(&v, sz, idx, simd_ld(ea + (s << sz), sz));
         c->v[(t + s) & 31] = v;
     }
 }
-SI void sl_sts(Cpu *c, int sz, int selem, int idx, int t, uint64_t ea) {
+SI void sl_sts(RT_CPU c, int sz, int selem, int idx, int t, uint64_t ea) {
     for (int s = 0; s < selem; s++) simd_st(ea + (s << sz), sz, lget(&c->v[(t + s) & 31], sz, idx));
 }
-SI void sl_ldr(Cpu *c, int Q, int sz, int selem, int t, uint64_t ea) {
+SI void sl_ldr(RT_CPU c, int Q, int sz, int selem, int t, uint64_t ea) {
     uint64_t x[4];
     for (int s = 0; s < selem; s++) x[s] = simd_ld(ea + (s << sz), sz);
     for (int s = 0; s < selem; s++) {

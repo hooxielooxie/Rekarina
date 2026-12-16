@@ -286,6 +286,9 @@
     [UI_MENU_RESTART] = "Nu herstarten",
     [UI_MENU_RESTART_DESC] = "Sluit het spel en start het opnieuw met de nieuwe symbolen. Voortgang sinds je laatste "
                              "opslag gaat verloren.",
+    [UI_MENU_RESTART_SETTINGS_DESC] = "Sluit het spel en start het opnieuw, zodat gewijzigde instellingen die pas na "
+                                      "een herstart gelden van kracht worden. Voortgang sinds de laatste opslag gaat "
+                                      "verloren.",
     [UI_MENU_RESTART_CONFIRM] = "Het spel nu herstarten? Voortgang sinds je laatste opslag gaat verloren.",
     [UI_MENU_RESTART_YES] = "Herstarten",
     [UI_MENU_RESTART_SAVING] = "Het spel is aan het opslaan: Herstarten kan zo meteen.",
@@ -321,6 +324,10 @@
     [UI_MENU_GROUP_VIBRATION] = "Trilling",
     [UI_MENU_GROUP_MOUSE_KEYS] = "Muis en toetsenbord",
     [UI_MENU_LSTICK_DEADZONE] = "Dode zone linkerstick", [UI_MENU_RSTICK_DEADZONE] = "Dode zone rechterstick",
+    [UI_MENU_PAD_INVERT_X] = "Camera horizontaal omkeren",
+    [UI_MENU_PAD_INVERT_X_DESC] = "Verwisselt links en rechts op de rechterstick van de controller, voor de camera en bij het richten. Alleen de controller: de muis heeft een eigen regel.",
+    [UI_MENU_PAD_INVERT_Y] = "Camera verticaal omkeren",
+    [UI_MENU_PAD_INVERT_Y_DESC] = "Verwisselt boven en onder op de rechterstick van de controller, voor de camera en bij het richten. Alleen de controller: de muis heeft een eigen regel.",
     [UI_MENU_STICK_DEADZONE_DESC] = "Hoe ver een stick van de gamepad moet bewegen voordat het spel het merkt. Verhoog de waarde als het personage of de camera vanzelf beweegt: laat de stick los, lees \"stick nu\" af en zet de dode zone een paar procent hoger.",
     [UI_MENU_STICK_DEADZONE_NOW] = "stick nu: %.0f %%",
     [UI_MENU_MOUSE_MODE] = "Muiscamera",

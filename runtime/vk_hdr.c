@@ -502,6 +502,9 @@ void vk_hdr_image_gone(VkImage image) {   // a texture image went away: forget i
 // reason logged once.
 int vk_hdr_surface_format(const VkSurfaceFormatKHR *f, uint32_t n, VkSurfaceFormatKHR *out) {
     if (!vk_hdr_wanted()) return 0;
+    // DEBUG-HDRNOSURF: REKARINA_HDR_NO_SURFACE=1: the window stays SDR with HDR on, as on a display or a Linux desktop
+    // without HDR10 (frame generation's HUD-less picture is then a float one and the screen's an 8-bit one, vk_fsr.c)
+    if (cfg_bool("REKARINA_HDR_NO_SURFACE")) return 0;
     static int logged;
     if (!logged) {
         char b[1024];

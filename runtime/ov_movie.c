@@ -755,6 +755,7 @@ static int get_output(Cpu *c, Movie *m, int index, uint64_t buf) {
         if (!bytes) st = ST_OK;
         else if (dst && cap >= (uint64_t)bytes) {
             memcpy(dst, m->out[index], (size_t)bytes);
+            mem_wrote((uint64_t)(uintptr_t)dst, (uint64_t)bytes);   // the soft write watch (memory.c)
             st = ST_OK;
         } else {
             rt_log("movie: output buffer of %llu bytes for a %d-byte frame", (unsigned long long)cap, bytes);

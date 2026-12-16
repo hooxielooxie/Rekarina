@@ -879,7 +879,10 @@ class RekarinaApp(App):
             self.check_updates()
             if self.game_exe().is_file():   # the shortcuts point at a launcher that is there (oot.ensure_shortcuts)
                 layout, dest = self.layout, self.mods_dest()
+                self.shortcuts_for = str(dest)
                 self.background(lambda: oot.ensure_shortcuts(layout, dest, log=lambda _t: None), lambda _v: None)
+                # older versions' setup folders that Rekarina.exe unpacked beside this one (update.prune_setups)
+                self.background(lambda: update.prune_setups(layout.root, dest), lambda _v: None)
             if getattr(args, 'after_update', False):
                 self.background(lambda: update.cleanup(self.layout.root), lambda _value: None)
                 if self.form().installed_state() is not None:   # rebuild what the new release changed
@@ -891,6 +894,7 @@ class RekarinaApp(App):
                 root.after(POLL_MS, self.start)
 
     pending_title = None
+    shortcuts_for = ''        # the game folder whose launcher shortcut this window checked (oot.ensure_shortcuts)
     forced_shaders = None     # the self test's stand-in for the shader row's view (shader_view)
 
     # ---- the stage -------------------------------------------------------------------------------------------------
@@ -2134,21 +2138,27 @@ class RekarinaApp(App):
         if self.shader_finished is None and (job is not None and job.active or self.shader_hidden or
                                              (self.screen in ('home', 'mods', 'saves', 'finish') and not self.process and
                                               not self.job)):
-            game = shaderjob.games_running(oot.GAME_EXE, job.pid if job is not None and job.active else None)
+            # (a game someone plays: another launcher window's background work runs the game's exe as well, and the
+            # two windows stopped each other's work for it; that window's run of this folder's exe leaves the work to
+            # it, and oot.background_lock settles two starts in the same second)
+            table = shaderjob.process_table()
+            game = shaderjob.games_played(oot.GAME_EXE, job.pid if job is not None and job.active else None, table)
+            dest = self.shader_dest()
+            elsewhere = (not (job is not None and job.active) and dest is not None and
+                         bool(shaderjob.preparations_running(dest / oot.GAME_EXE, table)))
             if game:
                 if job is not None and job.active:
                     job.stop()
                     changed = True
-            elif self.shader_wanted() and not self.launching:   # (not between Play's stop and the game's start)
+            elif self.shader_wanted() and not self.launching and not elsewhere:   # (not between Play's stop and the game's start)
                 if job is None:
-                    dest = self.shader_dest()
                     job = self.shader_job = shaderjob.ShaderJob(self.shader_command(), self.layout.root,
                                                                 stopper=lambda proc: oot.stop_background(dest, proc),
                                                                 asker=lambda: oot.stop_background(dest))
                 if job.start():
                     changed = True
         if self.shader_hidden and not (self.shader_job is not None and self.shader_job.active) and \
-                not shaderjob.games_running(oot.GAME_EXE):
+                not shaderjob.games_played(oot.GAME_EXE):
             self.shader_show_window()   # the job ended (or cannot go on) and no game runs: nothing left to wait for
             changed = True
         if changed and self.screen == 'home':
@@ -3612,8 +3622,14 @@ class RekarinaApp(App):
         self.begin_job('update', update.STEPS, ('ui.oot_updating', {'version': info['version']}), work)
 
     def restart_for_update(self):
-        """Hand over to the launcher exe, which swaps the staged release in while no Python of this folder runs."""
-        if update.restart(self.layout.root):
+        """Hand over to the launcher exe, which swaps the staged release in while no Python of this folder runs. The
+        new window opens on the folders saved last and rebuilds the game there (--after-update): this window's
+        folder is saved first. A tester with two game folders pressed Update now in the window of one, and the other,
+        the one saved by its last setup run, was rebuilt (2026-12-09). --dest goes along as well, but the launcher
+        exe that does the swap is the old release's, and before this change it passed no arguments on."""
+        dest = self.vars['dest'].get().strip()
+        save_settings(game=self.extra['game'].get().strip(), dest=dest)
+        if update.restart(self.layout.root, ('--dest', dest) if dest else ()):
             self.root.destroy()
             return True
         return False
@@ -4526,6 +4542,9 @@ class RekarinaApp(App):
             except (OSError, saves.SaveError):
                 pass
             save_settings(game=self.extra['game'].get().strip(), dest=str(dest))
+            if str(dest) != self.shortcuts_for:   # another game folder than the start's: its own launcher shortcut
+                layout, self.shortcuts_for = self.layout, str(dest)
+                self.background(lambda: oot.ensure_shortcuts(layout, dest, log=lambda _t: None), lambda _v: None)
             pending = self.shader_wanted() and not (self.shader_job is not None and self.shader_job.paused)
             # Nothing of the preparation runs while the game does, and the game starts only once the background work
             # has ended: its build still holding the driver's cache file would leave the game an empty one of its own

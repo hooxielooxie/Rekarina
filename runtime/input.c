@@ -64,6 +64,11 @@ static void rumble_wrote(uint64_t now, uint16_t low, uint16_t high) {
 }
 static SDL_JoystickID sensor_pad;    // the gamepad whose sensors the motion thread set up, 0 none
 static int sensor_ok;                // ... and it has both sensors, enabled
+// REKARINA_DECK_GYRO=1 (deck_gyro in rekarina.ini, Linux; deck_gyro_prepare): the Steam Deck's own controller, opened
+// for its gyro and accelerometer alone (gamepad thread)
+static int deck_gyro_on;
+static SDL_Gamepad *deck_sensors;
+static SDL_hid_device *deck_imu_dev;   // the same controller's HID device, ours, for its IMU setting (deck_imu_keep)
 static int motion_thread;            // 0 not started, 1 running, -1 off (REKARINA_MOTION=0, no SDL)
 static volatile int32_t motion_on;   // input_motion_start ran: the gamepad thread feeds the six-axis sensor
 // Once the game runs, the gamepad thread (pad_main) alone calls SDL's gamepad functions. SDL holds its joystick lock while
@@ -80,6 +85,7 @@ static struct {
     uint32_t ms;
     int want_hd;                          // ... and it came with the game's two sides (hd)
     InputVibration hd[2];
+    uint32_t presses[PAD_COUNT];          // each input's presses so far (pad_latch)
 } snap;
 static volatile int32_t pad_layout_stale;   // the gamepad changed: pad_layout_get picks the layout again
 static volatile int32_t pad_picture = -1;    // PAD_PIC_* of the gamepad read last (pad_adopt), -1 before the first
@@ -781,9 +787,19 @@ static float stick_dead_get(int s) {
     return stick_dead[s];
 }
 
-// One gamepad stick through the dead zone; SDL's Y grows downwards, the Switch's upwards.
+// One gamepad stick through the dead zone and its rim (input_pad_stick_rim; REKARINA_STICK_RIM=0: the circle alone, as
+// before); SDL's Y grows downwards, the Switch's upwards. The rims are the read gamepad's: another one starts them anew.
+static float stick_rim[2][INPUT_RIM_SECTORS];
+static SDL_Gamepad *stick_rim_pad;
 static void stick(const int16_t *axes, SDL_GamepadAxis ax, SDL_GamepadAxis ay, float dead, int32_t out[2]) {
-    input_pad_stick(axes[ax], -(int32_t)axes[ay], dead, out);
+    static int on = -1;
+    if (on < 0) on = rt_knob("STICK_RIM", "1");
+    if (!on) {
+        input_pad_stick(axes[ax], -(int32_t)axes[ay], dead, out);
+        return;
+    }
+    if (stick_rim_pad != pad) stick_rim_pad = pad, memset(stick_rim, 0, sizeof stick_rim);
+    input_pad_stick_rim(axes[ax], -(int32_t)axes[ay], dead, stick_rim[ax == SDL_GAMEPAD_AXIS_LEFTX ? 0 : 1], out);
 }
 
 // REKARINA_PAD_FOLLOW (default 1, live): with several gamepads connected, the one pressed last is the one the game reads
@@ -808,7 +824,10 @@ static void pad_adopt(SDL_Gamepad *g);
 // The gamepads SDL lists now against the open ones: the read one and the others that went away are closed, new ones
 // opened (the first becomes the read one when none is), and with REKARINA_PAD_FOLLOW=0 only the first is kept. Logs
 // once per change. Gamepad thread (start() calls it once before that thread exists).
+static void deck_sensors_scan(void);
+static int deck_hid(SDL_JoystickID id);
 static void scan_pads(void) {
+    deck_sensors_scan();
     for (int i = 0; i < n_others;)
         if (!SDL_GamepadConnected(others[i]) || !pad_follow()) {
             SDL_CloseGamepad(others[i]);
@@ -849,6 +868,7 @@ static void scan_pads(void) {
         static int n_refused;
         for (int k = 0; k < n_refused && k < 8 && !open; k++) open = refused[k] == ids[i];
         if (open) continue;
+        if (deck_gyro_on && deck_hid(ids[i])) continue;   // its motion sensors alone (deck_sensors_scan), never its buttons
         if (pad && n_others >= MAX_OTHER_PADS) break;
         SDL_Gamepad *g = SDL_OpenGamepad(ids[i]);
         if (!g) {
@@ -1039,8 +1059,12 @@ static void pad_adopt(SDL_Gamepad *g) {
                               gt == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR));
     plat_xchg32(&pad_ds, gt == SDL_GAMEPAD_TYPE_PS5);
     int motion = SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) && SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL);
-    rt_log("input: gamepad \"%s\" (%s, %s, east button %s)", SDL_GetGamepadName(pad), pad_rumble ? "rumble" : "no rumble",
-           motion ? "gyro and accelerometer" : "no motion sensors", pad_east_a ? "labelled A" : "not labelled A");
+    // the device's path says which of SDL's drivers opened it (Linux: /dev/hidraw* is SDL's own HIDAPI driver, which reads
+    // a Steam Deck's gyro; /dev/input/event* the kernel's evdev, which has the Deck's motion sensors on another device)
+    const char *path = SDL_GetGamepadPath(pad);
+    rt_log("input: gamepad \"%s\" (%s, %s, east button %s; %s)", SDL_GetGamepadName(pad), pad_rumble ? "rumble" : "no rumble",
+           motion ? "gyro and accelerometer" : "no motion sensors", pad_east_a ? "labelled A" : "not labelled A",
+           path && *path ? path : "no device path");
     // An XInput pad has no motion sensors, and a program that stands in for another controller shows up as one
     if (!motion && (gt == SDL_GAMEPAD_TYPE_XBOX360 || gt == SDL_GAMEPAD_TYPE_XBOXONE))
         rt_log("input: an Xbox-type (XInput) gamepad: no gyro reaches the game. A PlayStation or Switch controller looks "
@@ -1233,6 +1257,116 @@ static void test_pad_attach(void) {
 
 static void pad_main(void *arg);
 
+// REKARINA_DECK_GYRO=1 (deck_gyro in rekarina.ini; Linux, off by default until a Deck confirms it). Steam hides the Steam
+// Deck's own controller from the games it starts (SDL_GAMECONTROLLER_IGNORE_DEVICES lists it) and hands them its
+// virtual gamepad, which has no motion sensors: a Deck tester's gyro never reached the game (rc.8 log: "Steam Deck
+// Controller" ... "no motion sensors", /dev/input/event8). With the switch the Deck's controller (28de:1205) is taken
+// off that list before SDL starts, so SDL's Steam Deck driver opens it through its HID device as well; the game reads
+// only that device's gyro and accelerometer (deck_sensors, while the pad read has no sensors of its own). The buttons
+// and sticks stay the virtual pad's, with the player's Steam Input layout: the HID device is never a pad the game reads
+// (scan_pads). Tools that bring the Deck's gyro to emulators read the same HID device next to Steam.
+static void deck_gyro_prepare(void) {
+#ifdef _WIN32
+    return;
+#else
+    if (!rt_knob("DECK_GYRO", "0")) return;
+    const char *e = SDL_GetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES);
+    char kept[1024] = "";
+    int dropped = 0;
+    if (e && *e) {
+        char list[1024];
+        snprintf(list, sizeof list, "%s", e);
+        for (char *save = NULL, *t = strtok_r(list, ",", &save); t; t = strtok_r(NULL, ",", &save)) {
+            while (*t == ' ') t++;
+            if (!strcasecmp(t, "0x28de/0x1205")) { dropped = 1; continue; }
+            size_t n = strlen(kept);
+            snprintf(kept + n, sizeof kept - n, "%s%s", n ? "," : "", t);
+        }
+    }
+    SDL_SetHintWithPriority(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES, kept, SDL_HINT_OVERRIDE);
+    SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_HIDAPI_STEAMDECK, "1", SDL_HINT_OVERRIDE);
+    deck_gyro_on = 1;
+    rt_log("input: deck_gyro: the Steam Deck's own controller is opened for its motion sensors (%s Steam's ignore list)",
+           dropped ? "taken off" : "not on");
+#endif
+}
+
+// The Deck's controller as its HID device (not the virtual pad, which names the same vendor and product: its path is
+// an input event node).
+static int deck_hid(SDL_JoystickID id) {
+    const char *p = SDL_GetGamepadPathForID(id);
+    return SDL_GetGamepadVendorForID(id) == 0x28de && SDL_GetGamepadProductForID(id) == 0x1205 && p &&
+           strncmp(p, "/dev/input/", 11) != 0;
+}
+
+// Gamepad thread: open the Deck's controller for its sensors once it is listed (scan_pads).
+static void deck_sensors_scan(void) {
+    if (!deck_gyro_on) return;
+    if (deck_sensors && !SDL_GamepadConnected(deck_sensors)) {
+        if (SDL_GetGamepadID(deck_sensors) == sensor_pad) sensor_pad = 0, sensor_ok = 0;
+        SDL_CloseGamepad(deck_sensors);
+        deck_sensors = NULL;
+        if (deck_imu_dev) SDL_hid_close(deck_imu_dev), deck_imu_dev = NULL;
+    }
+    if (deck_sensors) return;
+    int n = 0;
+    SDL_JoystickID *ids = SDL_GetGamepads(&n);
+    for (int i = 0; ids && i < n && !deck_sensors; i++) {
+        if (!deck_hid(ids[i])) continue;
+        deck_sensors = SDL_OpenGamepad(ids[i]);
+        rt_log("input: deck_gyro: the Deck's controller %s (%s): %s", SDL_GetGamepadPathForID(ids[i]),
+               SDL_GetGamepadNameForID(ids[i]), !deck_sensors ? SDL_GetError()
+               : SDL_GamepadHasSensor(deck_sensors, SDL_SENSOR_GYRO) ? "its gyro is read" : "no gyro on it");
+        if (deck_sensors && !deck_imu_dev) {
+            deck_imu_dev = SDL_hid_open_path(SDL_GetGamepadPathForID(ids[i]));
+            if (!deck_imu_dev) rt_log("input: deck_gyro: its HID device does not open for the IMU setting (%s)", SDL_GetError());
+        }
+    }
+    SDL_free(ids);
+    static int said;
+    if (!deck_sensors && !said++) rt_log("input: deck_gyro: the Deck's controller is not listed (no HID access?)");
+}
+
+// The gamepad whose motion sensors are read: the one the game reads, or the Deck's own controller while that one has
+// none (deck_gyro). Gamepad thread.
+static SDL_Gamepad *motion_pad(void) {
+    if (deck_sensors && pad && !(SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) && SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL)))
+        return deck_sensors;
+    return pad;
+}
+
+// The Deck's controller sends its gyro and accelerometer only while its IMU setting asks for them, and Steam sets that
+// setting to its own layout's needs, off when the layout has no gyro: a Deck tester's aim moved once and then never
+// again (rc.12, deck_gyro on), and SDL's Steam Deck driver never sets it (HIDAPI_DriverSteamDeck_SetSensorsEnabled:
+// "enabled by default"). While the sensors are off every value reads exactly 0, which a working accelerometer never
+// does (gravity); then the setting goes out again (SET_SETTINGS_VALUES 0x87: SETTING_IMU_MODE 0x30 = raw accelerometer
+// 0x08 | raw gyro 0x10, the controller protocol in SDL's steam/controller_constants.h), at most twice a second. The
+// Deck gyro tool SteamDeckGyroDSU does the same when its readings go to zero. Gamepad thread; 1 while the sensors read
+// all zero (the sample is no motion: the fusion gets nothing).
+static int deck_imu_keep(const float a[3], const float g[3]) {
+    if (!a[0] && !a[1] && !a[2] && !g[0] && !g[1] && !g[2]) {
+        static uint64_t next_ms;
+        static unsigned sent, failed;
+        uint64_t now = plat_now_ns() / 1000000u;
+        if (deck_imu_dev && now >= next_ms) {
+            next_ms = now + 500;
+            unsigned char buf[65] = {0, 0x87, 3, 0x30, 0x18, 0x00};   // report 0, set 1 setting: IMU mode raw accel + gyro
+            int ok = SDL_hid_send_feature_report(deck_imu_dev, buf, sizeof buf) == (int)sizeof buf;
+            if (!ok) ok = SDL_hid_write(deck_imu_dev, buf, sizeof buf) == (int)sizeof buf;   // the gyro tool's way
+            if (ok) {
+                unsigned char rd[65] = {0};
+                SDL_hid_get_feature_report(deck_imu_dev, rd, sizeof rd);   // a lingering answer (SDL's lizard-mode code)
+            }
+            ok ? sent++ : failed++;
+            if (sent + failed == 1 || ((sent + failed) & (sent + failed - 1)) == 0)
+                rt_log("input: deck_gyro: the Deck's motion sensors read 0 (Steam turned them off): turned on again "
+                       "(%u times; %u failed, %s)", sent, failed, ok ? "sent" : SDL_GetError());
+        }
+        return 1;
+    }
+    return 0;
+}
+
 static void start(void) {
     binds_refresh();
     const char *e = cfg_get("REKARINA_INPUT");
@@ -1247,6 +1381,7 @@ static void start(void) {
         SDL_SetHint(SDL_HINT_JOYSTICK_WGI, "0");
         rt_log("input: gamepad driver compat: the system's XInput / DirectInput (evdev on Linux), not SDL's own drivers");
     }
+    deck_gyro_prepare();
     if (!SDL_Init(SDL_INIT_GAMEPAD)) { state = -1; rt_log("input: SDL gamepad init failed (%s), keyboard only", SDL_GetError()); }
     else state = 1;
     if (state == 1) test_pad_attach();
@@ -1315,10 +1450,37 @@ static int pad_guide(void) {
 
 static int16_t raw_axes[SDL_GAMEPAD_AXIS_COUNT];   // under lock: the read gamepad's axes as SDL gave them (stick_trace)
 
+// A press the game would not see: the gamepad thread reads the pad at 250 Hz, the game its controller once a frame, and
+// a quick tap (a roll on a Steam Deck's light face buttons, at 30 to 40 frames a second) could go down and up between two
+// of the game's reads, and the press was lost: the hero ran on without the roll. For the game's own read (poll_game,
+// input_poll_game) an input pressed since the last such read reads as held this once even if it is up again: the game
+// sees the press, and the release at its next read. REKARINA_PAD_LATCH=0: the state at the read alone, as before.
+// Caller holds lock.
+static int poll_game;   // under lock: the read in progress is the game's (poll_merged's game, input_poll_game)
+static void pad_latch(uint8_t pd[PAD_COUNT]) {
+    static int on = -1;
+    static uint32_t seen[PAD_COUNT];
+    static uint64_t n_caught;
+    if (on < 0) on = rt_knob("PAD_LATCH", "1");
+    if (!on || !poll_game) return;
+    uint32_t now[PAD_COUNT];
+    plat_mutex_lock(&snap_lock);
+    memcpy(now, snap.presses, sizeof now);
+    plat_mutex_unlock(&snap_lock);
+    for (int p = 0; p < PAD_COUNT; p++) {
+        if (now[p] != seen[p] && !pd[p]) {
+            pd[p] = 1;
+            if (n_caught++ < 4) rt_log("input: a press of gamepad input %d came and went between two of the game's reads: it reads as held once (REKARINA_PAD_LATCH)", p);
+        }
+        seen[p] = now[p];
+    }
+}
+
 static int pad_read(uint64_t *b, int32_t sl[2], int32_t sr[2], int *l3) {
     uint8_t pd[PAD_COUNT] = {0};
     int16_t ax[SDL_GAMEPAD_AXIS_COUNT];
     if (!pad_physical(pd, ax)) return 0;
+    pad_latch(pd);
     memcpy(raw_axes, ax, sizeof raw_axes);
     *b |= input_map_pad_buttons(pd, pad_layout_get());
     *l3 = pd[PAD_LSTICK] != 0;   // the stick's own press, whatever it is bound to (dash_apply)
@@ -1537,17 +1699,28 @@ static void stick_trace(const int32_t pad_l[2], const int32_t pad_r[2], const in
     moved_was = moved, pad_was = pad_moved;
 }
 
-static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
+// REKARINA_PAD_INVERT_X / REKARINA_PAD_INVERT_Y (live, default 0): the gamepad's right stick turned over left-right /
+// up-down after its dead zone, before the keys' and the mouse's camera join it, so the camera and the aim both turn
+// the other way for a player used to inverted controls. Only the gamepad: the mouse keeps REKARINA_MOUSE_INVERT_Y.
+// (The Longshot project has the same two rows, GPL-3.0, read for behaviour.)
+static void pad_invert(int32_t r[2]) {
+    if (cfg_bool("REKARINA_PAD_INVERT_X")) r[0] = -r[0];
+    if (cfg_bool("REKARINA_PAD_INVERT_Y")) r[1] = -r[1];
+}
+
+static void poll_merged(int game, uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
     uint64_t b = 0, pad_b = 0;   // pad_b: the gamepad's own buttons (the overlay's chord)
     int32_t sl[2] = {0, 0}, sr[2] = {0, 0};
     int32_t pad_l[2] = {0, 0}, pad_r[2] = {0, 0}, keys_l[2] = {0, 0};   // stick_trace
     plat_mutex_lock(&lock);
+    poll_game = game;
     if (!state) start();
     int l3 = 0, dash_down = 0;
     dash_get();
     if (state > 0) {
         binds_refresh();
         int pad_on = state == 1 && pad_read(&b, sl, sr, &l3);
+        if (pad_on) pad_invert(sr);
         pad_b = b;
         pad_l[0] = sl[0], pad_l[1] = sl[1], pad_r[0] = sr[0], pad_r[1] = sr[1];
         int pad_used = b || abs(sl[0]) > PAD_USED || abs(sl[1]) > PAD_USED || abs(sr[0]) > PAD_USED ||
@@ -1635,6 +1808,7 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
     static int overlay_held;   // the gamepad's L3+R3 step the performance overlay (F10)
     int overlay = input_overlay_gate(&overlay_held, &b, pad_b);
     sl[0] = st[0], sl[1] = st[1], sr[0] = st[2], sr[1] = st[3];
+    poll_game = 0;   // input_pad_read and the rest read the pad without the latch
     plat_mutex_unlock(&lock);
     if (toggle) menu_toggle();
     if (overlay) menu_perf_cycle();
@@ -1703,8 +1877,8 @@ static int blocked(volatile int32_t *flag, volatile uint64_t *closed, const char
     return 0;
 }
 
-void input_poll(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
-    poll_merged(buttons, lx, ly, rx, ry);
+static void poll_blocked(int game, uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
+    poll_merged(game, buttons, lx, ly, rx, ry);
     if (!g_block && !g_menu) menu_cursor_poll(buttons);
     const int32_t axes[4] = {*lx, *ly, *rx, *ry};
     int text = blocked(&g_block, &g_block_closed, "text entry", *buttons, axes),
@@ -1713,8 +1887,16 @@ void input_poll(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_
     *buttons = 0; *lx = *ly = *rx = *ry = 0;
 }
 
+void input_poll(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
+    poll_blocked(0, buttons, lx, ly, rx, ry);
+}
+
+void input_poll_game(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
+    poll_blocked(1, buttons, lx, ly, rx, ry);
+}
+
 void input_poll_ui(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
-    poll_merged(buttons, lx, ly, rx, ry);
+    poll_merged(0, buttons, lx, ly, rx, ry);
 }
 
 int input_pad_read(uint64_t *buttons, int32_t *lx, int32_t *ly) {
@@ -2103,7 +2285,9 @@ int input_motion_calib_state(char *pad_name, size_t cap) {
 }
 
 // On the gamepad thread: (re)enable the sensors when the open gamepad changed; 1 if it has both and they are on.
+static SDL_Gamepad *motion_pad(void);
 static int sensors_ready(void) {
+    SDL_Gamepad *pad = motion_pad();   // the gamepad read, or the Deck's own controller for its sensors
     SDL_JoystickID id = SDL_GetGamepadID(pad);
     if (id == sensor_pad) return sensor_ok;
     sensor_pad = id;
@@ -2162,7 +2346,10 @@ static void pad_main(void *arg) {
             ax[SDL_GAMEPAD_AXIS_LEFT_TRIGGER] = (int16_t)trig_value(pad, 0);   // (a trigger that does not count yet: 0)
             ax[SDL_GAMEPAD_AXIS_RIGHT_TRIGGER] = (int16_t)trig_value(pad, 1);
         }
+        static uint8_t pd_was[PAD_COUNT];
         plat_mutex_lock(&snap_lock);
+        for (int p = 0; p < PAD_COUNT; p++) snap.presses[p] += pd[p] && !pd_was[p];
+        memcpy(pd_was, pd, sizeof pd_was);
         snap.on = on, snap.rumble = on && pad_rumble;
         snap.guide = on && (SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_GUIDE) || SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_TOUCHPAD));
         memcpy(snap.pd, pd, sizeof pd), memcpy(snap.ax, ax, sizeof ax);
@@ -2256,8 +2443,10 @@ static void pad_main(void *arg) {
         if (!on) r_wait = 0;
         float a[3], g[3];
         int have = on && __atomic_load_n(&motion_on, __ATOMIC_RELAXED) && sensors_ready() &&
-                   SDL_GetGamepadSensorData(pad, SDL_SENSOR_ACCEL, a, 3) && SDL_GetGamepadSensorData(pad, SDL_SENSOR_GYRO, g, 3);
+                   SDL_GetGamepadSensorData(motion_pad(), SDL_SENSOR_ACCEL, a, 3) &&
+                   SDL_GetGamepadSensorData(motion_pad(), SDL_SENSOR_GYRO, g, 3);
         if (!have || !input_motion_enabled()) continue;
+        if (deck_sensors && motion_pad() == deck_sensors && deck_imu_keep(a, g)) continue;
         double acc[3], gyro[3];
         input_motion_axes(a, g, acc, gyro);
         motion_feed(motion_global(), acc, gyro, kern_now_ns());

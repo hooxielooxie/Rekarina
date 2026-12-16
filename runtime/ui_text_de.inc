@@ -289,6 +289,9 @@
     [UI_MENU_RESTART] = "Jetzt neu starten",
     [UI_MENU_RESTART_DESC] = "Schließt das Spiel und startet es mit den neuen Symbolen wieder. Der Fortschritt seit "
                              "deinem letzten Speichern geht verloren.",
+    [UI_MENU_RESTART_SETTINGS_DESC] = "Schließt das Spiel und startet es neu, damit geänderte Einstellungen, die erst "
+                                      "nach einem Neustart gelten, wirksam werden. Fortschritt seit dem letzten "
+                                      "Speichern geht verloren.",
     [UI_MENU_RESTART_CONFIRM] = "Das Spiel jetzt neu starten? Der Fortschritt seit deinem letzten Speichern geht verloren.",
     [UI_MENU_RESTART_YES] = "Neu starten",
     [UI_MENU_RESTART_SAVING] = "Das Spiel speichert gerade: Der Neustart ist gleich möglich.",
@@ -324,6 +327,10 @@
     [UI_MENU_GROUP_VIBRATION] = "Vibration",
     [UI_MENU_GROUP_MOUSE_KEYS] = "Maus und Tastatur",
     [UI_MENU_LSTICK_DEADZONE] = "Totzone linker Stick", [UI_MENU_RSTICK_DEADZONE] = "Totzone rechter Stick",
+    [UI_MENU_PAD_INVERT_X] = "Kamera horizontal umkehren",
+    [UI_MENU_PAD_INVERT_X_DESC] = "Vertauscht links und rechts am rechten Stick des Controllers, für die Kamera und beim Zielen. Nur der Controller: Die Maus hat eine eigene Zeile.",
+    [UI_MENU_PAD_INVERT_Y] = "Kamera vertikal umkehren",
+    [UI_MENU_PAD_INVERT_Y_DESC] = "Vertauscht oben und unten am rechten Stick des Controllers, für die Kamera und beim Zielen. Nur der Controller: Die Maus hat eine eigene Zeile.",
     [UI_MENU_STICK_DEADZONE_DESC] = "Wie weit sich ein Stick des Gamepads bewegen muss, bevor das Spiel es bemerkt. Erhöhe den Wert, wenn sich die Figur oder die Kamera von selbst bewegt: Lass den Stick los, lies „Stick jetzt“ ab und stelle die Totzone ein paar Prozent darüber ein.",
     [UI_MENU_STICK_DEADZONE_NOW] = "Stick jetzt: %.0f %%",
     [UI_MENU_MOUSE_MODE] = "Mauskamera",

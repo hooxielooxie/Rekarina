@@ -260,7 +260,13 @@ static uint64_t lifted_function(uintptr_t rip) {
         if (fn_rev[mid].host <= rip) lo = mid + 1;
         else hi = mid;
     }
-    return lo ? fn_rev[lo - 1].guest : 0;
+    if (!lo) return 0;
+    // The hot code's order (the run list's layout) puts runtime functions between lifted ones: a function that starts
+    // after the nearest lifted start and before rip (the unwind table's, Windows) is the one rip is in, and it is host
+    // code. An RX 6000 tester's crash in vk_pipeline.c vertex_input_ was reported as the lifted sdk+0x875f80 (2.0.11-rc.35).
+    uintptr_t start = plat_code_func_start(rip);
+    if (start > fn_rev[lo - 1].host) return 0;
+    return fn_rev[lo - 1].guest;
 }
 
 static int readable(uint64_t a, uint64_t n) { return plat_mem_readable(a, n); }
@@ -615,6 +621,42 @@ static const char *portable_path(const char *dir, const char *var, const char *s
     return plat_file_exists(probe) ? out : fallback;
 }
 
+// The dump's container the setup used, from the record it keeps beside the exe (rekarina-install.json, "oot": {"nup":
+// ...}, written by installer/state.py). rekarina.ini's [paths] romfs names it too, but a player who deleted the ini to
+// get the default settings back (a Deck player, 2.0.11-rc.35) had a game that stopped at its start with "this build has
+// no RomFS". JSON escapes in the path are undone (\\ \" \/); a \u escape gives up. 1 with the path in out.
+static int install_record_nup(const char *dir, char *out, size_t cap) {
+    char path[PLAT_PATH_MAX * 3];
+    snprintf(path, sizeof path, "%s/rekarina-install.json", dir);
+    uint64_t size = 0;
+    char *text = (char *)plat_file_read(path, &size);
+    if (!text) return 0;
+    int ok = 0;
+    const char *p = strstr(text, "\"oot\"");
+    p = p ? strstr(p, "\"nup\"") : NULL;
+    if (p) {
+        p += 5;
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+        if (*p++ == ':') {
+            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+            if (*p++ == '"') {
+                size_t n = 0;
+                for (; *p && *p != '"' && n + 1 < cap; p++) {
+                    if (*p == '\\') {
+                        p++;
+                        if (*p != '\\' && *p != '"' && *p != '/') break;
+                    }
+                    out[n++] = *p;
+                }
+                out[n] = 0;
+                ok = *p == '"' && n > 4 && plat_file_exists(out);
+            }
+        }
+    }
+    free(text);
+    return ok;
+}
+
 static void portable_paths(RtConfig *c) {
     char exe[PLAT_PATH_MAX * 2];
     int n = plat_exe_path(exe, sizeof exe);
@@ -622,7 +664,14 @@ static void portable_paths(RtConfig *c) {
     if (!cut) return;
     *cut = 0;
     c->exefs = portable_path(exe, "REKARINA_EXEFS", "exefs", "main.npdm", pp_exefs, sizeof pp_exefs, c->exefs);
+    const char *romfs_before = c->romfs;
     c->romfs = portable_path(exe, "REKARINA_ROMFS", "romfs", "romfs.bin", pp_romfs, sizeof pp_romfs, c->romfs);
+    // nothing names the container (no rekarina.ini, or one without [paths] romfs) and no romfs folder beside the exe:
+    // the setup's own record of it
+    if (c->romfs == romfs_before && install_record_nup(exe, pp_romfs, sizeof pp_romfs)) {
+        c->romfs = pp_romfs;
+        rt_log("main: no RomFS path in the settings; the container the setup used: %s (rekarina-install.json)", c->romfs);
+    }
     c->profile = portable_path(exe, "REKARINA_PROFILE_DIR", "profile", NULL, pp_profile, sizeof pp_profile, c->profile);
 }
 

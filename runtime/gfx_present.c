@@ -35,6 +35,8 @@
 #include "vk_ngxsc.h"
 #include "vk_reflex.h"
 
+int codec_movie_live(void);   // ns2_codec.c (frame_rate.c's weak one answers 0 where no codec is built)
+
 #define FRAMES 2
 #define MAX_IMAGES 16
 #define VSYNC_NS 1000000000ull
@@ -501,6 +503,7 @@ int gfx_surface_hdr10(void) {
     VkCtx *c = vk_ctx();
     VkSurfaceKHR s = g_surface;
     if (!s || !c->phys) return -1;
+    if (cfg_bool("REKARINA_HDR_NO_SURFACE")) return 0;   // DEBUG-HDRNOSURF (vk_hdr.c vk_hdr_surface_format)
     VkSurfaceFormatKHR f[64];
     uint32_t n = 64;
     if (vkGetPhysicalDeviceSurfaceFormatsKHR(c->phys, s, &n, f) < 0) return 0;
@@ -1130,18 +1133,26 @@ void gfx_fit_rect(int cw, int ch, int dw, int dh, int out[4]) {
     if (cw <= 0 || ch <= 0 || !strcmp(cfg_value("REKARINA_ASPECT"), "stretch")) return;
     if ((int64_t)dw * ch > (int64_t)dh * cw) out[2] = (int)(((int64_t)dh * cw + ch / 2) / ch);   // window wider: pillarbox
     else out[3] = (int)(((int64_t)dw * ch + cw / 2) / cw);                                        // taller: letterbox
-    // A side of the window's parity keeps the two bars equal; a picture one pixel short of the window fills it
-    out[2] += (dw - out[2]) & 1, out[3] += (dh - out[3]) & 1;
+    // A picture one pixel short of the window fills it. Otherwise the picture keeps its size and one bar may be a pixel
+    // wider than the other: grown by a pixel to keep the bars equal, a 1920x1080 picture in a 1920x1141 window (a
+    // maximised window on a 1920x1200 handheld at 125 %, 2.0.11-rc.29) went through FSR's upscale to 1081 lines and
+    // came out resampled, softer, where it could have been copied pixel for pixel.
+    if (dw - out[2] == 1) out[2] = dw;
+    if (dh - out[3] == 1) out[3] = dh;
     out[0] = (dw - out[2]) / 2, out[1] = (dh - out[3]) / 2;
 }
 
 // The display's frame rate with frame generation: the frames it got, generated ones included, over half a second,
 // sampled at each of the game's presents (the performance overlay shows it beside the game's own rate).
-static volatile double g_out_fps;
+// g_game_fps: the game's own presents over half a second or more, for the menu's live picture. It read ImGui's rate,
+// which is the menu's own drawing: 10 fps where the game ran at 5 (a player's RX 7700S, 2026-12-09).
+static volatile double g_out_fps, g_game_fps;
 static void output_rate(void) {
-    static uint64_t t0, n0, est;
+    static uint64_t t0, n0, est, gt0, gn;
     uint64_t n = vk_dlssg_active() ? vk_dlssg_shown() : vk_ngxsc_on() ? vk_ngxsc_presents() : vk_fg_presents(g_sc),
              t = plat_now_ns();
+    if (!gt0) gt0 = t, gn = 0;
+    else if (++gn, t - gt0 >= 500000000ull) g_game_fps = (double)gn * 1e9 / (double)(t - gt0), gt0 = t, gn = 0;
     if (vk_dlssg_active()) {
         // The library's count of frames shown is NVIDIA's own on RTX 40 and 50; the community mod for RTX 20 and 30
         // reports it unevenly (some presents count none), so the overlay fell back to the drawn rate and its FG mark
@@ -1155,6 +1166,7 @@ static void output_rate(void) {
     if (t - t0 >= 500000000ull) g_out_fps = (double)(n - n0) * 1e9 / (double)(t - t0), t0 = t, n0 = n;
 }
 double gfx_output_fps(void) { return g_out_fps; }
+double gfx_game_fps(void) { return g_game_fps; }
 
 // Frame generation's picture without the HUD, at the swapchain's size and format: generation tells the HUD apart with
 // it and keeps it out of the generated frames. VK_NULL_HANDLE when this frame has none.
@@ -1671,7 +1683,8 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     if (src) output_rate();
     if (src) vk_dlssg_frame(cb, g_sc_ext, hudless, g_hl_view, g_sc_fmt);                // DLSS Frame Generation: constants and tags (vk_dlssg.c)
     if (vk_ngxsc_on())   // DLSS Frame Generation through NGX: the pictures between the last frame and this one (vk_ngxsc.c)
-        vk_ngxsc_frame(cb, idx, &last, &last_stage, &last_write, hudless, g_hl_view, g_hl_fmt, src && !menu_is_open());
+        vk_ngxsc_frame(cb, idx, &last, &last_stage, &last_write, hudless, g_hl_view, g_hl_fmt,
+                       src && !menu_is_open() && !codec_movie_live());   // no generation while a movie plays (vk_dlssg_frame)
     else
         sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, last_stage, last_write, VK_PIPELINE_STAGE_2_NONE, 0);
     vk_crumb(cb, VK_CRUMB_PRESENT_END, crumb);

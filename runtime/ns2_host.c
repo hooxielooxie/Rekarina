@@ -87,7 +87,14 @@ static void audio_active(Cpu *c) {   // void GetActiveAudioOutputDeviceName(Audi
     char *out = arg_p(c, 0);
     if (out) devname(out);
 }
-static void audio_channels(Cpu *c) { ret_x(c, 2); }
+// The output's channel count, the one IAudioDevice gives (audio_mixer.c audio_output_channels: 6 in 5.1, else 2). It was
+// 2 always: the game built its 6-input device sink from IAudioDevice but positioned every sound between the two front
+// speakers, so with 5.1 a waterfall behind the camera stayed in front (a player's capture: rears 23 dB under the fronts,
+// only the pre-mixed bed there; Forgejo issue 10, 2.0.9).
+static void audio_channels(Cpu *c) {
+    int audio_output_channels(void);
+    ret_x(c, (uint64_t)audio_output_channels());
+}
 static uint32_t device_volume = 0x3f800000u;   // 1.0f, kept and read back
 static void audio_set_volume(Cpu *c) { __atomic_store_n(&device_volume, (uint32_t)c->v[0], __ATOMIC_RELAXED); }
 static void audio_volume(Cpu *c) { c->v[0] = __atomic_load_n(&device_volume, __ATOMIC_RELAXED); }
@@ -192,6 +199,76 @@ static int64_t mic_filled(int s) {   // holding mic_lock: the frames recorded an
     if (made - mic[s].taken > mic[s].capacity) mic[s].taken = made - mic[s].capacity;
     return made - mic[s].taken;
 }
+// The microphone opens and closes on a thread of its own (mic_main). A device can take a few hundred milliseconds to
+// open or close in the system's audio engine, and the game starts and stops its two input streams on its own thread
+// each time the instrument comes out with its voice option on: the picture froze there for 0.17-0.3 s (Cloakarx's clip,
+// rc.23). A started stream gives silence at its own rate until its microphone is open. A stopped stream's capture is
+// parked for MIC_PARK_NS before its device closes, and a stream started again in that time takes it back at once.
+enum { MIC_PARKED = 8 };
+#define MIC_PARK_NS 3000000000ull
+static struct { int on, h, rate, channels, bytes; uint64_t until; } mic_park[MIC_PARKED];   // under mic_lock
+static int mic_wants[MIC_STREAMS];   // under mic_lock: a started stream waiting for its microphone
+static PlatCond mic_cv = PLAT_COND_INIT;
+static int mic_thread;               // under mic_lock: 1 running, -1 it could not start (the streams stay silent)
+
+static void mic_main(void *arg) {
+    (void)arg;
+    plat_mutex_lock(&mic_lock);
+    for (;;) {
+        uint64_t now = plat_now_ns(), next = 0;
+        int h = -1, s = -1;
+        for (int i = 0; i < MIC_PARKED && h < 0; i++)
+            if (mic_park[i].on && mic_park[i].until <= now) h = mic_park[i].h, mic_park[i].on = 0;
+        if (h >= 0) {   // parked long enough: its device closes (the system's microphone light goes out with the last)
+            plat_mutex_unlock(&mic_lock);
+            mic_capture_close(h);
+            plat_mutex_lock(&mic_lock);
+            continue;
+        }
+        for (int i = 0; i < MIC_STREAMS && s < 0; i++)
+            if (mic_wants[i]) s = i, mic_wants[i] = 0;
+        if (s < 0) {
+            for (int i = 0; i < MIC_PARKED; i++)
+                if (mic_park[i].on && (!next || mic_park[i].until < next)) next = mic_park[i].until;
+            if (next) plat_cond_wait_ns(&mic_cv, &mic_lock, next > now ? next - now : 1);
+            else plat_cond_wait(&mic_cv, &mic_lock);
+            continue;
+        }
+        if (!mic[s].used || mic[s].state != MIC_STARTED || mic[s].cap >= 0) continue;
+        int rate = mic[s].rate, channels = mic[s].channels, bytes = mic[s].bytes;
+        plat_mutex_unlock(&mic_lock);
+        uint64_t t0 = plat_now_ns();
+        h = mic_capture_open(rate, channels, bytes);
+        static int told;
+        if (h >= 0 && told++ < 4)
+            rt_log("audio input: stream %d: the microphone took %llu ms to open (on its own thread, the game went on)", s,
+                   (unsigned long long)((plat_now_ns() - t0) / 1000000));
+        plat_mutex_lock(&mic_lock);
+        if (h >= 0 && mic[s].used && mic[s].state == MIC_STARTED && mic[s].cap < 0 && mic[s].rate == rate &&
+            mic[s].channels == channels && mic[s].bytes == bytes)
+            mic[s].cap = h, h = -1;
+        if (h >= 0) {   // stopped or closed meanwhile
+            plat_mutex_unlock(&mic_lock);
+            mic_capture_close(h);
+            plat_mutex_lock(&mic_lock);
+        }
+    }
+}
+// Holding mic_lock: a started stream's microphone, a parked capture of its format at once, else opened by mic_main
+static void mic_want(int s) {
+    for (int i = 0; i < MIC_PARKED; i++)
+        if (mic_park[i].on && mic_park[i].rate == mic[s].rate && mic_park[i].channels == mic[s].channels &&
+            mic_park[i].bytes == mic[s].bytes) {
+            mic_park[i].on = 0, mic[s].cap = mic_park[i].h;
+            mic_capture_clear(mic[s].cap);   // what it heard while parked
+            return;
+        }
+    if (!mic_thread) {
+        mic_thread = plat_thread_spawn(mic_main, NULL, "microphone", 0) ? 1 : -1;
+        if (mic_thread < 0) rt_log("audio input: cannot start the microphone's thread: the game hears silence");
+    }
+    if (mic_thread > 0) mic_wants[s] = 1, plat_cond_signal(&mic_cv);
+}
 // int ListVirtualInputDevices(AudioDeviceName *names, int count): one device (an AudioDeviceName is 256 bytes)
 static void audin_list(Cpu *c) {
     char *names = arg_p(c, 0);
@@ -239,26 +316,28 @@ static void audin_start(Cpu *c) {   // Result StartInputStream(InputStreamType *
     int s = mic_slot(c);
     audin_log("StartInputStream");
     if (s < 0) { ret_x(c, R_AUDIO_NO_INPUT); return; }
-    int open_now = 0;
     plat_mutex_lock(&mic_lock);
-    if (mic[s].state != MIC_STARTED)
-        mic[s].state = MIC_STARTED, mic[s].since = plat_now_ns(), mic[s].taken = 0, open_now = mic[s].cap < 0;
-    plat_mutex_unlock(&mic_lock);
-    if (open_now) {   // the microphone opens as the game starts to listen (outside the lock: a device can take a while)
-        int h = mic_capture_open(mic[s].rate, mic[s].channels, mic[s].bytes);
-        plat_mutex_lock(&mic_lock);
-        if (h >= 0 && mic[s].used && mic[s].state == MIC_STARTED && mic[s].cap < 0) mic[s].cap = h, h = -1;
-        plat_mutex_unlock(&mic_lock);
-        if (h >= 0) mic_capture_close(h);   // stopped or closed meanwhile
+    if (mic[s].state != MIC_STARTED) {   // the microphone comes as the game starts to listen, never on this thread
+        mic[s].state = MIC_STARTED, mic[s].since = plat_now_ns(), mic[s].taken = 0;
+        if (mic[s].cap < 0) mic_want(s);
     }
+    plat_mutex_unlock(&mic_lock);
     ret_x(c, 0);
 }
-static void mic_release(int s) {   // the stream's microphone closes (the game stopped listening)
+static void mic_release(int s) {   // the game stopped listening: the stream's capture is parked, mic_main closes it later
     plat_mutex_lock(&mic_lock);
     int h = mic[s].cap;
-    mic[s].cap = -1;
+    mic[s].cap = -1, mic_wants[s] = 0;
+    if (h >= 0 && mic_thread > 0) {
+        int i = 0;
+        while (i < MIC_PARKED && mic_park[i].on) i++;
+        if (i < MIC_PARKED)
+            mic_park[i].on = 1, mic_park[i].h = h, mic_park[i].rate = mic[s].rate, mic_park[i].channels = mic[s].channels,
+            mic_park[i].bytes = mic[s].bytes, mic_park[i].until = plat_now_ns() + MIC_PARK_NS, h = -1;
+        plat_cond_signal(&mic_cv);
+    }
     plat_mutex_unlock(&mic_lock);
-    if (h >= 0) mic_capture_close(h);
+    if (h >= 0) mic_capture_close(h);   // no room to park it: closed here, as before
 }
 static void audin_stop(Cpu *c) {   // void StopInputStream(InputStreamType *)
     int s = mic_slot(c);

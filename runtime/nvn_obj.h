@@ -82,7 +82,11 @@ typedef struct { NVNdevice *dev; samp_par p; } samp_builder_t;                  
 typedef struct { uint32_t magic; samp_par p; } samp_t;                                        FITS(samp_t, NVNsampler);
 _Static_assert(sizeof(samp_par) == 44, "TOTK sampler parameters");
 
-typedef struct { uint32_t magic, nstage; NVNshaderData sd[6]; uint64_t serial; } prog_t;     FITS(prog_t, NVNprogram);   // serial: table key for the back end's resolved result
+// serial: table key for the back end's resolved result. snap: a copy made when the shaders were set, never changed or
+// freed, which a bind records in place of the game's object (nvn_api_cmd.c nvnCommandBufferBindProgram): the replay reads
+// the program as it was bound, as the console's command memory holds it, and the game may set or end the object at once.
+typedef struct prog_s { uint32_t magic, nstage; NVNshaderData sd[6]; uint64_t serial; const struct prog_s *snap; } prog_t;
+FITS(prog_t, NVNprogram);
 
 typedef struct { uint32_t magic, fenced; uint64_t fence; } sync_t;                            FITS(sync_t, NVNsync);
 typedef struct { const pool_t *pool; int64_t off; } ev_builder_t;                             FITS(ev_builder_t, NVNeventBuilder);

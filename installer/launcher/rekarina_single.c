@@ -743,7 +743,9 @@ static unsigned long long free_gib(const wchar_t *path) {   /* free room on the 
    for the game, <home>\game. The choice is kept in %LOCALAPPDATA%\Rekarina\home.txt (the path, UTF-16), the one thing
    written to the system disk when another disk is chosen. No question is asked when that file names a folder, when
    an earlier version is unpacked in the local application data (that install stays where it is: the folder is then
-   %LOCALAPPDATA%\Rekarina), with --home <folder> (a script's choice) or with --unpack-only (no window may come up). */
+   %LOCALAPPDATA%\Rekarina), with --home <folder> (a script's choice) or with --unpack-only (no window may come up).
+   A file named portable.txt beside this program makes this program's folder Rekarina's, home.txt left alone: a
+   portable Rekarina, whose launcher keeps its state there too (installer/update.py portable_home). */
 #define HOME_ROOM_GIB 25   /* the setup 1, a build's working files 9, the game 14 (installer/oot.py NEED_TEMP, NEED_DEST) */
 
 /* A folder as a path ends: no slash, no space and no dot at its end (Windows drops them from a name, so the folder made
@@ -869,6 +871,23 @@ static void find_home(const wchar_t *appdata, const wchar_t *args, int quiet, co
             tidy_home(home);
         }
         return;
+    }
+    /* portable.txt beside this program: Rekarina's folder is this program's own, and home.txt is neither read nor
+       written. The launcher keeps its state in that folder too (installer/update.py portable_home): a second Rekarina
+       with its own version and updates beside the usual one. */
+    wcscpy(here, g_self);
+    wchar_t *slash = wcsrchr(here, L'\\');
+    if (slash && (size_t)(slash - here) + 16 < PATH_CHARS) {
+        wcscpy(slash + 1, L"portable.txt");
+        if (exists(here)) {
+            *slash = 0;
+            wcscpy(home, here);
+            tidy_home(home);
+            /* <home>\game offered until the launcher has a state of its own there (its first setup run saves one) */
+            swprintf(here, PATH_CHARS, L"%ls\\state\\launcher.json", home);
+            *asked = !exists(here);
+            return;
+        }
     }
     int again = !quiet && args && wcsstr(args, L"--choose") != NULL;   /* --choose: ask even where a folder is known */
     if (!again && read_home(note, here)) {

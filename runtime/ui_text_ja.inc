@@ -272,6 +272,7 @@
     [UI_MENU_RESTART] = "今すぐ再起動",
     [UI_MENU_RESTART_DESC] = "ゲームを終了し、新しいボタン表示で起動し直します。最後のセーブ以降の進行状況は"
                              "失われます。",
+    [UI_MENU_RESTART_SETTINGS_DESC] = "ゲームを終了して再起動し、再起動後に反映される変更した設定を適用します。最後のセーブ以降の進行状況は失われます。",
     [UI_MENU_RESTART_CONFIRM] = "今すぐゲームを再起動しますか？最後のセーブ以降の進行状況は失われます。",
     [UI_MENU_RESTART_YES] = "再起動",
     [UI_MENU_RESTART_SAVING] = "ゲームがセーブ中です。まもなく再起動できるようになります。",
@@ -307,6 +308,10 @@
     [UI_MENU_GROUP_VIBRATION] = "振動",
     [UI_MENU_GROUP_MOUSE_KEYS] = "マウスとキーボード",
     [UI_MENU_LSTICK_DEADZONE] = "左スティックのデッドゾーン", [UI_MENU_RSTICK_DEADZONE] = "右スティックのデッドゾーン",
+    [UI_MENU_PAD_INVERT_X] = "カメラの左右反転",
+    [UI_MENU_PAD_INVERT_X_DESC] = "コントローラーの右スティックの左右を、カメラと照準で入れ替えます。コントローラーだけに効き、マウスには専用の項目があります。",
+    [UI_MENU_PAD_INVERT_Y] = "カメラの上下反転",
+    [UI_MENU_PAD_INVERT_Y_DESC] = "コントローラーの右スティックの上下を、カメラと照準で入れ替えます。コントローラーだけに効き、マウスには専用の項目があります。",
     [UI_MENU_STICK_DEADZONE_DESC] = "ゲームパッドのスティックをどこまで倒すとゲームに入力が伝わるかを決めます。キャラクターやカメラが勝手に動く場合は上げてください。スティックから手を離して「現在のスティック」の値を読み、それより数パーセント高く設定します。",
     [UI_MENU_STICK_DEADZONE_NOW] = "現在のスティック: %.0f%%",
     [UI_MENU_MOUSE_MODE] = "マウスカメラ",

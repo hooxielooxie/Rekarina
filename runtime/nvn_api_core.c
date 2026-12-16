@@ -70,6 +70,7 @@ static void ov_memcpy(Cpu *c) {
     // pinned to that core waited for the copy's end. On the console they would preempt it.
     int away = n >= (1u << 20) ? kern_core_away() : 0;
     memmove((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, n);
+    mem_wrote(dst, n);   // the soft write watch (memory.c): the game's own stores mark their pages, this copy too
     if (n >= (64u << 10)) gfx_guest_moved(dst, src, n);
     kern_core_back(&away);
     ret_x(c, dst);
@@ -1045,8 +1046,7 @@ NVN_API(nvnQueueSubmitCommands) {
     } else {
         // DEBUG-SUBMITPRIO: REKARINA_SUBMIT_PRIO=1 (above normal) or 2 (highest): the host priority of this thread while
         // it replays; 0, the default, leaves it as it is
-        static int sp = -1;
-        if (sp < 0) sp = rt_knob("SUBMIT_PRIO", "0");
+        int sp = rt_submit_prio();
         int was = sp > 0 ? plat_thread_priority_get() : 0;
         if (sp > 0) plat_thread_priority(sp > 1 ? PLAT_PRIO_HIGHEST : PLAT_PRIO_ABOVE_NORMAL);
         nvn_submit_prepare(h, n);

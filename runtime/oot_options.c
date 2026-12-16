@@ -82,7 +82,7 @@ static void size_give_back(int i) {
     for (int j = 0; j < 2; j++) {
         float cur;
         if (plat_mem_read(SZ[i].wrap + at[j], &cur, 4) && cur == SZ[i].put[j])
-            memcpy((void *)(uintptr_t)(SZ[i].wrap + at[j]), &SZ[i].game[j], 4);
+            rk_gmemcpy((SZ[i].wrap + at[j]), &SZ[i].game[j], 4);
     }
     SZ[i].wrap = 0;
 }
@@ -112,7 +112,7 @@ static void text_size(uint64_t anim) {
         static const uint32_t at[2] = {WRAP_SCALE_A, WRAP_SCALE_B};
         for (int j = 0; j < 2; j++) {
             float v = SZ[i].game[j] * k;
-            if (cur[j] != v) memcpy((void *)(uintptr_t)(wrap + at[j]), &v, 4);
+            if (cur[j] != v) rk_gmemcpy((wrap + at[j]), &v, 4);
             SZ[i].put[j] = v;
         }
     }

@@ -6040,6 +6040,14 @@ last pair of tours 80.3 / 90.1 / 79.2 fps with 5 / 9 / 27 frames over 25 ms agai
 seen", not "none"). What it gains needs a PC that is really out of memory: a run here cannot stand in for one
 without the whole PC paging. It waits for a tester with 16 GB (`set "REKARINA_COLD_TRIM=auto"`).
 
+Since 2.0.0-rc.6 it is on by default and runs only while the PC is within a sixteenth of its memory (1 GiB at most)
+of running out. In 2.0.11-rc.25 a tester's 16 GB laptop (GTX 1650) at 1,143 MiB available had 5,946 MiB taken by one
+map load's sweep: the PC gained 500 MiB (the pages went to the page file), and 43 s later the replay thread spent
+1.7 s off the processor inside a submission, at pages it had not read since. 8 frames went over 100 ms in the 12,000
+after the sweep, against 1 in the 50,000 before it. A sweep now takes only what the PC lacks to twice the line,
+512 MiB at least. If the PC is still short, the next map load takes the next piece.
+`REKARINA_COLD_SWEEP_MB` sets what one sweep may take; 0 is the old sweep of every resident piece.
+
 ## 2026-11-26: an RX 5600 XT on 2.0.0-rc.5: seconds of waiting for pipelines, and requests a full heap refused every frame
 
 A tester's four clips and logs (RX 5600 XT 6 GB, 16 GB, 900p, Half textures, a 60 fps limit; scratch/d/p18,
@@ -6332,6 +6340,35 @@ moved; setting REKARINA_HUD_EDGES (the Screen row "HUD at the screen's edges", o
   prompts in every case (the pass starts from the archive the prompts overlay serves); none of the runs had a frame over
   25 ms. A death in the crater at 21:9: the game over cover still fills the whole picture.
 
+## 2026-12-05: the plain scaler by default where the network is emulated
+
+A tester's GTX 1660 Ti (2.0.10-rc.17, 2560x1440, no upscaler, REKARINA_GPU_PASSTIME) spent 8.0 to 9.4 ms of each frame
+on one dispatch, the game's scaler network (df55fc291b0f86ba, 64x36x1 groups), out of about 28.5 ms of timed GPU work
+(30.8 ms with the untimed parts): the card has no VK_NV_cooperative_matrix, so the network's HMMA.16816 runs on the
+shared-memory emulation ("vk: HMMA.16816 emulated in shared memory"). The same dispatch took 0.53 ms on an RTX 5070 and
+0.57 ms on an RTX 3080 Ti, both on cooperative matrices. Every device without that extension emulates it: GTX 10 and 16
+cards, every AMD card (the KHR form is a test switch), Intel. The light-grid kernel (a8c46fdd1c615026) took 0.58 ms there,
+and the global memory switches (gmem_cache, cs_contract) left the network's time where it was (9.4 / 8.7 ms, 39.2 fps
+against 40.0).
+
+REKARINA_PLAIN_SCALER now defaults to auto (vk_dlaa.c plain_wanted): the plain scaling of 2026-11-23 where
+gfx_shader_coop_matrix is 0, the network elsewhere; 0 and 1 choose as before, and the handheld profiles keep 1. It only
+acts with no upscaler (DLSS, DLAA and FSR off), where the scene has the picture's own size and the network only sharpens.
+
+Measured on the RTX 5070 (the forest's exit at 06:00, base mode, 2560x1440, frames 4000-4001; scratch/n43/q25.sh):
+
+| run | the network | timed GPU work a frame |
+|---|---|---|
+| REKARINA_COOP_MATRIX=0, plain_scaler = 0 | 0.92 ms (emulated) | 9.30 ms |
+| REKARINA_COOP_MATRIX=0, auto (plain scaling) | not run | 8.23 ms |
+| cooperative matrices, auto (the network stays) | 0.53 ms | 8.80 ms |
+
+So the plain scaling costs next to nothing, and on the 5070 the emulation is 1.7 times the matrices' time; on the GTX
+1660 Ti it is 17 times. The mean luma step over the whole picture (the measure of the sections above) is 9.55 with the
+emulated network and 7.64 with the plain scaling at the Sharpness row's default of 80: about 80 %, the network's halos
+gone. With DLAA (on these devices FSR's native anti-aliasing) the network still runs after the upscaler's picture;
+REKARINA_DLAA_PAST_SCALER covers that case and stays a test switch.
+
 ## 2026-12-05: FSR's anti-aliased picture past the game's scaler where the network is emulated
 
 With FSR 3.1 as the native anti-aliasing (the DLSS row on DLAA, `taa = fsr3`) the game's post chain still ran its scaler
@@ -6355,3 +6392,15 @@ the driver's cache; `used` and `all` keep the old behaviour. The tour of five pl
 (1 % low 88.9; 1 frame over 25 ms, cause the game's cycle); 163 compute pipelines built in the tour against 693, no
 first-dispatch build logged over 8 ms. The driver's footprint here moves in large steps (915 MiB outside our
 allocations after the entry step with 686 compute pipelines and with 2), so the saving shows on the small card, not here.
+
+## 2026-12-05: FSR 3.1 as the runtime's own passes on Windows cards of 4.5 GiB or less
+
+The same GTX 1060 3GB report: with FSR as the anti-aliasing (960x540 to 1280x720) AMD's library asked for one 256 MiB
+block when it made its context, the card refused it ("memory refused for DLSS or FSR (out of GPU memory) (256.0 MiB)"),
+each refusal sent the texture cache into giving memory back as at a full budget for 16 sweeps, and the frame ran without
+FSR until the next of 13 tries. `fsr3_own` unset (auto) now takes FSR 3.1's own passes (vk_fsr3own.c) on a Windows card
+of 4.5 GiB or less (vk_dlaa.c fsr3_own_small), in both ways FSR comes in: `taa = fsr3`, and DLSS unable to run. The own
+passes make separate images at the output's size, 195 MiB at 2560x1440. FSR 4 needs an RDNA 4 card, none that small;
+Linux keeps its order. Checked on the RTX 5070 counted as a 3 GiB card (`REKARINA_VRAM_BUDGET_MB=3072`, FSR as the
+anti-aliasing, matrices emulated, the forest at 1440, q29): the own passes, the picture past the scaler and no compute
+prebuild all came in, 96.1 fps, no fault; the 110 ms frames of that run are the shots' frames, as in the library's run.

@@ -10,7 +10,7 @@ record per graphics pipeline built, its render state and the ids of its two shad
 input id of every compute shader a dispatch asked for). Each goes to the seed of its kind, merged with the records of
 the seed file there already is, each kept once. Nothing of the game is in a record: hashes and state only. The files
 are gzip-compressed (the records are mostly zero bytes); tools/package_oot.py unpacks them into the game folder, where
-the game's entry step builds every one before play.
+the game's entry step builds every one before play, in any order: the records are written sorted.
 """
 import gzip
 import struct
@@ -64,9 +64,11 @@ def main():
                 seen[magic].add(r), out[magic].append(r)
                 new += 1
         print(f'{p}: {len(recs)} records, {new} new')
+    # Sorted: records of the same shaders and states come together and gzip finds them (24,248 graphics records: about
+    # 0.7 of the size in input order, under tools/check_content.py's 1 MiB). The game builds the seed in any order.
     for magic, recs in out.items():
         dst = OUT[magic]
-        dst.write_bytes(gzip.compress(header(magic, *shape[magic]) + b''.join(recs), 9, mtime=0))
+        dst.write_bytes(gzip.compress(header(magic, *shape[magic]) + b''.join(sorted(recs)), 9, mtime=0))
         print(f'{dst}: {len(recs)} records, {dst.stat().st_size / 1e3:.0f} KB')
 
 

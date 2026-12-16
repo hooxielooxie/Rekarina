@@ -105,6 +105,7 @@ static double now_s(void) { return (double)plat_now_ns() / 1e9; }
 static int64_t read_at(PlatFile *f, void *buf, uint32_t n, uint64_t off) {
     mem_thaw((uintptr_t)buf, n);   // the kernel's write would fail on a frozen page instead of faulting
     int64_t got = plat_file_pread(f, buf, n, off);
+    if (got > 0) mem_wrote((uintptr_t)buf, (uint64_t)got);   // the soft write watch's marks (memory.c)
     if (got == -2)   // a read-only page in the buffer: a frozen region missed its thaw
         rt_log("RomFS: read of %u bytes into %p refused: the buffer is not writable", n, buf);
     return got < 0 ? -1 : got;
@@ -1846,6 +1847,7 @@ static void hint_apply(HintTable *T, const char *to, uint64_t near) {
                 continue;
             }
             memcpy((void *)(uintptr_t)a, want + (size_t)k * n, n);
+            mem_wrote(a, n);
             T->at[k][kept++] = a;
             places++;
         }
@@ -1884,6 +1886,7 @@ static void live_main(void *arg) {
     if (at) {
         mem_thaw(at, LV.size);
         memcpy((void *)(uintptr_t)at, LV.next, LV.size);
+        mem_wrote(at, LV.size);
         memcpy(LV.cur, LV.next, LV.size);
         LV.at = at, LV.applied = to, LV.tries = 0, LV.retry_at = 0;
         rt_log("RomFS overlay: button prompts changed to %s in the running game (font table at %#llx, %.0f ms)", LV.name[to],
@@ -2193,6 +2196,7 @@ static void pads_main(void *arg) {
                     continue;
                 }
                 memcpy((void *)(uintptr_t)a, want + at, n);
+                mem_wrote(a, n);
                 PD.at[k][kept++] = a;
                 places++;
             }
@@ -3011,9 +3015,52 @@ static int handle_source(uint64_t h, PlatFile **f, uint64_t *base, uint64_t *siz
 
 // DEBUG-FSSTAT: what the game's file reads cost: a line every 2,000 reads with the totals since the last one, the
 // reads of 2 ms and more among them and the longest; inflated: the read was served from a zstd-stored file of the .nup.
-static void fs_stat(uint64_t t0, uint64_t bytes, int inflated) {
+// The reads since perf.c's last frame (romfs_frame_reads takes and clears them), for its slow frame line: a frame
+// with no render-thread wait in it but a long read beside it was held up by the disk (a full RAM shrinks the system's
+// file cache, so the reads go to the disk, which may be paging too).
+static uint64_t frame_reads, frame_read_ns, frame_read_max;
+
+void romfs_frame_reads(uint64_t *n, uint64_t *ns, uint64_t *max_ns) {
+    *n = __atomic_exchange_n(&frame_reads, 0, __ATOMIC_RELAXED);
+    *ns = __atomic_exchange_n(&frame_read_ns, 0, __ATOMIC_RELAXED);
+    *max_ns = __atomic_exchange_n(&frame_read_max, 0, __ATOMIC_RELAXED);
+}
+
+// A read of 50 ms and more gets a line of its own with the file's name (the first 100 of a run), so a player's log says
+// which files the disk held up.
+static volatile int32_t game_reads_now, other_io_n;   // romfs_reads_now, romfs_other_io
+static volatile int64_t other_io_bytes;
+int romfs_reads_now(void) { return __atomic_load_n(&game_reads_now, __ATOMIC_RELAXED); }
+void romfs_other_io(int64_t bytes, int start) {
+    __atomic_fetch_add(&other_io_bytes, start ? bytes : -bytes, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&other_io_n, start ? 1 : -1, __ATOMIC_RELAXED);
+}
+
+// on0, ob0: the other reads in flight (romfs_other_io) when this one started
+static void fs_slow_read(uint64_t h, int64_t offset, uint64_t bytes, uint64_t d, int32_t on0, int64_t ob0) {
+    static int32_t lines;
+    if (d < 50000000ull || __atomic_fetch_add(&lines, 1, __ATOMIC_RELAXED) >= 100) return;
+    int32_t on1 = __atomic_load_n(&other_io_n, __ATOMIC_RELAXED);
+    int64_t ob1 = __atomic_load_n(&other_io_bytes, __ATOMIC_RELAXED);
+    uint64_t j = h - ROMFS_HANDLE_BASE;
+    plat_mutex_lock_shared(&lock);
+    uint64_t i = handles[j];
+    uint32_t ov = handle_ovl[j];
+    const char *name = i && !ov ? entry_name(entry(i - 1)) : ov ? "(a mod's or an added file)" : "(closed)";
+    rt_log("FSSLOW a read of %.1f KiB at %lld of %s took %.1f ms; the texture cache's reads in flight: %d (%.1f MiB) at "
+           "its start, %d (%.1f MiB) at its end", bytes / 1024.0, (long long)offset, name, d / 1e6, (int)on0,
+           ob0 / 1048576.0, (int)on1, ob1 / 1048576.0);
+    plat_mutex_unlock_shared(&lock);
+}
+
+static uint64_t fs_stat(uint64_t t0, uint64_t bytes, int inflated) {
     static uint64_t n, total, ns, slow, slow_ns, worst, infl;
     uint64_t d = plat_now_ns() - t0;
+    __atomic_fetch_sub(&game_reads_now, 1, __ATOMIC_RELAXED);   // romfs_read counted it in
+    __atomic_fetch_add(&frame_reads, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&frame_read_ns, d, __ATOMIC_RELAXED);
+    for (uint64_t m = __atomic_load_n(&frame_read_max, __ATOMIC_RELAXED);
+         d > m && !__atomic_compare_exchange_n(&frame_read_max, &m, d, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED);) {}
     plat_mutex_lock(&lock);
     n++, total += bytes, ns += d, infl += (uint64_t)inflated;
     if (d >= 2000000) slow++, slow_ns += d;
@@ -3025,6 +3072,7 @@ static void fs_stat(uint64_t t0, uint64_t bytes, int inflated) {
         n = total = ns = slow = slow_ns = worst = infl = 0;
     }
     plat_mutex_unlock(&lock);
+    return d;
 }
 
 // After a read that reached end (fsize: the file's size) of handle h: when it is the archive the prompt sets' images
@@ -3041,19 +3089,24 @@ uint32_t romfs_read(uint64_t *out, uint64_t h, int64_t offset, void *buffer, uin
     if ((uint64_t)offset > fsize || (!buffer && size)) return FS_R_INVALID;
     uint64_t n = size < fsize - (uint64_t)offset ? size : fsize - (uint64_t)offset, done = 0;
     uint64_t fs_t0 = plat_now_ns();   // DEBUG-FSSTAT
+    __atomic_fetch_add(&game_reads_now, 1, __ATOMIC_RELAXED);   // out in fs_stat
+    int32_t on0 = __atomic_load_n(&other_io_n, __ATOMIC_RELAXED);
+    int64_t ob0 = __atomic_load_n(&other_io_bytes, __ATOMIC_RELAXED);
     if (nup_mode && f == image) {   // a zstd-stored file of the .nup: served from its inflated bytes
         uint64_t row = handles[h - ROMFS_HANDLE_BASE] - 1;
         if (nup_compressed(row)) {
             mem_thaw((uintptr_t)buffer, n);
             memcpy(buffer, nup_inflated(image, row, base, fsize) + offset, (size_t)n);
+            mem_wrote((uintptr_t)buffer, n);
             *out = n;
-            fs_stat(fs_t0, n, 1);
+            fs_slow_read(h, offset, n, fs_stat(fs_t0, n, 1), on0, ob0);
             read_end(h, (uint64_t)offset + n, fsize);
             return 0;
         }
     }
     if (f == image && image_map) {
         memcpy(buffer, image_map + base + (uint64_t)offset, (size_t)n);
+        mem_wrote((uintptr_t)buffer, n);
         done = n;
     }
     while (done < n) {
@@ -3063,7 +3116,7 @@ uint32_t romfs_read(uint64_t *out, uint64_t h, int64_t offset, void *buffer, uin
         done += (uint64_t)r;
     }
     *out = done;
-    fs_stat(fs_t0, done, 0);
+    fs_slow_read(h, offset, done, fs_stat(fs_t0, done, 0), on0, ob0);
     read_end(h, (uint64_t)offset + done, fsize);
     return 0;
 }

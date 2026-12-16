@@ -480,8 +480,13 @@ static void completion_main(void *arg) {
             FT(FT_NOTE, 11, reached, rreached);
             {
                 uint64_t now = plat_now_ns(), iss = __atomic_load_n(&issued, __ATOMIC_RELAXED);
-                if (!hang_since || reached != hang_reached || reached >= iss)
+                if (!hang_since || reached != hang_reached || reached >= iss) {
+                    if (hang_said) {   // the GPU went on: the hang was a stall (vk_device.c vk_gpu_hang_over)
+                        void vk_gpu_hang_over(double secs, uint64_t reached);
+                        vk_gpu_hang_over((double)(now - hang_since) / 1e9, reached);
+                    }
                     hang_reached = reached, hang_since = now, hang_said = 0;
+                }
                 else if (!hang_said && now - hang_since > hang_ns) {
                     hang_said = 1;
                     void vk_gpu_hang_report(double secs, uint64_t reached, uint64_t issued);
@@ -884,6 +889,7 @@ typedef struct {
     uint64_t fence;
     volatile int32_t *ended;   // NULL, or the flag the recorder sets once it ended the part's command buffer (rec_end_async)
     VkFence vkfence;           // an upload batch's fence (vk_sync_submit_upload), else VK_NULL_HANDLE
+    uint64_t t_put;            // DEBUG-SQTIME: when it was queued
 } SubJob;
 // The flags of the parts that ended without a wait, taken in turn: a part's flag is read before 256 more parts end.
 static volatile int32_t part_ended[256];
@@ -962,6 +968,29 @@ static PlatCond sq_work = PLAT_COND_INIT, sq_idle = PLAT_COND_INIT;
 static int sq_on = -1, sq_started;
 static _Thread_local int sq_me;   // the submitter thread itself
 
+// DEBUG-SQTIME (REKARINA_TRACE=perf): where a batch's time goes between the replay queueing it and the driver having
+// it: the wait in the queue behind earlier batches, the wait for the recorder to end its command buffer, the queue
+// lock, the driver's call. Every 600 frames, per frame.
+static uint64_t sqt_f0, sqt_n, sqt_behind, sqt_end, sqt_lock, sqt_drv, sqt_total, sqt_max;
+static void sqtime_note(const SubJob *j, uint64_t q0, uint64_t q1, uint64_t q2, uint64_t q3) {
+    if (!(rt_trace & RT_TRACE_PERF) || !j->t_put) return;
+    uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    if (!sqt_f0) sqt_f0 = f;
+    sqt_n++, sqt_behind += q0 > j->t_put ? q0 - j->t_put : 0, sqt_end += q1 - q0, sqt_lock += q2 - q1, sqt_drv += q3 - q2;
+    uint64_t tot = q3 > j->t_put ? q3 - j->t_put : 0;
+    sqt_total += tot;
+    if (tot > sqt_max) sqt_max = tot;
+    if (f - sqt_f0 >= 600) {
+        double nf = (double)(f - sqt_f0);
+        rt_log("vk: submitter, frames %llu-%llu: %.1f batches a frame; per frame %.3f ms queued behind earlier batches, "
+               "%.3f ms waiting for the recorder's end, %.3f ms for the queue lock, %.3f ms in the driver's call; queued "
+               "to taken %.3f ms a batch on average, %.3f ms at most (DEBUG-SQTIME)", (unsigned long long)sqt_f0,
+               (unsigned long long)f, sqt_n / nf, sqt_behind / nf / 1e6, sqt_end / nf / 1e6, sqt_lock / nf / 1e6,
+               sqt_drv / nf / 1e6, sqt_total / (double)sqt_n / 1e6, sqt_max / 1e6);
+        sqt_f0 = f, sqt_n = sqt_behind = sqt_end = sqt_lock = sqt_drv = sqt_total = sqt_max = 0;
+    }
+}
+
 static void sq_main(void *arg) {
     (void)arg;
     sq_me = 1;
@@ -971,18 +1000,22 @@ static void sq_main(void *arg) {
         while (sq_done == sq_put) plat_cond_wait(&sq_work, &sq_lock);
         SubJob *j = &sq[sq_done % SQ_N];
         plat_mutex_unlock(&sq_lock);
+        uint64_t q0 = plat_now_ns();   // DEBUG-SQTIME
         wait_ended(j->ended);
+        uint64_t q1 = plat_now_ns();
         vk_queue_lock();
+        uint64_t q2 = plat_now_ns();
         vk_drv_urgent(1);   // queue work first in the driver (gfx_present.c "driver turns")
         VkResult r = queue_submit(c->gfx_queue, j->n, j->si, j->vkfence, j->fence, 1);
         vk_drv_urgent(-1);
         vk_queue_unlock();
+        sqtime_note(j, q0, q1, q2, plat_now_ns());
         if (r != VK_SUCCESS) {
             vk_device_fault_report(r);
             rt_fatal("vk: vkQueueSubmit2 of value %llu failed (%d)", (unsigned long long)j->fence, (int)r);
         }
         plat_mutex_lock(&sq_lock);
-        sq_done++;
+        __atomic_store_n(&sq_done, sq_done + 1, __ATOMIC_RELEASE);   // read without the lock by vk_sync_upload_handed
         if (sq_done == sq_put) plat_cond_broadcast(&sq_idle);
         plat_cond_broadcast(&sq_work);   // a producer waiting for room
     }
@@ -1026,7 +1059,7 @@ static VkResult submit_batches(VkCtx *c, uint32_t n, const VkSubmitInfo2 *si, ui
     plat_mutex_lock(&sq_lock);
     while (sq_put - sq_done == SQ_N) plat_cond_wait(&sq_work, &sq_lock);
     SubJob *j = &sq[sq_put % SQ_N];
-    j->n = n, j->fence = fence, j->ended = ended, j->vkfence = VK_NULL_HANDLE;
+    j->n = n, j->fence = fence, j->ended = ended, j->vkfence = VK_NULL_HANDLE, j->t_put = plat_now_ns();
     for (uint32_t k = 0; k < n; k++) {
         j->si[k] = si[k];
         if (si[k].waitSemaphoreInfoCount > 4 || si[k].signalSemaphoreInfoCount > 4 || si[k].commandBufferInfoCount > CHAIN_MAX + 1)
@@ -1048,20 +1081,29 @@ static VkResult submit_batches(VkCtx *c, uint32_t n, const VkSubmitInfo2 *si, ui
 // waits until the submitter has handed every queued part to the driver (+1.4 ms in the forest's slowest frames, the
 // replay thread off the processor inside its submission). 0: not queued (no submitter thread, or
 // REKARINA_UPLOAD_QUEUED=0): the caller submits it itself.
-int vk_sync_submit_upload(VkCommandBuffer cb, VkFence vkfence) {
+uint64_t vk_sync_submit_upload(VkCommandBuffer cb, VkFence vkfence) {
     static int on = -1;
     if (on < 0) on = rt_knob("UPLOAD_QUEUED", "1");
     if (!on || !sq_enabled() || sq_me) return 0;
     plat_mutex_lock(&sq_lock);
     while (sq_put - sq_done == SQ_N) plat_cond_wait(&sq_work, &sq_lock);
     SubJob *j = &sq[sq_put % SQ_N];
-    j->n = 1, j->fence = 0, j->ended = NULL, j->vkfence = vkfence;
+    j->n = 1, j->fence = 0, j->ended = NULL, j->vkfence = vkfence, j->t_put = plat_now_ns();
     j->cbi[0][0] = (VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb};
     j->si[0] = (VkSubmitInfo2){.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = j->cbi[0]};
-    sq_put++;
+    uint64_t job = ++sq_put;
     plat_cond_broadcast(&sq_work);
     plat_mutex_unlock(&sq_lock);
-    return 1;
+    return job;
+}
+
+int vk_sync_upload_handed(uint64_t job) { return !job || __atomic_load_n(&sq_done, __ATOMIC_ACQUIRE) >= job; }
+
+void vk_sync_upload_wait(uint64_t job) {
+    if (vk_sync_upload_handed(job)) return;
+    plat_mutex_lock(&sq_lock);
+    while (sq_done < job) plat_cond_wait(&sq_work, &sq_lock);   // sq_main broadcasts it after every batch
+    plat_mutex_unlock(&sq_lock);
 }
 
 // ---- A part of several command buffers (vk_exec.c "Draw stretches on worker threads")
@@ -1470,6 +1512,29 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
                 }
                 if (cls[i] < 8) sec_add_ns(SEC_OP_DRAW + cls[i] - 1, vk_spike.op[i]);   // a CALL's time is its nested ops, timed by themselves
             }
+            {   // DEBUG-OPSUM: the ops by name, every 4,096 submissions: where OP_OTHER's time goes
+                static uint64_t opsum[96], opsubs;
+                for (uint32_t i = 0; i < 96; i++) opsum[i] += vk_spike.op[i];
+                if (++opsubs % 4096 == 0) {
+                    char line[600];
+                    int o = 0;
+                    uint64_t all = 0;
+                    for (uint32_t i = 0; i < 96; i++) all += opsum[i];
+                    for (int t = 0; t < 14; t++) {
+                        uint32_t best = 96;
+                        for (uint32_t i = 0; i < 96; i++)
+                            if (opsum[i] && (best == 96 || opsum[i] > opsum[best])) best = i;
+                        if (best == 96) break;
+                        o += snprintf(line + o, sizeof line - (size_t)o, "%s %.1f, ", nvn_op_name(best), opsum[best] / 1e3 / opsubs);
+                        opsum[best] = 0;
+                        if (o >= (int)sizeof line - 40) break;
+                    }
+                    rt_log("OPSUM %llu submissions: us per submission by op (CALL holds its nested ops): all %.1f; %s",
+                           (unsigned long long)opsubs, all / 1e3 / opsubs, line);
+                    memset(opsum, 0, sizeof opsum);
+                    opsubs = 0;
+                }
+            }
         }
     }
     {   // DEBUG-SPIKE
@@ -1546,13 +1611,17 @@ static void completion_add(uint64_t fence, void (*fn)(void *), void *arg, int re
 
 static int fence_wait_impl(uint64_t value, uint64_t timeout_ns);
 
+void vk_gpu_clock_waited(uint64_t t0);   // vk_gpu_clock.c: the adaptive GPU clock's count of the game's GPU waits
+
 int vk_sync_fence_wait(uint64_t value, uint64_t timeout_ns) {
     uint64_t p0 = perf_begin();
+    int on_gpu = value <= __atomic_load_n(&issued, __ATOMIC_ACQUIRE);   // submitted: the wait is the GPU's alone
     FT(FT_FWAIT0, value, timeout_ns, 0);
     int ok = fence_wait_impl(value, timeout_ns);
     FT(FT_FWAIT1, value, ok, 0);
     perf_end(PERF_FENCE, p0);
     perf_gpu_wait(p0);
+    if (on_gpu) vk_gpu_clock_waited(p0);
     return ok;
 }
 
@@ -1588,6 +1657,7 @@ uint64_t vk_sync_results_done(void) {
 int vk_sync_results_wait(uint64_t value, uint64_t timeout_ns) {
     if (!vk_sync_results_on()) return vk_sync_fence_wait(value, timeout_ns);
     uint64_t p0 = perf_begin();
+    int on_gpu = value <= __atomic_load_n(&issued, __ATOMIC_ACQUIRE);   // as in vk_sync_fence_wait
     FT(FT_FWAIT0, value, timeout_ns, 1);
     plat_mutex_lock(&st_lock);
     int ok;
@@ -1607,6 +1677,7 @@ int vk_sync_results_wait(uint64_t value, uint64_t timeout_ns) {
     FT(FT_FWAIT1, value, ok, 1);
     perf_end(PERF_FENCE, p0);
     perf_gpu_wait(p0);
+    if (on_gpu) vk_gpu_clock_waited(p0);
     return ok;
 }
 uint64_t vk_sync_fence_issued(void) { return __atomic_load_n(&issued, __ATOMIC_ACQUIRE); }

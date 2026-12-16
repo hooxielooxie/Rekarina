@@ -133,12 +133,15 @@ static void thaw_range_locked(uint64_t a, uint64_t n, int why) {
 }
 
 static void lazy_touch_range(uint64_t addr, uint64_t n);
+static void swt_open(uint64_t a, uint64_t n);   // DEBUG-SWWTRAP (the soft write watch, below)
+
 void mem_thaw(uint64_t a, uint64_t n) {
     mem_heap_need(a, n);   // a kernel write fails on a reserved page too: the heap's regions under it are committed
     plat_mutex_lock(&frz_lock);   // also when nothing is frozen: the hold keeps a read's buffer writable
     thaw_range_locked(a, n, 2);
     plat_mutex_unlock(&frz_lock);
     lazy_touch_range(a, n);
+    swt_open(a, n);   // DEBUG-SWWTRAP
 }
 
 // frz_lock held exclusively. Makes the committed pages of region r read-only when every one of them is read-write;
@@ -184,6 +187,12 @@ int mem_freeze(uint64_t a) {
     sec_end(SEC_FZ_LOCK, sec0);
     if (frz[r]) ok = 1;
     else if (thaw_ms[r] && (int32_t)((uint32_t)plat_now_ms() - thaw_ms[r]) < (int32_t)FRZ_HOLD_MS) ok = 0;   // |1 may be ahead
+    // Not a region with driver-backed pages (Linux plat_mem_back): their write watch is the platform's dirty table, which
+    // a freeze saves nothing on, and its protections would go through those pages' composed ones (a tester's NVIDIA PC
+    // under Fedora failed to thaw such a region when the town's pools were let go, 2.0.0-rc.28). A pool's backing thaws
+    // its range first and again once it is in place (vk_memory.c backed_pool), so a region does not stay frozen with
+    // such pages in it.
+    else if (plat_mem_backed_any(a, FRZ_SIZE)) ok = 0;
     else if ((st = freeze_locked(r))) {
         __atomic_store_n(&frz[r], (uint8_t)st, __ATOMIC_RELEASE);
         plat_inc32(&nfrz);
@@ -321,30 +330,68 @@ static int thaw_fault(uint64_t a) {
 }
 
 // Mapping changes thaw the regions they touch and run under frz_lock, so no freeze sees them half done.
+static void sww_committed(uint64_t a, uint64_t n);   // the soft write watch, below
+
+// Refused at the system's commit limit (RAM plus page file): a page file that Windows manages grows in steps, and a
+// commit asked for while it grows is refused for that moment. A player's 16 GB PC ended here at "the system 34580 of
+// 34594 MB" (2026-11-23), after 14 more tries in 3 s. Now asked again for up to 12 s (REKARINA_COMMIT_WAIT_MS), and
+// while it waits mem_commit_refused_recent tells the renderer, which gives back what it can without the picture
+// changing: the pipelines no draw used for two minutes (vk_memory.c vk_mem_pipes_short) and, through the commit being
+// short (vk_mem_commit_tight), what left maps hold and the image cache. The game stands still for those seconds rather
+// than ending; a thread that still gets no memory ends it as before. frz: each try under frz_lock (commit, not the heap
+// fault's hz_commit, which takes no lock).
+static volatile int64_t commit_refused_at;   // plat_now_ns of the last refusal
+
+void mem_commit_refused_note(void) { __atomic_store_n(&commit_refused_at, (int64_t)plat_now_ns(), __ATOMIC_RELAXED); }
+
+int mem_commit_refused_recent(void) {
+    int64_t t = __atomic_load_n(&commit_refused_at, __ATOMIC_RELAXED);
+    return t && (int64_t)plat_now_ns() - t < 30000000000ll;
+}
+
+static int commit_again(uint64_t a, uint64_t n, int frz, const char *what) {
+    static int wait_ms = -1;
+    if (wait_ms < 0) {
+        const char *e = cfg_get("REKARINA_COMMIT_WAIT_MS");
+        wait_ms = e && *e ? atoi(e) : 12000;
+        if (wait_ms < 0) wait_ms = 0;
+    }
+    uint64_t t0 = plat_now_ns(), now = t0;
+    int ok = 0, tries = 0;
+    static volatile int32_t said0;
+    if (plat_inc32(&said0) <= 16) {   // before the wait too: a game that stands still for seconds says why
+        double pm, um, lm;
+        plat_commit_info(&pm, &um, &lm);
+        rt_log("memory: commit %s %#llx+%#llx refused by the system (the system %.0f of %.0f MB, this process %.0f MB): "
+               "asked again for up to %d ms", what, (unsigned long long)a, (unsigned long long)n, um, lm, pm, wait_ms);
+    }
+    while (!ok && (tries < 4 || now - t0 < (uint64_t)wait_ms * 1000000ull)) {
+        mem_commit_refused_note();
+        plat_sleep_ms(tries < 4 ? 50 : 250);
+        if (frz) plat_mutex_lock(&frz_lock);
+        ok = plat_mem_commit(a, n);
+        if (frz) plat_mutex_unlock(&frz_lock);
+        tries++, now = plat_now_ns();
+    }
+    static volatile int32_t said;
+    if (plat_inc32(&said) <= 16 || !ok) {
+        double pm, um, lm;
+        plat_commit_info(&pm, &um, &lm);
+        rt_log("memory: commit %s %#llx+%#llx %s after %d more tries in %.0f ms (the system %.0f of %.0f MB, this "
+               "process %.0f MB; REKARINA_COMMIT_WAIT_MS %d)", what, (unsigned long long)a, (unsigned long long)n,
+               ok ? "made" : "still refused", tries, (now - t0) / 1e6, um, lm, pm, wait_ms);
+    }
+    return ok;
+}
+
 static void commit(uint64_t a, uint64_t n, const char *what) {
     plat_mutex_lock(&frz_lock);
     thaw_range_locked(a, n, 3);
     int ok = !n || plat_mem_commit(a, n);
     plat_mutex_unlock(&frz_lock);
-    // Refused at the system's commit limit (RAM plus page file): a page file that Windows manages grows in steps, and a
-    // commit asked for while it grows is refused for that moment. A player's 16 GB PC ended here at "the system 34580 of
-    // 34594 MB" (2026-11-23). Asked again in pauses for up to 3 s before the game ends.
-    uint64_t t0 = ok ? 0 : plat_now_ns();
-    int tries = 0;
-    for (; !ok && tries < 14; tries++) {
-        plat_sleep_ms(tries < 4 ? 50 : 250);
-        plat_mutex_lock(&frz_lock);
-        ok = plat_mem_commit(a, n);
-        plat_mutex_unlock(&frz_lock);
-    }
-    if (t0) {
-        static volatile int32_t said;
-        if (plat_inc32(&said) <= 16)
-            rt_log("memory: commit %s %#llx+%#llx refused by the system: %s after %d more tries in %.0f ms", what,
-                   (unsigned long long)a, (unsigned long long)n, ok ? "made" : "still refused", tries,
-                   (plat_now_ns() - t0) / 1e6);
-    }
+    if (!ok) ok = commit_again(a, n, 1, what);
     if (!ok) rt_fatal("memory: commit %s %#llx+%#llx failed", what, (unsigned long long)a, (unsigned long long)n);
+    sww_committed(a, n);
 }
 
 static void decommit(uint64_t a, uint64_t n, const char *what) {
@@ -386,11 +433,9 @@ static int hz_commit(uint64_t r) {
     if (off >= size) return 0;
     uint64_t n = size - off < (1ull << HZ_SHIFT) ? size - off : 1ull << HZ_SHIFT;
     int ok = plat_mem_commit(L.heap.base + off, (size_t)n);
-    for (int tries = 0; !ok && tries < 14; tries++) {   // refused while Windows grows the page file: as commit() does
-        plat_sleep_ms(tries < 4 ? 50 : 250);
-        ok = plat_mem_commit(L.heap.base + off, (size_t)n);
-    }
+    if (!ok) ok = commit_again(L.heap.base + off, n, 0, "heap region");   // refused at the limit: as commit() does
     if (!ok) rt_fatal("memory: commit heap %#llx+%#llx failed", (unsigned long long)(L.heap.base + off), (unsigned long long)n);
+    sww_committed(L.heap.base + off, n);
     if (!__atomic_exchange_n(&hz_made[r], 1, __ATOMIC_ACQ_REL)) plat_inc64(&hz_regions);
     return 1;
 }
@@ -406,6 +451,14 @@ static int heap_fault(uint64_t a) {
     }
     plat_inc64(&hz_by_fault);
     return hz_commit(off >> HZ_SHIFT);
+}
+
+// The bytes the game has mapped with MapPhysicalMemory (the alias region's committed pages).
+int64_t mem_alias_committed(void) { return (int64_t)__atomic_load_n(&alias_bytes, __ATOMIC_RELAXED); }
+
+// The heap's committed bytes (its regions committed so far; the whole heap where it is committed at SetHeapSize: -1).
+int64_t mem_heap_committed(void) {
+    return hz_on ? __atomic_load_n(&hz_regions, __ATOMIC_RELAXED) << HZ_SHIFT : -1;
 }
 
 void mem_heap_need(uint64_t a, uint64_t n) {
@@ -456,8 +509,249 @@ static void reexec_or_fail(const char *what) {
     plat_reexec();
 }
 
+// ---- the soft write watch
+// The lifted code's stores and atomics mark the 4 KiB pages they write in a byte table at RK_WMARK_BASE, one byte per
+// guest page below RT_ADDRESS_LIMIT (runtime/cpu.h RK_MARK; host code that writes guest memory calls mem_wrote), and
+// mem_written_pages reads and clears those marks instead of asking the OS. The OS's write watch (GetWriteWatch, Linux's
+// write protection of driver-backed pages) answers the same question, but a query that resets cost ~13-30 us in the
+// TLB flushes on every processor running the game's threads: some 26 merged queries and ~0.8 ms of the replay
+// thread's frame in the Market at 1440p (RTX 5070, 2026-12-15), where the replay thread is the frame's limit. The
+// marks of 263 MiB of mirrors are 67 KB to read. The table covers all of it (128 MiB, committed whole: a store to any
+// guest address finds its byte; a page of it never touched takes no memory).
+// REKARINA_SOFT_WW: 1 the marks (the default where the lift marks: layout.h RT_GEN_WMARKS), 0 the OS's write watch,
+// check: the marks, and every reset query of the OS's beside them, a page it reports that no mark had being logged
+// (DEBUG-SWWCHECK: a write path that does not mark; the guest stacks' own pages are left out, STS* stores do not mark).
+static int sww = -1;
+
+// Whether [a, a+n) lies in the guest space the table covers.
+static int wmark_covered(uint64_t a, uint64_t n) { return n && a < RT_ADDRESS_LIMIT && n <= RT_ADDRESS_LIMIT - a; }
+
+void mem_wrote(uint64_t a, uint64_t n) {
+    if (!n || !wmark_covered(a, n)) return;
+    __atomic_thread_fence(__ATOMIC_RELEASE);   // after the bytes
+    uint8_t *t = (uint8_t *)(uintptr_t)RK_WMARK_BASE;
+    for (uint64_t p = a >> 12; p <= (a + n - 1) >> 12; p++) __atomic_store_n(&t[p], 1, __ATOMIC_RELAXED);
+}
+
+static int rw_hooked;
+static int result_fault(uint64_t addr, int kind, uint64_t rva);
+
+// DEBUG-SWWTRAP: in check mode up to 64 pages that missed are made read-only; the next write into one faults, the
+// faulting instruction's place in the executable is counted (result_fault calls swt_fault) and the page opens again.
+// A file read opens the trapped pages of its buffer first (mem_thaw), as the kernel's write would fail on them.
+static PlatMutex swt_lock = PLAT_MUTEX_INIT;
+static uint64_t swt_page[64], swt_hits;
+static int swt_n, swt_nrva;
+static struct { uint64_t rva, n; } swt_rva[256];
+
+static void swt_arm(uint64_t pg) {   // a full set gives its oldest-placed trap up (a page nothing writes again)
+    static unsigned vic;
+    uint64_t end;
+    plat_mutex_lock(&swt_lock);
+    int i = 0;
+    while (i < swt_n && swt_page[i] != pg) i++;
+    if (i == swt_n && plat_mem_state(pg, pg + PAGE, &end) == PLAT_PROT_RW && plat_mem_protect(pg, PAGE, PLAT_PROT_READ)) {
+        if (swt_n < 64) swt_page[swt_n] = pg, __atomic_store_n(&swt_n, swt_n + 1, __ATOMIC_RELEASE);
+        else {
+            unsigned v = vic++ % 64;
+            plat_mem_protect(swt_page[v], PAGE, PLAT_PROT_RW);
+            swt_page[v] = pg;
+        }
+    }
+    plat_mutex_unlock(&swt_lock);
+}
+
+static int swt_fault(uint64_t addr, int kind, uint64_t rva) {
+    if (!__atomic_load_n(&swt_n, __ATOMIC_ACQUIRE)) return 0;
+    uint64_t pg = addr & ~(PAGE - 1);
+    plat_mutex_lock(&swt_lock);
+    int i = 0;
+    while (i < swt_n && swt_page[i] != pg) i++;
+    if (i == swt_n) {
+        plat_mutex_unlock(&swt_lock);
+        return 0;
+    }
+    swt_page[i] = swt_page[swt_n - 1], __atomic_store_n(&swt_n, swt_n - 1, __ATOMIC_RELEASE);
+    plat_mem_protect(pg, PAGE, PLAT_PROT_RW);
+    if (kind == 1) {
+        if (rva == ~0ull) rva = plat_fault_caller_rva() | 1ull << 62;   // a library's code: its caller here, tagged
+        int k = 0;
+        while (k < swt_nrva && swt_rva[k].rva != rva) k++;
+        if (k == swt_nrva && swt_nrva < 256) swt_rva[swt_nrva++].rva = rva;
+        if (k < swt_nrva) swt_rva[k].n++;
+        swt_hits++;
+    }
+    plat_mutex_unlock(&swt_lock);
+    return 1;
+}
+
+static void swt_open(uint64_t a, uint64_t n) {
+    if (!__atomic_load_n(&swt_n, __ATOMIC_ACQUIRE)) return;
+    plat_mutex_lock(&swt_lock);
+    for (int i = 0; i < swt_n; i++)
+        if (swt_page[i] < a + n && swt_page[i] + PAGE > a) {
+            plat_mem_protect(swt_page[i], PAGE, PLAT_PROT_RW);
+            swt_page[i--] = swt_page[swt_n - 1], __atomic_store_n(&swt_n, swt_n - 1, __ATOMIC_RELEASE);
+        }
+    plat_mutex_unlock(&swt_lock);
+}
+
+static void swt_say(void) {
+    plat_mutex_lock(&swt_lock);
+    for (int a = 0; a < swt_nrva; a++)   // by count, the largest first
+        for (int b = a + 1; b < swt_nrva; b++)
+            if (swt_rva[b].n > swt_rva[a].n) {
+                typeof(swt_rva[0]) x = swt_rva[a];
+                swt_rva[a] = swt_rva[b], swt_rva[b] = x;
+            }
+    char line[1024];
+    int o = snprintf(line, sizeof line, "SWWTRAP %llu trapped writes:", (unsigned long long)swt_hits);
+    for (int k = 0; k < swt_nrva && k < 16 && o < (int)sizeof line - 40; k++)
+        o += snprintf(line + o, sizeof line - o, " %#llx x%llu", (unsigned long long)swt_rva[k].rva,
+                      (unsigned long long)swt_rva[k].n);
+    plat_mutex_unlock(&swt_lock);
+    rt_log("%s", line);
+}
+
+// Pages committed now hold zeros: marked, so a mirror of them takes the zeros (the OS's write watch reports such a page
+// only at its first touch, a read too). The check mode does not count that touch as a miss (swc_fresh).
+static uint8_t *swc_fresh;   // DEBUG-SWWCHECK
+static void sww_committed(uint64_t a, uint64_t n) {
+    mem_wrote(a, n);
+    uint8_t *f = __atomic_load_n(&swc_fresh, __ATOMIC_ACQUIRE);
+    if (f && wmark_covered(a, n))
+        for (uint64_t p = a >> 12; p <= (a + n - 1) >> 12; p++) __atomic_store_n(&f[p], 1, __ATOMIC_RELAXED);
+}
+
+static int sww_mode(void) {
+    if (sww < 0) {
+        const char *e = cfg_get("REKARINA_SOFT_WW");
+#ifdef RT_GEN_WMARKS
+        int def = 1;
+#else
+        int def = 0;   // a lift whose atomics do not mark: the OS's write watch
+#endif
+        sww = e && *e ? (!strcmp(e, "check") ? 2 : atoi(e) ? 1 : 0) : def;
+#ifndef RT_GEN_WMARKS
+        if (sww) rt_log("memory: REKARINA_SOFT_WW is set but this lift's atomics do not mark their pages: the OS's write watch");
+        sww = 0;
+#endif
+        if (sww == 2 && !rw_hooked++) plat_mem_access_hook(result_fault);   // DEBUG-SWWTRAP
+        if (sww == 2 && !swc_fresh) {   // DEBUG-SWWCHECK
+            uint8_t *f = calloc(RT_ADDRESS_LIMIT >> 12, 1);
+            if (!f) rt_fatal("SWWCHECK: out of memory");
+            __atomic_store_n(&swc_fresh, f, __ATOMIC_RELEASE);
+        }
+        rt_log("memory: written pages come from %s (REKARINA_SOFT_WW=%d)",
+               sww == 2 ? "the stores' own marks, checked against the OS's write watch"
+               : sww ? "the stores' own marks" : "the OS's write watch", sww);
+    }
+    return sww;
+}
+
+int mem_soft_watch(void) { return sww_mode() != 0; }
+
+// The marked pages of [addr, addr+size), in address order, up to max; reset: those reported are cleared. A mark set
+// after its byte was read stays for the next call. The fence at the end puts the clears before the reads of the data
+// that follow (a store that marks again meanwhile wrote its data first: either the reader sees it or the mark stays).
+static uint64_t sww_collect(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max, int reset) {
+    uint8_t *t = (uint8_t *)(uintptr_t)RK_WMARK_BASE;
+    uint64_t p = addr >> 12, e = (addr + size + PAGE - 1) >> 12, n = 0;
+    while (p < e) {
+        if (!(p & 7) && p + 8 <= e && !__atomic_load_n((uint64_t *)(t + p), __ATOMIC_RELAXED)) {
+            p += 8;
+            continue;
+        }
+        if (__atomic_load_n(&t[p], __ATOMIC_RELAXED)) {
+            if (n == max) break;
+            if (reset) __atomic_store_n(&t[p], 0, __ATOMIC_RELAXED);
+            pages[n++] = p << 12;
+        }
+        p++;
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return n;
+}
+
+// DEBUG-SWWCHECK: REKARINA_SOFT_WW=check. The OS's reset query over the same range after the marks were taken: each
+// page it reports that the marks did not (and that holds no mark now, a store between the two reads) is a write that
+// did not mark.
+static PlatMutex swc_lock = PLAT_MUTEX_INIT;
+static uint64_t swc_buf[4096], swc_calls, swc_os, swc_miss, swc_extra, swc_said;
+// A missed page waits in swc_pend for its mark: one that comes later (a host copy that marks at its end was still running
+// at the OS's query) was no miss. swc_ring keeps the latest missed pages, to name those still waiting.
+static uint8_t *swc_pend;
+__attribute__((weak)) void vk_mem_describe(uint64_t a, char *out, size_t n) { (void)a, snprintf(out, n, "?"); }
+static uint64_t swc_pending, swc_late, swc_ring[16];
+static unsigned swc_rn;
+static void sww_check(uint64_t addr, uint64_t size, const uint64_t *soft, uint64_t ns) {
+    const uint8_t *t = (const uint8_t *)(uintptr_t)RK_WMARK_BASE;
+    plat_mutex_lock(&swc_lock);
+    swc_calls++;
+    uint64_t seen = 0;
+    if (!swc_pend && !(swc_pend = calloc(RT_ADDRESS_LIMIT >> 12, 1))) rt_fatal("SWWCHECK: out of memory");
+    for (uint64_t i = 0; i < ns; i++)
+        if (swc_pend[soft[i] >> 12]) swc_pend[soft[i] >> 12] = 0, swc_pending--, swc_late++;
+    for (;;) {
+        uint64_t n = plat_mem_written(addr, size, swc_buf, sizeof swc_buf / sizeof *swc_buf, 1);
+        if (n == UINT64_MAX) break;
+        for (uint64_t i = 0; i < n; i++) {
+            uint64_t pg = swc_buf[i];
+            swc_os++;
+            uint64_t lo = 0, hi = ns;   // soft[] is in address order
+            while (lo < hi) {
+                uint64_t m = (lo + hi) / 2;
+                if (soft[m] < pg) lo = m + 1; else hi = m;
+            }
+            if (lo < ns && soft[lo] == pg) { seen++; continue; }
+            if (swc_fresh[pg >> 12]) {   // the first touch of a page committed since (sww_committed)
+                swc_fresh[pg >> 12] = 0;
+                continue;
+            }
+            if (__atomic_load_n(&t[pg >> 12], __ATOMIC_RELAXED)) continue;
+            if (pg >= L.stack.base && pg < L.stack.base + L.stack.size) continue;   // STS* stores
+            swc_miss++;
+            if (!swc_pend[pg >> 12]) swc_pend[pg >> 12] = 1, swc_pending++, swc_ring[swc_rn++ % 16] = pg;
+            swt_arm(pg);   // DEBUG-SWWTRAP
+            if (swc_said < 200) {
+                swc_said++;
+                rt_log("SWWCHECK miss: page %#llx written with no mark (query %#llx+%#llx, %llu misses in %llu queries)",
+                       (unsigned long long)pg, (unsigned long long)addr, (unsigned long long)size,
+                       (unsigned long long)swc_miss, (unsigned long long)swc_calls);
+            }
+        }
+        if (n < sizeof swc_buf / sizeof *swc_buf) break;
+    }
+    swc_extra += ns - seen;
+    if (swc_calls % 20000 == 0)
+        rt_log("SWWCHECK %llu queries: the OS reported %llu pages, %llu of them with no mark; %llu marked pages it did not report",
+               (unsigned long long)swc_calls, (unsigned long long)swc_os, (unsigned long long)swc_miss,
+               (unsigned long long)swc_extra);
+    if (swc_calls % 20000 == 0) {
+        char ln[1200];
+        int o = snprintf(ln, sizeof ln, "SWWCHECK late marks %llu, pages still without a mark %llu:",
+                         (unsigned long long)swc_late, (unsigned long long)swc_pending);
+        int said = 0;
+        for (unsigned i = 0; i < 16; i++)
+            if (swc_ring[i] && swc_pend[swc_ring[i] >> 12]) {
+                char d[200] = "";
+                if (said++ < 2) vk_mem_describe(swc_ring[i], d, sizeof d);
+                o += snprintf(ln + o, sizeof ln - (size_t)o, " %#llx%s", (unsigned long long)swc_ring[i], d);
+            }
+        rt_log("%s", ln);
+        swt_say();
+    }
+    plat_mutex_unlock(&swc_lock);
+}
+
 void mem_init(void) {
     if (L.pool) return;
+    // The soft write watch's table first, at its fixed address (runtime/cpu.h RK_WMARK_BASE: the lifted code's marks
+    // address it as a constant)
+    if (!reserve_at(RK_WMARK_BASE, RT_ADDRESS_LIMIT >> 12, 0)) reexec_or_fail("the soft write watch's table");
+    if (!plat_mem_commit(RK_WMARK_BASE, RT_ADDRESS_LIMIT >> 12))
+        rt_fatal("memory: the soft write watch's table cannot be committed");
+    sww_mode();   // before the first commit: the check mode's table of fresh pages
     // Fixed window: modules, kernel region, host-function addresses.
     mods_lo = MOD_MAIN_BASE;
     mods_hi = align_up(rt_layout[rt_layout_count - 1].base + rt_layout[rt_layout_count - 1].size, 0x10000);
@@ -757,6 +1051,7 @@ void mem_result_release(uint64_t addr, uint64_t n) {
 
 // Any access violation: a watched page is logged (who, early or not) and opened; anything else goes on.
 static int result_fault(uint64_t addr, int kind, uint64_t rva) {
+    if (swt_fault(addr, kind, rva)) return 1;   // DEBUG-SWWTRAP
     if ((rw_on <= 0 && rw_guard <= 0 && !rw_lz_on) || addr >= RT_ADDRESS_LIMIT) return 0;
     uint64_t p = addr >> 12, end;
     plat_mutex_lock(&frz_lock);
@@ -861,7 +1156,12 @@ void mem_result_log(uint64_t frame) {
 static uint64_t written_pages(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max, int reset) {
     if (!max || !size) return 0;
     if (!watched(addr, size)) return UINT64_MAX;
-    return plat_mem_written(addr, size, pages, max, reset);
+    int m = sww_mode();
+    if (!m) return plat_mem_written(addr, size, pages, max, reset);
+    uint64_t n = sww_collect(addr, size, pages, max, reset);
+    // every reset query, a cut one too: the OS's bits are reset with the marks, a later report is a later write
+    if (m == 2 && reset) sww_check(addr, size, pages, n);
+    return n;
 }
 
 uint64_t mem_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max) {
@@ -1011,6 +1311,7 @@ static uint32_t stack_move(int unmap, uint64_t dst, uint64_t src, uint64_t n) {
         }
         protect(src, n, PLAT_PROT_RW, "moved stack source");
         memcpy((void *)(uintptr_t)src, (const void *)(uintptr_t)dst, n);
+        mem_wrote(src, n);
         decommit(dst, n, "moved stack");
         stack_maps[found] = stack_maps[--nstack_maps];
     } else {
@@ -1026,6 +1327,7 @@ static uint32_t stack_move(int unmap, uint64_t dst, uint64_t src, uint64_t n) {
             }
         commit(dst, n, "moved stack");
         memcpy((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, n);
+        mem_wrote(dst, n);
         protect(src, n, PLAT_PROT_NONE, "moved stack source");
         stack_maps[nstack_maps++] = (StackMap){dst, src, n};
     }
@@ -1333,6 +1635,12 @@ void mem_kernel_free(void *p, uint64_t size) {
 // What it costs is not: three stays of one pair read 75.7 / 81.1 / 79.9 fps against 79.3 / 88.3 / 75.1 with 11 / 7 /
 // 30 frames over 25 ms against 8 / 1 / 16 on a PC whose two runs without it differed by more than that, and a PC
 // that is really short of memory, where the gain would show, is not one a run here can stand in for.
+// A map load's sweep takes what the PC lacks to twice the line (512 MiB at least), not every resident piece: a 16 GB
+// laptop with a GTX 1650 at 1,143 MiB available had 5,946 MiB taken by one sweep, which gave the PC 500 MiB (the
+// pages went to the page file) and set the replay thread off the processor for 1.7 s 43 s later, at pages it had not
+// read since (2.0.11-rc.25; 8 frames over 100 ms in the 12,000 after it, 1 in the 50,000 before). The next map
+// load takes the next piece if the PC is still short. REKARINA_COLD_SWEEP_MB: what a sweep may take; 0 every
+// resident piece, as before.
 #define COLD_CHUNK (2ull << 20)
 #define COLD_TICK_MS 250
 #define COLD_PASS_TICKS 8         // the pools' pass and the look at what came back: every 2 s
@@ -1369,7 +1677,7 @@ typedef struct { uint64_t lo; uint32_t due; uint8_t st, back; } ColdPool;   // b
 static void cold_main(void *arg) {
     (void)arg;
     plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);
-    const char *e = cfg_get("REKARINA_COLD_TRIM"), *lm = cfg_get("REKARINA_COLD_TRIM_MB");
+    const char *e = cfg_get("REKARINA_COLD_TRIM"), *lm = cfg_get("REKARINA_COLD_TRIM_MB"), *sb = cfg_get("REKARINA_COLD_SWEEP_MB");
     int force = e && *e == '1', pools_only = e && *e == 'p', active = 0, said = 0, swept = 0, watch = 0;
     uint32_t nheap = (uint32_t)(L.heap.size / COLD_CHUNK), nall = nheap + (uint32_t)(L.alias.size / COLD_CHUNK);
     uint8_t *st = calloc(nall, 1), *back = calloc(nall, 1), *got = malloc((size_t)nall * 2);
@@ -1380,14 +1688,14 @@ static void cold_main(void *arg) {
     if (!st || !back || !got || !due || !who || !pg || !ht || !plo || !psz) return;
     uint64_t sweep_mb = 0, pool_mb = 0, returned = 0, pool_returned = 0;
     uint32_t sweeps = 0, pass = 0, ht_n = 0;
-    float used = 0, total = 0, proc = 0;
+    float used = 0, total = 0, proc = 0, line = 1024;
     for (uint32_t tick = 1; !cold_stop; tick++) {
         plat_sleep_ms(COLD_TICK_MS);
         int do_pass = tick % COLD_PASS_TICKS == 0;
         if (do_pass) {
             plat_mem_info(&used, &total, &proc);
             if (total <= 0 || used < 0) continue;
-            float line = lm && *lm ? (float)atof(lm) : total / 16 < 1024 ? total / 16 : 1024;
+            line = lm && *lm ? (float)atof(lm) : total / 16 < 1024 ? total / 16 : 1024;
             int was = active;
             active = force || total - used < line * (was ? 1.5f : 1.0f);
             if (active != was && said < 16) {
@@ -1425,7 +1733,12 @@ static void cold_main(void *arg) {
                 rt_log("mem: cold memory: the working set cannot be asked here; nothing is given back");
                 return;
             }
-            uint64_t mb0 = sweep_mb;
+            uint64_t mb0 = sweep_mb, budget = ~0ull, took = 0;   // budget: 2 MiB pieces this sweep may take
+            if (edge && !(sb && *sb == '0')) {
+                float want = 2 * line - (total - used);
+                want = sb && *sb ? (float)atof(sb) : want < 512 ? 512 : want;
+                budget = (uint64_t)want / 2;
+            }
             if (edge) sweeps++, watch = COLD_WATCH, swept = 1;
             else watch--;
             for (uint32_t i = 0; i < n;) {
@@ -1436,15 +1749,16 @@ static void cold_main(void *arg) {
                     back[c] = back[c] < 3 ? 3 : back[c] < COLD_BACK_MAX ? back[c] + 1 : back[c];   // 8, 16, 32, 64 sweeps
                     due[c] = sweeps + (1u << back[c]);
                 }
-                if (!edge || !r || sweeps < due[c]) continue;
+                if (!edge || !r || sweeps < due[c] || took >= budget) continue;
                 cold_take(c < nheap ? L.heap.base + c * COLD_CHUNK : L.alias.base + (uint64_t)(c - nheap) * COLD_CHUNK, COLD_CHUNK);
-                st[c] = 1, sweep_mb += 2;
+                st[c] = 1, sweep_mb += 2, took++;
             }
             if (!watch)   // what stayed out is cold and done with: only a piece seen back counts as in use
                 for (uint32_t c = 0; c < nall; c++) st[c] = 0;
             if (edge && sweeps <= 24)
-                rt_log("mem: cold memory: the map load's sweep %u took %llu MiB; the PC %.0f of %.0f MiB in use, this "
-                       "process %.0f MiB", sweeps, (unsigned long long)(sweep_mb - mb0), used, total, proc);
+                rt_log("mem: cold memory: the map load's sweep %u took %llu MiB of the %llu it may take (0: no bound); the "
+                       "PC %.0f of %.0f MiB in use, this process %.0f MiB", sweeps, (unsigned long long)(sweep_mb - mb0),
+                       (unsigned long long)(budget == ~0ull ? 0 : budget * 2), used, total, proc);
         }
         if (do_pass && !loading) {
             uint32_t np = vk_mem_cold_pools(plo, psz, COLD_POOLS), n = 0;

@@ -229,8 +229,8 @@ static uint64_t node_at(int n, const uint64_t *node, const uint64_t *btn, const 
 // The focus to node: the writes moveBoxCursor makes. The request bit is a byte eui also writes, so it is raised
 // again until the focus is there.
 static void move_focus(const Focus *f, uint64_t node) {
-    memcpy((void *)(uintptr_t)(f->control + CTL_RESERVED), &node, 8);
-    memcpy((void *)(uintptr_t)(f->screen + SCR_RESERVED), &node, 8);
+    rk_gmemcpy((f->control + CTL_RESERVED), &node, 8);
+    rk_gmemcpy((f->screen + SCR_RESERVED), &node, 8);
     __atomic_fetch_or((uint8_t *)(uintptr_t)(f->screen + SCR_REQUEST), (uint8_t)4, __ATOMIC_SEQ_CST);
 }
 

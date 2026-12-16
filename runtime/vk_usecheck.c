@@ -55,7 +55,7 @@ static inline uint64_t frame_now(void) { return __atomic_load_n(&gfx_counters.fr
 typedef struct { uint64_t cb; const void *site; uint64_t ns, frame; uint32_t gen; uint16_t op, tid; } Use;
 #define NUSE 3
 typedef struct { uint64_t k; Use u[NUSE]; } UEnt;           // an image's newest uses, newest first
-typedef struct { uint64_t k, image; } VEnt;                 // a view and its image
+typedef struct { uint64_t k, image, frame; const void *site; } VEnt;   // a view, its image, where and when it was made
 typedef struct { uint64_t k, ord; uint32_t nsub, qi; } CEnt; // a command buffer: its submissions so far, the last one's
 typedef struct { uint64_t k, ord; uint32_t qi; } FEnt;       // a fence: the submission it was last handed with
 
@@ -102,6 +102,66 @@ typedef struct { uint64_t k, ord; uint32_t qi; } FEnt;       // a fence: the sub
     }
 TABLE(UEnt, ut)
 TABLE(VEnt, vt)
+// DEBUG-HANDLECHECK (with the use check): the images and samplers alive by our calls, beside the views above. A handle
+// destroyed while the book does not hold it was destroyed before (or made where the book does not look); a new object
+// whose handle the book still holds means the old one went without the book seeing it. Either frees a slot of the
+// driver's descriptor heaps that a live object still uses, so that the next object made takes it over: a storage view
+// that then names another image's memory (device losses inside a trivial pass, 2026-12-10).
+typedef struct { uint64_t k, frame; const void *site; } LEnt;
+TABLE(LEnt, lt)   // images
+TABLE(LEnt, st)   // samplers
+enum { HC_IMAGE, HC_VIEW, HC_SAMPLER };
+static const char *const hc_name[] = {"image", "view", "sampler"};
+static uint64_t hc_twice[3], hc_unseen[3], hc_born_n[3];
+// uc_lock held. A new object of kind with handle h made by site: noted, reported when the book held h still.
+static void hc_born_locked(int kind, uint64_t h, uint64_t image, const void *site) {
+    uint64_t f = frame_now(), old_frame = 0;
+    const void *old_site = NULL;
+    int held = 0;
+    if (kind == HC_VIEW) {
+        VEnt *v = vt_find(h);
+        if (v) held = 1, old_frame = v->frame, old_site = v->site;
+        if ((v = vt_add(h))) v->image = image, v->frame = f, v->site = site;
+    } else {
+        LEnt *e = kind == HC_IMAGE ? lt_find(h) : st_find(h);
+        if (e) held = 1, old_frame = e->frame, old_site = e->site;
+        if ((e = kind == HC_IMAGE ? lt_add(h) : st_add(h))) e->frame = f, e->site = site;
+    }
+    hc_born_n[kind]++;
+    if (held && ++hc_unseen[kind] <= 200)
+        rt_log("HANDLE CHECK: frame %llu: a new %s got %#llx (made by %+lld), which the book holds alive since frame %llu "
+               "(made by %+lld): that one went without the book seeing it", (unsigned long long)f, hc_name[kind],
+               (unsigned long long)h, (long long)off_of(site), (unsigned long long)old_frame, (long long)off_of(old_site));
+}
+static uint64_t pins[128];
+static int npins;
+void vk_uc_pin(uint64_t h, int pin) {
+    if (!__builtin_expect(vk_uc_on_, 0) || !h) return;
+    plat_mutex_lock(&uc_lock);
+    int i = 0;
+    while (i < npins && pins[i] != h) i++;
+    if (pin && i == npins && npins < (int)(sizeof pins / sizeof pins[0])) pins[npins++] = h;
+    else if (!pin && i < npins) pins[i] = pins[--npins];
+    plat_mutex_unlock(&uc_lock);
+}
+// uc_lock held. Object h of kind destroyed by site: out of the book, reported when the book did not hold it.
+static void hc_gone_locked(int kind, uint64_t h, const void *site) {
+    for (int i = 0; i < npins; i++)
+        if (pins[i] == h) {
+            pins[i] = pins[--npins];
+            rt_log("HANDLE CHECK: frame %llu: a PINNED %s %#llx destroyed by %+lld (not by its owner)",
+                   (unsigned long long)frame_now(), hc_name[kind], (unsigned long long)h, (long long)off_of(site));
+            break;
+        }
+    int held;
+    if (kind == HC_VIEW) held = vt_find(h) != NULL, vt_del(h);
+    else if (kind == HC_IMAGE) held = lt_find(h) != NULL, lt_del(h);
+    else held = st_find(h) != NULL, st_del(h);
+    if (!held && hc_born_n[kind] && ++hc_twice[kind] <= 200)
+        rt_log("HANDLE CHECK: frame %llu: %s %#llx destroyed by %+lld, but the book does not hold it alive: destroyed "
+               "before, or made where the book does not look", (unsigned long long)frame_now(), hc_name[kind],
+               (unsigned long long)h, (long long)off_of(site));
+}
 TABLE(CEnt, ct)
 TABLE(FEnt, ft)
 
@@ -290,6 +350,11 @@ static void summary(uint64_t now) {   // uc_lock held: every 30 s
            (unsigned long long)n_notes, (unsigned long long)n_destroyed, (unsigned long long)n_checked,
            (unsigned long long)n_hz[0], (unsigned long long)n_hz[1], (unsigned long long)n_hz[2],
            (unsigned long long)n_stale_uses, (unsigned long long)n_late);
+    rt_log("HANDLE CHECK: images %llu made, %llu destroyed unheld, %llu made over a held handle; views %llu, %llu, %llu; "
+           "samplers %llu, %llu, %llu", (unsigned long long)hc_born_n[0], (unsigned long long)hc_twice[0],
+           (unsigned long long)hc_unseen[0], (unsigned long long)hc_born_n[1], (unsigned long long)hc_twice[1],
+           (unsigned long long)hc_unseen[1], (unsigned long long)hc_born_n[2], (unsigned long long)hc_twice[2],
+           (unsigned long long)hc_unseen[2]);
     sum_ns = now;
 }
 
@@ -430,26 +495,50 @@ void vk_uc_adopt(uint64_t image) {
 
 // ---- the calls the macros of vk_usecheck.h route here
 
+static void hc_born(int kind, uint64_t h, uint64_t image, const void *site) {
+    plat_mutex_lock(&uc_lock);
+    hc_born_locked(kind, h, image, site);
+    plat_mutex_unlock(&uc_lock);
+}
+static void hc_gone(int kind, uint64_t h, const void *site) {
+    if (!h) return;
+    plat_mutex_lock(&uc_lock);
+    hc_gone_locked(kind, h, site);
+    plat_mutex_unlock(&uc_lock);
+}
+
 VkResult uc_vkCreateImage(VkDevice d, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a, VkImage *out) {
     VkResult r = vkCreateImage(d, ci, a, out);
-    if (__builtin_expect(vk_uc_on_, 0) && r == VK_SUCCESS) born((uint64_t)(uintptr_t)*out, ci, __builtin_return_address(0));
+    if (__builtin_expect(vk_uc_on_, 0) && r == VK_SUCCESS) {
+        born((uint64_t)(uintptr_t)*out, ci, __builtin_return_address(0));
+        hc_born(HC_IMAGE, (uint64_t)(uintptr_t)*out, 0, __builtin_return_address(0));
+    }
     return r;
 }
 
 void uc_vkDestroyImage(VkDevice d, VkImage img, const VkAllocationCallbacks *a) {
-    if (__builtin_expect(vk_uc_on_, 0)) destroyed((uint64_t)(uintptr_t)img, __builtin_return_address(0));
+    if (__builtin_expect(vk_uc_on_, 0)) {
+        destroyed((uint64_t)(uintptr_t)img, __builtin_return_address(0));
+        hc_gone(HC_IMAGE, (uint64_t)(uintptr_t)img, __builtin_return_address(0));
+    }
     vkDestroyImage(d, img, a);
 }
 
 VkResult uc_vmaCreateImage(VmaAllocator vma, const VkImageCreateInfo *ci, const VmaAllocationCreateInfo *aci, VkImage *out,
                            VmaAllocation *alloc, VmaAllocationInfo *info) {
     VkResult r = vmaCreateImage(vma, ci, aci, out, alloc, info);
-    if (__builtin_expect(vk_uc_on_, 0) && r == VK_SUCCESS) born((uint64_t)(uintptr_t)*out, ci, __builtin_return_address(0));
+    if (__builtin_expect(vk_uc_on_, 0) && r == VK_SUCCESS) {
+        born((uint64_t)(uintptr_t)*out, ci, __builtin_return_address(0));
+        hc_born(HC_IMAGE, (uint64_t)(uintptr_t)*out, 0, __builtin_return_address(0));
+    }
     return r;
 }
 
 void uc_vmaDestroyImage(VmaAllocator vma, VkImage img, VmaAllocation alloc) {
-    if (__builtin_expect(vk_uc_on_, 0)) destroyed((uint64_t)(uintptr_t)img, __builtin_return_address(0));
+    if (__builtin_expect(vk_uc_on_, 0)) {
+        destroyed((uint64_t)(uintptr_t)img, __builtin_return_address(0));
+        hc_gone(HC_IMAGE, (uint64_t)(uintptr_t)img, __builtin_return_address(0));
+    }
     vmaDestroyImage(vma, img, alloc);
 }
 
@@ -457,8 +546,7 @@ VkResult uc_vkCreateImageView(VkDevice d, const VkImageViewCreateInfo *ci, const
     VkResult r = vkCreateImageView(d, ci, a, out);
     if (__builtin_expect(vk_uc_on_, 0) && r == VK_SUCCESS) {
         plat_mutex_lock(&uc_lock);
-        VEnt *v = vt_add((uint64_t)(uintptr_t)*out);
-        if (v) v->image = (uint64_t)(uintptr_t)ci->image;
+        hc_born_locked(HC_VIEW, (uint64_t)(uintptr_t)*out, (uint64_t)(uintptr_t)ci->image, __builtin_return_address(0));
         plat_mutex_unlock(&uc_lock);
     }
     return r;
@@ -467,7 +555,7 @@ VkResult uc_vkCreateImageView(VkDevice d, const VkImageViewCreateInfo *ci, const
 void uc_vkDestroyImageView(VkDevice d, VkImageView v, const VkAllocationCallbacks *a) {
     if (__builtin_expect(vk_uc_on_, 0) && v) {
         plat_mutex_lock(&uc_lock);
-        vt_del((uint64_t)(uintptr_t)v);
+        hc_gone_locked(HC_VIEW, (uint64_t)(uintptr_t)v, __builtin_return_address(0));
         plat_mutex_unlock(&uc_lock);
     }
     vkDestroyImageView(d, v, a);
@@ -527,6 +615,17 @@ VkResult uc_vkQueueSubmit2(VkQueue q, uint32_t n, const VkSubmitInfo2 *si, VkFen
     if (qi >= 0 && !n && f) batch_locked(qi, 0, NULL, NULL, VK_NULL_HANDLE, 0, f);
     plat_mutex_unlock(&uc_lock);
     return r;
+}
+
+VkResult uc_vkCreateSampler(VkDevice d, const VkSamplerCreateInfo *ci, const VkAllocationCallbacks *a, VkSampler *out) {
+    VkResult r = vkCreateSampler(d, ci, a, out);
+    if (__builtin_expect(vk_uc_on_, 0) && r == VK_SUCCESS) hc_born(HC_SAMPLER, (uint64_t)(uintptr_t)*out, 0, __builtin_return_address(0));
+    return r;
+}
+
+void uc_vkDestroySampler(VkDevice d, VkSampler s, const VkAllocationCallbacks *a) {
+    if (__builtin_expect(vk_uc_on_, 0)) hc_gone(HC_SAMPLER, (uint64_t)(uintptr_t)s, __builtin_return_address(0));
+    vkDestroySampler(d, s, a);
 }
 
 VkResult uc_vkCreateSemaphore(VkDevice d, const VkSemaphoreCreateInfo *ci, const VkAllocationCallbacks *a, VkSemaphore *out) {

@@ -73,6 +73,8 @@ typedef struct {
     int amd_sc;                        // AMD's Windows driver branch for RDNA 1 and 2 ("AMD proprietary shader compiler")
     int amd_prop;                      // AMD's own Windows driver, either branch (VK_DRIVER_ID_AMD_PROPRIETARY)
     int mesa;                          // a Mesa driver the game runs on: RADV, ANV or NVK
+    uint32_t vendor;                   // the PCI vendor id (0x1002 AMD, 0x10de NVIDIA, 0x8086 Intel)
+    int sg_quad;                       // subgroup quad operations in compute (vk_hmma.c)
 } VkCaps;
 extern VkCaps vk_caps;
 void vk_caps_driver(VkPhysicalDevice p);             // first, before vkCreateDevice: vk_caps.amd, amd_sc, mesa
@@ -126,8 +128,10 @@ void vk_crumbs_report(void);         // logs the two codes and what they name
 // VK_MARK_CHUNK: one chunk of a draw stretch (vk_exec.c par_run), recorded by a chunk thread into its own command
 // buffer. The stretch's pass mark itself shows no draws: the pass is begun and ended before the chunks (par_try), and
 // its draws are in the chunks that follow it in the part.
+// VK_MARK_EMU: the compute kernels of an emulated mesh draw, or of a batch of them (vk_exec_draw.c mesh_emulate), made
+// only while a GPU pass-time profile records (vk_passtime_active); step = the draws, chunk = 1 inside a chunk.
 enum { VK_MARK_PASS = 1, VK_MARK_DISPATCH, VK_MARK_PROLOGUE, VK_MARK_WRITEBACK, VK_MARK_MERGE, VK_MARK_WBCOPY,   // these two: mirror copies in and out
-       VK_MARK_CHUNK };
+       VK_MARK_CHUNK, VK_MARK_EMU, VK_MARK_UPSCALE };   // UPSCALE: one dispatch of FSR 3.1's own passes (step = its pass)
 // An image as a pass mark keeps it: a copy taken while the pass is recorded, since the record it came from may be gone
 // by the time a loss is reported.
 enum { VK_MARK_IMG_SET = 1, VK_MARK_IMG_BOUND = 2, VK_MARK_IMG_MIRRORED = 4, VK_MARK_IMG_GPU_OWNED = 8, VK_MARK_IMG_STORAGE = 16 };
@@ -160,6 +164,12 @@ typedef struct {
 } VkPassMark;
 // Pass marks wanted and possible (REKARINA_PASS_CRUMBS and the extensions): set by vk_crumbs_init.
 extern int vk_pass_marks_on;
+// One GPU time profile of the next two frames, logged as GPU_PASSTIME lines with <label> (vk_crumbs.c); the pass marks
+// are made for those frames alone where they are off. vk_passtime_last_ms: its GPU time in passes and dispatches a frame,
+// -1 until it is read (8 frames after the ask).
+void vk_passtime_request(const char *label);
+double vk_passtime_last_ms(void);
+int vk_passtime_active(void);   // a profile is recording its frames now (any thread; a racy read is fine)
 // vk_device.c create_device, before vkCreateDevice: 1 when REKARINA_PASS_CRUMBS asks for NVIDIA checkpoints.
 int vk_pass_marks_want_nv(void);
 // The next mark: records its start into cb (through the recorder thread when it owns cb) and returns its ring record,
@@ -280,6 +290,9 @@ long vk_validation_errors_total(void);             // validation errors since th
 int  vk_pool_init(pool_t *p);              // CPU-visible: guest storage imported (VK_EXT_external_memory_host) as one
                                            // VkBuffer; physical: device-local memory; virtual: a 64 KiB page table
 void vk_pool_fini(pool_t *p);              // drops images cut from the pool; waits for the GPU if it used the pool
+int  vk_pool_gpu_sees(const pool_t *p);    // 0: vk_pool_init makes no record for p (the GPU never reaches it)
+void vk_pool_fini_note_norec(void);        // counts the end of a pool vk_pool_gpu_sees says no to (vk_pool_fini is not called)
+void vk_pool_fini_queued(pool_t *p);       // the replay thread: vk_pool_fini in submission order, without its GPU waits
 int  vk_pool_map_virtual(pool_t *v, int n, const void *requests);   // nvn_mapping_t[n], checked by the front end
 void vk_texture_register(int id, const tex_t *t, const view_t *v);  // texture descriptor slot (copied)
 void vk_sampler_register(int id, const samp_par *s);                // sampler descriptor slot (copied)
@@ -370,6 +383,7 @@ void *vk_usnap_capture(const uint64_t *handles, int n);
 void vk_usnap_install(void *cap, uint64_t fence);
 void vk_usnap_capture_free(void *cap, uint64_t fence);
 uint64_t vk_sync_reserved(void);   // vk_sync.c: the newest timeline value handed out (issued or reserved)
+int vk_displog_frame(void);               // vk_exec_draw.c: DEBUG-DISPLOG, this frame is logged
 int vk_exec_ub_nojoin(void);              // vk_exec.c: an inline uniform update does not wait for a stretch's chunks
 uint32_t vk_exec_draw_upd_count(uint64_t fence);   // vk_exec_draw.c: inline uniform updates noted in that submission so far
 void vk_exec_draw_upd_limit(uint32_t n);  // this thread reads only the first n of them (UINT32_MAX: all)
@@ -449,6 +463,14 @@ uint64_t vk_mem_gmem_mgen(void);   // its part that the replay itself moves (a m
 void vk_exec_gmem_unpin(void);     // vk_exec_draw.c: the submission's pool table is checked again at its next use
 void vk_mem_gmem_sync(void);
 void vk_mem_gmem_written(uint64_t lo, uint64_t hi);   // completion thread: a log says the GPU wrote this mirror piece
+// Host-read marks (vk_memory.c "Mirrors for loads from host memory"): on, the tables give their host-memory entries a
+// mark and the kernels' load helpers set it (spv_gmem_cache.c); vk_mem_gmem_host_read (completion thread) asks for
+// a mirror of a marked range, vk_mem_gmem_host_written that the GPU wrote such a range in guest memory.
+int vk_mem_gmem_read_mirror_on(void);   // the switch (the kernels' form)
+int vk_mem_gmem_read_marks(void);       // the switch, and this GPU has mirrors (the tables' marks)
+void vk_mem_gmem_host_read(uint64_t lo, uint64_t hi);
+void vk_mem_gmem_marks_read(int asked, int again, uint64_t ns);   // a table's marks read: counts for the log
+void vk_mem_gmem_host_written(uint64_t lo, uint64_t hi);
 void vk_mem_gmem_writeback(void);   // replay thread: this submission may write too; its hot pieces go back to guest memory
 #endif
 // Shadow storage (vk_memory.c): vk_sync.c calls vk_mem_shadow_sync right before each submit; the replay notes every GPU
@@ -511,6 +533,7 @@ void vk_headroom_start(void);
 void vk_headroom_stop(void);   // before vmaDestroyAllocator
 void vk_mem_late_apply(uint64_t before);   // late sums of the submissions before that value, into guest memory
 int vk_mem_mirror_flush(VkCommandBuffer cb, uint64_t fence);   // the write-back collected so far, mid-submission
+int vk_mem_mirror_flush_ex(VkCommandBuffer cb, uint64_t fence, int keep_sums);   // keep_sums: the late float sums stay
 void vk_mem_wb_pending(uint64_t *plain, uint64_t *merge);   // bytes of write-back the submission being recorded has collected
 int vk_mem_early_pending(void);   // small results written after the results point, still to go back
 int vk_mem_early_results(VkCommandBuffer cb, int *bound);   // REKARINA_WB_EARLY_RESULTS: they go back now
@@ -542,6 +565,14 @@ int vk_exec_held(void);
 void vk_replay_flush_held(void);   // vk_backend.c: asynchronous replay: an empty submission that records every held rest, waited for
 int gfx_replay_async(void);
 void vk_sync_submits_drain(void);   // the driver has every batch the replay queued (vk_queue_lock calls it)
+// vk_sync.c: a command buffer and its fence queued behind the parts already queued; its job number (from 1), 0 when
+// there is no submitter thread (the caller submits). The fence is the submitter's until vkQueueSubmit2 returns: looked at
+// before that (vkGetFenceStatus, vkWaitForFences on another thread) is a use of it at the same time, which Vulkan forbids
+// (the validation layer's threading check named the upload batches' fences, 2026-12-10). vk_sync_upload_handed: the
+// driver has job (0: always); vk_sync_upload_wait waits until it has.
+uint64_t vk_sync_submit_upload(VkCommandBuffer cb, VkFence vkfence);
+int vk_sync_upload_handed(uint64_t job);
+void vk_sync_upload_wait(uint64_t job);
 uint64_t vk_sync_results_done(void);
 int vk_sync_results_wait(uint64_t value, uint64_t timeout_ns);
 void vk_mem_reap_drain(void);   // returns once every object handed to the reaper thread is destroyed
@@ -595,6 +626,7 @@ int vk_mem_give_back(const char *site, uint64_t bytes);
 int vk_mem_refused(VkResult r);   // VK_ERROR_OUT_OF_DEVICE_MEMORY or VK_ERROR_OUT_OF_HOST_MEMORY
 void vk_defer_call(void (*fn)(void *), void *arg);   // vk_memory.c: fn(arg) once the GPU is past what is recorded now
 uint64_t vk_upload_flush(int wait);
+int vk_upload_done(uint64_t seq);   // the batch vk_upload_flush returned seq for is known done (no wait, no lock)
 void vk_upload_wait(uint64_t seq);   // vk_memory.c: the batches up to seq done, the GPU waited for outside the upload lock
 // Deferred destruction: freed once the upload batches recorded so far and the timeline value last noted have completed.
 void vk_defer_image(VkImage img, VmaAllocation alloc);   // alloc NULL: vkDestroyImage only
@@ -936,7 +968,7 @@ static inline void vk_pipe_mark(const VkPipeInfo *i) {
 }
 // vk_pipeline.c, for vk_texture.c while video memory is short: graphics pipelines no draw has used for
 // REKARINA_PIPE_EVICT_SECS go (their next draw builds them again); returns how many.
-uint32_t vk_pipeline_graphics_evict(void);
+uint32_t vk_pipeline_graphics_evict(int soft);
 // One descriptor of the packed array a descriptor update template reads (VkPipeInfo.tpl), 24 bytes for every type; the
 // bytes a type leaves unused are zero, so equal descriptors compare equal byte for byte.
 typedef union { VkDescriptorImageInfo image; VkDescriptorBufferInfo buffer; VkBufferView view; uint64_t w[3]; } VkDescSlot;
@@ -966,8 +998,11 @@ void vk_texture_stream_ask(const tex_t *t);
 // single-layer texture the CPU provides, 4 an array or a volume the CPU provides, 0 anything else; with 8 added when
 // a draw has bound the texture. Texture lock held.
 int vk_texture_pool_class(const VkTexImage *img);
+uint64_t vk_texture_pool_bytes(const VkTexImage *img);   // the image's own memory (0: none of its own)
 uint64_t vk_mem_vma_free(void);   // vk_memory.c: free room inside the allocator's device-local blocks
 int vk_mem_commit_tight(void);    // vk_memory.c: the system's memory commit is short
+int vk_mem_pipes_short(void);     // vk_memory.c: the PC's memory short for the pipelines (nearly full; commit short on an integrated GPU)
+int vk_mem_pipes_soon(void);      // vk_memory.c: the PC's memory three quarters used: idle pipelines go ahead of the edge
 // vk_memory.c: the allocator's device-local blocks (count, bytes) and the bytes allocated in them, e.g. before and after a
 // bulk free (blocks emptied = memory back to the driver; the rest is holes)
 void vk_mem_vma_blocks(uint64_t *blocks, uint64_t *block_bytes, uint64_t *alloc_bytes);
@@ -975,6 +1010,7 @@ uint64_t vk_mem_vram_cap(void);   // DEBUG-VRAMCAP (vk_memory.c)
 // vk_memory.c: the card's own video memory in GiB for the settings that follow it (oot_sunfit.c); 0 on an integrated GPU
 // or where the size is not known, -1 before the device exists
 double vk_mem_card_gib(void);
+uint32_t vk_mem_own_flag(void);   // VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT on a card under 9.5 GiB (vk_memory.c)
 // vk_memory.c: the card's room for the game now (its heaps less the other programs' share) in GiB, -1 when not known
 double vk_mem_room_gib_now(void);
 uint32_t vk_pipeline_compute_trim(void);   // vk_pipeline.c: drops the prebuilt compute pipelines nothing dispatched
@@ -993,6 +1029,9 @@ VkPipeline vk_pipeline_graphics_async(const VkPipeState *s, const VkPipeInfo **i
 // wait_ms = VK_PIPE_WAIT_LINK | <ms>: a draw of the scene. The wait covers its shader libraries and their fast link only
 // (never the optimised build) and comes out of <ms> a frame shared by every such draw (vk_pipeline.c graphics).
 #define VK_PIPE_WAIT_LINK 0x80000000u
+// A scene draw over a depth prepass was skipped while this pipeline builds: the next start builds it ahead
+// (pipeline-keys-hole.bin; vk_pipeline.c, the holes).
+void vk_pipeline_note_hole(const VkPipeState *s);
 void vk_pipeline_draw_wait_report(void);   // the totals of those waits, at exit (prep.c prep_report)
 // rt_boot calls it unless --shot is given; REKARINA_PIPE_SYNC=1 makes it a no-op. Probes never call it.
 void vk_pipeline_async_enable(void);
@@ -1057,6 +1096,10 @@ int vk_movienet_on(void);
 int vk_movienet_skip(const GfxShader *cs);
 int vk_movienet_is_pass12(const GfxShader *cs);
 uint32_t *vk_movienet_module(const GfxShader *cs, const uint32_t *code, uint64_t words, uint64_t *out_words);
+// vk_hmma.c: a compute module's HMMA stand-in (dmsh_hmma16816_f16) with A taken by quad broadcasts; NULL when the module
+// has none or the GPU does not take it (REKARINA_HMMA_QUAD). malloc'd, *out_words its size.
+int vk_hmma_quad_on(void);
+uint32_t *vk_hmma_quad_module(const uint32_t *code, uint64_t words, uint64_t *out_words);
 int vk_movienet_timing(void);
 void vk_movienet_frame(void);
 VkPipeline vk_pipeline_compute_passthrough(const GfxShader *cs, const VkPipeInfo **info);

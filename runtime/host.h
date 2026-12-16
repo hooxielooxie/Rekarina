@@ -137,6 +137,7 @@ void rt_sha256(const void *p, size_t n, uint8_t out[32]);   // BCrypt; fatal if 
 
 // ---- guest address map (fixed part)
 #define RT_ADDRESS_LIMIT (1ull << 39)
+#define RK_WMARK_BASE 0x40000000ull   // the soft write watch's table (runtime/cpu.h RK_WMARK, memory.c)
 #define RT_KERNEL_BASE 0x7010000000ull
 #define RT_KERNEL_SIZE 0x10000000ull
 #define RT_HOSTFN_BASE 0x7020000000ull
@@ -213,6 +214,8 @@ uint32_t mem_unmap(uint64_t dst, uint64_t src, uint64_t n);                     
 uint32_t mem_query(uint64_t a, RtMemoryInfo *out);                              // 0x06
 uint32_t mem_map_physical(uint64_t a, uint64_t n);                              // 0x2C
 uint32_t mem_unmap_physical(uint64_t a, uint64_t n);                            // 0x2D
+int mem_commit_refused_recent(void);                        // the system refused a commit in the last 30 s (memory.c)
+void mem_commit_refused_note(void);                         // a host allocation refused now: the renderer gives back
 int mem_info(uint32_t id, uint64_t *out);                  // GetInfo memory ids 2-7, 12-17, 21, 22, 28; 0 if not a memory id
 void *mem_kernel_alloc(uint64_t size, uint64_t align);     // zeroed, guest-visible, in the kernel region; align <= 64 KiB
 uint64_t mem_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max);
@@ -230,6 +233,13 @@ int mem_freeze(uint64_t a);                                // makes the 2 MiB re
                                                            // mem_thaw thaws it; 1 frozen (or already), 0 refused
 int mem_frozen(uint64_t a);                                // the 2 MiB region of a is frozen: no page in it changed
                                                            // since its freeze
+// Host code wrote [a, a+n) of guest memory (a file read, an overlay's bytes): its pages get the soft write watch's
+// marks, as the lifted code's stores give them (runtime/cpu.h RK_MARK), after the bytes. Nothing outside guest memory.
+void mem_wrote(uint64_t a, uint64_t n);
+int mem_soft_watch(void);   // written pages come from the stores' marks (REKARINA_SOFT_WW, on with a marking lift)
+// A host copy or fill into guest memory that marks its pages as the lifted code's stores do (mem_wrote).
+static inline void rk_gmemcpy(uint64_t a, const void *s, size_t n) { memcpy((void *)(uintptr_t)a, s, n), mem_wrote(a, n); }
+static inline void rk_gmemset(uint64_t a, int v, size_t n) { memset((void *)(uintptr_t)a, v, n), mem_wrote(a, n); }
 void mem_thaw(uint64_t a, uint64_t n);                     // makes the frozen regions over [a, a+n) writable again;
                                                            // before a kernel write (file read) into guest memory
 void mem_freeze_stats(uint64_t *frozen, uint64_t *freezes, uint64_t *fault_thaws, uint64_t *other_thaws);
@@ -384,6 +394,8 @@ int kern_svc(Cpu *c, uint32_t imm);                        // thread/sync SVCs; 
 // system has no address wait.
 int kern_wait_word(uint32_t *w, uint32_t expect, uint64_t timeout_ns, uint64_t ask_ns);
 int kern_sleep_yields(void);   // short sleeps yield the processor (at most 12 usable logical processors)
+// The calling thread's short sleeps (SleepThread up to the spin limit) end early once *w no longer holds v; NULL: none.
+void kern_sleep_watch(const uint32_t *w, uint32_t v);
 enum { KERN_PAUSE_KEY = 1, KERN_PAUSE_BG = 2 };              // the reasons of a pause (kernel.c kern_pause_set)
 int kern_pause_set(int bit, int on);                         // 1: paused now (some reason left)
 int kern_pause_toggle(int bit);
@@ -475,6 +487,10 @@ uint64_t frame_step_ticks(void);                           // game time since th
 // compares the windows that are wholly A or wholly B).
 int rt_ab(void);
 int rt_knob(const char *name, const char *def);
+// REKARINA_SUBMIT_PRIO (a test, off): 0, unset; 1 above normal; 2 highest: the host priority of the thread that
+// replays a frame inside the game's submit call while it replays, and of the draw stretches' chunk threads. Read once;
+// a set value is logged so a player's run with it can be told from one without.
+int rt_submit_prio(void);
 // perf.c: a benchmark window (oot_warp.c's tour): the frames shown between begin and end, as the frame-time summary
 // counts them; perf_bench_result gives it once the present thread closed it (0 until then).
 typedef struct { double secs, mean_fps, low1_fps, low01_fps; uint64_t frames, over25, over50; } PerfBench;
@@ -486,6 +502,9 @@ int perf_bench_result(PerfBench *out);
 // 3D V-Cache (REKARINA_CACHE_CORES, default 1). who: 0 a game thread, 1 the presenting thread, 2 a replay chunk thread
 // (placed only where that cache serves 16 or more processors). 1 when placed.
 int rt_cache_cores(int who);
+// perf.c: REKARINA_FAST_CORES=2 on a processor with slower cores: the calling game thread keeps to the fast cores
+// (fast_cores = 1 places the frame's two threads and the replay's chunk threads only). 1 when placed.
+int rt_fast_cores_game(void);
 void frame_step_present(uint64_t display_ns, int interval); // nvnQueuePresentTexture: the frame's display time and
                                                            // present interval (60 Hz ticks)
 // ---- boot (boot.c, main.c)

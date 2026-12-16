@@ -413,6 +413,7 @@ NVN_API(nvnTextureInitialize) {
         if (!o->mem || nvn_gpu_only((uintptr_t)o->mem))
             rt_fatal("nvn: packaged texture data without CPU-visible storage");
         memcpy(o->mem, s->pkg_data, (size_t)o->L.size);
+        mem_wrote((uintptr_t)o->mem, o->L.size);   // the soft write watch (memory.c)
         nvn_guest_written((uintptr_t)o->mem, o->L.size);
     }
     o->serial = nvn_new_serial();
@@ -622,9 +623,22 @@ NVN_API(nvnProgramInitialize) {
     o->magic = NVN_PROG_MAGIC;
     ret_x(c, 1);
 }
+// REKARINA_PROG_SNAP (unset: on with the asynchronous replay, off without it; 0 off, 1 on): a bind records a copy of the
+// program made at SetShaders, so the replay reads the program as it was bound and the asynchronous replay needs no
+// drain before a program's end (vk_backend.c vk_be_program_release). A copy is never freed: a recorded command may name
+// it after the game let the program go, and nothing says when the last such command was replayed. About 100 bytes a
+// SetShaders; the benchmark tour makes ~0.6 a frame. The synchronous replay has no drain to save, so it keeps the
+// game's object.
+int nvn_prog_snap_on(void) {
+    static int on = -1;
+    if (on < 0) on = rt_knob("PROG_SNAP", gfx_replay_async() ? "1" : "0") != 0;
+    return on;
+}
+uint64_t nvn_prog_snaps;   // copies made so far (each SetShaders)
 static void prog_release(prog_t *o) {
     if (o->serial) gfx_backend()->program_release(o);
     o->serial = 0;
+    o->snap = NULL;
 }
 // void nvnProgramFinalize(NVNprogram *p)
 NVN_API(nvnProgramFinalize) {
@@ -641,6 +655,15 @@ static int prog_set_shaders(prog_t *o, int n, const NVNshaderData *sd) {
     o->nstage = (uint32_t)n;
     if (n) memcpy(o->sd, sd, (size_t)n * sizeof *sd);
     o->serial = nvn_new_serial();
+    o->snap = NULL;
+    if (nvn_prog_snap_on()) {
+        prog_t *s = malloc(sizeof *s);
+        if (!s) rt_fatal("nvn: out of memory (program copy)");
+        *s = *o;
+        s->snap = s;
+        o->snap = s;
+        __atomic_add_fetch(&nvn_prog_snaps, 1, __ATOMIC_RELAXED);
+    }
     NVN_LOG("ProgramSetShaders %p n=%d data0=%#llx", (void *)o, n, n ? (unsigned long long)sd[0].data : 0ull);
     return 1;
 }

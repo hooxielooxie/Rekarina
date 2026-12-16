@@ -1,0 +1,67 @@
+#version 450
+// FSR 3.1's shading change pass with the downsampler's levels read as storage images and filtered here.
+//
+// Adapted from AMD FidelityFX SDK v1.1.4, fsr3upscaler/ffx_fsr3upscaler_shading_change.h (ComputeShadingChangeLuma,
+// ShadingChange) and ffx_fsr3upscaler_common.h (ClampUv), Copyright (C) 2024 Advanced Micro Devices, Inc., MIT (licence
+// text in runtime/third_party/fidelityfx_sdk/LICENSE.txt). The SDK's pass samples levels 0 to 2 of the whole pyramid
+// with a linear clamp-to-edge sampler; on NVIDIA that first texture read of a newly made pyramid stopped the GPU now
+// and then, with the point sampler too (a lost device after FSR 3.1's images were made anew: runtime/vk_fsr3own.c
+// make_images). The levels are loaded here through the same single-level views the two pyramid passes write them
+// through, and the four texels of each level are blended the way a linear clamp-to-edge sampler does.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rg16f) uniform readonly image2D r_spd_mip0;
+layout(set = 0, binding = 1, rg16f) uniform readonly image2D r_spd_mip1;
+layout(set = 0, binding = 2, rg16f) uniform readonly image2D r_spd_mip2;
+layout(set = 0, binding = 3, r8) uniform writeonly image2D rw_shading_change;
+
+// The start of the SDK's cbFSR3UPSCALER (ffx_fsr3upscaler_callbacks_glsl.h), std140: the members up to the jitter
+layout(set = 0, binding = 4, std140) uniform cbFSR3UPSCALER_t {
+    ivec2 iRenderSize;
+    ivec2 iPreviousFrameRenderSize;
+    ivec2 iUpscaleSize;
+    ivec2 iPreviousFrameUpscaleSize;
+    ivec2 iMaxRenderSize;
+    ivec2 iMaxUpscaleSize;
+    vec4 fDeviceToViewDepth;
+    vec2 fJitter;
+} cb;
+
+vec2 load_level(int level, ivec2 p) {
+    if (level == 0) return imageLoad(r_spd_mip0, p).xy;
+    if (level == 1) return imageLoad(r_spd_mip1, p).xy;
+    return imageLoad(r_spd_mip2, p).xy;
+}
+
+ivec2 level_size(int level) {
+    return level == 0 ? imageSize(r_spd_mip0) : level == 1 ? imageSize(r_spd_mip1) : imageSize(r_spd_mip2);
+}
+
+// textureLod(sampler2D(level, linear clamp-to-edge), uv, level): the four nearest texel centres, clamped to the edge
+vec2 sample_level(int level, vec2 uv) {
+    ivec2 size = level_size(level);
+    vec2 p = uv * vec2(size) - 0.5;
+    vec2 base = floor(p), f = p - base;
+    ivec2 lo = clamp(ivec2(base), ivec2(0), size - 1), hi = clamp(ivec2(base) + 1, ivec2(0), size - 1);
+    vec2 a = load_level(level, ivec2(lo.x, lo.y)), b = load_level(level, ivec2(hi.x, lo.y));
+    vec2 c = load_level(level, ivec2(lo.x, hi.y)), d = load_level(level, ivec2(hi.x, hi.y));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+void main() {
+    ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = ivec2(vec2(cb.iRenderSize) * 0.5);   // ShadingChangeRenderSize
+    if (any(greaterThanEqual(uvec2(pos), uvec2(size)))) return;
+    vec2 uv = (vec2(pos) + 0.5) / vec2(size) + cb.fJitter / vec2(cb.iRenderSize);
+    // ClampUv(uv, ShadingChangeRenderSize, the pyramid's level 0 size)
+    vec2 at = max(vec2(0.5), min(uv * vec2(size), vec2(size) - vec2(0.5)));
+    vec2 mip_uv = at / vec2(level_size(0));
+    float shading_change = 0.0;
+    for (int level = 0; level < 3; level++) {   // s_MipLevelsToUse levels from iShadingChangeMipStart 0; the scale is 1
+        vec2 s = sample_level(level, mip_uv);
+        float v = abs(s.x * s.y);
+        if (v > 0.0) shading_change = max(shading_change, v);
+    }
+    imageStore(rw_shading_change, pos, vec4(clamp(shading_change, 0.0, 1.0)));
+}

@@ -287,6 +287,8 @@
     [UI_MENU_RESTART] = "Reiniciar ahora",
     [UI_MENU_RESTART_DESC] = "Cierra el juego y lo inicia de nuevo con los iconos nuevos. Se pierde el progreso desde tu "
                              "último guardado.",
+    [UI_MENU_RESTART_SETTINGS_DESC] = "Cierra el juego y lo inicia de nuevo para que se apliquen los ajustes cambiados "
+                                      "que necesitan reiniciar. Se pierde el progreso desde el último guardado.",
     [UI_MENU_RESTART_CONFIRM] = "¿Reiniciar el juego ahora? Se pierde el progreso desde tu último guardado.",
     [UI_MENU_RESTART_YES] = "Reiniciar",
     [UI_MENU_RESTART_SAVING] = "El juego está guardando: podrás reiniciar en un momento.",
@@ -322,6 +324,10 @@
     [UI_MENU_GROUP_VIBRATION] = "Vibración",
     [UI_MENU_GROUP_MOUSE_KEYS] = "Ratón y teclado",
     [UI_MENU_LSTICK_DEADZONE] = "Zona muerta palanca izq.", [UI_MENU_RSTICK_DEADZONE] = "Zona muerta palanca der.",
+    [UI_MENU_PAD_INVERT_X] = "Invertir cámara horizontal",
+    [UI_MENU_PAD_INVERT_X_DESC] = "Intercambia izquierda y derecha en la palanca derecha del mando, para la cámara y para apuntar. Solo el mando: el ratón tiene su propia opción.",
+    [UI_MENU_PAD_INVERT_Y] = "Invertir cámara vertical",
+    [UI_MENU_PAD_INVERT_Y_DESC] = "Intercambia arriba y abajo en la palanca derecha del mando, para la cámara y para apuntar. Solo el mando: el ratón tiene su propia opción.",
     [UI_MENU_STICK_DEADZONE_DESC] = "Cuánto debe moverse una palanca del mando antes de que el juego lo note. Súbela si el personaje o la cámara se mueven solos: suelta la palanca, lee \"palanca ahora\" y pon la zona muerta unos puntos porcentuales por encima.",
     [UI_MENU_STICK_DEADZONE_NOW] = "palanca ahora: %.0f %%",
     [UI_MENU_MOUSE_MODE] = "Cámara con ratón",

@@ -25,6 +25,11 @@
 // every close of the conversation log for the full 2.5 s with the game at its shortest step, a freeze: some ninety
 // slots of the field waited through the whole stay and through every hold, with no job and no texture made for them.
 //
+// A held frame that left out a scene draw while its shader or pipeline was made (vk_exec_draw.c
+// vk_exec_draws_building) is not calm and no stall either: the hold waits for those too, within the same cap. A 4 GB
+// GTX 1650 SUPER's first visits after an install showed a place without its road, rocks and mountains for 5-7 s after
+// the hold had ended on its textures (auditionsanz, 2.0.11-rc.31): its mesh draws had no pipeline yet.
+//
 // REKARINA_ARRIVE_HOLD=0 (or REKARINA_UPFRONT=0): every frame is shown as it is made, as before. The frame-time
 // summaries (perf.c) count no held frame: the player sees the last picture stay up for the hold's length, which the
 // hold's log line reports.
@@ -42,6 +47,8 @@
 
 #define COLD_LOAD 30        // frames without a scene that make a loading screen (vk_texture.c COLD_LOAD)
 #define CALM_FRAMES 4
+#define GAPS_N 16          // calm_by_cost: the held frames whose median a frame is held against
+#define GAPS_MIN 8         // and how many of them it takes before a frame can be calm
 #define STALL_FRAMES 30    // frames in a row that moved nothing end a scene's hold (REKARINA_ARRIVE_STALL; 6 up to 2.0.7-rc.13)
 #define BURST_JOBS 128     // a burst while no scene is drawn: stream jobs queued
 #define BURST_MADE 64      // or textures made in one frame
@@ -55,6 +62,7 @@ void vk_tpool_backlog(int *registered, int *unresolved);     // vk_texpool.c
 int vk_texture_stream_live(void);                            // vk_texture.c: texture stream jobs queued or running
 uint64_t vk_texture_made_total(void);                        // vk_texture.c: entries made so far
 int oot_map_loading(void);   // oot_warp.c: 1 the game loads a map, 0 it does not, -1 not known (vk_texture.c: weak -1)
+extern volatile uint64_t vk_exec_draws_building;              // vk_exec_draw.c: scene draws left out while built
 void frame_step_hold(int on);                                // frame_rate.c
 
 // REKARINA_UPFRONT=0: the texture work of a start and an arrival as before 2026-11-17, every part at once: no arrival
@@ -104,7 +112,7 @@ static int stall_frames(void) {
     return n;
 }
 
-// REKARINA_ARRIVE_MIN_MS (default 2000, 0: no floor): the hold of another map, or of a return whose first frame was
+// REKARINA_ARRIVE_MIN_MS (0 by default, no floor; 2000 up to 2.0.11-rc.35): the hold of another map, or of a return whose first frame was
 // heavy, lasts at least this long before its calm or its stall may end it. The game registers a place's textures in
 // waves as the place's time runs, for about 2 s after its first frame (DEBUG-ARRIVETRACE, 2.0.8 on a 9700X: the save's
 // forest made 2242 textures, half by 1.25 s and 90 % by 2.24 s; the field 228 to 281, 90 % by 2.1 to 2.25 s; the Market
@@ -112,14 +120,78 @@ static int stall_frames(void) {
 // first calm let the later waves into frames shown: the tour had 8 frames over 25 ms, against 4 with the floor, and
 // the arrivals 0 or 1 each. DEBUG-ARRIVETRACE (REKARINA_ARRIVE_TRACE=1): every held frame that made textures or saw
 // slots come or go, with its time into the hold.
+// Since 2.0.11-rc.36 the floor is 0 by default: the scene's hold ends on its cost (calm_by_cost below), and the floor made
+// every other map's load 2 s longer on any PC (the benchmark tour at 1440p on the dev PC's RTX 5070: the forest, the Market and
+// the village each held 2.0 s with the floor, 0.6, 1.5 and 0.8 s without it; 2026-12-15).
 static uint64_t hold_min_ns(void) {
     static uint64_t ns = 1;
     if (ns == 1) {
         const char *e = cfg_get("REKARINA_ARRIVE_MIN_MS");
-        int ms = e && *e ? atoi(e) : 2000;
+        int ms = e && *e ? atoi(e) : 0;
         ns = ms > 0 ? (uint64_t)ms * 1000000ull : 0;
     }
     return ns;
+}
+// REKARINA_ARRIVE_CALM (default cost; counts: as up to 2.0.11-rc.35): how a scene's hold sees its work done. By counts,
+// CALM_FRAMES frames in a row with under 32 pool slots waiting, under 8 textures made and under 8 stream jobs: the slots
+// waiting swing between 0 and 30-180 from one held frame to the next on every map (the slots the game registered in that
+// frame, resolved in the next one to images that exist, nothing made for them), so a hold of another map almost never
+// calmed and ran to its stall or to the floor: the field 2.1 s although its last wave of textures came 0.6 s into it
+// (DEBUG-ARRIVETRACE, 2026-12-15). By cost, the held frames themselves say it: a frame is calm when it made under 8
+// textures, took no longer than the median of the hold's last GAPS_N frames plus a quarter plus 2 ms (and no longer than
+// five times the hold's cheapest frame, at least 8 ms), no stream job was queued and no scene draw was left out while built;
+// the hold ends once its frames were calm for REKARINA_ARRIVE_CALM_MS (default 150; 300 up to 2.0.11-rc.42) and at least
+// CALM_FRAMES frames. Two ABBA quartets of the benchmark tour (RTX 5070, 1440, 2026-12-16): 150 ms held 3.8-4.0 s a tour
+// against 5.1-6.2 s, the field's second arrival 0.7-0.9 s against 1.4-1.5 s, with the same fps and no more frames over
+// 25 ms in the 2 s after each hold (14 against 16 in the eight tours): the held frames' work was done ~20 frames before
+// 300 ms of calm ran out. A held frame runs unpaced, so its time is its work: the textures it made, the memory it
+// mirrored, the pipelines it waited for. A wave that comes after the calm window is one the frames shown take in stride, or the game's own
+// later streaming that no hold covers. Against the cheapest frame alone (the first form) the Market never calmed: its
+// held frames take 10-13 ms, one early frame 6.2 ms, and the hold ran 2.2 s to its stall. Replayed over that run's
+// trace (scratch n56/simcalm.py) this form ends the forest's, the Market's, the field's and the village's holds after
+// 0.7, 0.9, 0.8 and 0.8 s, against 0.9, 2.2, 1.1 and 1.8 s; textures that come one to four at a time while the game
+// streams (the village every ~30 frames) no longer keep it.
+static int calm_by_cost(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = cfg_get("REKARINA_ARRIVE_CALM");
+        on = !(e && !strcmp(e, "counts"));
+        rt_log("arrival hold: a scene's hold ends %s (REKARINA_ARRIVE_CALM)", on ? "when its frames are cheap for a while"
+                                                                               : "on the counts of slots, textures and jobs");
+    }
+    return on;
+}
+static uint64_t calm_ns(void) {
+    static uint64_t ns = 1;
+    if (ns == 1) {
+        const char *e = cfg_get("REKARINA_ARRIVE_CALM_MS");
+        int ms = e && *e ? atoi(e) : 150;
+        ns = (uint64_t)(ms > 0 ? ms : 1) * 1000000ull;
+    }
+    return ns;
+}
+// REKARINA_ARRIVE_WAIT_DRAWS (default 1; 0: as up to 2.0.11-rc.31): a held frame that left a scene draw out while its
+// pipeline was built keeps the hold (calm and stall both reset), within its cap.
+static int wait_draws(void) {
+    static int on = -1;
+    if (on < 0) on = rt_knob("ARRIVE_WAIT_DRAWS", "1") != 0;
+    return on;
+}
+// After each scene's hold: for POST_NS, the frames shown that still left draws out while their pipelines were built,
+// and those draws, in one line when the time is up (the holes a player sees after an arrival).
+#define POST_NS 10000000000ull
+static struct { uint64_t until, frames, draws, shown; char map[64]; } PH;
+static void post_tick(uint64_t now, uint64_t building_frame) {
+    if (!PH.until) return;
+    if (now >= PH.until) {
+        rt_log("arrival: map %s: in the %.0f s after the hold, %llu of %llu frames shown left out %llu draws while their "
+               "pipelines were built", PH.map, POST_NS / 1e9, (unsigned long long)PH.frames, (unsigned long long)PH.shown,
+               (unsigned long long)PH.draws);
+        PH.until = 0;
+        return;
+    }
+    PH.shown++;
+    if (building_frame) PH.frames++, PH.draws += building_frame;
 }
 static int trace_on(void) {
     static int on = -1;
@@ -164,7 +236,27 @@ static struct {
     char base_map[64];                   // the map then
     uint64_t n_holds, held_frames, held_ns;
     uint64_t movie_skips;                // holds not started because a movie played (movie_live)
+    uint64_t building_prev, building0;   // vk_exec_draws_building at the last look and at the hold's start
+    uint64_t min_gap, calm_t0;           // calm_by_cost: the cheapest held frame so far; when the calm frames began (0: none)
+    uint64_t gaps[GAPS_N];               // calm_by_cost: the last GAPS_N held frames' times (ngaps of them so far)
+    int ngaps;
+    uint64_t med;                        // the median gap_median gave this frame
 } H = {.loading = COLD_LOAD + 1};   // the game starts behind its boot picture: a loading screen
+
+// The median of the hold's last GAPS_N frame times, gap (this frame's, 0: none) among them.
+static uint64_t gap_median(uint64_t gap) {
+    if (gap) H.gaps[H.ngaps++ % GAPS_N] = gap;
+    int n = H.ngaps < GAPS_N ? H.ngaps : GAPS_N;
+    if (!n) return 0;
+    uint64_t s[GAPS_N];
+    for (int i = 0; i < n; i++) {   // insertion sort of at most GAPS_N
+        uint64_t v = H.gaps[i];
+        int j = i;
+        while (j > 0 && s[j - 1] > v) s[j] = s[j - 1], j--;
+        s[j] = v;
+    }
+    return s[n / 2];
+}
 static uint64_t held_ring[HELD_RING];
 
 int vk_arrive_holding(void) { return H.holding; }
@@ -178,6 +270,51 @@ static volatile int first_shown;
 int vk_arrive_first_shown(void) { return __atomic_load_n(&first_shown, __ATOMIC_ACQUIRE); }
 
 int vk_arrive_held(uint64_t frame) { return frame && held_ring[frame % HELD_RING] == frame; }
+
+// ---- frames with a hole (REKARINA_HOLE_HOLD=<n>, default 4: at most n frames in a row; 0 shows every one)
+// A scene draw can be skipped while its pipeline builds. If that draw is over a depth prepass (its depth tested and not
+// written, under the prepass's render condition or EQUAL: vk_exec_draw.c), its object stays as the prepass left it.
+// The hero then shows white or bright green for a frame at a first jump into water. The owner saw it on an RTX 5070
+// (2026-12-08): three new pipelines met in one frame, and the 4 ms wait for their libraries was not enough. On the 4 GB
+// stand-in about 50 were met at once, over three frames. No wait fits them in a frame: a second budget of 12 ms made
+// the stand-in's frame 57 ms with the hero still white (vk_pipeline.c, the holes). So such a frame is made and not
+// shown. The display keeps the last picture, and the workers have the pipelines by the next frame or the one after.
+// The present skips the frame (vk_backend.c present_image), and the game's timing goes on as usual (the frame is
+// paced). Past n frames in a row the frame is shown as it is. Unlike the arrival hold's frames, these stay in the
+// frame-time summaries as made.
+static volatile uint64_t hole_last;
+static uint64_t hole_ring[HELD_RING];
+static int hole_run;
+static uint64_t hole_frames, hole_holds, hole_over;
+void vk_arrive_hole(uint64_t frame) {
+    static int max = -1;
+    if (max < 0) {
+        const char *e = cfg_get("REKARINA_HOLE_HOLD");
+        max = e && *e ? atoi(e) : 4;
+        if (max < 0) max = 0;
+    }
+    uint64_t prev = __atomic_load_n(&hole_last, __ATOMIC_ACQUIRE);
+    if (!max || !frame || prev == frame) return;
+    // one thread per frame goes on (the chunk threads record a frame's draws together); frames come one after another
+    if (!__atomic_compare_exchange_n(&hole_last, &prev, frame, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    hole_run = prev + 1 == frame ? hole_run + 1 : 1;
+    if (hole_run > max) {
+        hole_over++;
+        return;
+    }
+    hole_ring[frame % HELD_RING] = frame;
+    hole_frames++;
+    if (hole_run == 1 && ++hole_holds <= 20)
+        rt_log("hole hold: frame %llu skipped a draw over a depth prepass (its pipeline still building): not shown, the "
+               "last picture stays (REKARINA_HOLE_HOLD, at most %d frames in a row)", (unsigned long long)frame, max);
+}
+int vk_arrive_hole_held(uint64_t frame) { return frame && hole_ring[frame % HELD_RING] == frame; }
+void vk_arrive_hole_report(void) {
+    if (hole_holds || hole_over)
+        rt_log("hole hold: at exit: %llu frames not shown in %llu holds for draws over a depth prepass skipped while their "
+               "pipeline built; %llu such frames shown past the limit", (unsigned long long)hole_frames,
+               (unsigned long long)hole_holds, (unsigned long long)hole_over);
+}
 
 // REKARINA_ARRIVE_FADE_MS (default 400, 0: off): a scene's hold that ran the game at its own step for FADE_AFTER_MS or
 // more fades the picture in from black over this long once it ends (vk_color.c vk_color_fade_in). The game's own fade
@@ -205,11 +342,17 @@ static void release(uint64_t frame, uint64_t now, int unres, int jobs, uint64_t 
     __atomic_store_n(&first_shown, 1, __ATOMIC_RELEASE);
     rt_log("arrival hold: map %s: frames %llu-%llu not shown, %.0f ms (%s); at its start %d pool slots waited and %d stream jobs "
            "ran, at most %d slots; %llu textures made in it; at its end %d slots, %d jobs, %llu made in the last frame "
-           "(holds so far %llu, %llu frames, %.1f s)",
+           "(holds so far %llu, %llu frames, %.1f s); %llu draws left out while their pipelines were built",
            prep_map_now(), (unsigned long long)H.f0, (unsigned long long)(frame - 1), ns / 1e6, why, H.unres0, H.jobs0,
            H.peak_unres, (unsigned long long)(vk_texture_made_total() - H.made0), unres, jobs, (unsigned long long)made,
-           (unsigned long long)H.n_holds, (unsigned long long)H.held_frames, H.held_ns / 1e9);
+           (unsigned long long)H.n_holds, (unsigned long long)H.held_frames, H.held_ns / 1e9,
+           (unsigned long long)(H.building_prev - H.building0));
     if (fade) rt_log("arrival hold: the picture fades in from black over %d ms (REKARINA_ARRIVE_FADE_MS)", fade);
+    if (shown && !H.kind) {
+        if (PH.until) post_tick(PH.until, 0);   // the last window's line first
+        PH.until = now + POST_NS, PH.frames = PH.draws = PH.shown = 0;
+        snprintf(PH.map, sizeof PH.map, "%s", prep_map_now());
+    }
 }
 
 // The slots waiting as the scene leaves the screen (the first frame without one): a return to the same map does not
@@ -252,6 +395,10 @@ int gfx_arrive_hold_next(void) {
     uint64_t frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1, now = plat_now_ns();
     uint64_t made = vk_texture_made_total(), made_frame = made - H.made_prev;
     H.made_prev = made;
+    uint64_t building = __atomic_load_n(&vk_exec_draws_building, __ATOMIC_RELAXED), building_frame = building - H.building_prev;
+    H.building_prev = building;
+    if (!H.holding) post_tick(now, building_frame);
+    int bw = wait_draws() && building_frame;   // the held frame left draws out while built (wait_draws)
     int scene = vk_texture_scene_in_frame();
     // A first scene frame that took HEAVY_MS or more did a place's work itself (the pool's long budget resolves its
     // whole backlog in it), and the waves that follow come in the frames after: such a return is held whatever is
@@ -323,19 +470,33 @@ int gfx_arrive_hold_next(void) {
             return 0;
         }
         H.holding = 1, H.calm = 0, H.stall = 0, H.last_unres = unres, H.t0 = now, H.f0 = frame, H.made0 = made - made_frame;
-        H.unres0 = H.peak_unres = unres, H.jobs0 = jobs;
+        H.min_gap = 0, H.calm_t0 = 0, H.ngaps = 0, H.med = 0;
+        H.unres0 = H.peak_unres = unres, H.jobs0 = jobs, H.building0 = building - building_frame;
         if (H.kind || !step_game()) frame_step_hold(1);
     } else {
         int reg, unres, jobs = vk_texture_stream_live();
         vk_tpool_backlog(&reg, &unres);
         if (unres > H.peak_unres) H.peak_unres = unres;
         int left = H.kind ? unres : unres > H.base_hold ? unres - H.base_hold : 0;
-        H.calm = left < 32 && made_frame < 8 && jobs < 8 ? H.calm + 1 : 0;
-        H.stall = jobs || made_frame || unres < H.last_unres ? 0 : H.stall + 1;   // last_unres: the fewest so far
+        if (H.kind || !calm_by_cost())
+            H.calm = left < 32 && made_frame < 8 && jobs < 8 && !bw ? H.calm + 1 : 0;
+        else {   // calm_by_cost: the frame just made made few textures and took little more than the recent held frames
+            if (gap && (!H.min_gap || gap < H.min_gap)) H.min_gap = gap;
+            uint64_t med = H.med = gap_median(gap);
+            uint64_t lim = med + med / 4 + 2000000ull, cap = 5 * H.min_gap;
+            if (cap < 8000000ull) cap = 8000000ull;
+            if (lim > cap) lim = cap;
+            int ok = gap && H.ngaps >= GAPS_MIN && gap <= lim && made_frame < 8 && jobs < 8 && !bw;
+            if (!ok) H.calm = 0, H.calm_t0 = 0;
+            else if (!H.calm++) H.calm_t0 = now - gap;   // (calm since the frame began)
+        }
+        H.stall = jobs || made_frame || unres < H.last_unres || bw ? 0 : H.stall + 1;   // last_unres: the fewest so far
         if (unres < H.last_unres) H.last_unres = unres;
-        if (trace_on() && (made_frame || jobs || unres != H.trace_unres))
-            rt_log("ARRIVETRACE frame %llu, %.0f ms into the hold: %llu made, %d slots wait, %d jobs, calm %d, stall %d",
-                   (unsigned long long)frame, (now - H.t0) / 1e6, (unsigned long long)made_frame, unres, jobs, H.calm, H.stall);
+        if (trace_on())
+            rt_log("ARRIVETRACE frame %llu, %.0f ms into the hold: %llu made, %d slots wait, %d jobs, calm %d, stall %d, "
+                   "%llu draws left out while built, the frame %.1f ms (the cheapest %.1f, the median %.1f)", (unsigned long long)frame,
+                   (now - H.t0) / 1e6, (unsigned long long)made_frame, unres, jobs, H.calm, H.stall,
+                   (unsigned long long)building_frame, gap / 1e6, H.min_gap / 1e6, H.med / 1e6);
         H.trace_unres = unres;
         int young = H.floor && now - H.t0 < hold_min_ns();   // the floor: neither calm nor a stall ends it yet
         if (scene) H.loading = 0;
@@ -347,7 +508,8 @@ int gfx_arrive_hold_next(void) {
             return 0;
         }
         if (movie_live()) { release(frame, now, unres, jobs, made_frame, "a movie plays", 0); return 0; }
-        if (H.calm >= CALM_FRAMES && !young) { release(frame, now, unres, jobs, made_frame, "the textures are there", 1); return 0; }
+        int calm_done = H.calm >= CALM_FRAMES && (H.kind || !calm_by_cost() || now - H.calm_t0 >= calm_ns());
+        if (calm_done && !young) { release(frame, now, unres, jobs, made_frame, "the textures are there", 1); return 0; }
         // (not for a burst while no scene is drawn: the opening registers its textures in waves as its game time runs)
         if (!H.kind && H.stall >= stall_frames() && !young) { release(frame, now, unres, jobs, made_frame, "nothing more is coming", 1); return 0; }
         if (now - H.t0 >= hold_cap_ns()) { release(frame, now, unres, jobs, made_frame, "the longest hold", 1); return 0; }

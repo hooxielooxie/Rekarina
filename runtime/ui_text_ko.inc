@@ -276,6 +276,7 @@
     [UI_MENU_RESTART] = "지금 재시작",
     [UI_MENU_RESTART_DESC] = "게임을 닫고 새 아이콘으로 다시 시작합니다. 마지막 저장 이후의 진행 상황은 "
                              "사라집니다.",
+    [UI_MENU_RESTART_SETTINGS_DESC] = "게임을 닫고 다시 시작하여 재시작 후 적용되는 변경된 설정을 적용합니다. 마지막 저장 이후의 진행 상황은 사라집니다.",
     [UI_MENU_RESTART_CONFIRM] = "지금 게임을 재시작할까요? 마지막 저장 이후의 진행 상황은 사라집니다.",
     [UI_MENU_RESTART_YES] = "재시작",
     [UI_MENU_RESTART_SAVING] = "게임이 저장하는 중입니다. 잠시 후 재시작할 수 있습니다.",
@@ -311,6 +312,10 @@
     [UI_MENU_GROUP_VIBRATION] = "진동",
     [UI_MENU_GROUP_MOUSE_KEYS] = "마우스와 키보드",
     [UI_MENU_LSTICK_DEADZONE] = "왼쪽 스틱 데드존", [UI_MENU_RSTICK_DEADZONE] = "오른쪽 스틱 데드존",
+    [UI_MENU_PAD_INVERT_X] = "카메라 가로 반전",
+    [UI_MENU_PAD_INVERT_X_DESC] = "컨트롤러 오른쪽 스틱의 좌우를 카메라와 조준에서 뒤바꿉니다. 컨트롤러에만 적용되며, 마우스는 별도 항목이 있습니다.",
+    [UI_MENU_PAD_INVERT_Y] = "카메라 세로 반전",
+    [UI_MENU_PAD_INVERT_Y_DESC] = "컨트롤러 오른쪽 스틱의 위아래를 카메라와 조준에서 뒤바꿉니다. 컨트롤러에만 적용되며, 마우스는 별도 항목이 있습니다.",
     [UI_MENU_STICK_DEADZONE_DESC] = "게임패드 스틱을 얼마나 움직여야 게임이 입력으로 받아들이는지 정합니다. 캐릭터나 카메라가 저절로 움직이면 값을 높이세요. 스틱에서 손을 떼고 \"현재 스틱\" 값을 확인한 다음, 데드존을 그보다 몇 퍼센트 높게 설정합니다.",
     [UI_MENU_STICK_DEADZONE_NOW] = "현재 스틱: %.0f%%",
     [UI_MENU_MOUSE_MODE] = "마우스 카메라",

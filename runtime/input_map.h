@@ -159,6 +159,15 @@ void input_mouse_stick_curved(int32_t dx, int32_t dy, double dt_s, float sens, d
 // 0..0.5): inside the circle the stick reads 0, and the rest of the travel is scaled to start at 0 at the edge, so a
 // drifting stick rests at 0 and full deflection still reaches full. The result stays inside the unit square.
 void input_pad_stick(int32_t x, int32_t y, float dead, int32_t out[2]);
+// The same with the stick's rim: rim[] holds the longest deflection seen in each of INPUT_RIM_SECTORS directions (0:
+// none yet; the caller keeps it per stick and clears it for another gamepad), updated here. A deflection that reaches
+// the rim of its direction (between the two nearest sectors' rims; a direction not yet pushed as far as INPUT_RIM_MIN
+// counts as reaching the circle) reads full, and shorter ones are scaled to it before the dead zone. A stick whose housing stops it short of the circle in one direction (a
+// tester's Steam Deck toward back-left: running that way was always slower) reaches full there too. A stick that
+// reaches the circle everywhere reads as with input_pad_stick once its directions were seen at full.
+enum { INPUT_RIM_SECTORS = 16 };
+#define INPUT_RIM_MIN 0.85
+void input_pad_stick_rim(int32_t x, int32_t y, float dead, float rim[INPUT_RIM_SECTORS], int32_t out[2]);
 // The dead zone of gamepad stick 0 (left) or 1 (right) for input_pad_stick, as a fraction of full deflection:
 // REKARINA_LSTICK_DEADZONE or REKARINA_RSTICK_DEADZONE when set, else REKARINA_STICK_DEADZONE (both sticks), percent clamped to 0..50.
 float input_pad_deadzone(int stick);

@@ -139,6 +139,7 @@ static void event_apply(void *arg) {
     mem_result_release((uint64_t)(uintptr_t)e->val, sizeof *e->val);   // REKARINA_RESULT_WATCH: the page opens for the write
     if (e->mode == NVN_EVENT_SIGNAL_MODE_ADD) __atomic_fetch_add(e->val, e->value, __ATOMIC_RELEASE);
     else __atomic_store_n(e->val, e->value, __ATOMIC_RELEASE);
+    mem_wrote((uint64_t)(uintptr_t)e->val, sizeof *e->val);   // the soft write watch (memory.c), as the OS's saw it
     plat_mutex_lock(&evp_lock);
     int k = 0;
     while (k < 31 && gw[k].val && gw[k].val != e->val) k++;
@@ -573,6 +574,7 @@ void vk_report_lag_tick(uint64_t frames) {
         if (!rpl_head) rpl_tail = NULL;
         mem_result_release(l->addr, sizeof l->rec);
         memcpy((void *)(uintptr_t)l->addr, l->rec, sizeof l->rec);
+        mem_wrote(l->addr, sizeof l->rec);
         free(l);
     }
     plat_mutex_unlock(&rpl_lock);
@@ -595,6 +597,7 @@ static void write_counter(uint64_t addr, uint64_t counter) {
     }
     mem_result_release(addr, sizeof rec);   // REKARINA_RESULT_WATCH
     memcpy((void *)(uintptr_t)addr, rec, sizeof rec);
+    mem_wrote(addr, sizeof rec);
 }
 
 static volatile int dbg_oq_lines;   // DEBUG-DRAWDBG
@@ -701,6 +704,7 @@ static void counter_cb(void *arg) {
         uint64_t rec[2] = {0, nvn_counter_ticks(ns)};
         mem_result_release(w->addr, sizeof rec);   // REKARINA_RESULT_WATCH
         memcpy((void *)(uintptr_t)w->addr, rec, sizeof rec);
+        mem_wrote(w->addr, sizeof rec);
     } else {
         write_counter(w->addr, 0);
     }
@@ -836,11 +840,22 @@ static uint32_t *oq_seg;                 // replay: slots closed since the last 
 static uint32_t oq_nseg, oq_capseg;
 static uint32_t oq_last_n, oq_last_q;    // replay: the slot count (~0: a slot was lost) and first slot of the last segment
 static int oq_since_reset;               // replay: no samples-passed report since the last reset
+static const uint32_t *oq_last_qs;       // replay: the slots of the last segment (in oq_batch, until the next segment)
 static int oq_lost;                      // replay: the segment missed a draw (ring full)
 static uint64_t oq_count;                // completion thread: samples since the last reset
 
 typedef struct { uint64_t addr, seq; int reset, lost; uint32_t n; uint32_t q[]; } OqSegment;
 static void oq_batch_flush(uint64_t fence);
+
+// Predicate copies wait for their queries (pred_flush says why they do not by default). Set with the query ring, before
+// any chunk thread records a query: those threads read it (the comment above OW).
+static int pred_wait = -1;
+static void pred_wait_init(void) {
+    const char *pw = cfg_get("REKARINA_PRED_WAIT");
+    pred_wait = pw && *pw ? atoi(pw) != 0 : hw_pol.pred_wait;
+    rt_log("vk: predicate copies %s (REKARINA_PRED_WAIT)", pred_wait ? "wait for their queries"
+           : "do not wait for their queries: an unavailable one counts as visible");
+}
 
 int vk_oqlog_on(void);
 static int oq_ready(void) {
@@ -871,6 +886,7 @@ static int oq_ready(void) {
     vkResetQueryPool(v->device, oq_pool, 0, oq_n);
     rt_log("vk: occlusion query ring of %u slots (REKARINA_OQ_SLOTS)", oq_n);
     oq_flags = f2.features.occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0;
+    if (pred_wait < 0) pred_wait_init();
     oq_state = 1;
     return 1;
 }
@@ -879,14 +895,41 @@ static int oq_ready(void) {
 // buffers record: slots are handed out and closed in the bookkeeping as before, but no query command is recorded here
 // (vk_exec_oq_scan_draw gives the slot of the query a draw begins). OW: this thread records a chunk of such a stretch:
 // it begins the query of the slot its draw was given and ends it at the next reset, report or the chunk's end. A draw
-// with a slot that is not recorded after all (no pipeline yet, an empty scissor) leaves the slot to the next draw of
-// its segment, or the query is begun and ended empty: the slot's result must exist, the copy into its predicate word
-// waits for it.
+// with a slot that is not recorded after all for a reason that draws nothing (an empty scissor) leaves the slot to the
+// next draw of its segment, or the query is begun and ended empty: 0 samples, as the draw would have counted.
+// A draw left out that would have drawn (its pipeline still being built: vk_exec_oq_draw_lost) is another matter. On
+// the replay thread its segment's count is at least 1 and its condition unknown, so the object is drawn. Here its
+// query was begun and ended empty all the same, so the count came out 0 and the GPU condition skipped the object's
+// draws for that frame, the game taking it for hidden (a GTX 1650 builds pipelines all through play, and 93 % of its
+// draws are in chunks). Now a slot none of whose draws was recorded before one was left out stays unbegun: its result
+// is unavailable, which the completion thread counts as one sample (oq_seg_done) and which leaves its predicate word
+// at the fill of 1 (pred_flush): the replay thread's "at least 1, drawn". When the slot's query had begun already, the
+// CPU count gets at least 1 (oq_wlost) and the GPU condition keeps the samples of the draws that were recorded. With
+// REKARINA_PRED_WAIT=1 a copy would wait without end for a query never begun, so there it is begun and ended as before
+// and only the CPU count gets its 1. A pass restart inside the chunk (a feedback layout learned, an alias copy) ends
+// the open query, and the draws after it have none to count in: their slot's CPU count gets its 1 too; a slot still
+// pending at such a restart stays pending, for the next draw to begin in the new pass.
 static int oq_scan;
-static _Thread_local struct { int on, pend, open; } OW;
+static _Thread_local struct { int on, pend, open, lost, cut; } OW;   // lost: a draw of the pending slot was left out;
+                                                                     // cut: the slot whose query a restart ended
+static volatile uint8_t oq_wlost[OQ_MAX];   // per slot, set by a chunk thread: the count is at least 1 (oq_seg_done)
+static volatile uint64_t ow_unbegun, ow_partial, ow_cut;   // chunk threads: slots left unbegun, draws left out after
+                                                           // their query began, slots with draws after a restart
 
 void vk_exec_oq_scan(int on) { oq_scan = on; }
 int vk_exec_oq_scan_open(void) { return oq_open >= 0; }
+
+// A report's count is exact when it comes from one query: then a copy of its result is the GPU predicate of the
+// conditions on it (pred_note). A pass that ends between the reset and the report while a draw of theirs has begun a
+// query cuts it into several, and a condition on such a count is unknown, so its draws run: the object the game
+// meant to leave out comes in for that frame. In OoT that was a bright fog over the field and the village for a frame
+// every few seconds (a tester's GTX 1650, 2.0.11-rc.21; rc.21's benchmark on the RTX 5070 had such counts in a third
+// of its 300-frame stretches). The replay's own pass ends (a submission's split, a draw stretch's ends and chunks, the indirect mesh draws'
+// count copies) wait for the report or come before the reset where they can (vk_exec.c maybe_split, par_try;
+// vk_exec_draw.c vk_exec_mesh_ind_ahead). With OoT counting every draw (oq_keep) a query is open nearly all the time,
+// so "no query open" is not the test: only a reset that waits for its report is.
+int vk_exec_oq_in_segment(void) { return oq_counting && oq_since_reset; }
+int vk_exec_oq_cut_harms(void) { return oq_counting && oq_since_reset && oq_open >= 0; }
 
 static void oq_close(VkExec *ex) {
     if (oq_open < 0) return;
@@ -920,32 +963,55 @@ int vk_exec_oq_scan_draw(void) {
 
 void vk_exec_oq_scan_cut(VkExec *ex) { oq_close(ex); }
 
-void vk_exec_oq_worker(int on) { OW.on = on, OW.pend = OW.open = -1; }
-void vk_exec_oq_worker_slot(int q) { if (q >= 0) OW.pend = q; }
+void vk_exec_oq_worker(int on) { OW.on = on, OW.pend = OW.open = OW.cut = -1, OW.lost = 0; }
+void vk_exec_oq_worker_slot(int q) { if (q >= 0) OW.pend = q, OW.lost = 0, OW.cut = -1; }
+void vk_exec_oq_worker_slot_back(int q) { if (q >= 0) OW.pend = q; }
 int vk_exec_oq_worker_pend_take(void) {
     int q = OW.pend;
     OW.pend = -1;
     return q;
 }
-void vk_exec_oq_worker_close(VkExec *ex) {
-    if (OW.pend >= 0 && OW.open < 0) {
-        vkCmdBeginQuery(ex->cb, oq_pool, (uint32_t)OW.pend, oq_flags);
-        ex->recorded++;
-        OW.open = OW.pend;
+
+// The pending slot's query begins (a draw of it is recorded, or its segment ends with none): or, when a draw of it was
+// left out before any was recorded, the slot stays unbegun (the comment above OW).
+static void ow_begin(VkExec *ex) {
+    if (OW.lost && !pred_wait) {
+        oq_wlost[OW.pend] = 1, OW.pend = -1;
+        __atomic_add_fetch(&ow_unbegun, 1, __ATOMIC_RELAXED);
+        return;
     }
-    OW.pend = -1;
-    if (OW.open < 0) return;
+    vkCmdBeginQuery(ex->cb, oq_pool, (uint32_t)OW.pend, oq_flags);
+    ex->recorded++;
+    if (OW.lost) oq_wlost[OW.pend] = 1;
+    OW.open = OW.pend, OW.pend = -1;
+}
+
+static void ow_end(VkExec *ex) {
     vkCmdEndQuery(ex->cb, oq_pool, (uint32_t)OW.open);
     ex->recorded++;
     OW.open = -1;
 }
 
+// A reset, a report, the chunk's end or an emulated mesh draw (where the walk cut the segment): the slot's query ends.
+void vk_exec_oq_worker_end(VkExec *ex) {
+    if (OW.pend >= 0 && OW.open < 0) ow_begin(ex);
+    OW.pend = -1, OW.lost = 0, OW.cut = -1;
+    if (OW.open >= 0) ow_end(ex);
+}
+
+// A pass restart inside the chunk: the open query ends there (a query lives in one pass); a pending slot stays pending.
+void vk_exec_oq_worker_close(VkExec *ex) {
+    if (OW.open < 0) return;
+    OW.cut = OW.open;
+    ow_end(ex);
+}
+
 void vk_exec_oq_draw(VkExec *ex) {
     if (OW.on) {
-        if (OW.pend >= 0 && OW.open < 0) {
-            vkCmdBeginQuery(ex->cb, oq_pool, (uint32_t)OW.pend, oq_flags);
-            ex->recorded++;
-            OW.open = OW.pend, OW.pend = -1;
+        if (OW.pend >= 0 && OW.open < 0) ow_begin(ex);
+        else if (OW.pend < 0 && OW.open < 0 && OW.cut >= 0) {   // a draw after a restart: its slot's query has ended
+            oq_wlost[OW.cut] = 1, OW.cut = -1;
+            __atomic_add_fetch(&ow_cut, 1, __ATOMIC_RELAXED);
         }
         return;
     }
@@ -973,7 +1039,18 @@ void vk_exec_oq_pass_end(VkExec *ex) {
 
 void vk_exec_oq_draw_lost(VkExec *ex) {
     (void)ex;
-    if (OW.on) return;   // the chunk's slots were given out by the replay thread's walk
+    if (OW.on) {   // the chunk's slots were given out by the replay thread's walk (the comment above OW)
+        if (OW.open >= 0) {
+            oq_wlost[OW.open] = 1;
+            __atomic_add_fetch(&ow_partial, 1, __ATOMIC_RELAXED);
+        } else if (OW.pend < 0 && OW.cut >= 0) {
+            oq_wlost[OW.cut] = 1, OW.cut = -1;
+            __atomic_add_fetch(&ow_cut, 1, __ATOMIC_RELAXED);
+        } else {
+            OW.lost = 1;   // the pending slot, or the emulated mesh draw's, held in vk_exec_draw.c mesh_emulate
+        }
+        return;
+    }
     if (oq_counting) oq_lost = 1;   // as a full ring: the segment's count is at least 1 and not exact
 }
 
@@ -1085,8 +1162,11 @@ void vk_exec_oq_submit_end(uint64_t fence) {
 
 static void oq_seg_done(const OqSegment *s) {
     uint64_t sum = 0;
+    int wlost = 0;   // a chunk thread left a draw of the segment out (the comment above OW)
     for (uint32_t i = 0; i < s->n; i++) {
         uint32_t q = s->q[i], b = q / OQ_BLK;
+        int wl = oq_wlost[q];
+        if (wl) wlost = 1, oq_wlost[q] = 0;   // the slot is read once, before oq_flush hands it out again
         if (!oq_res_ok[b]) {
             // The fence has passed, so a query that is still unavailable will not become available: waiting would block
             // the completion thread, and with it every later callback, for good. It counts as visible (one sample).
@@ -1103,7 +1183,7 @@ static void oq_seg_done(const OqSegment *s) {
         if (oq_res[q][1]) sum += oq_res[q][0];
         else {
             sum += 1;
-            LOG_ONCE("vk: occlusion query slot %u not available after its fence, counted as visible", q);
+            if (!wl) LOG_ONCE("vk: occlusion query slot %u not available after its fence, counted as visible", q);
         }
         if (!oq_read[q]) {
             oq_read[q] = 1, oq_nread++;
@@ -1115,7 +1195,7 @@ static void oq_seg_done(const OqSegment *s) {
     if (s->reset) oq_count = 0;
     else {
         oq_count += sum;
-        if (s->lost && !oq_count) oq_count = 1;
+        if ((s->lost || wlost) && !oq_count) oq_count = 1;
         if (oqr_on > 0 && s->addr && !oq_count) oqr_zero++;   // (the completion thread alone writes it)
         if (oqstat_on > 0 && s->addr) oqstat_rep++, oqstat_rep0 += !oq_count;
         {   // DEBUG: REKARINA_OQ_FORCE=<n>: the game reads at least n samples for every report (its CPU culling sees all visible)
@@ -1197,6 +1277,7 @@ static void oq_segment(VkExec *ex, uint64_t addr, int reset, uint64_t seq) {
     if (!reset && oqr_on > 0) oqr_reports++, oqr_lost += oq_lost != 0;   // DEBUG-OQRING
     oq_last_n = oq_lost ? ~0u : oq_nseg, oq_last_q = oq_nseg ? oq_seg[0] : 0;
     memcpy(s->q, oq_seg, sizeof *s->q * oq_nseg);
+    oq_last_qs = s->q;
     oq_nseg = 0, oq_lost = 0;
     oq_queued++;
     (void)ex;
@@ -1207,6 +1288,9 @@ static void reset_counter(VkExec *ex, const p_reset_counter *p) {
     if (vk_oqlog_on()) rt_log("OQ reset f %llu", (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED));   // DEBUG-OQLOG
     oq_segment(ex, 0, 1, 0);
     oq_counting = 1, oq_reported = 0, oq_since_reset = 1;
+#ifdef GAME_NS2
+    if (!oq_scan) vk_exec_mesh_ind_ahead(ex);   // its pass end before the reset's draws (vk_exec_draw.c)
+#endif
 }
 
 // A samples-passed report: the segment goes with it (addr 0: no CPU-visible memory) and counting stops until the next
@@ -1259,9 +1343,23 @@ static void signal_event(VkExec *ex, const p_signal_event *p) {
                    (unsigned long long)ex->recorded, (unsigned)ex->pass_serial);
     }
     oq_batch_flush(ex->fence);   // the segments recorded before it run before it
+    {   // DEBUG-EVEARLY: REKARINA_EVENT_EARLY=1: the game sees the word written when the replay records the signal, not
+        // when the GPU reaches it (a test of how much of the frame waits for the GPU's tail; results it then reads may
+        // be a frame old)
+        static int early = -1;
+        if (early < 0) {
+            early = rt_knob("EVENT_EARLY", "0") != 0;
+            if (early) rt_log("vk: TEST: GPU event signals reach the game when recorded (REKARINA_EVENT_EARLY)");
+        }
+        if (early && ev_lag <= 0) {
+            event_apply(e);
+            return;
+        }
+    }
     vk_completion_add_result(ex->fence, event_cb, e);
 }
 
+static uint64_t por_counts, por_queries, por_left;   // counts of several queries made exact, their queries, left unknown
 #ifdef GAME_NS2
 // ---- GPU conditions (NVN2)
 // OoT brackets each object of its depth prepass with a samples-passed reset and report, and shades it in
@@ -1275,6 +1373,17 @@ static void signal_event(VkExec *ex, const p_signal_event *p) {
 // qualifies: a report right after a reset whose segment holds one query (or none: a known 0), compared with a zero
 // word the CPU can read; any other condition stays on the CPU. REKARINA_GPU_COND=0 turns it off.
 #define PRED_N 65536u
+// A count made of several queries (a pass ended between the reset and the report: an emulated mesh draw's kernels,
+// a game barrier, a submission's split that could not wait) is a GPU predicate too: its queries' results are copied
+// into consecutive words of the results' ring and the OR kernel (shaders/pred_or.comp) writes their OR into its
+// predicate word. Before, such a condition was unknown and its draws ran: an object the game hid came in for that
+// frame (a bright fog over the field for a frame every few seconds, 2.0.11-rc.21). REKARINA_PRED_OR=0: unknown again.
+#define PRED_TMP_N 65536u                       // words of the results' ring
+#define PRED_JOB_N 16384u                       // jobs of the OR kernel, three words each
+#define PRED_TMP0 (PRED_N + 16u)                // the results' ring, after the 16 words that stay 0
+#define PRED_JOB0 (PRED_TMP0 + PRED_TMP_N)      // the jobs' ring
+#define PRED_WORDS (PRED_JOB0 + 3u * PRED_JOB_N)
+#define PRED_OR_MOST 1024u                      // queries of one count at most (more: unknown, as before)
 static VkBuffer pred_buf;
 static VmaAllocation pred_alloc;
 static int pred_state;                   // 0 not set up, 1 usable, -1 not available
@@ -1284,6 +1393,18 @@ static PFN_vkCmdEndConditionalRenderingEXT p_cond_end;
 typedef struct { uint32_t q, off; unsigned pi; uint64_t seq; } PredCopy;
 static PredCopy *pcq;                    // replay: copies waiting for the end of the pass that holds their query
 static int npcq, cpcq;
+typedef struct { uint32_t first, n, dst; } PredJob;   // words: the first result, the number of results, the predicate
+static PredJob *pjq;                     // replay: OR jobs waiting with the copies of their results
+static int npjq, cpjq;
+static uint32_t ptmp_next, pjob_next;    // replay: the next word of the results' ring, the next job of the jobs' ring
+static uint32_t ptmp_flush;              // replay: results' words taken since the last kernel (pred_or_run)
+static struct {
+    int state;                           // 0 not tried, 1 usable, -1 not
+    PFN_vkCmdPushDescriptorSetKHR push;
+    VkDescriptorSetLayout dsl;
+    VkPipelineLayout layout;
+    VkPipeline pipe;
+} POR;
 
 static int pred_ready(void) {
     if (pred_state) return pred_state > 0;
@@ -1296,8 +1417,9 @@ static int pred_ready(void) {
     }
     p_cond_begin = (PFN_vkCmdBeginConditionalRenderingEXT)vkGetDeviceProcAddr(c->device, "vkCmdBeginConditionalRenderingEXT");
     p_cond_end = (PFN_vkCmdEndConditionalRenderingEXT)vkGetDeviceProcAddr(c->device, "vkCmdEndConditionalRenderingEXT");
-    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = PRED_N * 4 + 64,
-                             .usage = VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = (VkDeviceSize)PRED_WORDS * 4,
+                             .usage = VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
     if (!p_cond_begin || !p_cond_end || vmaCreateBuffer(c->vma, &bi, &ai, &pred_buf, &pred_alloc, NULL) != VK_SUCCESS) {
         rt_log("vk: conditional rendering predicates could not be set up: the CPU decides");
@@ -1316,6 +1438,191 @@ static int pred_ready(void) {
     rt_log("vk: samples-passed conditions of the same submission run on the GPU (VK_EXT_conditional_rendering)");
     pred_state = 1;
     return 1;
+}
+
+// The OR kernel's pipeline, made at the first count of several queries; push descriptors as the write-back merge
+// (vk_memory.c merge_init).
+#include "pred_or_spv.h"
+static int pred_or_ready(void) {
+    if (POR.state) return POR.state > 0;
+    POR.state = -1;
+    if (!rt_knob("PRED_OR", "1")) {
+        rt_log("vk: samples-passed counts of several queries stay unknown (REKARINA_PRED_OR=0)");
+        return 0;
+    }
+    VkCtx *c = vk_ctx();
+    POR.push = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(c->device, "vkCmdPushDescriptorSetKHR");
+    VkDescriptorSetLayoutBinding lb = {.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1,
+                                       .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT};
+    VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                           .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+                                           .bindingCount = 1, .pBindings = &lb};
+    VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 8};
+    VkShaderModuleCreateInfo mi = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof pred_or_spv,
+                                   .pCode = pred_or_spv};
+    VkShaderModule m = VK_NULL_HANDLE;
+    if (!POR.push || vkCreateDescriptorSetLayout(c->device, &dci, NULL, &POR.dsl) != VK_SUCCESS) goto fail;
+    VkPipelineLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
+                                     .pSetLayouts = &POR.dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pr};
+    if (vkCreatePipelineLayout(c->device, &li, NULL, &POR.layout) != VK_SUCCESS ||
+        vkCreateShaderModule(c->device, &mi, NULL, &m) != VK_SUCCESS)
+        goto fail;
+    VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                                      .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                                                .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"},
+                                      .layout = POR.layout};
+    VkResult r = vk_create_compute(c->device, VK_NULL_HANDLE, &ci, &POR.pipe);
+    vkDestroyShaderModule(c->device, m, NULL);
+    if (r != VK_SUCCESS) goto fail;
+    rt_log("vk: samples-passed counts of several queries are GPU predicates too: the OR of their results (REKARINA_PRED_OR)");
+    return (POR.state = 1);
+fail:
+    rt_log("vk: the OR kernel of samples-passed counts could not be made: counts of several queries stay unknown");
+    return 0;
+}
+
+// The jobs of the copies just recorded: their words into the jobs' ring, then the kernel, one invocation a job. The
+// replay's bound compute state is the kernel's afterwards: the next dispatch of the game binds its own again
+// (vk_exec_draw.c vk_exec_compute_forget).
+static void pred_or_run(VkExec *ex) {
+    uint32_t at[8], cnt[8];
+    int nch = 0;
+    for (int i = 0; i < npjq && nch < 8;) {
+        uint32_t n = (uint32_t)(npjq - i);
+        if (n > 4096) n = 4096;   // vkCmdUpdateBuffer takes 64 KiB at most
+        if (pjob_next + n > PRED_JOB_N) pjob_next = 0;
+        rec_drain();   // no recorder packet for it (REKARINA_VK_RECORDER=1): the calls queued so far first
+        vkCmdUpdateBuffer(ex->cb, pred_buf, (VkDeviceSize)(PRED_JOB0 + 3u * pjob_next) * 4, (VkDeviceSize)n * sizeof *pjq,
+                          pjq + i);
+        ex->recorded++;
+        at[nch] = PRED_JOB0 + 3u * pjob_next, cnt[nch++] = n;
+        pjob_next += n, i += (int)n;
+    }
+    vk_exec_barrier(ex);   // the copies and the jobs before the kernel reads them
+    vkCmdBindPipeline(ex->cb, VK_PIPELINE_BIND_POINT_COMPUTE, POR.pipe);
+    VkDescriptorBufferInfo bi = {pred_buf, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1,
+                              .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi};
+    POR.push(ex->cb, VK_PIPELINE_BIND_POINT_COMPUTE, POR.layout, 0, 1, &w);
+    for (int k = 0; k < nch; k++) {
+        uint32_t pc[2] = {at[k], cnt[k]};
+        vkCmdPushConstants(ex->cb, POR.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
+        vkCmdDispatch(ex->cb, (cnt[k] + 63) / 64, 1, 1);
+    }
+    ex->recorded += 3 + nch;
+    vk_exec_compute_forget();
+    npjq = 0, ptmp_flush = 0;
+}
+
+// A count of several queries (oq_last_n of them, slots oq_last_qs): their copies into the results' ring and the job
+// that ORs them into the predicate word of pending[k]. 0: left unknown.
+static int pred_or_queue(unsigned k) {
+    uint32_t n = oq_last_n;
+    // One kernel's jobs and words stay under half of their rings, so a wrap inside one flush never writes over a job
+    // or a result the same kernel has still to read (the next flush comes after pred_flush's full barrier).
+    if (n > PRED_OR_MOST || !oq_last_qs || npjq >= (int)(PRED_JOB_N / 2) || ptmp_flush + n > PRED_TMP_N / 2 ||
+        !pred_or_ready())
+        return por_left++, 0;
+    if (npjq == cpjq) {
+        cpjq = cpjq ? cpjq * 2 : 64;
+        pjq = realloc(pjq, sizeof *pjq * (size_t)cpjq);
+        if (!pjq) rt_fatal("vk: out of memory");
+    }
+    if (ptmp_next + n > PRED_TMP_N) ptmp_next = 0;
+    uint32_t first = PRED_TMP0 + ptmp_next;
+    ptmp_next += n, ptmp_flush += n;
+    pending[k].pred_off = (pred_next++ % PRED_N) * 4;
+    pending[k].pred = PRED_QUEUED;
+    pjq[npjq++] = (PredJob){first, n, pending[k].pred_off / 4};
+    for (uint32_t i = 0; i < n; i++) {
+        if (npcq == cpcq) {
+            cpcq = cpcq ? cpcq * 2 : 256;
+            pcq = realloc(pcq, sizeof *pcq * (size_t)cpcq);
+            if (!pcq) rt_fatal("vk: out of memory");
+        }
+        pcq[npcq++] = (PredCopy){oq_last_qs[i], (first + i) * 4, k, pending[k].seq};
+    }
+    por_counts++, por_queries += n;
+    return 1;
+}
+
+// DEBUG-PREDAVAIL (REKARINA_TRACE=perf, or REKARINA_PRED_AVAIL=1): each predicate copy is made a second time with the
+// queries' availability, into a ring the CPU reads once the submission is done. A query not yet available at the copy
+// leaves its predicate word at the fill of 1 (pred_flush), so the draws the game meant to leave out run for that frame;
+// nothing else counts that case. The perf line every 300 frames says how many were copied and how many of those were
+// not available yet (a tester's GTX 1650 kept a bright fog flashing over the field on 2.0.11-rc.22 with no unknown
+// condition counted, 2026-12-08). The line comes every 300 frames without REKARINA_TRACE=perf too (an ini line,
+// pred_avail = 1, is enough for a player), and the first copies with such queries are logged one by one with their
+// frame, to match a flash in a clip or in the flight recorder's dump.
+#define PA_N 65536u
+static VkBuffer pa_buf;
+static VmaAllocation pa_alloc;
+static const volatile uint32_t *pa_map;
+static int pa_state;                               // 0 not tried, 1 on, -1 off
+static uint32_t pa_next;                           // replay: the next query's place in the ring
+static volatile uint64_t pa_copied, pa_unavail, pa_runs;   // completion thread adds, the perf line takes
+typedef struct { uint32_t at, n; uint64_t frame; } PaJob;
+
+static int pa_ready(void) {
+    if (pa_state) return pa_state > 0;
+    pa_state = -1;
+    if (!(rt_trace & RT_TRACE_PERF) && !rt_knob("PRED_AVAIL", "0")) return 0;
+    VkCtx *c = vk_ctx();
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = (VkDeviceSize)PA_N * 8,
+                             .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO,
+                                  .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
+    VmaAllocationInfo info = {0};
+    if (vmaCreateBuffer(c->vma, &bi, &ai, &pa_buf, &pa_alloc, &info) != VK_SUCCESS || !info.pMappedData) {
+        rt_log("vk: predicate copies not checked for unavailable queries (no host-visible ring)");
+        return 0;
+    }
+    pa_map = info.pMappedData;
+    rt_log("vk: predicate copies checked for queries not yet available at the copy (REKARINA_TRACE=perf, "
+           "REKARINA_PRED_AVAIL)");
+    pa_state = 1;
+    return 1;
+}
+
+static void pa_check(void *arg) {   // completion thread: the submission with the copy is done
+    PaJob *j = arg;
+    vmaInvalidateAllocation(vk_ctx()->vma, pa_alloc, (VkDeviceSize)j->at * 8, (VkDeviceSize)j->n * 8);
+    uint32_t u = 0;
+    for (uint32_t i = 0; i < j->n; i++) u += pa_map[(j->at + i) * 2 + 1] == 0;
+    __atomic_fetch_add(&pa_copied, j->n, __ATOMIC_RELAXED);
+    if (u) {
+        __atomic_fetch_add(&pa_unavail, u, __ATOMIC_RELAXED), __atomic_fetch_add(&pa_runs, 1, __ATOMIC_RELAXED);
+        static uint64_t told;   // the completion thread alone
+        if (++told <= 40 || told % 200 == 0)
+            rt_log("vk: predicate copy of frame %llu: %u of its %u queries not available yet at the copy, their draws ran "
+                   "(%llu such copies so far)", (unsigned long long)j->frame, u, j->n, (unsigned long long)told);
+    }
+    free(j);
+}
+
+static void pa_copy(VkExec *ex, uint32_t q, uint32_t n) {   // replay: right after the predicate copy of queries q..q+n-1
+    if (!pa_ready() || !n || n > PA_N) return;
+    if (pa_next % PA_N + n > PA_N) pa_next += PA_N - pa_next % PA_N;
+    uint32_t at = pa_next % PA_N;
+    PaJob *j = malloc(sizeof *j);
+    if (!j) return;
+    pa_next += n;
+    vkCmdCopyQueryPoolResults(ex->cb, oq_pool, q, n, pa_buf, (VkDeviceSize)at * 8, 8, VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+    ex->recorded++;
+    uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    *j = (PaJob){at, n, f};
+    vk_completion_add_result(ex->fence, pa_check, j);
+    static uint64_t lastf;   // the copies checked since the last line (done submissions), every 300 frames
+    if (f / 300 != lastf / 300) {
+        uint64_t pc = __atomic_exchange_n(&pa_copied, 0, __ATOMIC_RELAXED);
+        uint64_t pu = __atomic_exchange_n(&pa_unavail, 0, __ATOMIC_RELAXED);
+        uint64_t pr = __atomic_exchange_n(&pa_runs, 0, __ATOMIC_RELAXED);
+        if (lastf)
+            rt_log("perf: frame %llu: predicate copies: %llu queries copied, %llu not available yet at the copy (their "
+                   "draws ran) in %llu copies", (unsigned long long)f, (unsigned long long)pc, (unsigned long long)pu,
+                   (unsigned long long)pr);
+        lastf = f;
+    }
 }
 
 static void pred_flush(VkExec *ex) {
@@ -1337,14 +1644,8 @@ static void pred_flush(VkExec *ex) {
     // NVIDIA losses (AMD's "No fault detected"; the last pass started, its end mark never written: this copy sits
     // between the two, vk_exec.c vk_exec_pass_end), right after draws the replay left out or held for pipelines being
     // built. The full barrier after the fill orders every query of the pass before the copy, so a query that ended is
-    // available to it without the wait.
-    static int pred_wait = -1;
-    if (pred_wait < 0) {
-        const char *pw = cfg_get("REKARINA_PRED_WAIT");
-        pred_wait = pw && *pw ? atoi(pw) != 0 : hw_pol.pred_wait;
-        rt_log("vk: predicate copies %s (REKARINA_PRED_WAIT)", pred_wait ? "wait for their queries"
-               : "do not wait for their queries: an unavailable one counts as visible");
-    }
+    // available to it without the wait. (pred_wait is set with the query ring, oq_ready.)
+    if (pred_wait < 0) pred_wait_init();
     for (int i = 0, j; i < npcq; i = j) {
         for (j = i + 1; j < npcq && pcq[j].q == pcq[j - 1].q + 1 && pcq[j].off == pcq[j - 1].off + 4; j++) {}
         if (!pred_wait) {
@@ -1355,7 +1656,9 @@ static void pred_flush(VkExec *ex) {
         vkCmdCopyQueryPoolResults(ex->cb, oq_pool, pcq[i].q, (uint32_t)(j - i), pred_buf, pcq[i].off, 4,
                                   pred_wait ? VK_QUERY_RESULT_WAIT_BIT : 0);
         ex->recorded++;
+        pa_copy(ex, pcq[i].q, (uint32_t)(j - i));   // DEBUG-PREDAVAIL
     }
+    if (npjq) pred_or_run(ex);
     for (int i = 0; i < npcq; i++) {
         unsigned k = pcq[i].pi;
         if (pending[k].seq == pcq[i].seq) pending[k].pred = PRED_READY;
@@ -1381,7 +1684,12 @@ static void pred_note(VkExec *ex, unsigned k, int exact) {
         else pending[k].pred = PRED_ZERO + 1;   // DEBUG-OQLOG: marks it for cond_enabled_ (rendered as unknown)
         return;
     }
-    if (oq_last_n != 1) return;
+    if (oq_last_n > 1) {
+        if (!pred_or_queue(k)) return;   // why stays 3: unknown
+        pending[k].why = 0;
+        if (!ex->in_pass) pred_flush(ex);
+        return;
+    }
     pending[k].pred_off = (pred_next++ % PRED_N) * 4;
     pending[k].pred = PRED_QUEUED;
     if (npcq == cpcq) {
@@ -1539,9 +1847,17 @@ static int cond_enabled(VkExec *ex, const p_render_cond *c) {
     }
     if (rt_trace & RT_TRACE_PERF) {   // decisions by kind, logged every 300 frames: gpu, zero, unknown, memory true/false
         static uint64_t n[5], lastf;
+        // The averages hide a cause that comes in bursts: a bright fog for a frame every few seconds was 0.0 a frame
+        // over 300 frames. So the frames with an unknown condition and the most in one frame are kept too.
+        static uint64_t uf_frame;
+        static uint32_t uf_n, uf_most, uf_frames;
         int kind = ex->gpu_cond ? 0 : !strcmp(why, "zero") ? 1 : !strcmp(why, "unknown") ? 2 : r ? 3 : 4;
         n[kind]++;
         uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+        if (kind == 2) {
+            if (uf_frame != f) uf_frame = f, uf_n = 0, uf_frames++;
+            if (++uf_n > uf_most) uf_most = uf_n;
+        }
         if (f / 300 != lastf / 300 && f) {
             double fr = f > lastf ? (double)(f - lastf) : 1.0;
             rt_log("perf: frame %llu: render conditions per frame: gpu %.1f, known zero %.1f, unknown (rendered) %.1f, "
@@ -1549,9 +1865,18 @@ static int cond_enabled(VkExec *ex, const p_render_cond *c) {
                    "%.1f, y!=0 x-done %.1f, y-pending %.1f", (unsigned long long)f, n[0] / fr, n[1] / fr, n[2] / fr, n[3] / fr,
                    n[4] / fr, mem_class[0] / fr, mem_class[1] / fr, mem_class[2] / fr, mem_class[3] / fr, mem_class[4] / fr);
             rt_log("perf: frame %llu: unknown conditions per frame by cause: predicate missing %.1f, not exact %.1f, lost draw "
-                   "%.1f, several queries %.1f, no buffer %.1f, y pending %.1f, y not zero %.1f, no index %.1f",
+                   "%.1f, several queries %.1f, no buffer %.1f, y pending %.1f, y not zero %.1f, no index %.1f; frames "
+                   "with one %u, the most in a frame %u; counts of several queries made exact %llu (%llu queries), left "
+                   "unknown %llu; chunk draws left out of a count: slots left unbegun %llu, after their query began "
+                   "%llu, after a pass restart %llu",
                    (unsigned long long)f, unk_why[0] / fr, unk_why[1] / fr, unk_why[2] / fr, unk_why[3] / fr, unk_why[4] / fr,
-                   unk_why[5] / fr, unk_why[6] / fr, unk_why[7] / fr);
+                   unk_why[5] / fr, unk_why[6] / fr, unk_why[7] / fr, uf_frames, uf_most, (unsigned long long)por_counts,
+                   (unsigned long long)por_queries, (unsigned long long)por_left,
+                   (unsigned long long)__atomic_exchange_n(&ow_unbegun, 0, __ATOMIC_RELAXED),
+                   (unsigned long long)__atomic_exchange_n(&ow_partial, 0, __ATOMIC_RELAXED),
+                   (unsigned long long)__atomic_exchange_n(&ow_cut, 0, __ATOMIC_RELAXED));
+            uf_frames = uf_most = 0;
+            por_counts = por_queries = por_left = 0;
             memset(unk_why, 0, sizeof unk_why);
             memset(n, 0, sizeof n);
             memset(mem_class, 0, sizeof mem_class);

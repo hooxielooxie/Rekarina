@@ -49,6 +49,9 @@
 // The item choice held open with R in play (a carousel turned by the d-pad): a screen with a focused button, yet play
 // goes on under it and the mouse stays the camera's.
 #define ITEM_CHOICE_VTABLE (MOD_MAIN_BASE + 0x4bed430ull)
+// The tabbed menu opened from play with MINUS (the key items, the quests and the map; L and R turn its tabs): the
+// object that comes with it, whose screens show no focused button (oot_pause_turn_ms takes it while it takes pad input).
+#define TABS_VTABLE (MOD_MAIN_BASE + 0x4be8aa0ull)
 // The ocarina's list of songs, shown while ZL is held with the ocarina out (13 buttons in an arc; the screen comes with
 // the ocarina and takes the focus with ZL): taken as a menu, it released the pointer, mouse buttons stop counting while
 // the pointer is free (input.c poll_merged), so the right button's ZL let go and the list closed at once; Z held it
@@ -213,19 +216,37 @@ static uint64_t guest_call3(Cpu *c, uint64_t fn, uint64_t a0, uint64_t a1, uint6
 // The menu in front: of the screens updated in the last 100 ms that have a focused button shown (or lost it under
 // 0.5 s ago: a list between two rows), the one first seen last (a dialog over the screen that opened it). Whether a
 // screen has a focused button is looked at every sixth update (each look reads its list).
-typedef struct { uint64_t screen, vt, first, seen, lost; int focus; unsigned n; } Seen;
+typedef struct { uint64_t screen, vt, first, seen, lost; int focus, input; unsigned n; } Seen;   // input: its focus
+                                                                                                 // manager is set
 static Seen seen[24];
 static PlatMutex seen_lock = PLAT_MUTEX_INIT;
 static volatile uint64_t g_front, g_front_ns;   // the front menu screen and plat_now_ns of its last update
 static volatile int32_t g_active;               // oot_menu_mouse_poll: the pointer is the menu's now
 static volatile int32_t g_wheel;                // wheel notches the poll took for the menu, not yet used
 static volatile uint64_t g_pause_ns;            // plat_now_ns of the pause screen's last update with a focused button
+static volatile uint64_t g_tabs_ns;             // plat_now_ns of the tabbed menu's last update taking pad input
 
 // vk_texture.c (the eviction sweeps): 1 while the pause screen is shown (updated in the last quarter second with a
 // focused button: the test the front screen takes, so a pause screen object that is only kept is not counted).
 int oot_pause_shown(void) {
     uint64_t at = __atomic_load_n(&g_pause_ns, __ATOMIC_RELAXED);
     return at && plat_now_ns() - at < 250000000ull;
+}
+// Milliseconds since that update, -1 before the first (resolution.c fov_gate takes a tighter window than the sweeps).
+int oot_pause_age_ms(void) {
+    uint64_t at = __atomic_load_n(&g_pause_ns, __ATOMIC_RELAXED);
+    return at ? (int)((plat_now_ns() - at) / 1000000ull) : -1;
+}
+
+// vk_dlaa.c: milliseconds since L or R was pressed while the pause screen or the tabbed menu was shown (its page
+// turns: the next page slides or fades in over the frames after the press), -1 before the first. The tabbed menu counts
+// while its object takes pad input (its focus manager set): it has no focused button, and a closed menu's object may be
+// kept and updated, where R is the shield. Taken from the pad read (oot_menu_mouse_poll), the mouse's clicks and wheel
+// included, so it is known from the press on, not some updates later from the focus.
+static volatile uint64_t g_turn_ns;
+int oot_pause_turn_ms(void) {
+    uint64_t at = __atomic_load_n(&g_turn_ns, __ATOMIC_RELAXED);
+    return at ? (int)((plat_now_ns() - at) / 1000000ull) : -1;
 }
 
 static Seen *seen_of(uint64_t screen, uint64_t now) {
@@ -296,6 +317,8 @@ static void menu_update(Cpu *c) {
     plat_mutex_lock(&seen_lock);
     Seen *me = seen_of(screen, now);
     me->seen = now;
+    me->input = rd64(rd64(screen + 32) + 96) != 0;
+    if (me->vt == TABS_VTABLE && me->input) __atomic_store_n(&g_tabs_ns, now, __ATOMIC_RELAXED);
     if (me->n++ % 6 == 0) {
         int had = me->focus;
         me->focus = me->vt != ITEM_CHOICE_VTABLE && me->vt != SONG_LIST_VTABLE && rd64(rd64(screen + 32) + 96) &&
@@ -429,6 +452,27 @@ int oot_menu_mouse_poll(uint64_t *buttons) {
         else i++;
     }
     plat_mutex_unlock(&tap_lock);
+    static uint64_t lr_was;   // the game's thread alone
+    uint64_t lr = *buttons & (1ull << B_L | 1ull << B_R);
+    if (lr & ~lr_was) {
+        int tabs = now - __atomic_load_n(&g_tabs_ns, __ATOMIC_RELAXED) < 250000000ull;
+        if (oot_pause_shown() == 1 || tabs) __atomic_store_n(&g_turn_ns, now, __ATOMIC_RELAXED);
+        if (log_on()) {   // the screens updated in the last 100 ms, to tell which object a menu that turns pages is
+            char line[1200];
+            int k = snprintf(line, sizeof line, "menu mouse: %s pressed (%s): screens updated now:",
+                             (lr & ~lr_was & 1ull << B_L) ? "L" : "R",
+                             oot_pause_shown() == 1 ? "the pause screen" : tabs ? "the tabbed menu" : "no page turn");
+            plat_mutex_lock(&seen_lock);
+            for (int i = 0; i < 24 && k < (int)sizeof line - 40; i++)
+                if (seen[i].screen && now - seen[i].seen < 100000000ull)
+                    k += snprintf(line + k, sizeof line - k, " main+%#llx%s%s",
+                                  (unsigned long long)(seen[i].vt - MOD_MAIN_BASE), seen[i].input ? " input" : "",
+                                  seen[i].focus ? " focus" : "");
+            plat_mutex_unlock(&seen_lock);
+            rt_log("%s", line);
+        }
+    }
+    lr_was = lr;
     return on;
 }
 
@@ -442,4 +486,6 @@ int oot_menu_mouse_poll(uint64_t *buttons) {
     return 0;
 }
 int oot_pause_shown(void) { return -1; }
+int oot_pause_age_ms(void) { return -1; }
+int oot_pause_turn_ms(void) { return -1; }
 #endif

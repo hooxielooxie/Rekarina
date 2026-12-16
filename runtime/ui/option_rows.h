@@ -52,6 +52,11 @@ void opt_focus_first(void);
 // The values of a setting read at start are shown to pick from, or were in the last frame: B and Esc close that list, not
 // the menu, and L / R stay on the page.
 bool opt_pick_open(void);
+// The confirmations over the menu (the pick list, Restart, Reset, the benchmark's) centre each line in the width of the
+// widest: at the start of a line, opt_center moves the cursor so an item w wide sits in the middle of width; opt_center_text
+// draws a line of text so, in col when col.w > 0, else in the text colour.
+void opt_center(float w, float width);
+void opt_center_text(const char *s, float width, ImVec4 col = ImVec4(0, 0, 0, 0));
 // The row of key (or button id) takes the cursor, scrolled into view, when it is next drawn.
 void opt_focus_key(const char *key);
 // The key of the row the cursor is on in this frame's page (as opt_focus_key takes it), "" when none is.
@@ -82,6 +87,9 @@ bool opt_choice_list(const char *key, UiTextId label, const char *const *values,
 // A row that runs an action: true on A or a click. id: unique on the page and not a setting ("##copy_info"); value:
 // shown on the right ("" none).
 bool opt_button(const char *id, UiTextId label, UiTextId desc, const char *value = "");
+// A setting read at start was changed in this menu and differs from the value the game started with.
+bool opt_restart_pending(void);
+void opt_restart_track(const char *key);   // a change of key about to be made (its start value kept)
 // A row whose label, value, note (under the value) and description are text, not catalog ids: a mod's folder name.
 // Returns 2 (A / click), -1 / +1 (left / right), 3 / 4 (move up / down: the top / left face buttons, Ctrl+Up /
 // Ctrl+Down, the drawn arrows; movable rows only) or 0.

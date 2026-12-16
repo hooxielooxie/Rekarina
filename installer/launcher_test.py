@@ -786,6 +786,31 @@ class StageTest(Sandbox):
         update.cleanup(root)
         self.assertTrue((root / 'update-staging' / 'new').is_dir())                # a ready update survives a cleanup
 
+    def test_prune_setups(self):
+        home = self.dir / 'Rekarina'
+        game = home / 'game'
+        (game / 'build-cache').mkdir(parents=True)
+
+        def setup(name, version, marked=True):
+            d = home / 'setup' / name
+            (d / 'installer').mkdir(parents=True)
+            (d / 'VERSION').write_text(version + '\n', encoding='utf-8')
+            if marked:
+                (d / 'unpacked.txt').write_text('the built-in unpacker\n', encoding='utf-8')
+            return d
+
+        root = setup('2.0.10', '2.0.10')
+        setup('2.0.8', '2.0.8')
+        setup('2.0.5', '2.0.5')
+        setup('2.0.11-rc.1', '2.0.11-rc.1')                 # newer than the running one: stays
+        setup('copied', '1.0.0', marked=False)              # not unpacked by Rekarina.exe: stays
+        (game / 'build-cache' / 'rebuild.txt').write_text(
+            '\n'.join([str(home / 'setup' / '2.0.5' / 'python' / 'pythonw.exe'), '-c', 'x', str(home / 'setup' / '2.0.5')])
+            + '\n', encoding='utf-8')                       # the game's mod rebuild still names 2.0.5: stays
+        self.assertEqual(update.prune_setups(root, game), ['2.0.8'])
+        self.assertEqual(sorted(p.name for p in (home / 'setup').iterdir()), ['2.0.10', '2.0.11-rc.1', '2.0.5', 'copied'])
+        self.assertEqual(update.prune_setups(self.dir / 'elsewhere', game), [])   # not run from a setup folder
+
     def test_flat_archive(self):
         root, path, version = self.stage(release_zip('1.0.1', top=''))
         self.assertEqual((update.stage(path, root, version) / 'VERSION').read_text().strip(), '1.0.1')
@@ -987,6 +1012,41 @@ class VersionsTest(SiteSandbox):
             update.install_version(entry, root)
         self.assertEqual(e.exception.id, 'update.bad_archive')
         self.assertEqual((update.staged_version(root), update.kept_version()), ('', ''))
+
+
+class PortableTest(Sandbox):
+    """A portable Rekarina (update.portable_home): portable.txt in its folder keeps the launcher's state there."""
+
+    def setUp(self):
+        super().setUp()
+        self.root_was = update.net.ROOT
+
+    def tearDown(self):
+        update.net.ROOT = self.root_was
+        super().tearDown()
+
+    def test_the_usual_install_keeps_its_state_in_the_application_data(self):
+        update.net.ROOT = self.dir / 'home' / 'setup' / '2.0.11'
+        update.net.ROOT.mkdir(parents=True)
+        self.assertIsNone(update.portable_home())
+        self.assertEqual(update.state_dir(), self.dir / 'appdata' / 'Rekarina')
+
+    def test_portable_txt_beside_rekarina_exe_keeps_the_state_in_its_folder(self):
+        home = self.dir / 'home'
+        update.net.ROOT = home / 'setup' / '2.0.11'
+        update.net.ROOT.mkdir(parents=True)
+        (home / update.PORTABLE).write_text('', encoding='ascii')
+        self.assertEqual(update.portable_home(), home)
+        self.assertEqual(update.state_dir(), home / 'state')
+        self.assertTrue(update.set_launcher_state(channel='test'))
+        self.assertTrue((home / 'state' / 'launcher.json').is_file())
+        self.assertFalse((self.dir / 'appdata' / 'Rekarina' / 'launcher.json').exists())
+
+    def test_portable_txt_in_an_unpacked_release_folder(self):
+        update.net.ROOT = self.dir / 'Rekarina-2.0.11'
+        update.net.ROOT.mkdir()
+        (update.net.ROOT / update.PORTABLE).write_text('', encoding='ascii')
+        self.assertEqual(update.state_dir(), update.net.ROOT / 'state')
 
 
 class ChannelTest(SiteSandbox):

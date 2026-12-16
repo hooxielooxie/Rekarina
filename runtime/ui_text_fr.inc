@@ -289,6 +289,8 @@
     [UI_MENU_RESTART] = "Redémarrer maintenant",
     [UI_MENU_RESTART_DESC] = "Ferme le jeu et le relance avec les nouvelles icônes. La progression depuis votre dernière "
                              "sauvegarde est perdue.",
+    [UI_MENU_RESTART_SETTINGS_DESC] = "Ferme le jeu et le relance pour appliquer les réglages modifiés qui demandent "
+                                      "un redémarrage. La progression depuis la dernière sauvegarde est perdue.",
     [UI_MENU_RESTART_CONFIRM] = "Redémarrer le jeu maintenant ? La progression depuis votre dernière sauvegarde sera perdue.",
     [UI_MENU_RESTART_YES] = "Redémarrer",
     [UI_MENU_RESTART_SAVING] = "Sauvegarde en cours : le redémarrage sera possible dans un instant.",
@@ -324,6 +326,10 @@
     [UI_MENU_GROUP_VIBRATION] = "Vibration",
     [UI_MENU_GROUP_MOUSE_KEYS] = "Souris et clavier",
     [UI_MENU_LSTICK_DEADZONE] = "Zone morte du stick gauche", [UI_MENU_RSTICK_DEADZONE] = "Zone morte du stick droit",
+    [UI_MENU_PAD_INVERT_X] = "Inverser l'axe horizontal de la caméra",
+    [UI_MENU_PAD_INVERT_X_DESC] = "Inverse la gauche et la droite du stick droit de la manette, pour la caméra et pour viser. Seulement la manette : la souris a sa propre ligne.",
+    [UI_MENU_PAD_INVERT_Y] = "Inverser l'axe vertical de la caméra",
+    [UI_MENU_PAD_INVERT_Y_DESC] = "Inverse le haut et le bas du stick droit de la manette, pour la caméra et pour viser. Seulement la manette : la souris a sa propre ligne.",
     [UI_MENU_STICK_DEADZONE_DESC] = "La distance dont un stick de manette doit bouger avant que le jeu le perçoive. Augmentez-la si le personnage ou la caméra bouge tout seul : lâchez le stick, lisez « stick actuel » et réglez la zone morte quelques pour cent au-dessus.",
     [UI_MENU_STICK_DEADZONE_NOW] = "stick actuel : %.0f %%",
     [UI_MENU_MOUSE_MODE] = "Caméra à la souris",

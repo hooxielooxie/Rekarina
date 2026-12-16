@@ -57,6 +57,7 @@ typedef struct HwPolicy {
     uint8_t mesh_gpl;                // mesh pipelines from stage libraries (REKARINA_MESH_GPL)
     uint8_t cache_fresh;             // a pipeline cache written new from the entry step may skip loading the old
     uint8_t warm_no_app_cache;       // the entry step's variants go into the driver's cache only
+    uint8_t gmem_cache_off;          // kernels' global memory loads without the range cache (REKARINA_GMEM_CACHE)
     uint16_t cache_reset_mb;         // pipeline-cache.bin over this starts empty once (0: never)
     // draws, memory, textures (vk_exec_draw.c, vk_exec_xfer.c, vk_memory.c, vk_texture.c)
     uint8_t pred_wait;               // predicate copies wait for their queries (REKARINA_PRED_WAIT)

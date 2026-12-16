@@ -56,6 +56,13 @@
 #define HOST_BARRIER_PASS (RT_PATCH_PAGE + 0xc70)
 #define HOST_BARRIER_OR (RT_PATCH_PAGE + 0xc60)
 #define HOST_BARRIER_SLEEP (RT_PATCH_PAGE + 0xc50)
+#define HOST_SOUND_MODULE0 (RT_PATCH_PAGE + 0xc20)   // (0xc40 and 0xc30 are oot_options.c's)
+#define HOST_SOUND_MODULE1 (RT_PATCH_PAGE + 0xc10)
+#define HOST_SOUND_SYSTEM (RT_PATCH_PAGE + 0xc00)
+#define HOST_SOUND_SKIP (RT_PATCH_PAGE + 0xbf0)
+#define HOST_SOUND_SYSTEM_TAIL (RT_PATCH_PAGE + 0xbd0)
+#define HOST_STOP_QUEUE_ADD (RT_PATCH_PAGE + 0xbe0)
+#define HOST_CAMERA_FOLLOW (RT_PATCH_PAGE + 0xbc0)
 
 #define VFR_SLOT (MOD_MAIN_BASE + 0x4c7e890)   // -> the VFR manager -> its time object, +0x10 the step in 60 Hz frames
 
@@ -147,7 +154,7 @@ static int game_bool_set(uint32_t hash, int value) {
             uint64_t at = vals + (uint64_t)(kv[1] < count ? kv[1] : 0) * 0x18 + 0x16;
             uint8_t v = (uint8_t)(value != 0);
             if (!plat_mem_readable(at, 1)) return 0;
-            memcpy((void *)(uintptr_t)at, &v, 1);
+            rk_gmemcpy(at, &v, 1);
             return 1;
         }
         i = i + 1 >= slots ? 0 : i + 1;
@@ -178,7 +185,7 @@ static void day_clock(Cpu *c) {
     }
     if (day.hold >= 0) {
         uint32_t t = (uint32_t)day.hold;
-        memcpy((void *)(uintptr_t)(c->x[19] + 0x28), &t, 4);
+        rk_gmemcpy((c->x[19] + 0x28), &t, 4);
         int night = day.hold >= 18 * 3600 || day.hold < 6 * 3600, evening = day.hold >= 18 * 3600;
         int a = game_bool_set(0x804aec99u, night), b = game_bool_set(0x8592aa82u, evening);
         if (day.flags_said != 1 + a + 2 * b) {
@@ -213,7 +220,8 @@ static struct {
     uint8_t held, given;   // the flags seen on frames the gate held the job; those handed to the update's current run
     struct { int set; long long runs; } cue[2];   // each playback's last read of its note flag
     long long frames, ran, cues, cleared;         // for the log
-    int seen[5];
+    long long waited, skipped;                    // set soundheld, for the log: held frames, module updates left out
+    int seen[7];
     uint64_t next;
 } snd = {.run = 1};
 
@@ -244,6 +252,14 @@ static int sound_every_frame(void) {
     return m;
 }
 
+// Set soundheld: on a frame the gate held, phase 0 calls only the one-frame cues' module, and the music manager waits
+// for the next whole step as when the job is held (sound_module).
+static int sound_held_on(void) {
+    static int set = -2;
+    if (set == -2) set = rt_patch_set("soundheld");
+    return rt_patch_enabled(set);
+}
+
 // main+0x41531c, the job's head after its prologue: w2 the phase. Writes w2 = 3 (a phase the job does not have: it
 // returns through its epilogue at main+0x4155fc) on a frame the job does not run.
 static void sound_gate(Cpu *c) {
@@ -267,17 +283,21 @@ static void sound_gate(Cpu *c) {
     }
     int every = sound_every_frame() == 1 || (sound_every_frame() == 2 && phase == 2) ||
                 (sound_every_frame() == 3 && phase == 1) || (sound_every_frame() == 4 && phase == 0);
-    if (!run && !every && snd.flags_at) snd.held |= *(const volatile uint8_t *)(uintptr_t)snd.flags_at;   // what the update would read now
+    // (phase 0 on a held frame with set soundheld: it runs, but the music manager does not, so its flags are kept too)
+    int waits = !run && (!every || (phase == 0 && sound_held_on()));
+    if (waits && snd.flags_at) snd.held |= *(const volatile uint8_t *)(uintptr_t)snd.flags_at;   // what the update would read now
     int due = phase == 0 && log_due(&snd.next);
+    long long waited = 0, skipped = 0;
     if (due) {
-        frames = snd.frames, ran = snd.ran, cues = snd.cues, cleared = snd.cleared;
-        snd.frames = snd.ran = snd.cues = snd.cleared = 0;
+        frames = snd.frames, ran = snd.ran, cues = snd.cues, cleared = snd.cleared, waited = snd.waited, skipped = snd.skipped;
+        snd.frames = snd.ran = snd.cues = snd.cleared = snd.waited = snd.skipped = 0;
     }
     plat_mutex_unlock(&sound_lock);
     if (!run && !every) c->x[2] = 3;
     if (due)
         rt_log("oot fps: the sound job ran %lld of %lld frames (step %.3f); a song's note flag read again before the "
-               "job ran: %lld of %lld reads", ran, frames, step, cleared, cues);
+               "job ran: %lld of %lld reads; the sound system's update waited on %lld frames, %lld module updates left "
+               "out", ran, frames, step, cleared, cues, waited, skipped);
 }
 
 // main+0x415334 after ldr s0, [x8, #0x10] (the step phase 0 hands to the sound engine): writes s0 = 1 while the step
@@ -343,6 +363,118 @@ static void song_cue0(Cpu *c) {
 static void song_cue1(Cpu *c) {
     first_run(&snd.seen[4], "a melody's note flag is read once a note (set soundjob)");
     song_cue(c, 1);
+}
+
+// ---- set soundheld: a frame the gate held runs only the one-frame cues' module (recomp/patches-oot-v111.txt)
+
+#define SOUND_CUE_VTABLE (MOD_MAIN_BASE + 0x4bd6cb0)   // the one-frame cues' module: its vt+0x30 is main+0xaa6780
+
+// Phase 0 runs on this frame though the gate held it (set soundjob, REKARINA_SOUND_JOB=5 or 2). snd.run is written by
+// phase 0's gate alone, on the thread that goes on to these sites.
+static int sound_frame_held(void) {
+    return !__atomic_load_n(&snd.run, __ATOMIC_RELAXED);
+}
+
+// Called in place of a module's update that waits for the next whole step: returns at once.
+static void sound_skip(Cpu *c) {
+    (void)c;
+}
+
+// main+0x41589c and main+0x4158d0, in place of the loops' ldr xN, [xN, #slot] (xN the module's vtable, x0 the module):
+// writes xN, the update the loop's blr calls, sound_skip on a held frame for every module but the cues'.
+static void sound_module(Cpu *c, int reg, uint64_t slot) {
+    uint64_t vt = c->x[reg];
+    if (vt != SOUND_CUE_VTABLE && sound_frame_held()) {
+        c->x[reg] = HOST_SOUND_SKIP;
+        plat_mutex_lock(&sound_lock);
+        snd.skipped++;
+        plat_mutex_unlock(&sound_lock);
+        return;
+    }
+    c->x[reg] = *(const uint64_t *)(uintptr_t)(vt + slot);
+}
+static void sound_module0(Cpu *c) {
+    first_run(&snd.seen[5], "a held frame calls only the one-frame cues' module (set soundheld)");
+    sound_module(c, 9, 0x28);
+}
+static void sound_module1(Cpu *c) {
+    sound_module(c, 8, 0x30);
+}
+
+// main+0x4158e4 in place of ldr x8, [x20], before the sound system's update: does that load and writes x22 = 1 on a held
+// frame, which the cbnz x22 after the update's call takes to the epilogue (the engine's calls and the third module loop
+// wait for the next whole step). The update runs, its timed part held by sound_system_tail.
+static void sound_system(Cpu *c) {
+    first_run(&snd.seen[6], "a held frame runs the sound system's queued commands, its timed part waits for the next whole step (set soundheld)");
+    c->x[8] = *(const uint64_t *)(uintptr_t)c->x[20];
+    int held = sound_frame_held();
+    c->x[22] = (uint64_t)held;
+    if (held) {
+        plat_mutex_lock(&sound_lock);
+        snd.waited++;
+        plat_mutex_unlock(&sound_lock);
+    }
+}
+
+#define SOUND_SYSTEM_SLOT (MOD_MAIN_BASE + 0x4c80c38)   // phase 0's adrp x11 and ldr x11, [x11, #0xc38]: the slot's address
+
+// main+0x10fbc4 in the sound system's update (main+0x10f9c0, the system in x19), in place of ldr x8, [x19, #0x88], after
+// the commands queued for it were carried out and its lock released; the site after it is cbnz x10 in place of
+// ldr x9, [x19, #0x80]. On a held frame, for the sound system that phase 0 updates (the same function updates the
+// effects' system too), x10 = 1 takes that cbnz to the epilogue's first load (main+0x10fc50) and x8 = the call count
+// (+0x998) - 1, which the epilogue's add and store bring back: the flush, the engine's two calls and the count's step
+// wait for the next whole step. Otherwise the two loads, and x10 = 0.
+static void sound_system_tail(Cpu *c) {
+    uint64_t sys = c->x[19];
+    uint64_t slot = *(const uint64_t *)(uintptr_t)SOUND_SYSTEM_SLOT;
+    if (sound_frame_held() && slot && sys == *(const uint64_t *)(uintptr_t)slot) {
+        c->x[8] = (uint32_t)(*(const uint32_t *)(uintptr_t)(sys + 0x998) - 1u);
+        c->x[10] = 1;
+        return;
+    }
+    c->x[8] = *(const uint64_t *)(uintptr_t)(sys + 0x88);
+    c->x[9] = *(const uint64_t *)(uintptr_t)(sys + 0x80);
+    c->x[10] = 0;
+}
+
+// ---- set soundqueue: the sound stop queue's adder under the queue's own mutex (recomp/patches-oot-v111.txt)
+
+#define STOP_QUEUE_ADD (MOD_MAIN_BASE + 0x33116a0)        // the adder: x0 the queue's module, x1 and x2 the sound
+#define OS_LOCK_MUTEX (MOD_MAIN_BASE + 0x3c42460)         // main's stubs of nn::os::LockMutex, UnlockMutex, TryLockMutex
+#define OS_UNLOCK_MUTEX (MOD_MAIN_BASE + 0x3c42470)
+#define OS_TRY_LOCK_MUTEX (MOD_MAIN_BASE + 0x3c42c70)
+#define OS_CS_MINE_SLOT (MOD_SDK_BASE + 0xe91848)          // sdk's import slot of InternalCriticalSection::IsLockedByCurrentThread
+
+static struct { long long adds, waits; int seen; } squeue;
+
+// In place of the tail call b main+0x33116a0 at main+0x3357068 (x30 the caller's return address): locks the module's
+// mutex (+0x30) as the queue's update and its other users do, runs the adder, unlocks. The SDK's LockMutex enters the
+// mutex's critical section (+0x18) unless the mutex is recursive and already this thread's, so a thread that holds it
+// (no path is known) runs the adder without a second lock rather than waiting on itself.
+static void stop_queue_add(Cpu *c) {
+    first_run(&squeue.seen, "the sound stop queue's adder takes the queue's mutex (set soundqueue)");
+    uint64_t q = c->x[0], a1 = c->x[1], a2 = c->x[2], m = q + 0x30;
+    uint64_t mine_fn = *(const uint64_t *)(uintptr_t)OS_CS_MINE_SLOT;
+    int mine = mine_fn && (rt_call(c, mine_fn, 1, m + 0x18) & 1);
+    int waited = 0;
+    if (!mine && !(rt_call(c, OS_TRY_LOCK_MUTEX, 1, m) & 1)) {
+        waited = 1;   // another thread holds it: the overlap that ran unguarded before
+        rt_call(c, OS_LOCK_MUTEX, 1, m);
+    }
+    uint64_t r = rt_call(c, STOP_QUEUE_ADD, 3, q, a1, a2);
+    if (!mine) rt_call(c, OS_UNLOCK_MUTEX, 1, m);
+    c->x[0] = r;
+    if (waited) {
+        plat_mutex_lock(&sound_lock);
+        long long n = ++squeue.waits, adds = squeue.adds + 1;
+        plat_mutex_unlock(&sound_lock);
+        if (n == 1 || n == 10 || n == 100 || n % 1000 == 0)
+            rt_log("oot fps: the sound stop queue's adder waited for another thread's hold of the queue %lld times "
+                   "(%lld adds; set soundqueue)", n, adds);
+    }
+    plat_mutex_lock(&sound_lock);
+    squeue.adds++;
+    plat_mutex_unlock(&sound_lock);
 }
 
 // ---- set horsejump
@@ -431,6 +563,39 @@ static void companion_turn(Cpu *c) {
                take(&comp.calls), step);
 }
 
+// ---- set camfollow
+
+// main+0x62740c after fsqrt s0, s0: the follow camera's update has the horizontal distance the hero moved since its last
+// update in s0, before dividing it by its parameter (s4) into the target of the speed it turns behind the hero by.
+// Writes s0: the distance over the step while the step is under 1 (a 60 fps frame's move, so the camera centres at the
+// speed it has at 60 fps), else the game's. The log gives the calls a 20 s window divided and the step last seen.
+// DEBUG-CAMTRACE: REKARINA_CAMFOLLOW_TRACE=1 logs each call (the step, the distance, the camera's yaw at x19 +0x1a4 and
+// its turn speed at +0x1bc), 2 the same with the game's distance kept: a test of the turn rate at 60 and above.
+static struct { int seen, trace; uint64_t next, t0; long long calls, short_, lines; } follow = {.trace = -1};
+static void camera_follow(Cpu *c) {
+    first_run(&follow.seen, "the follow camera turns behind a running hero as fast as at 60 fps (set camfollow)");
+    float dist = vget(c, 0), step = frame_step();
+    int s = short_frame(step) && isfinite(dist) && dist > 0.0f;
+    if (__builtin_expect(follow.trace != 0, 0)) {   // DEBUG-CAMTRACE
+        if (follow.trace < 0) {   // the number itself: rt_knob reads "2" as 1
+            const char *e = cfg_get("REKARINA_CAMFOLLOW_TRACE");
+            follow.trace = e && *e ? atoi(e) : 0;
+        }
+        if (follow.trace == 2) s = 0;
+        if (follow.trace && follow.lines++ < 6000) {
+            uint64_t now = plat_now_ns();
+            if (!follow.t0) follow.t0 = now;
+            rt_log("camfollow: t %.1f ms step %.3f dist %.5f yaw %.5f speed %.5f%s", (now - follow.t0) / 1e6, step, dist,
+                   gf(c->x[19] + 0x1a4), gf(c->x[19] + 0x1bc), s ? " divided" : "");
+        }
+    }
+    if (s) vset(c, 0, dist / step);
+    count(&follow.calls, 1), count(&follow.short_, s);
+    if (log_due(&follow.next))
+        rt_log("oot fps: follow camera: %lld of %lld moves taken as a 60 fps frame's (step %.3f)", take(&follow.short_),
+               take(&follow.calls), step);
+}
+
 // ---- set barrierwait
 
 // The game's parallel-for job (main+0x798a0, run by the main thread and the job workers over one job block P) takes its
@@ -459,7 +624,7 @@ static __thread uint32_t bw_note;    // its slot's generation then
 static struct {
     int seen[3];
     uint64_t next;
-    long long woke, timed, moved, plain, ors, wakes;
+    long long woke, timed, moved, plain, ors, wakes, spun_early, spun_full;
 } bw;
 // The ORs: main offset, the instruction (ldset Ws, Wt, [Xn]) and the mask's offset in P.
 static const struct { uint32_t at, word, off; } bw_ors[] = {
@@ -472,9 +637,11 @@ static uint32_t *bw_gen(uint64_t p) { return &bw_slot[(uint32_t)(p >> 6 ^ p >> 1
 
 static void bw_log(void) {
     if (log_due(&bw.next))
-        rt_log("oot fps: barrier: in 20 s %lld waits woken by an OR, %lld for the whole 1 ms, %lld sleeps the game's way "
-               "after a pass in which a mask moved, %lld without a pass noted; %lld ORs, %lld wakes",
-               take(&bw.woke), take(&bw.timed), take(&bw.moved), take(&bw.plain), take(&bw.ors), take(&bw.wakes));
+        rt_log("oot fps: barrier: in 20 s %lld waits woken by an OR, %lld for the whole 1 ms, %lld spins ended by an OR, "
+               "%lld spins of the whole sleep, %lld sleeps the game's way after a pass in which a mask moved, %lld without "
+               "a pass noted; %lld ORs, %lld wakes",
+               take(&bw.woke), take(&bw.timed), take(&bw.spun_early), take(&bw.spun_full), take(&bw.moved),
+               take(&bw.plain), take(&bw.ors), take(&bw.wakes));
 }
 
 // main+0x79a00 in place of ldrsw x8, [x24, #0x30] (x24 P): performs the load and notes P and its slot's generation.
@@ -507,10 +674,34 @@ static void barrier_or(Cpu *c) {
 // on pauses the spin sees a mask move sooner than a woken thread. Measured 2026-12-04 (scratch/n39/bw.sh, the Market's
 // camera turn at 1080p): four cores 64.0 against 63.6 fps, 1 % low 47.1 against 46.0 (ABBA); sixteen logical
 // processors 93.5 against 94.6, 1 % low 66.7 against 67.8 (one pair).
+// Where short sleeps spin, the game's sleep spins as before but watches the generation (kernel.c kern_sleep_watch): it
+// ends at the OR instead of running its whole 20 us. On the dev PC's sixteen logical processors the asynchronous
+// replay's critical path (scratch/n55/crit_hops.py, the field, 2026-12-09) held 33 such sleeps a frame, 20.2 us each:
+// 0.76 ms of a 12.8 ms frame. REKARINA_BARRIER_SPIN_WATCH=0: the whole sleep, as before.
 static void barrier_sleep(Cpu *c) {
     first_run(&bw.seen[1], "a job barrier waited for a mask to move (set barrierwait)");
     uint64_t p = c->x[24], ask = c->x[0];
-    if (!kern_sleep_yields()) p = 0;
+    if (!kern_sleep_yields()) {
+        static int watch = -1;
+        if (watch < 0) watch = rt_knob("BARRIER_SPIN_WATCH", "1") != 0;
+        if (watch && p && p == bw_block) {
+            uint32_t *g = bw_gen(p), note = bw_note;
+            bw_block = 0;
+            if (__atomic_load_n(g, __ATOMIC_SEQ_CST) == note) {
+                kern_sleep_watch(g, note);
+                kern_svc(c, 0x0B);   // SleepThread(x0), ended early by a moved generation
+                kern_sleep_watch(NULL, 0);
+                count(__atomic_load_n(g, __ATOMIC_SEQ_CST) != note ? &bw.spun_early : &bw.spun_full, 1);
+                bw_log();
+                return;
+            }
+            count(&bw.moved, 1);
+            bw_log();
+            kern_svc(c, 0x0B);
+            return;
+        }
+        p = 0;
+    }
     if (p && p == bw_block) {
         uint32_t *g = bw_gen(p), note = bw_note;
         bw_block = 0;
@@ -629,7 +820,7 @@ static void loop_pose(Cpu *c) {
     uint64_t at = c->x[22];
     uint32_t time = (uint32_t)c->v[0];
     if (loop_fraction(frame_step()) && loop_is_pose(gf(at + 4), gf(at + 8))) time = g32(at + 4), count(&loops.poses, 1);
-    memcpy((void *)(uintptr_t)at, &time, 4);
+    rk_gmemcpy(at, &time, 4);
     if (log_due(&loops.next))
         rt_log("oot fps: loops of one frame: %lld steps made whole, %lld poses drawn at their start in 20 s",
                take(&loops.steps), take(&loops.poses));
@@ -739,7 +930,7 @@ static void drive_target(uint64_t ctl, uint64_t body) {
     plat_mutex_unlock(&drive_lock);
     count(&drive_n.calls, 1);
     if (!memcmp(game, target, 12)) return;
-    memcpy((void *)(uintptr_t)(ctl + 0x3c), target, 12);
+    rk_gmemcpy((ctl + 0x3c), target, 12);
     count(&drive_n.carried, 1);
     drive_n.last = sqrtf((target[0] - game[0]) * (target[0] - game[0]) + (target[1] - game[1]) * (target[1] - game[1]) +
                          (target[2] - game[2]) * (target[2] - game[2]));
@@ -807,7 +998,7 @@ static void set_velocity(Cpu *c) {
     plat_mutex_unlock(&takeoff_lock);
     if (!next || !short_frame(step0) || !(vy0 > 0.5f && vy0 < 1000.0f) || !(fabsf(vy) <= 0.1f * vy0)) return;
     float speed = vy + vy0 * (1.0f - step0) / step;
-    memcpy((void *)(uintptr_t)(v + 4), &speed, 4);
+    rk_gmemcpy((v + 4), &speed, 4);
     count(&takeoff_n.lifts, 1);
     takeoff_n.cm = 100.0f * (speed - vy) * step / 60.0f;
     if (log_due(&takeoff_n.next))
@@ -992,8 +1183,8 @@ static void dof_scale(Cpu *c) {
         uint32_t sw = (uint32_t)(rw * share * s), sh = (uint32_t)(rh * share * s);
         if (sw > w && sh > h && sw <= 8192 && sh <= 8192) {
             nw = sw, nh = sh;
-            memcpy((void *)(uintptr_t)at, &nw, 4);
-            memcpy((void *)(uintptr_t)(at + 4), &nh, 4);
+            rk_gmemcpy(at, &nw, 4);
+            rk_gmemcpy((at + 4), &nh, 4);
         }
     }
     if (said >= 32) return;
@@ -1126,7 +1317,7 @@ static int sheet_ready(uint64_t text) {
                 rt_log("prompt glyphs: text %#llx: sheet %u mapped at %#llx for a build through bit 7 (%llu texels; the "
                        "holder's own address %#llx)", (unsigned long long)text, k, (unsigned long long)cpu,
                        (unsigned long long)size, (unsigned long long)(g64(g64(s + 0xe0) + 8) + g64(s + 0xe8)));
-            memcpy((void *)(uintptr_t)(s + 0xf0), &cpu, 8);
+            rk_gmemcpy((s + 0xf0), &cpu, 8);
         }
         vk_guest_written(cpu, size);
         any = 1;
@@ -1197,7 +1388,7 @@ static int glyph_pending_draw(uint64_t text) {
         plat_mutex_unlock(&glyph_lock);
         if (ask && sheet_ready(text)) {   // sheet_ready takes glyph_lock itself
             f = g32(text + 0x180) | 0x80;
-            memcpy((void *)(uintptr_t)(text + 0x180), &f, 4);
+            rk_gmemcpy((text + 0x180), &f, 4);
             return 1;
         }
         return 0;
@@ -1296,9 +1487,9 @@ static int sheet_request(uint64_t text, uint32_t *target, uint64_t *hash) {
         uint64_t cpu, size;
         if (!sheet_at(text, t, &cpu, &size)) continue;
         *target = t, *hash = sheet_hash(cpu, size);
-        memcpy((void *)(uintptr_t)(text + 0xa0), &before, 4);
+        rk_gmemcpy((text + 0xa0), &before, 4);
         w |= 0x100000;
-        memcpy((void *)(uintptr_t)st, &w, 4);
+        rk_gmemcpy(st, &w, 4);
         return 1;
     }
     return 0;
@@ -1606,7 +1797,7 @@ static int prompt_glyphs_pass(uint64_t text, uint32_t gen) {
                     if (plat_mem_read(text + 0x38, &dp, 8) && dp && !(dp & 7) && plat_mem_read(dp + 8ull * p, &drec, 8) && drec)
                         drec += 0xe0ull * i;
                 }
-                memcpy((void *)(uintptr_t)(at + 0x1c), mk, 8);
+                rk_gmemcpy((at + 0x1c), mk, 8);
                 if (++*count <= 4 && glyph_fixed < 32)
                     rt_log("prompt glyphs: text %#llx character %u U+%04X (size %.1f): drawn by character, its size marked "
                            "for this change%s", (unsigned long long)text, p * 1024 + i, cp, fs,
@@ -1619,7 +1810,7 @@ static int prompt_glyphs_pass(uint64_t text, uint32_t gen) {
                     drec += 0xe0ull * i;
             }
             uint16_t v = (uint16_t)now;
-            memcpy((void *)(uintptr_t)(at + glyph_at), &v, 2);
+            rk_gmemcpy((at + glyph_at), &v, 2);
             if (++*count <= 4 && glyph_fixed < 32)
                 rt_log("prompt glyphs: text %#llx character %u U+%04X (size %.1f): glyph %u -> %u%s", (unsigned long long)text,
                        p * 1024 + i, cp, fs, glyph, now, large && !forced ? ", built when the game builds it" : forced ? ", rebuilt with its sheet" : "");
@@ -1646,7 +1837,7 @@ static int prompt_glyphs_pass(uint64_t text, uint32_t gen) {
         }
     }
     plat_mutex_unlock(&glyph_lock);
-    memcpy((void *)(uintptr_t)(text + 0x180), &f, 4);
+    rk_gmemcpy((text + 0x180), &f, 4);
     return 1;
 }
 
@@ -1769,10 +1960,17 @@ __attribute__((constructor)) static void oot_fps_register(void) {
     rt_register_host(HOST_MUSIC_FLAGS, music_flags);
     rt_register_host(HOST_SONG_CUE0, song_cue0);
     rt_register_host(HOST_SONG_CUE1, song_cue1);
+    rt_register_host(HOST_SOUND_MODULE0, sound_module0);
+    rt_register_host(HOST_SOUND_MODULE1, sound_module1);
+    rt_register_host(HOST_SOUND_SYSTEM, sound_system);
+    rt_register_host(HOST_SOUND_SKIP, sound_skip);
+    rt_register_host(HOST_SOUND_SYSTEM_TAIL, sound_system_tail);
+    rt_register_host(HOST_STOP_QUEUE_ADD, stop_queue_add);
     rt_register_host(HOST_HORSE_JUMP, horse_jump);
     rt_register_host(HOST_FLOOR_CARRY, floor_carry);
     rt_register_host(HOST_STEER_RATE, steer_rate);
     rt_register_host(HOST_COMPANION_TURN, companion_turn);
+    rt_register_host(HOST_CAMERA_FOLLOW, camera_follow);
     rt_register_host(HOST_BARRIER_PASS, barrier_pass);
     rt_register_host(HOST_BARRIER_OR, barrier_or);
     rt_register_host(HOST_BARRIER_SLEEP, barrier_sleep);

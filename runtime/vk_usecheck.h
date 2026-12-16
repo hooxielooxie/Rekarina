@@ -23,6 +23,10 @@ void vk_uc_deferred(uint64_t image, uint64_t tl, uint64_t seq, const void *site)
 // reuses handles, and a swapchain made again once took the handle of a texture destroyed 30 s before: every present's
 // barrier and blit into it was then logged as STALE (the 4 GB tour of 2.0.0-rc.24, after a 7.8 s stall at a map change).
 void vk_uc_adopt(uint64_t image);
+// DEBUG-HANDLECHECK: an owner pins the handles of its long-lived images, views and samplers (pin 1) and unpins them
+// right before it destroys them itself (pin 0); a pinned handle destroyed by anyone is logged with the call site (a
+// second destruction elsewhere of a handle the driver gave the owner meanwhile).
+void vk_uc_pin(uint64_t handle, int pin);
 // REKARINA_USE_CHECK=2: the check's self-test (vk_exec.c, at the start of each submission the replay records into cb).
 void vk_uc_selftest(VkCommandBuffer cb);
 
@@ -38,6 +42,8 @@ void uc_vkDestroyImageView(VkDevice d, VkImageView v, const VkAllocationCallback
 VkResult uc_vkQueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFence f);
 VkResult uc_vkQueueSubmit2(VkQueue q, uint32_t n, const VkSubmitInfo2 *si, VkFence f);
 VkResult uc_vkCreateSemaphore(VkDevice d, const VkSemaphoreCreateInfo *ci, const VkAllocationCallbacks *a, VkSemaphore *out);
+VkResult uc_vkCreateSampler(VkDevice d, const VkSamplerCreateInfo *ci, const VkAllocationCallbacks *a, VkSampler *out);
+void uc_vkDestroySampler(VkDevice d, VkSampler s, const VkAllocationCallbacks *a);
 
 #ifndef VK_UC_IMPL
 #define vkCreateImage uc_vkCreateImage
@@ -49,4 +55,6 @@ VkResult uc_vkCreateSemaphore(VkDevice d, const VkSemaphoreCreateInfo *ci, const
 #define vkQueueSubmit uc_vkQueueSubmit
 #define vkQueueSubmit2 uc_vkQueueSubmit2
 #define vkCreateSemaphore uc_vkCreateSemaphore
+#define vkCreateSampler uc_vkCreateSampler
+#define vkDestroySampler uc_vkDestroySampler
 #endif

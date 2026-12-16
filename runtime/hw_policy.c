@@ -21,6 +21,11 @@ static int navi21_23(uint32_t device) {
     return 0;
 }
 
+// Turing (GeForce GTX 16 and RTX 20, TITAN RTX, Quadro RTX and T series, Tesla T4): its PCI device ids, TU102 to
+// TU106 and TU117 from 0x1e00 to 0x1fff, TU116 from 0x2180 to 0x21ff. Volta and Pascal end below 0x1e00, Ampere
+// begins at 0x2200.
+static int turing(uint32_t device) { return (device >= 0x1e00 && device <= 0x1fff) || (device >= 0x2180 && device <= 0x21ff); }
+
 // RDNA 4 (RX 9060 to 9070 XT, Radeon AI PRO R9700): RADV names those chips by their GFX level ("AMD Radeon RX 9070 XT
 // (RADV GFX1201)") where older ones keep a code name (NAVI33, PHOENIX, VANGOGH); the Navi 48 and 44 ids as well, for a
 // Mesa that names them otherwise.
@@ -70,6 +75,12 @@ void hw_policy_decide(const HwFacts *f, HwPolicy *p) {
     p->cache_fresh = p->nvidia;                // vk_pipeline.c: only NVIDIA's own disk cache holds what was skipped
     p->warm_no_app_cache = p->nvidia;          // vk_pipeline.c: the entry step's variants in the driver's cache only
     p->cache_reset_mb = p->amd ? 768 : 0;      // vk_pipeline.c: AMD's driver stops at about 850 MiB of cache file
+    // vk_pipeline.c gmem_cache_mode: the range cache of the kernels' global memory loads halved the light-grid kernel
+    // on an RTX 5070 and saved ~7 % of it on an RTX 3080 Ti, but on a GTX 1650 the kernel took longer with it: 0.92-1.05
+    // ms a dispatch against 0.64-0.71 without (medians of four benchmark runs, a tester's, 2.0.11-rc.18; the whole runs
+    // came out within a frame of each other). Turing compiles that kernel to 167 registers already, and the cache's
+    // state adds to them.
+    p->gmem_cache_off = p->nvidia && turing(f->device);
 
     // draws, memory, textures
     p->pred_wait = 0;                          // vk_exec_xfer.c pred_flush: an unavailable query counts as visible, on
@@ -102,11 +113,11 @@ size_t hw_policy_line(const HwPolicy *p, char *out, size_t n) {
         "nvidia=%u amd=%u intel=%u amd_prop=%u amd_sc=%u amd_llpc=%u mesa=%u intel_win=%u intel_legacy=%u rtx=%u rtx_fg=%u "
         "gpl=%u coop_khr_allowed=%u fsr4_exts=%u feedback_layout=%u nonuniform=%u mesh_whole=%u gather_bias=%u "
         "async_compute=%u dyn_vertex=%u dyn_a2c=%u mesh_noopt=%u mesh_gpl=%u cache_fresh=%u warm_no_app_cache=%u "
-        "cache_reset_mb=%u pred_wait=%u foliage_shadow_off=%u shadow_noclamp=%u mesh_task_cond=%u mesh_task_emu=%u color_tail_refused=%u "
+        "gmem_cache_off=%u cache_reset_mb=%u pred_wait=%u foliage_shadow_off=%u shadow_noclamp=%u mesh_task_cond=%u mesh_task_emu=%u color_tail_refused=%u "
         "mirror_sparse=%u import_grace_s=%u",
         p->nvidia, p->amd, p->intel, p->amd_prop, p->amd_sc, p->amd_llpc, p->mesa, p->intel_win, p->intel_legacy, p->rtx,
         p->rtx_fg, p->gpl, p->coop_khr_allowed, p->fsr4_exts, p->feedback_layout, p->nonuniform, p->mesh_whole,
         p->gather_bias, p->async_compute, p->dyn_vertex, p->dyn_a2c, p->mesh_noopt, p->mesh_gpl, p->cache_fresh,
-        p->warm_no_app_cache, p->cache_reset_mb, p->pred_wait, p->foliage_shadow_off, p->shadow_noclamp,
+        p->warm_no_app_cache, p->gmem_cache_off, p->cache_reset_mb, p->pred_wait, p->foliage_shadow_off, p->shadow_noclamp,
         p->mesh_task_cond, p->mesh_task_emu, p->color_tail_refused, p->mirror_sparse, p->import_grace_s);
 }

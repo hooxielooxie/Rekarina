@@ -80,6 +80,9 @@ def descendants(table, pid):
     return found
 
 
+BUSY_EXIT = 4      # installer/oot.py EXIT['busy']
+BUSY_WAIT = 30.0   # seconds a job that found another run at the work waits before it tries again (ShaderJob.busy)
+
 PREPARATION_ARGS = ('--warm-libraries', '--warm-shaders', '--prepare-shaders', '--prepare-textures', '--scan-textures')
 
 
@@ -132,6 +135,15 @@ def preparations_running(exe, table=None):
         if path and os.path.normcase(os.path.abspath(path)) == want and any(a in args for a in PREPARATION_ARGS):
             found.append(pid)
     return sorted(found)
+
+
+def games_played(name, ignore_below=None, table=None):
+    """games_running without the preparation runs of any launcher (PREPARATION_ARGS on their command line): another
+    launcher window's background work runs the game's exe too, and two windows open on one folder took each other's
+    for a game and stopped their own, again and again (a tester's log, 2026-12-09: five starts within 20 s)."""
+    table = process_table() if table is None else table
+    return [p for p in games_running(name, ignore_below, table)
+            if not any(a in _process_path_and_args(p)[1] for a in PREPARATION_ARGS)]
 
 
 def kill_pids(pids, table=None):
@@ -239,6 +251,7 @@ class ShaderJob:
         self.reset_counts()
         self.error = None      # the setup's error id when it failed
         self.paused = False    # the player's Pause: until the next start of the launcher
+        self.busy_until = None  # another launcher window has the folder's background work: no start before this
 
     def reset_counts(self):
         self.phase = self.done = self.total = None
@@ -263,6 +276,8 @@ class ShaderJob:
     def start(self):
         """Run the setup as a child. False when one is running or the job is over (done, or failed: not retried by itself)."""
         if self.state in ('running', 'stopping', 'done', 'failed') or self.paused:
+            return False
+        if self.busy_until is not None and self.clock() < self.busy_until:
             return False
         self.reset_counts()
         self.error = None
@@ -327,6 +342,9 @@ class ShaderJob:
                 self.error = e.get('id', 'internal')
                 self.error_params = e.get('params', {})
                 changed = True
+            elif kind == 'end' and e.get('result') == 'busy' or kind == '_exit' and e.get('code') == BUSY_EXIT:
+                self.busy()
+                changed = True
             elif kind == 'end':
                 self.state = 'done' if e.get('result') == 'ok' else 'failed'
                 changed = True
@@ -334,6 +352,13 @@ class ShaderJob:
                 if self.state == 'running':
                     self.state = 'done' if e.get('code') == 0 else 'failed'
                     changed = True
+
+    def busy(self):
+        """The child found the folder's background work in another run's hands (installer/oot.py background_lock, exit
+        code BUSY_EXIT): the job waits, neither done nor failed, and starts again after BUSY_WAIT seconds at the
+        earliest, when that run may have ended."""
+        self.state = 'idle'
+        self.busy_until = self.clock() + BUSY_WAIT
 
     def stop(self):
         """End the child (the stopper, else its whole tree at once) and wait for it. The job can start again (start():

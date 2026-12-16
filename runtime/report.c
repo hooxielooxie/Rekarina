@@ -389,7 +389,7 @@ int report_make(char *path, size_t n) {
                 if (cut) {
                     *cut = 0;
                     static const char *const beside[] = {"shader-prepared.bin", "pipeline-keys.bin",
-                                                         "shader-warm-done.bin"};
+                                                         "shader-warm-done.bin", "shader-warm-done.form"};
                     for (size_t i = 0; i < sizeof beside / sizeof *beside; i++) add_cache(&t, pd, beside[i]);
                 }
             }
@@ -602,6 +602,14 @@ int report_last_run_lost_device(void) {
     return lost_device > 0;
 }
 
+// Whether a log's text b holds a GPU hang the GPU did not come out of: a "vk: GPU hang" line with no "vk: GPU went on"
+// after the last one (vk_device.c vk_gpu_hang_over). A stall that ended is no lost device.
+static int hang_unresolved(const char *b) {
+    const char *last = NULL;
+    for (const char *s = strstr(b, "vk: GPU hang"); s; s = strstr(s + 1, "vk: GPU hang")) last = s;
+    return last && !strstr(last, "vk: GPU went on");
+}
+
 // Whether the log at path says its run's graphics device was lost (the last 256 KiB of it).
 static int log_says_lost(const char *path) {
     PlatFile *f = plat_file_open(path);
@@ -617,7 +625,7 @@ static int log_says_lost(const char *path) {
             b[got] = 0;
             for (int64_t i = 0; i < got; i++) if (!b[i]) b[i] = ' ';
             lost = strstr(b, "vk: device lost") != NULL || strstr(b, "the device is lost") != NULL || strstr(b, "failed (-4") != NULL ||
-                   strstr(b, "vk: GPU hang") != NULL;
+                   hang_unresolved(b);
         }
     }
     free(b);
@@ -659,9 +667,9 @@ int report_last_run_failed(void) {
         if (got > 0) {
             b[got] = 0;
             for (int64_t i = 0; i < got; i++) if (!b[i]) b[i] = ' ';
-            known = strstr(b, "FATAL") != NULL || strstr(b, "vk: device lost") != NULL || strstr(b, "vk: GPU hang") != NULL;
+            known = strstr(b, "FATAL") != NULL || strstr(b, "vk: device lost") != NULL || hang_unresolved(b);
             lost_device = strstr(b, "vk: device lost") != NULL || strstr(b, "the device is lost") != NULL ||
-                          strstr(b, "failed (-4") != NULL || strstr(b, "vk: GPU hang") != NULL;
+                          strstr(b, "failed (-4") != NULL || hang_unresolved(b);
         }
     }
     free(b);

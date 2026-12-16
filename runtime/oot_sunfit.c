@@ -228,7 +228,7 @@ static float rdf(uint64_t a) {
     float v = 0;
     return plat_mem_read(a, &v, 4) ? v : NAN;
 }
-static void wrf(uint64_t a, float v) { memcpy((void *)(uintptr_t)a, &v, 4); }
+static void wrf(uint64_t a, float v) { rk_gmemcpy(a, &v, 4); }
 static float vget(const Cpu *c, int n) { float f; uint32_t b = (uint32_t)c->v[n]; memcpy(&f, &b, 4); return f; }
 static void vset(Cpu *c, int n, float f) { uint32_t b; memcpy(&b, &f, 4); c->v[n] = b; }   // a scalar write clears the rest
 

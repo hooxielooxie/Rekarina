@@ -1174,6 +1174,9 @@ void audio_mixer_render(AudioRenderer *r, double seconds) {
     output_push(m, out, frames);
 }
 
+// The same count for the SDK's nn::audio::GetActiveAudioDeviceChannelCountForOutput (ns2_host.c audio_channels).
+int audio_output_channels(void) { return output_channels(); }
+
 // ---- IAudioDevice: one output device, stereo or 5.1 (output_channels)
 static const char device_name[] = "AudioTvOutput";
 

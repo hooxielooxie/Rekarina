@@ -178,6 +178,8 @@ uint32_t gfx_shader_slot_mask(const GfxShader *s);                    // texture
 int gfx_shader_guess_refine(const GfxShader *s, int stage, const GfxShaderAnswers *a, GfxShaderAnswers *out);   // gfx_shader_guess.c
 uint32_t gfx_shader_inputs(const GfxShader *s, GfxShaderIo io[32]);    // Input Locations (VS attributes, FS varyings) as a mask
 uint32_t gfx_shader_outputs(const GfxShader *s, GfxShaderIo io[32]);
+uint32_t gfx_shader_np_inputs(const GfxShader *s);       // Input Locations read screen-linear (NoPerspective)
+int gfx_shader_writes_position(const GfxShader *s);      // 1: an Output variable is BuiltIn Position
 uint32_t gfx_shader_mvprev_banks(const GfxShader *s);   // a last-frame variant: the banks (bit n: cn) its position reads   // Output Locations (VS varyings, FS colour targets)
 void gfx_shader_local_size(const GfxShader *s, uint32_t local[3]);     // CS: the LocalSize execution mode; 1, 1, 1 otherwise
 int gfx_shader_mesh_prim(const GfxShader *s);              // MS: its output, 1 points, 2 lines, 3 triangles; 0 other
@@ -186,12 +188,18 @@ int gfx_shader_mesh_prim(const GfxShader *s);              // MS: its output, 1 
 // and sampler id (bits 20-31). The translator declares such an array from the pool (constant buffer 0, handle
 // 0x40000000) with the length its QueryTextureArrayLengthFromPool answer gave; gfx_shader.c moves the array to set
 // GFX_POOL_SET at the binding of its kind and widens it to the pool. Bit b of the mask: binding b used.
-enum { GFX_POOL_SET = 2, GFX_POOL_SAMP = 0, GFX_POOL_2D = 1, GFX_POOL_2D_ARRAY = 2, GFX_POOL_BINDINGS = 3 };
+enum { GFX_POOL_SET = 2, GFX_POOL_SAMP = 0, GFX_POOL_2D = 1, GFX_POOL_2D_ARRAY = 2, GFX_POOL_BINDINGS = 3,
+       GFX_POOL_FB = 3 };   // the read marks' storage buffer (REKARINA_POOL_FEEDBACK; gfx_shader.c patch_pool_feedback)
 #define GFX_POOL_TEXTURES 65536     // texture ids the set covers (OoT's texture pool: 33068 descriptors)
 #define GFX_POOL_SAMPLERS 4096      // sampler ids (NVN2's sampler id field: 12 bits)
 uint32_t gfx_shader_pool_mask(const GfxShader *s);          // GFX_POOL_* bindings the shader's SPIR-V uses; 0 none
 int gfx_shader_debug_mark(const GfxShader *s);   // DEBUG-UVDEBUG: 1 when the module was patched to write (u, v, alpha)
 int vk_tpool_available(void);                                 // vk_texpool.c: the device can hold the pool set
+int vk_tpool_feedback_on(void);                               // the set has the read marks' buffer (GFX_POOL_FB); 3: vertex stages too
+int vk_tpool_fb_read(int id, uint32_t copies);                // slot id read in the last copies: 1, 0; -1 the marks cannot say
+int vk_tpool_feedback_wanted(void);                           // the marks are asked for (the switch, else the card's size)
+void gfx_shader_pool_feedback_counts(int32_t out[5]);         // marked, readers left unmarked, too old; fragment early, late
+int gfx_shader_pf_early(const GfxShader *s);                  // the read marks gave the fragment module its early tests
 
 // ---- back end (gfx_null.c, vk_*.c). Called by the NVN front end (nvn_api_*.c, nvn_ext.c) on guest threads.
 typedef struct {

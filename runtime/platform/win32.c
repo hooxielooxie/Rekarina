@@ -561,6 +561,35 @@ uint32_t plat_cpu_usable(void) {
     return plat_cpu_count();
 }
 
+int plat_cpu_now(void) { return (int)GetCurrentProcessorNumber(); }
+
+// The process's affinity mask; 0 when it spans processor groups (GetProcessAffinityMask gives none then).
+uint64_t plat_process_mask(void) {
+    DWORD_PTR proc = 0, sys = 0;
+    return GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys) ? (uint64_t)proc : 0;
+}
+
+// kernel.c unstick_main: thread tid, which Windows has made ready but not run, gets the processors of mask; with cpu
+// 0 or more, but the one it went to sleep on (cpu) and its ideal processor, the two Windows tries first when it
+// readies a thread. A ready thread whose affinity loses its processor is readied again on another. Only a thread of
+// this process (a thread id can be reused). tid 0 asks whether this works here (1). Returns the affinity set, 0 when
+// none was.
+uint64_t plat_thread_unstick(uint32_t tid, int cpu, uint64_t mask) {
+    if (!tid) return 1;
+    HANDLE h = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, tid);
+    if (!h) return 0;
+    uint64_t ok = 0;
+    if (GetProcessIdOfThread(h) == GetCurrentProcessId()) {
+        uint64_t m = mask;
+        PROCESSOR_NUMBER pn;
+        if (cpu >= 0 && cpu < 64) m &= ~(1ull << cpu);
+        if (cpu >= 0 && GetThreadIdealProcessorEx(h, &pn) && pn.Group == 0 && pn.Number < 64) m &= ~(1ull << pn.Number);
+        ok = m && SetThreadAffinityMask(h, (DWORD_PTR)m) != 0 ? m : 0;
+    }
+    CloseHandle(h);
+    return ok;
+}
+
 uint64_t plat_thread_cycles(void) {
     ULONG64 c = 0;
     return QueryThreadCycleTime(GetCurrentThread(), &c) ? (uint64_t)c : 0;
@@ -586,7 +615,7 @@ int plat_heap_check(uint64_t *at, uint64_t *n) {
 void plat_thread_priority(int prio) { SetThreadPriority(GetCurrentThread(), prio); }
 void plat_process_priority(int level) {
     SetPriorityClass(GetCurrentProcess(), level >= 2 ? HIGH_PRIORITY_CLASS : level == 1 ? ABOVE_NORMAL_PRIORITY_CLASS
-                                                                                     : NORMAL_PRIORITY_CLASS);
+                                          : level < 0 ? BELOW_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS);
 }
 void plat_thread_set_priority(PlatThread *t, int prio) { SetThreadPriority(t->h, prio); }
 int plat_thread_priority_get(void) { return GetThreadPriority(GetCurrentThread()); }
@@ -1342,6 +1371,11 @@ int plat_mem_unback(uint64_t addr, uint64_t n, int (*release)(void *ctx), void *
     return 0;
 }
 
+int plat_mem_backed_any(uint64_t addr, uint64_t n) {
+    (void)addr, (void)n;
+    return 0;
+}
+
 // Adapted from LAS Recomp runtime/platform/windows.c:40-63 @ da35b83 (MIT, Copyright (c) 2026 Peiikai): GetWriteWatch
 // with the reset flag.
 uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset) {
@@ -1403,6 +1437,18 @@ static LONG CALLBACK access_veh(EXCEPTION_POINTERS *ep) {
     uint64_t rva = rip >= exe_lo && rip < exe_hi ? (uint64_t)(rip - exe_lo) : ~0ull;
     return access_hook((uint64_t)er->ExceptionInformation[1], (int)er->ExceptionInformation[0], rva)
                ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+}
+
+uint64_t plat_fault_caller_rva(void) {
+    void *f[48];
+    USHORT n = RtlCaptureStackBackTrace(1, 48, f, NULL);
+    const char *base = (const char *)GetModuleHandleW(NULL);
+    const IMAGE_NT_HEADERS64 *nt = (const void *)(base + ((const IMAGE_DOS_HEADER *)base)->e_lfanew);
+    uintptr_t size = nt->OptionalHeader.SizeOfImage;
+    USHORT i = 0;
+    while (i < n && (uintptr_t)f[i] - (uintptr_t)base < size) i++;    // the handler's own frames
+    while (i < n && (uintptr_t)f[i] - (uintptr_t)base >= size) i++;   // the dispatch and the faulting module
+    return i < n ? (uint64_t)((uintptr_t)f[i] - (uintptr_t)base) : ~0ull;
 }
 
 void plat_mem_access_hook(int (*fn)(uint64_t addr, int kind, uint64_t rva)) {
@@ -2100,6 +2146,48 @@ int plat_temp_dir(char *out, size_t cap) {
 
 uintptr_t plat_exe_base(void) { return (uintptr_t)GetModuleHandleW(NULL); }
 
+uintptr_t plat_code_func_start(uintptr_t addr) {
+    DWORD64 base = 0;
+    PRUNTIME_FUNCTION f = RtlLookupFunctionEntry((DWORD64)addr, &base, NULL);
+    return f ? (uintptr_t)(base + f->BeginAddress) : 0;
+}
+
+// The exception directory: one RUNTIME_FUNCTION per function with unwind information, sorted by start (the PE format
+// requires it), so a binary search finds the function holding an address. RtlLookupFunctionEntry does the same but may
+// take the loader's function table lock, which a stopped thread can hold.
+static const RUNTIME_FUNCTION *ct_rf;
+static size_t ct_n;
+static uintptr_t ct_base;
+
+size_t plat_code_table_init(void) {
+    if (ct_n) return ct_n;
+    uintptr_t b = (uintptr_t)GetModuleHandleW(NULL);
+    const IMAGE_DOS_HEADER *d = (const IMAGE_DOS_HEADER *)b;
+    if (!b || d->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    const IMAGE_NT_HEADERS64 *nt = (const IMAGE_NT_HEADERS64 *)(b + (uintptr_t)d->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+        nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXCEPTION)
+        return 0;
+    const IMAGE_DATA_DIRECTORY *dd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+    if (!dd->VirtualAddress || dd->Size < sizeof(RUNTIME_FUNCTION)) return 0;
+    ct_base = b;
+    ct_rf = (const RUNTIME_FUNCTION *)(b + dd->VirtualAddress);
+    ct_n = dd->Size / sizeof(RUNTIME_FUNCTION);
+    return ct_n;
+}
+
+uintptr_t plat_code_table_start(uintptr_t pc) {
+    if (!ct_n || pc < ct_base || pc - ct_base > 0xffffffffu) return 0;
+    DWORD r = (DWORD)(pc - ct_base);
+    size_t lo = 0, hi = ct_n;   // the first function that starts after pc
+    while (lo < hi) {
+        size_t m = lo + (hi - lo) / 2;
+        if (ct_rf[m].BeginAddress <= r) lo = m + 1;
+        else hi = m;
+    }
+    return lo && r < ct_rf[lo - 1].EndAddress ? ct_base + ct_rf[lo - 1].BeginAddress : 0;
+}
+
 int plat_module_of(uintptr_t addr, char *name, size_t cap, uintptr_t *base) {
     HMODULE m = NULL;
     wchar_t w[WPATH];
@@ -2196,7 +2284,9 @@ int plat_os_version(char *out, size_t cap) {
 }
 
 // Windows' "Hardware-accelerated GPU scheduling" (Settings > Display > Graphics). Two testers' stutter went away when
-// they turned it on (2026-11-27, and a GTX 1660 Ti on Windows 10 on 2026-12-05), and DLSS frame generation needs it.
+// they turned it on (2026-11-27, and a GTX 1660 Ti on Windows 10 on 2026-12-05), and DLSS frame generation needs it. A
+// GTX 1060 3GB went the other way (2026-12-07): with it on, a run lost the device and one crawled at 7 fps with the card
+// full; with it off, Windows paged the overflow and the game played. So the log names both and recommends neither.
 // The state in force comes from the display driver: D3DKMTQueryAdapterInfo's WDDM 2.7 caps (KMTQAITYPE_WDDM_2_7_CAPS,
 // 70: bit 0 the driver can schedule, bit 1 it does), from gdi32 by name, as the SDK's d3dkmthk.h is not in the
 // toolchain. The setting is the system's, so the first adapter that can schedule answers for all. The registry's
@@ -2245,8 +2335,9 @@ int plat_gpu_scheduling(void) {
 const char *plat_gpu_scheduling_words(void) {
     int hs = plat_gpu_scheduling();
     return hs > 0    ? ", hardware-accelerated GPU scheduling on"
-           : hs == 0 ? ", hardware-accelerated GPU scheduling OFF (Settings > System > Display > Graphics; stutter "
-                       "went away with it on for testers, and DLSS frame generation needs it)"
+           : hs == 0 ? ", hardware-accelerated GPU scheduling OFF (Settings > System > Display > Graphics; two testers' "
+                       "stutter went away with it on, a 3 GB card ran out of video memory more gently with it off; DLSS "
+                       "frame generation needs it)"
            : hs == -2 ? ", hardware-accelerated GPU scheduling not offered by the graphics driver"
                       : "";
 }
@@ -2628,6 +2719,75 @@ void plat_process_memory(uint64_t *resident, uint64_t *private_bytes) {
     *resident = *private_bytes = 0;
     if (K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pm, sizeof pm))
         *resident = pm.WorkingSetSize, *private_bytes = pm.PrivateUsage;
+}
+
+// The heaps keep what was freed committed: the process's commit did not move when the code park's first sweep freed
+// 1.1 to 1.7 GiB of SPIR-V (2.0.11-rc.42 logs, a 16 GB PC at 16.2 GB of commit after 35 minutes). HeapOptimizeResources
+// (Windows 8.1 and later), for every heap of the process when no heap is named, decommits their free pages, as
+// malloc_trim gives glibc's back on Linux (linux.c). A heap whose freed memory is used again commits it again.
+void plat_heap_trim(uint64_t *gave) {
+    uint64_t r0, p0, r1, p1;
+    plat_process_memory(&r0, &p0);
+    HEAP_OPTIMIZE_RESOURCES_INFORMATION oi = {.Version = HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, .Flags = 0};
+    HeapSetInformation(NULL, HeapOptimizeResources, &oi, sizeof oi);
+    plat_process_memory(&r1, &p1);
+    *gave = p0 > p1 ? p0 - p1 : 0;
+}
+
+void plat_heaps_committed(uint64_t *own, uint64_t *other, int *n_other) {
+    *own = *other = 0;
+    *n_other = 0;
+    HANDLE hs[256], mine = GetProcessHeap();
+    DWORD n = GetProcessHeaps(256, hs);
+    if (n > 256) n = 256;
+    for (DWORD i = 0; i < n; i++) {
+        HEAP_SUMMARY s = {.cb = sizeof s};
+        if (!HeapSummary(hs[i], 0, &s)) continue;
+        if (hs[i] == mine) *own += s.cbCommitted;
+        else *other += s.cbCommitted, ++*n_other;
+    }
+}
+
+static void top_put(uint64_t *base, uint64_t *bytes, uint32_t *regions, int cap, int *n, uint64_t b, uint64_t s,
+                    uint32_t r) {
+    int i = *n < cap ? (*n)++ : cap;   // the free slot at the end, or none
+    if (i == cap) {
+        if (!cap || s <= bytes[cap - 1]) return;
+        i = cap - 1;   // over the smallest
+    }
+    for (; i > 0 && bytes[i - 1] < s; i--) base[i] = base[i - 1], bytes[i] = bytes[i - 1], regions[i] = regions[i - 1];
+    base[i] = b, bytes[i] = s, regions[i] = r;
+}
+
+int plat_private_allocations(uint64_t *base, uint64_t *bytes, uint32_t *regions, int cap, uint64_t split,
+                             uint64_t *total, uint64_t *below, int *n_all) {
+    int n = 0;
+    *total = *below = 0, *n_all = 0;
+    uint64_t cb = 0, cs = 0;
+    uint32_t cr = 0;
+    MEMORY_BASIC_INFORMATION m;
+    uintptr_t at = 0;
+    while (VirtualQuery((void *)at, &m, sizeof m) == sizeof m) {
+        if (m.State == MEM_COMMIT && m.Type == MEM_PRIVATE) {
+            uint64_t ab = (uint64_t)(uintptr_t)m.AllocationBase;
+            if (cs && ab != cb) {
+                top_put(base, bytes, regions, cap, &n, cb, cs, cr);
+                *total += cs, ++*n_all;
+                if (cb < split) *below += cs;
+                cs = 0, cr = 0;
+            }
+            cb = ab, cs += m.RegionSize, cr++;
+        }
+        uintptr_t next = (uintptr_t)m.BaseAddress + m.RegionSize;
+        if (next <= at) break;
+        at = next;
+    }
+    if (cs) {
+        top_put(base, bytes, regions, cap, &n, cb, cs, cr);
+        *total += cs, ++*n_all;
+        if (cb < split) *below += cs;
+    }
+    return n;
 }
 
 // ---- child processes

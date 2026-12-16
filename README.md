@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="https://git.rekarina.dev/rekarina/rekarina/releases/latest"><img src="https://img.shields.io/gitea/v/release/rekarina/rekarina?gitea_url=https%3A%2F%2Fgit.rekarina.dev&label=release&color=d9951f" alt="Latest release"></a>
+  <a href="https://github.com/hooxielooxie/Rekarina/releases/latest"><img src="https://img.shields.io/github/v/release/hooxielooxie/Rekarina?label=release&color=d9951f" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-6f5a35" alt="GPL-3.0 license"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20%C2%B7%20Linux%20x64-6f5a35" alt="Windows 10 / 11 and Linux, x64">
 </p>
@@ -144,7 +144,7 @@ reports.
 
 ## Install
 
-1. Download **`Rekarina.exe`** from [Releases](https://git.rekarina.dev/rekarina/rekarina/releases/latest) and start it. It is the whole launcher in one
+1. Download **`Rekarina.exe`** from [Releases](https://github.com/hooxielooxie/Rekarina/releases/latest) and start it. It is the whole launcher in one
    file: at its first start it unpacks its tools (about a minute, once) and opens.
 2. Point it at the folder with your `.nup` dump and choose where the game goes.
 3. Press *Start*. The launcher checks the dump, recompiles the game's code, builds the executable, fetches the

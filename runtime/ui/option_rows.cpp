@@ -419,7 +419,28 @@ int opt_text_row(const char *id, const char *label, const char *value, const cha
 static uint64_t g_save_at;   // plat_now_ns deadline of the pending write; 0 none
 static bool g_save_logged;
 
+// Settings read at start that this menu changed, with the value this run started with (taken at the first change), so
+// "Restart now" shows while one differs and goes away when it is put back (opt_restart_pending, ui/menu.cpp).
+static struct { char key[56], start[72]; } g_restart[32];
+static int g_nrestart;
+void opt_restart_track(const char *key) {
+    const CfgMeta *m = cfg_meta(key);
+    if (!m || m->live) return;
+    for (int i = 0; i < g_nrestart; i++)
+        if (!strcmp(g_restart[i].key, key)) return;
+    if (g_nrestart == (int)(sizeof g_restart / sizeof g_restart[0])) return;
+    snprintf(g_restart[g_nrestart].key, sizeof g_restart[0].key, "%s", key);
+    snprintf(g_restart[g_nrestart].start, sizeof g_restart[0].start, "%s", cfg_value(key));
+    g_nrestart++;
+}
+bool opt_restart_pending(void) {
+    for (int i = 0; i < g_nrestart; i++)
+        if (strcmp(cfg_value(g_restart[i].key), g_restart[i].start)) return true;
+    return false;
+}
+
 static void apply(const char *key, const char *value) {
+    opt_restart_track(key);
     if (*value) {
         cfg_set(key, value);
     } else {   // the automatic choice: the key unset, its line removed from rekarina.ini
@@ -467,6 +488,20 @@ static void pick_ask(const char *key) {
 
 bool opt_pick_open(void) { return ImGui::GetFrameCount() - g_pick_frame <= 1; }
 
+// Centred from the line's start (WindowPadding when nothing is on the line yet). The width is worked out by the caller
+// from its own lines, not read from the window: an auto-resizing window has last frame's size, and the first frame would
+// be off (the owner saw the pick list's buttons on the left under a wider title, 2026-12-08).
+void opt_center(float w, float width) {
+    if (width > w) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (width - w) * 0.5f);
+}
+
+void opt_center_text(const char *s, float width, ImVec4 col) {
+    opt_center(ImGui::CalcTextSize(s).x, width);
+    if (col.w > 0) ImGui::PushStyleColor(ImGuiCol_Text, col);
+    ImGui::TextUnformatted(s);
+    if (col.w > 0) ImGui::PopStyleColor();
+}
+
 // key's list while it is open: the index picked this frame, else -1. cur: the value in effect, -1 none.
 static int pick_list(const char *key, const char *label, const char *const *names, int n, int cur) {
     if (!g_pick_key[0] || strcmp(g_pick_key, key)) return -1;
@@ -480,11 +515,8 @@ static int pick_list(const char *key, const char *label, const char *const *name
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     if (ImGui::BeginPopupModal("##pick", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize)) {
         g_pick_frame = ImGui::GetFrameCount();
-        ImGui::TextUnformatted(label);
-        ImGui::TextDisabled("%s", menu_text(UI_MENU_AFTER_RESTART));
-        ImGui::Spacing();
         const ImGuiStyle &st = ImGui::GetStyle();
-        const char *no = menu_text(UI_MENU_RESET_NO);
+        const char *no = menu_text(UI_MENU_RESET_NO), *note = menu_text(UI_MENU_AFTER_RESTART);
         float bw = ImGui::CalcTextSize(no).x;
         for (int i = 0; i < n; i++) bw = fmaxf(bw, ImGui::CalcTextSize(names[i]).x);
         bw += st.FramePadding.x * 4;
@@ -494,12 +526,19 @@ static int pick_list(const char *key, const char *label, const char *const *name
         rows = rows < 1 ? 1 : rows;
         int cols = (n + rows - 1) / rows;
         rows = (n + cols - 1) / cols;
+        // the title, the note, the columns and Cancel, each in the middle of the widest
+        float grid = cols * bw + (cols - 1) * st.ItemSpacing.x;
+        float width = fmaxf(grid, fmaxf(ImGui::CalcTextSize(label).x, ImGui::CalcTextSize(note).x));
+        opt_center_text(label, width);
+        opt_center_text(note, width, st.Colors[ImGuiCol_TextDisabled]);
+        ImGui::Spacing();
         const ImVec4 amber(0.85f, 0.58f, 0.12f, 1), amber_hot(0.93f, 0.66f, 0.18f, 1);
         for (int r = 0; r < rows; r++)
             for (int c = 0; c < cols; c++) {
                 int i = c * rows + r;   // down each column
                 if (i >= n) continue;
                 if (c) ImGui::SameLine();
+                else opt_center(grid, width);
                 ImGui::PushID(i);
                 if (i == cur) {
                     ImGui::PushStyleColor(ImGuiCol_Button, amber);
@@ -513,6 +552,7 @@ static int pick_list(const char *key, const char *label, const char *const *name
                 ImGui::PopID();
             }
         ImGui::Spacing();
+        opt_center(bw, width);
         bool close = ImGui::Button(no, ImVec2(bw, 0));
         if (cur < 0 && ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
         if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))

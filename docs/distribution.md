@@ -22,6 +22,13 @@ A release is five files:
 | `SHA256SUMS.sig` | The project key's Ed25519 signature over the bytes of `SHA256SUMS`, as 128 hex digits. |
 | `latest.json` | The release record the launcher reads from the site: version, notes, and the address, size and SHA-256 of each file. Its shape is GitHub's release record, so the launcher reads both with one reader. |
 
+The stable release on GitHub (`github.com/hooxielooxie/Rekarina`, where RecompLauncher's catalog takes its builds from)
+carries the first four, the Linux AppImage with `SHA256SUMS-linux`, and `Rekarina-<version>-windows-x64.zip`:
+`Rekarina.exe` as it is, `recomplauncher.json`, `LICENSE` and `THIRD_PARTY_NOTICES.md` at its top, the Windows build
+RecompLauncher installs. Its catalog reads `recomplauncher.json` only from a release archive, next to the program (or
+from an AppImage's root), never from a bare exe or from the repository (recomplauncher.com/sdk-files/guide.md, "Where
+the file goes"), and its picker ranks a file whose name says `windows` and `x64` and ends in `.zip` above the others.
+
 ## The site's layout
 
 The site is `https://rekarina.dev`: static files served by Cloudflare (Workers static assets), kept in
@@ -174,7 +181,7 @@ signature check with a local server.
 
 ## RecompLauncher
 
-RecompLauncher (recomplauncher.com) lists Rekarina and installs it from the releases on git.rekarina.dev. The
+RecompLauncher (recomplauncher.com) lists Rekarina and installs it from the releases on GitHub (hooxielooxie/Rekarina). The
 repository's `recomplauncher.json` tells it how (its schema: recomplauncher.com/schema/recomplauncher.json; its guide:
 github.com/elripalda/RecompLauncher, `docs/DEVELOPERS.md`), and the release tool puts the file at the root of the
 setup folder (`tools/make_rekarina_release.py` ROOT_FILES). The Windows zip holds that folder's files at its top, with
@@ -208,8 +215,10 @@ reads it. A file only in the repository is never read, and one inside the zip's 
 
 ## Source repository
 
-The sources' home is the project's own Forgejo at `https://git.rekarina.dev`, with GitHub as a push mirror; how
-the server is set up and run: [deploy/forgejo/README.md](../deploy/forgejo/README.md).
+The sources' home is GitHub, `https://github.com/hooxielooxie/Rekarina` (public since 2026-12-16): the public history
+(one commit per release), the `dev` branch for contributions, the releases with their files and the issues. Until
+2026-12-16 it was the project's own Forgejo at `https://git.rekarina.dev`; its releases and issues were copied over
+(issue texts with place and game names replaced). How that server was set up: [deploy/forgejo/README.md](../deploy/forgejo/README.md).
 
 ## Community links
 

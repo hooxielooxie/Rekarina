@@ -8,6 +8,7 @@
 
 #include "cfg.h"
 #include "flight.h"
+#include "fs.h"
 #include "gfx.h"
 #include "host.h"
 #include "pacelog.h"   // DEBUG-PACELOG
@@ -262,6 +263,27 @@ int rt_cache_cores(int who) {
     return plat_thread_cache_cores();
 }
 
+// REKARINA_FAST_CORES=2 (fast_cores = 2) on a processor with slower cores: the game's threads (kernel.c thread_main)
+// keep to the fast cores as well, not only the frame's two threads and the replay's chunk threads (fast_cores = 1). A
+// desktop chip with six fast and four slower cores (an i5-13400 with an RTX 3080 Ti, a player's rc.24 benchmark,
+// 2026-12-08) had about 200 frames a minute over 25 ms in every place with the game's own frame the cause and the
+// card at 9 ms; its main thread was on a slower core in 2-13 % of frames, the presenting thread in 16-30 %, and the
+// threads the main thread waits for (the game's job threads) wherever the system put them. A test value: which of the
+// two is better is for such a player's runs to say. 1 when this thread was placed.
+int rt_fast_cores_game(void) {
+    static volatile int on = -1;
+    int v = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
+    if (v < 0) {
+        const char *e = cfg_get("REKARINA_FAST_CORES");
+        uint32_t slow = 0;
+        plat_cpu_fast(&slow);
+        v = slow && e && atoi(e) >= 2;
+        if (__atomic_exchange_n(&on, v, __ATOMIC_ACQ_REL) < 0 && v)
+            rt_log("cpu: the game's threads keep to the fast cores too (REKARINA_FAST_CORES=2)");
+    }
+    return v ? plat_thread_fast_cores() : 0;
+}
+
 void perf_core_sample(int who) {   // who: 0 the game's main thread, 1 the presenting thread
     {   // the presenting thread once on the X3D cache's CCD (rt_cache_cores; the game's main thread is placed at its start)
         static volatile int placed;
@@ -350,6 +372,33 @@ static uint64_t summary_t0;   // start of the current period (0: not started)
 
 static const char *ft_clock_note(void);   // the frame clock (below)
 
+// The processor's speed at each 60 s line: a fixed chain of 50,000 dependent multiply-adds (about 50 us at 4 GHz), the
+// fastest of three tries, against the first line's. A laptop that lowers its clocks for heat or power shows a falling
+// share here while the game's own counters stay flat; a frame that grows slower with the share at 100 % is ours. A
+// player's RX 7700S laptop fell from 60 to 12 fps over 25 minutes in one spot, and its log could not tell the two apart
+// (2026-12-09). REKARINA_CPU_PROBE=0: no probe.
+static void ft_cpu_probe(void) {
+    static int on = -1;
+    static double first_us;
+    if (on < 0) on = rt_knob("CPU_PROBE", "1") != 0;
+    if (!on) return;
+    double best = 0;
+    for (int t = 0; t < 3; t++) {
+        uint64_t x = 0x9e3779b97f4a7c15ull + (uint64_t)t, t0 = plat_now_ns();
+        for (int i = 0; i < 50000; i++) {
+            x = x * 6364136223846793005ull + 1442695040888963407ull;
+            __asm__ volatile("" : "+r"(x));   // one dependent step at a time: no folding, no vectors
+        }
+        double us = (plat_now_ns() - t0) / 1e3;
+        __asm__ volatile("" : : "r"(x));   // the result is used: the chain stays
+        if (t == 0 || us < best) best = us;
+    }
+    if (best <= 0) return;
+    if (!first_us) first_us = best;
+    rt_log("frametime: processor speed %.0f %% of the first minute's (a fixed loop %.1f us, %.1f us then)",
+           100.0 * first_us / best, best, first_us);
+}
+
 static void ft_report(uint64_t now, const char *tag) {
     if (ft.frames && ft.sum) {
         uint64_t cut = (ft.frames + 99) / 100, acc = 0, low = 0;   // the slowest 1% of frames
@@ -360,6 +409,7 @@ static void ft_report(uint64_t now, const char *tag) {
         rt_log("frametime: %s: %llu frames in %.1f s, mean %.1f fps, 1%% low %.1f fps, over 25 ms %llu, 50 ms %llu, 100 ms %llu (%s)",
                tag, (unsigned long long)ft.frames, (now - ft.t0) / 1e9, ft.frames * 1e9 / ft.sum, low ? 1e9 / low : 0.0,
                (unsigned long long)ft.over25, (unsigned long long)ft.over50, (unsigned long long)ft.over100, ft_clock_note());
+        ft_cpu_probe();
         for (int i = 0; i < ft.nworst; i++) {
             const FtWorst *w = &ft.worst[i];
             rt_log("frametime:   worst frame %llu: %.1f ms; shader translation %.1f, pipeline build %.1f, texture upload %.1f (astc %.1f), replay %.1f, fence/present wait %.1f, pacing %.1f",
@@ -563,6 +613,39 @@ int rt_knob(const char *name, const char *def) {
     const char *e = cfg_get(key);
     if (!e || !*e) e = def;
     return !strcmp(e, "ab") ? 2 : strcmp(e, "0") != 0;
+}
+
+// rt_knob reads "2" as on (1), so the knob could not ask for the highest priority; this reads the number itself.
+// Unset, by the logical processors the process may use:
+// - 6 or fewer (four cores without SMT, as an i5-4690; six as an i5-9600K): 2, the highest. The game's six core
+//   threads alone fill such a processor, and the replay, which the frame waits for, and its one chunk thread were
+//   preempted for whole quanta (most long frames "cause replay", their submit mostly off the processor). The
+//   developer's 9700X held to four logical processors (one per core), the forest at 1080p uncapped, 0 1 2 2 1 0
+//   (2026-12-10): 53.0 / 54.7 fps and 659 / 465 frames over 25 ms at 0, 53.9 / 55.6 and 471 / 351 at 1, 56.5 / 58.2
+//   and 206 / 155 at 2 (99th percentile 34.9 / 31.1, 32.0 / 30.6, 27.6 / 26.3 ms). Held to six (one thread of six
+//   cores), 0 2 2 0: 75.9 / 70.9 fps, 66 / 84 frames over 25 ms and a 1 % low of 43.6 / 41.0 at 0 against 72.3 / 73.3,
+//   29 / 36 and 45.2 / 46.5 at 2, the long frames caused by the replay 22 / 28 against 7 / 8.
+// - 7 to 15: 0, the game's priority. The same tour on eight (four cores with both threads): 83.9 / 82.4 fps and 5 / 12
+//   frames over 25 ms at 0, 81.4 / 81.1 and 20 / 11 at 1, 82.4 / 79.0 and 10 / 24 at 2, the long frames "cause game":
+//   with room for the replay, processor time taken from the game's threads is what the frame waits for (a hot 6-core,
+//   12-thread laptop CPU: nearly every long frame "cause game", SinecKers 2.0.10).
+// - 16 or more: 1 (above normal). On the developer's 16 the slow joins of the parallel draw stretches (vk_exec.c
+//   DEBUG-PARSLOW) were a chunk thread preempted for a Windows quantum, 10 to 15 ms off the processor with under 1.3 ms
+//   of work: the tour twice each way gave 7 such joins at the game's priority against 1 above normal, and 58 frames
+//   over 25 ms against 48 (2026-12-06).
+int rt_submit_prio(void) {
+    static int sp = -1;
+    int v = __atomic_load_n(&sp, __ATOMIC_ACQUIRE);
+    if (v >= 0) return v;
+    const char *e = cfg_get("REKARINA_SUBMIT_PRIO");
+    uint32_t cpus = plat_cpu_usable();
+    v = e && *e ? atoi(e) : cpus <= 6 ? 2 : cpus >= 16 ? 1 : 0;
+    if (v < 0 || v > 2) v = 0;
+    int was = -1;
+    if (__atomic_compare_exchange_n(&sp, &was, v, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) && v)
+        rt_log("replay: the replaying thread and the chunk threads run at %s priority (REKARINA_SUBMIT_PRIO=%d)",
+               v > 1 ? "highest" : "above normal", v);
+    return __atomic_load_n(&sp, __ATOMIC_ACQUIRE);
 }
 
 // REKARINA_ONE_PER_CORE=1: the process keeps the first logical processor of each physical core, so busy threads (the
@@ -1003,7 +1086,8 @@ void perf_present(uint64_t frame) {
         static int done;
         if (!done) {
             done = 1;
-            if (rt_knob("RENDER_CORE", "0")) {
+            int gfx_replay_async(void);   // nvn_api.h
+            if (rt_knob("RENDER_CORE", "0") && !gfx_replay_async()) {   // async: vk_backend.c replay_main places its thread
                 int c = plat_thread_own_core();
                 rt_log(c >= 0 ? "cpu: the render thread has core %d to itself (REKARINA_RENDER_CORE)"
                               : "cpu: no core of its own for the render thread (%d)", c);
@@ -1028,12 +1112,15 @@ void perf_present(uint64_t frame) {
         sum += d;
         n++;
         if (d > max) max = d, memcpy(worst_ns, frame_ns, sizeof worst_ns);
-        if (d >= slow_ns)
-            rt_log("perf: slow frame %llu: %.1f ms; blocked pipeline %.1f xlate %.1f texture %.1f astc %.1f fence %.1f pacing %.1f",
-                   (unsigned long long)frame, d / 1e6, frame_ns[PERF_PIPE] / 1e6, frame_ns[PERF_XLATE] / 1e6,
-                   frame_ns[PERF_TEX] / 1e6, frame_ns[PERF_ASTC] / 1e6, frame_ns[PERF_FENCE] / 1e6,
-                   frame_ns[PERF_PACE] / 1e6);
     }
+    uint64_t rd_n, rd_ns, rd_max;   // the game's file reads in this frame (romfs.c romfs_frame_reads)
+    romfs_frame_reads(&rd_n, &rd_ns, &rd_max);
+    if (last && d >= slow_ns)
+        rt_log("perf: slow frame %llu: %.1f ms; blocked pipeline %.1f xlate %.1f texture %.1f astc %.1f fence %.1f pacing %.1f; "
+               "file reads %llu, %.1f ms on all threads, the longest %.1f",
+               (unsigned long long)frame, d / 1e6, frame_ns[PERF_PIPE] / 1e6, frame_ns[PERF_XLATE] / 1e6,
+               frame_ns[PERF_TEX] / 1e6, frame_ns[PERF_ASTC] / 1e6, frame_ns[PERF_FENCE] / 1e6,
+               frame_ns[PERF_PACE] / 1e6, (unsigned long long)rd_n, rd_ns / 1e6, rd_max / 1e6);
     memset(frame_ns, 0, sizeof frame_ns);
     last = now;
     if (!win_start) win_start = now;

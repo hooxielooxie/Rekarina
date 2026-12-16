@@ -111,7 +111,8 @@ def system_text(layout, dest, work):
         lines.append('  ' + free_text(p))
     if dest and Path(dest).is_dir():
         lines.append('Game folder holds:')
-        for name in ('Rekarina.exe', 'shader-prepared.bin', 'shader-warm-done.bin', 'pipeline-cache.bin', 'shader-cache',
+        for name in (GAME_EXE, 'shader-prepared.bin', 'shader-warm-done.bin', 'shader-warm-done.nv',
+                     'shader-warm-probe.off', 'shader-warm-probe.lock', 'pipeline-cache.bin', 'shader-cache',
                      'tex-cache', 'nv-cache'):
             p = Path(dest) / name
             if p.is_file():
@@ -121,6 +122,11 @@ def system_text(layout, dest, work):
             else:
                 lines.append(f'  {name}: none')
     return '\n'.join(lines) + '\n'
+
+
+# The game itself: Rekarina.exe on Windows, Rekarina on Linux (installer/oot.py GAME_EXE). A Linux report looked for
+# Rekarina.exe, found none and went without the game's own report and logs (2026-12-10).
+GAME_EXE = 'Rekarina.exe' if os.name == 'nt' else 'Rekarina'
 
 
 def logs_of(work):
@@ -143,8 +149,8 @@ def tail(path, n=LOG_TAIL):
 
 
 def game_report(dest, timeout=120):
-    """The game's own report zip (Rekarina.exe --make-report), or None when there is no game or it made none."""
-    exe = Path(dest) / 'Rekarina.exe' if dest else None
+    """The game's own report zip (Rekarina --make-report), or None when there is no game or it made none."""
+    exe = Path(dest) / GAME_EXE if dest else None
     if not exe or not exe.is_file():
         return None
     try:

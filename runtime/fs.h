@@ -31,6 +31,13 @@ int romfs_handle(uint64_t h);                              // h is a RomFS file 
 uint32_t romfs_mount(const char *name);                    // nn::fs::MountRom; a second name is fatal
 uint32_t romfs_open(uint64_t *out, const char *path, int mode);
 uint32_t romfs_read(uint64_t *out, uint64_t h, int64_t offset, void *buffer, uint64_t size);
+// The game's file reads since the last call: how many, their time summed over every thread, the longest (perf.c).
+void romfs_frame_reads(uint64_t *n, uint64_t *ns, uint64_t *max_ns);
+// The game's file reads in flight now: a reader that can wait (the texture stream on a slow disk) lets them go first.
+int romfs_reads_now(void);
+// Another read of the disk the game's files share starts (start 1) or ends (start 0): the texture cache's files
+// (vk_texture.c). A slow read of the game's files says how many were in flight (romfs.c fs_slow_read).
+void romfs_other_io(int64_t bytes, int start);
 uint32_t romfs_size(int64_t *out, uint64_t h);
 void romfs_close(uint64_t h);
 uint32_t romfs_entry_type(int *out, const char *path);

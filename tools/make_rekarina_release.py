@@ -58,6 +58,7 @@ import argparse
 import fnmatch
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -170,6 +171,15 @@ def linux_release(base, out, appimage=None, renhdrum=None):
     else:
         rh_lic = None
         print('make_rekarina_release: no renhdrum.so: the Linux release goes without RenHDrum')
+    # The lifter's C emission in Rust (tools/build_lift_rs.py on Linux makes build/oot/rekarina-lift); the setup's lift
+    # hands it to recomp/gen.py --rust (installer/oot.py lift_rs_exe). Without it the setup lifts with Python alone.
+    lift_rs = ROOT / 'build' / 'oot' / 'rekarina-lift'
+    if lift_rs.is_file():
+        shutil.copy2(lift_rs, out / 'bin' / 'rekarina-lift')
+        os.chmod(out / 'bin' / 'rekarina-lift', 0o755)
+    else:
+        print('make_rekarina_release: no build/oot/rekarina-lift (tools/build_lift_rs.py): the setup lifts with Python '
+              'alone')
     # AMD FSR 3.1 frame generation for Linux (tools/build_ffx_linux.py makes build/oot/libamd_fidelityfx_vk.so from the
     # FidelityFX SDK 1.1.4 sources); the components step puts it beside the game. Without it the setup still works and
     # the menu offers no AMD frame generation (runtime/vk_fg.cpp vk_fg_offered).
@@ -251,9 +261,47 @@ def write_zip(out, path):
     print(f'make_rekarina_release: {path}: {path.stat().st_size / 2**20:.0f} MiB')
 
 
+_commit_times = None
+
+
+def commit_times():
+    """{a tracked file's path from ROOT, '/'-separated: the time of the last commit on HEAD that changed it}, without the
+    files the working tree has changed. The release's file times are these, not the working tree's: a player's update
+    unpacks the files with the archive's times (installer/update.py stage), and the game's build (Ninja) makes every
+    object again whose header is newer than it. A header checked out again with the same bytes (2.0.11-rc.27 and rc.28:
+    runtime/cpu.h, simd.h and simd_fp.h after a branch switch) made every player's update compile all of the game's code
+    again, 41 to 51 minutes on an 8-core laptop, where a runtime-only update takes about a minute. A file whose bytes did
+    change is made again by tools/build_game.py's content check whatever its time."""
+    global _commit_times
+    if _commit_times is None:
+        _commit_times = {}
+        try:
+            log = subprocess.run(['git', '-C', str(ROOT), 'log', '--format=@%ct', '--name-only', '--no-renames', 'HEAD',
+                                  '--', 'runtime', 'recomp', 'tools', 'installer'],
+                                 capture_output=True, text=True, errors='replace', timeout=600)
+            dirty = subprocess.run(['git', '-C', str(ROOT), 'status', '--porcelain', '--untracked-files=no', '--no-renames'],
+                                   capture_output=True, text=True, errors='replace', timeout=600)
+        except (OSError, subprocess.SubprocessError):
+            return _commit_times
+        if log.returncode or dirty.returncode:
+            return _commit_times
+        when = None
+        for line in log.stdout.splitlines():
+            if line.startswith('@'):
+                when = int(line[1:])
+            elif line and when is not None:
+                _commit_times.setdefault(line, when)
+        for line in dirty.stdout.splitlines():
+            _commit_times.pop(line[3:].strip().strip('"'), None)
+        print(f'make_rekarina_release: file times from git for {len(_commit_times)} files')
+    return _commit_times
+
+
 def copy_tree(src, dst, skip=(), whole=False):
-    """whole: a third-party tree, copied as it is (a compiler's own start-up objects are .o files)."""
+    """whole: a third-party tree, copied as it is (a compiler's own start-up objects are .o files). A tracked file that
+    the working tree has not changed gets its last commit's time (commit_times)."""
     n = 0
+    times = {} if whole else commit_times()
     for p in sorted(src.rglob('*')):
         rel = p.relative_to(src)
         if not whole and (any(part in SKIP_DIRS for part in rel.parts) or p.suffix in SKIP_SUFFIXES or rel.parts[0] in skip):
@@ -263,6 +311,12 @@ def copy_tree(src, dst, skip=(), whole=False):
         else:
             (dst / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(p, dst / rel)
+            try:
+                when = times.get(p.resolve().relative_to(ROOT.resolve()).as_posix())
+            except ValueError:
+                when = None
+            if when is not None:
+                os.utime(dst / rel, (when, when))
             n += 1
     return n
 
@@ -438,6 +492,14 @@ def main():
         print('make_rekarina_release: --no-renhdrum: the release goes without RenHDrum')
     else:
         shutil.copy2(haptics, out / 'bin' / 'renhdrum.dll')
+    # The lifter's C emission in Rust (tools/build_lift_rs.py): the setup's lift hands it to recomp/gen.py --rust, the
+    # same C as the Python workers' in a fraction of the time; without it the setup lifts with Python alone.
+    lift_rs = ROOT / 'build' / 'oot' / 'rekarina-lift.exe'
+    if lift_rs.is_file():
+        shutil.copy2(lift_rs, out / 'bin' / 'rekarina-lift.exe')
+    else:
+        print('make_rekarina_release: no build/oot/rekarina-lift.exe (tools/build_lift_rs.py): the setup lifts with '
+              'Python alone')
     counts['runtime'] = copy_tree(ROOT / 'runtime', out / 'runtime')
     counts['deps'] = copy_tree(ROOT / 'toolchain' / 'deps-mingw', out / 'runtime' / 'deps', whole=True)
     counts['recomp'] = copy_tree(ROOT / 'recomp', out / 'recomp')

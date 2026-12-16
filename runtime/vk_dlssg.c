@@ -36,6 +36,8 @@
 #include "dlssg/nx2_sl.h"
 #include "ui/menu.h"
 
+int codec_movie_live(void);   // ns2_codec.c (frame_rate.c's weak one answers 0 where no codec is built)
+
 static struct {
     int wanted, loaded, active;
     int asked;          // REKARINA_FRAMEGEN was dlss at start (vk_dlssg_wanted)
@@ -95,13 +97,15 @@ static int reflex_mode(void) {
     return m;
 }
 
-// A card of 4 GB has no room for DLSS Frame Generation beside the game: an RTX 3050 Ti Laptop (4 GB, the mod
+// A card of 4 GB is tight for DLSS Frame Generation beside the game: an RTX 3050 Ti Laptop (4 GB, the mod
 // dlssg_for_sm86, 2.0.6; SuperPieMan, 2026-12-01) held the game at 3.6 GB of a 3.3 GB budget, and as generation began
 // Streamline's own textures could not be made (createTexture2DResourceShared failed) and sl.common.dll crashed writing
-// address 0x40, or the graphics device was lost: two starts of three. Streamline is loaded before any Vulkan call
-// (vk_dlssg_early), so the card's size comes from DXGI: the largest dedicated memory of an NVIDIA adapter (0: unknown,
-// nothing is refused). REKARINA_FG_SMALL_VRAM=1 tries it all the same.
-#define FG_MIN_VRAM_MIB 4608   // a "4 GB" card reports a little under or over 4 GiB (installer/components.py preset)
+// address 0x40, or the graphics device was lost: two starts of three. From 2.0.10 to 2.0.11-rc.15 the game's own use
+// on 3-8 GB cards came down, and such a card is no longer refused (the project's owner, 2026-12-07: an RTX 3050 with
+// 4 GB may run it): the log says the size, and a crash while generation is set up turns it off for the next start
+// (report.c fg_guard_blocked). Streamline is loaded before any Vulkan call (vk_dlssg_early), so the card's size comes
+// from DXGI: the largest dedicated memory of an NVIDIA adapter (0: unknown).
+#define FG_TIGHT_VRAM_MIB 4608   // a "4 GB" card reports a little under or over 4 GiB (installer/components.py preset)
 static uint64_t nvidia_vram_mib(void) {
 #ifdef _WIN32
     static int64_t mib = -1;
@@ -129,12 +133,6 @@ static uint64_t nvidia_vram_mib(void) {
     return 0;
 #endif
 }
-static int vram_too_small(void) {
-    uint64_t m = nvidia_vram_mib();
-    return m && m < FG_MIN_VRAM_MIB && !rt_knob("FG_SMALL_VRAM", "0");
-}
-#define SMALL_VRAM_WHY "this card's 4 GB of video memory cannot hold the game and frame generation (it ran out and " \
-                       "stopped the game); REKARINA_FG_SMALL_VRAM=1 tries it anyway"
 
 int vk_dlssg_wanted(void) {
     if (S.wanted < 0) {
@@ -142,16 +140,15 @@ int vk_dlssg_wanted(void) {
         if (S.wanted && fg_guard_blocked()) {   // it stopped the last start while being set up (report.c)
             S.why = FG_GUARD_WHY;
             S.wanted = 0;
-        } else if (S.wanted && vram_too_small()) {
-            rt_log("dlssg: DLSS Frame Generation off: the NVIDIA card has %llu MiB of video memory, too little for the "
-                   "game and generation (REKARINA_FG_SMALL_VRAM=1 tries it anyway)", (unsigned long long)nvidia_vram_mib());
-            S.why = SMALL_VRAM_WHY;
-            S.wanted = 0;
         } else if (S.wanted && !vk_dlaa_wanted()) {
             rt_log("dlssg: frame generation needs DLSS or FSR 3.1 upscaling (any mode): off");
             S.why = "needs DLSS / DLAA on";
             S.wanted = 0;
         }
+        uint64_t m = S.wanted ? nvidia_vram_mib() : 0;
+        if (m && m < FG_TIGHT_VRAM_MIB)
+            rt_log("dlssg: the NVIDIA card has %llu MiB of video memory: tight for the game and DLSS Frame Generation "
+                   "(a crash while it is set up turns it off for the next start)", (unsigned long long)m);
     }
     return S.wanted;
 }
@@ -396,10 +393,6 @@ int vk_dlssg_offered(const char **why) {
         *why = "DLSS frame generation needs an RTX 40 or 50 card";
         return 0;
     }
-    if (vram_too_small()) {
-        *why = "DLSS frame generation needs more than 4 GB of video memory";
-        return 0;
-    }
     static int have = -1;   // the files do not change while the game runs: looked at once
     if (have < 0) {
         char dir[PLAT_PATH_MAX], path[PLAT_PATH_MAX + 64];
@@ -563,8 +556,12 @@ void vk_dlssg_frame(VkCommandBuffer cb, VkExtent2D ext, VkImage hudless, VkImage
     // frame before it is the last one before the pause. A library of version 3 frees them when off (400-750 ms a
     // frame for four or five frames at each inventory opening): with it generation stays on through such frames once
     // it went on, as before.
+    // Off too while a movie plays. The movie moves on with the game's own frames, which the limit holds at 60 then
+    // (frame_rate.c movie_cap_hz), and with generation on the limit halved them for the generated frames: the movie
+    // ran at 30 fps and half its speed while its sound kept time, and the sound ended halfway through (a player's
+    // report, 2.0.11-rc.31, DLSS frame generation). A movie of 60 fps gains nothing from frames between its own.
     static int went_on, was_on;
-    int on = (have || (went_on && !S.retains)) && !menu_is_open();
+    int on = (have || (went_on && !S.retains)) && !menu_is_open() && !codec_movie_live();
     if (on) went_on = 1;
     if (on && have && S.retains && !was_on) reset = 1;
     was_on = on;

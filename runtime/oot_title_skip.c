@@ -246,7 +246,7 @@ static int title_opened(Cpu *c, uint64_t base) {
     if (!mgr) return 0;
     Cpu saved = *c;
     uint64_t out = (c->sp - 0x40) & ~0xfull;
-    memset((void *)(uintptr_t)out, 0, 8);
+    rk_gmemset(out, 0, 8);
     c->sp = out;
     int found = (int)(rt_call(c, base + FN_GAME_DATA_BOOL, 3, mgr, out, (uint64_t)HASH_TITLE_OPENED) & 1);
     int v = *(uint8_t *)(uintptr_t)out & 1;
@@ -263,7 +263,7 @@ static int pick(Cpu *c, uint64_t base, const char **why) {
     c->sp = sp;
     int loaded = 0, r = 0;
     for (uint64_t i = 0; i < SLOTS && !r; i++) {
-        memset((void *)(uintptr_t)out, 0, 8);
+        rk_gmemset(out, 0, 8);
         if (!(rt_call(c, base + FN_RECORD, 3, captions, out, i) & 1)) break;
         loaded = 1;
         uint64_t rec, shot;
@@ -273,7 +273,7 @@ static int pick(Cpu *c, uint64_t base, const char **why) {
         if (!rec || !gread(rec + RECORD_SLOT, &s, 4) || !gread(rec + RECORD_STATE, &state, 1) ||
             !gread(rec + RECORD_SHOT, &shot, 8) || s != (uint32_t)slot || !(state & 2) || shot == ~0ull)
             continue;
-        memset((void *)(uintptr_t)sp, 0, 16);   // the struct's handle
+        rk_gmemset(sp, 0, 16);   // the struct's handle
         if (!(rt_call(c, base + FN_FIND_STRUCT, 3, board, sp, (uint64_t)HASH_CAPTION_DATA) & 1)) {
             *why = "the game data has no CaptionData", r = -1;
             break;

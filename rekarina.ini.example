@@ -181,9 +181,9 @@
 # upscaler = fsr
 # sharpness = 80
 # The upscalers' own sharpening (DLSS, DLAA, FSR 3.1 / 4, FSR 1 on the scene): 0 to 100, applied to their 3D picture
-# before the HUD is drawn over it, whatever the scaling to the window is; auto (the default) keeps each where it was:
-# FSR's at the sharpness above, DLSS's at the present only with the scaling to the window on fsr. Changes while the game
-# runs take effect at once.
+# before the HUD is drawn over it, whatever the scaling to the window is; auto (the default): FSR's and DLSS's
+# upscaling modes at the sharpness above (DLSS's leaving the sky alone and sharpening distant surfaces less), DLAA's at
+# the present only with the scaling to the window on fsr. Changes while the game runs take effect at once.
 # upscaler_sharpness = auto
 # Without DLSS, DLAA or FSR: 1 replaces the game's own scaler (a network that sharpens the picture strongly, made to
 # enlarge a smaller scene) with a plain copy sharpened by RCAS at the sharpness above, so 0 there is no sharpening at
@@ -486,6 +486,9 @@
 # A cursor that is not captured (the settings menu, after Esc, mouse camera off) hides after resting this many seconds
 # over the window and shows again when it moves: 0 (never), 1, 3, 5 or 10. Changes while the game runs.
 # cursor_hide = 3
+# In full screen a cursor that shows (the menus, after Esc) stays inside the window, so it cannot slip onto a second
+# monitor where a click would take the focus away. 0 lets it leave. Changes while the game runs.
+# cursor_confine = 1
 # With several gamepads connected, 1 reads the one pressed last (its labels, rumble and gyro go with it); 0 reads only
 # the first one found. Changes while the game runs.
 # pad_follow = 1

@@ -72,6 +72,7 @@ static int g_fs;          // window thread: the window covers its monitor (F11 o
 static int g_fs_framed;   // window thread: and keeps the caption's style bits with no frame area (fs_framed_on)
 
 static int is_fullscreen(HWND h) { (void)h; return g_fs; }
+int gfx_window_fullscreen(void) { return __atomic_load_n(&g_fs, __ATOMIC_RELAXED); }
 
 // The fullscreen window's style. A borderless window the size of its monitor with no frame style bits at all makes AMD's
 // Windows driver rest the GPU clock at about half its speed in play: an RX 9070 XT ran ~1,600 MHz fullscreen against

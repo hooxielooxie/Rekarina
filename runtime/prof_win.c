@@ -17,11 +17,14 @@
 // that interval's samples (plus the 20 ms before) to <REKARINA_PROFILE>.f<frame>: the profile format, one `stack 1` line per
 // sample, and `tstack <tid> <ms into the window> <rip>...` lines that keep the thread and the time. At most 64 dumps.
 #include <windows.h>
+#include <intrin.h>
 #include <psapi.h>
 #include <tlhelp32.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
+extern uint64_t plat_now_ns(void);
 
 #include "cfg.h"
 #include "flight.h"
@@ -45,7 +48,8 @@
 typedef struct { uint64_t rip, n; } RipCount;
 #define PROF_DEPTH 24             // frames kept per call chain, the sampled Rip first
 // cycles, depth, last: REKARINA_PROFILE_SLOW only, the thread's cycle count and chain at its previous sample
-typedef struct { DWORD tid; HANDLE h; uint64_t n, in_exe, cycles; uint32_t depth; uint64_t last[PROF_DEPTH]; int guest; } ThreadSlot;
+typedef struct { DWORD tid; HANDLE h; uint64_t n, in_exe, cycles; uint32_t depth; uint64_t last[PROF_DEPTH]; int guest;
+                 uint64_t c0, c1, t0, t1, k0, k1, u0, u1, w0, w1; } ThreadSlot;   // DEBUG-PROFBUSY: the window's cycles, TSC, kernel and user times
 
 static RipCount table[PROF_SLOTS];
 typedef struct { uint64_t hash, n; uint32_t depth; uint64_t rip[PROF_DEPTH]; } StackCount;
@@ -279,6 +283,20 @@ static DWORD WINAPI sampler_main(void *arg) {
             if (w < world_lo || w >= world_hi) continue;
         }
         uint64_t now = slow_ns ? kern_now_ns() : 0;
+        {   // DEBUG-PROFBUSY: each thread's CPU cycles over the sampled window (written as "tbusy" lines)
+            uint64_t tsc = __rdtsc();
+            for (int i = 0; i < n_threads; i++) {
+                ThreadSlot *t = &threads[i];
+                uint64_t cy = 0;
+                if (!QueryThreadCycleTime(t->h, &cy)) continue;
+                FILETIME fc, fe, fk, fu;
+                uint64_t k = 0, u = 0;
+                if (GetThreadTimes(t->h, &fc, &fe, &fk, &fu))
+                    k = (uint64_t)fk.dwHighDateTime << 32 | fk.dwLowDateTime, u = (uint64_t)fu.dwHighDateTime << 32 | fu.dwLowDateTime;
+                if (!t->t0) t->c0 = cy, t->t0 = tsc, t->k0 = k, t->u0 = u, t->w0 = plat_now_ns();
+                t->c1 = cy, t->t1 = tsc, t->k1 = k, t->u1 = u, t->w1 = plat_now_ns();
+            }
+        }
         for (int i = 0; i < n_threads; i++) {
             ThreadSlot *t = &threads[i];
             if ((only_render && t->tid != render_tid) || (only_main && t->tid != main_tid) || (only_guest && !t->guest)) continue;
@@ -388,6 +406,22 @@ void prof_sampler_write(void) {
             (unsigned long long)total, (unsigned long long)dropped);
     for (int i = 0; i < n_threads; i++)
         fprintf(f, "thread %lu %llu %llu\n", threads[i].tid, (unsigned long long)threads[i].n, (unsigned long long)threads[i].in_exe);
+    for (int i = 0; i < n_threads; i++) {   // DEBUG-PROFBUSY: busy share of the window, and the thread's name
+        const ThreadSlot *t = &threads[i];
+        if (t->t1 <= t->t0) continue;
+        char name[96] = "-";
+        PWSTR wn = NULL;
+        if (SUCCEEDED(GetThreadDescription(t->h, &wn)) && wn) {
+            if (*wn) WideCharToMultiByte(CP_UTF8, 0, wn, -1, name, sizeof name, NULL, NULL);
+            LocalFree(wn);
+        }
+        for (char *c = name; *c; c++)
+            if (*c == ' ') *c = '_';
+        double wall = t->w1 > t->w0 ? (double)(t->w1 - t->w0) / 100.0 : 1;   // in the 100 ns units of GetThreadTimes
+        fprintf(f, "tbusy %lu %.1f %s%s%s user %.1f kernel %.1f\n", t->tid, 100.0 * (double)(t->c1 - t->c0) / (double)(t->t1 - t->t0),
+                name, t->tid == render_tid ? " render" : "", t->tid == main_tid ? " main" : "",
+                100.0 * (double)(t->u1 - t->u0) / wall, 100.0 * (double)(t->k1 - t->k0) / wall);
+    }
     write_modules(f);
     int cnt = 0;
     for (uint32_t i = 0; i < PROF_SLOTS; i++)
@@ -496,6 +530,22 @@ static LONG CALLBACK hw_veh(EXCEPTION_POINTERS *ep) {
     if (!(d6 & 0xf)) return EXCEPTION_CONTINUE_SEARCH;
     for (int i = 0; i < hw_n; i++)
         if (d6 & (1ull << i)) {
+            // REKARINA_HWWATCH_CHANGES=1 (a write watch): only an address's first write and the writes that change its
+            // value are logged, up to 200, so a value written every frame can be followed for seconds
+            static volatile LONG seen[4];
+            static volatile unsigned last[4];
+            if (cfg_get("REKARINA_HWWATCH_CHANGES") && !cfg_get("REKARINA_HWWATCH_RW")) {
+                unsigned v = *(const unsigned *)(uintptr_t)hw_addr[i];
+                int first = !InterlockedExchange(&seen[i], 1);
+                if (first || v != last[i]) {
+                    last[i] = v;
+                    if (InterlockedIncrement(&hw_hits) <= 200)
+                        rt_log("HWWATCH write %#llx = %#x by rva %#llx (rsp %#llx) frame %llu%s", (unsigned long long)hw_addr[i],
+                               v, (unsigned long long)(cx->Rip - exe_lo), (unsigned long long)cx->Rsp,
+                               (unsigned long long)cur_frame, first ? " (first)" : "");
+                }
+                continue;
+            }
             LONG k = InterlockedIncrement(&hw_hits);
             if (k <= (cfg_get("REKARINA_HWWATCH_RW") ? 400 : 60)) {
                 // the value is read only for a write watch: a read here would trip a read watch again
@@ -536,6 +586,91 @@ void prof_memscan(uint64_t lo, uint64_t hi, const void *pat, size_t n, const cha
     }
     rt_log("MEMSCAN %s: %d hits in %llu MiB", what, hits, (unsigned long long)(scanned >> 20));
 }
+
+// DEBUG-MEMSCAN: REKARINA_MEMSCAN=<frame>:<lo>-<hi>[:<skip lo>-<skip hi>] (hex): at that present every committed
+// read-write page below RT_ADDRESS_LIMIT is searched for an aligned 32-bit word in [lo, hi] (a float's bits, say); the
+// first 40 hits are logged with the 16 bytes on each side, and the first 4 outside [skip lo, skip hi) get the write
+// watch (HWWATCH; with REKARINA_HWWATCH_CHANGES=1 it follows the value for seconds). For finding which code keeps a value
+// seen in a frame dump's uniform block, whose own copy moves every frame.
+void prof_hwwatch_now(const uint64_t *a, int n);   // below
+static void memscan_tick(uint64_t frame) {
+    static int state = -1;
+    static uint64_t at, skip_lo, skip_hi;
+    static uint32_t lo, hi;
+    if (state < 0) {
+        state = 0;
+        const char *e = cfg_get("REKARINA_MEMSCAN");
+        unsigned long long f, a, b, s0 = 0, s1 = 0;
+        if (e && sscanf(e, "%llu:%llx-%llx:%llx-%llx", &f, &a, &b, &s0, &s1) >= 3)
+            at = f, lo = (uint32_t)a, hi = (uint32_t)b, skip_lo = s0, skip_hi = s1, state = 1;
+    }
+    if (state != 1 || frame < at) return;
+    state = 2;
+    uint64_t watch[4];
+    int hits = 0, nw = 0;
+    uint64_t scanned = 0;
+    for (uint64_t a = 0x10000; a < RT_ADDRESS_LIMIT;) {
+        MEMORY_BASIC_INFORMATION mb;
+        if (!VirtualQuery((void *)(uintptr_t)a, &mb, sizeof mb)) break;
+        uint64_t base = (uint64_t)(uintptr_t)mb.BaseAddress, end = base + mb.RegionSize;
+        if (mb.State == MEM_COMMIT && (mb.Protect & (PAGE_READWRITE | PAGE_WRITECOPY)) && !(mb.Protect & PAGE_GUARD)) {
+            const uint32_t *p = (const uint32_t *)(uintptr_t)base, *e = (const uint32_t *)(uintptr_t)(end < RT_ADDRESS_LIMIT ? end : RT_ADDRESS_LIMIT);
+            scanned += (uint64_t)((const uint8_t *)e - (const uint8_t *)p);
+            for (; p < e; p++) {
+                if (*p < lo || *p > hi) continue;
+                uint64_t at_ = (uint64_t)(uintptr_t)p;
+                if (hits++ < 40) {
+                    const uint32_t *b = p - 4 >= (const uint32_t *)(uintptr_t)base ? p - 4 : p, *z = p + 5 <= e ? p + 5 : p + 1;
+                    char ctx[160];
+                    int n = 0;
+                    for (const uint32_t *q = b; q < z && n < (int)sizeof ctx - 12; q++) n += snprintf(ctx + n, sizeof ctx - n, q == p ? " [%08x]" : " %08x", *q);
+                    rt_log("MEMSCAN frame %llu: %#llx = %#x:%s", (unsigned long long)frame, (unsigned long long)at_, *p, ctx);
+                }
+                if (nw < 4 && !(at_ >= skip_lo && at_ < skip_hi)) watch[nw++] = at_;
+            }
+        }
+        if (end <= a) break;
+        a = end;
+    }
+    rt_log("MEMSCAN frame %llu: %d words in [%#x, %#x] in %llu MiB; watching %d of them", (unsigned long long)frame, hits,
+           lo, hi, (unsigned long long)(scanned >> 20), nw);
+    // REKARINA_MEMSCAN_FADE=1: the hit is a model's fade value (f_70000adbe0 keeps it at +0x40 of its fade state x21,
+    // and moves it toward max(list[i]+0x9c) + 1.2 * (resource+0x88 - 1.2), the resource being [[x21+0x10]+0x150]):
+    // the first hit laid out as that state (a pointer before it, the enable byte 1 at +8) has its inputs logged and
+    // watched in place of the hits: the fade value, the resource's +0x88 and the first two list entries' +0x9c.
+    if (cfg_get("REKARINA_MEMSCAN_FADE"))
+        for (int i = 0; i < nw; i++) {
+            uint64_t h = watch[i], st = h - 0x40, ptr = *(const uint64_t *)(uintptr_t)(h - 8);
+            if ((*(const uint32_t *)(uintptr_t)(h + 8) & 0xff) != 1 || ptr < 0x100000000ull || ptr >= RT_ADDRESS_LIMIT) continue;
+            uint64_t handle = *(const uint64_t *)(uintptr_t)(st + 0x10), res = 0, list = *(const uint64_t *)(uintptr_t)(st + 0x28);
+            int n = *(const int32_t *)(uintptr_t)(st + 0x20);
+            if (handle >= 0x100000000ull && handle < RT_ADDRESS_LIMIT) res = *(const uint64_t *)(uintptr_t)(handle + 0x150);
+            const uint32_t *w = (const uint32_t *)(uintptr_t)st;
+            rt_log("MEMSCAN fade state %#llx: %08x %08x %08x %08x  %08x %08x %08x %08x  %08x %08x %08x %08x  %08x %08x %08x %08x  "
+                   "%08x %08x %08x %08x; handle %#llx resource %#llx list %#llx count %d", (unsigned long long)st, w[0], w[1],
+                   w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15], w[16], w[17],
+                   w[18], w[19], (unsigned long long)handle, (unsigned long long)res, (unsigned long long)list, n);
+            uint64_t fw[4];
+            int nf = 0;
+            fw[nf++] = h;
+            if (res >= 0x100000000ull && res < RT_ADDRESS_LIMIT) {
+                const float *r = (const float *)(uintptr_t)(res + 0x80);
+                rt_log("MEMSCAN fade resource +0x80: %g %g %g %g, +0x90 %08x %08x", r[0], r[1], r[2], r[3],
+                       ((const uint32_t *)r)[4], ((const uint32_t *)r)[5]);
+                fw[nf++] = res + 0x88;
+            }
+            for (int k = 0; k < n && k < 4 && list >= 0x100000000ull && list < RT_ADDRESS_LIMIT; k++) {
+                uint64_t e = *(const uint64_t *)(uintptr_t)(list + 8 * (uint64_t)k);
+                if (e < 0x100000000ull || e >= RT_ADDRESS_LIMIT) continue;
+                const float *x = (const float *)(uintptr_t)(e + 0x90);
+                rt_log("MEMSCAN fade list[%d] %#llx +0x90: %g %g %g %g", k, (unsigned long long)e, x[0], x[1], x[2], x[3]);
+                if (nf < 4) fw[nf++] = e + 0x9c;
+            }
+            prof_hwwatch_now(fw, nf);
+            return;
+        }
+    if (nw) prof_hwwatch_now(watch, nw);
+}
 // REKARINA_FNWATCH=<guest fn>:<offset>: from REKARINA_HWWATCH_FRAME on, the first call of that function arms the watch on
 // x0 + offset (the object it was given); g_fnprof stays on for it (cpu.h FN_ENTER)
 static uint64_t fw_fn = 1, fw_off;
@@ -554,6 +689,7 @@ void prof_hwwatch_tick(uint64_t frame) {
     static int state = -1;
     static uint64_t at;
     cur_frame = frame;
+    memscan_tick(frame);   // DEBUG-MEMSCAN
     if (fw_fn == 1) {
         fw_fn = 0;
         const char *e = cfg_get("REKARINA_FNWATCH");

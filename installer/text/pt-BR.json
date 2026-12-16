@@ -253,6 +253,7 @@
  "oot.compile_failed": "Falha ao compilar o jogo (código {code}). Detalhes: {log}",
  "oot.prompts_failed": "Falha ao desenhar os ícones de botão (código {code}). Detalhes: {log}",
  "oot.shaders_failed": "Falha ao preparar os shaders (código {code}). Detalhes: {log}",
+ "oot.app_control": "O Windows não deixou a instalação executar {file} (Smart App Control ou outra política de controle de aplicativos, erro do Windows {code}). Quem decide é Segurança do Windows > Controle de aplicativos e do navegador > Smart App Control; enquanto estiver ativado, o jogo também não pode ser executado.",
  "oot.unstable": "{tool} falhou {tries} vezes, cada vez de um jeito diferente (a última com o código {code}). A mesma etapa funciona em outros computadores com o mesmo dump, então a memória deste processo foi danificada enquanto ele rodava: é o que um computador instável faz, quase sempre por overclock do processador ou da memória (inclusive um perfil XMP ou EXPO) ou por um Intel Core i7 ou i9 de 13ª ou 14ª geração sem a atualização de BIOS para o defeito de tensão. Rode a instalação de novo; se falhar outra vez, atualize a BIOS e tente com a memória na velocidade padrão. Detalhes: {log}",
  "oot.package_failed": "Não foi possível montar a pasta do jogo (código {code}). Detalhes: {log}",
  "oot.exe_in_use": "{path} está em uso. Feche o jogo e inicie a instalação de novo.",

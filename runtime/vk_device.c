@@ -273,8 +273,13 @@ static int instance_ext_present(const char *name) {
 // Mesa's drivers (RADV on Linux and the Steam Deck) keep a shader cache of their own beside our pipeline cache, by
 // default in ~/.cache and up to 1 GB: about 35 MB in a minute of the title screen. A Deck's /home is small and the game
 // usually sits on the SD card, so unless MESA_SHADER_CACHE_DIR names a folder, it goes to mesa-cache beside the exe.
+// Its 1 GB cap is less than the stage libraries of the prepared variants (vk_pipeline.c lb_warm_prepared): Mesa trims the
+// oldest past it, so the warm-up's work went out again while the done list still counted it, and a Steam Deck built
+// libraries in play at 44 to 48 ms each, up to 2.2 s (a tester's sessions, 2.0.10-rc.20). The cap is 8 GB unless
+// MESA_SHADER_CACHE_MAX_SIZE is set (Steam sets its own for the games it caches).
 static void mesa_cache_beside_exe(void) {
     char dir[PLAT_PATH_MAX * 2];
+    if (!plat_getenv("MESA_SHADER_CACHE_MAX_SIZE", dir, sizeof dir)) plat_setenv("MESA_SHADER_CACHE_MAX_SIZE", "8G");
     if (plat_getenv("MESA_SHADER_CACHE_DIR", dir, sizeof dir)) return;
     int len = plat_exe_path(dir, sizeof dir - 16);
     char *cut = len ? plat_last_sep(dir) : NULL;
@@ -304,7 +309,8 @@ static void mesa_cache_beside_exe(void) {
 // so the file goes only near the limit, not earlier.
 typedef struct {
     char path[PLAT_PATH_MAX * 2];
-    uint64_t limit;
+    uint64_t limit;   // 0: none goes
+    uint64_t total;   // the .bin files' bytes that stay
     int depth;   // 0 in GLCache, 1 in a GPU's folder, 2 in a driver's folder (the .bin and .toc files)
 } NvRoll;
 
@@ -320,9 +326,11 @@ static int nv_roll_visit(const char *name, int is_dir, void *ctx) {
         r->depth--;
     } else if (!is_dir && r->depth == 2 && n > 4 && !strcmp(r->path + n - 4, ".bin")) {
         int64_t size = plat_file_size(r->path);
-        if (size >= 0 && (uint64_t)size >= r->limit) {
+        if (size > 0 && (!r->limit || (uint64_t)size < r->limit)) r->total += (uint64_t)size;
+        else if (size > 0 && r->limit && (uint64_t)size >= r->limit) {
             plat_file_delete(r->path);
             int gone = !plat_file_exists(r->path);
+            if (!gone) r->total += (uint64_t)size;
             if (gone) memcpy(r->path + n - 4, ".toc", 4), plat_file_delete(r->path);
             rt_log("vk: NVIDIA's disk cache file %s had grown to %.2f GiB; its index reaches only the first 4 GiB%s: %s "
                    "(REKARINA_NV_CACHE_ROLL_MB)", name, (double)size / (1 << 30),
@@ -335,13 +343,19 @@ static int nv_roll_visit(const char *name, int is_dir, void *ctx) {
     return 0;
 }
 
+// The bytes of the driver's .bin files left in the folder the game chose for it, -1 where the game did not choose it
+// (vk_pipeline.c wd_driver_cache: an emptied cache under a note that says every shader was handed to the driver).
+static int64_t g_nv_bytes = -1;
+int64_t vk_nv_cache_bytes(void) { return g_nv_bytes; }
+
 static void nv_cache_roll(const char *dir) {
     const char *e = cfg_get("REKARINA_NV_CACHE_ROLL_MB");
     long long mb = e && *e ? atoll(e) : 3900;
-    if (mb <= 0) return;
-    NvRoll r = {.limit = (uint64_t)mb << 20};
+    NvRoll r = {.limit = mb > 0 ? (uint64_t)mb << 20 : 0};
+    g_nv_bytes = 0;
     if (snprintf(r.path, sizeof r.path, "%s/GLCache", dir) >= (int)sizeof r.path || !plat_dir_exists(r.path)) return;
     plat_dir_each(r.path, nv_roll_visit, &r);
+    g_nv_bytes = (int64_t)r.total;
 }
 
 void vk_nvidia_cache_beside_exe(void) {
@@ -1200,6 +1214,14 @@ static int create_device(void) {
     // The driver fills the chain with what it supports; the same chain then enables all of it (robustBufferAccess
     // stays on: guest shaders index constant buffers freely and out-of-range reads must stay harmless).
     vkGetPhysicalDeviceFeatures2(g_vk.phys, &c->f2);
+    {   // DEBUG-ROB2: REKARINA_ROB2=0: robustBufferAccess2 and robustImageAccess2 off (robustBufferAccess and nullDescriptor stay)
+        const char *e = cfg_get("REKARINA_ROB2");
+        if (e && e[0] == '0' && g_vk.has_robustness2) {
+            c->rob2.robustBufferAccess2 = VK_FALSE;
+            c->rob2.robustImageAccess2 = VK_FALSE;
+            rt_log("vk: DEBUG-ROB2: robustBufferAccess2 and robustImageAccess2 off");
+        }
+    }
     if (pbin && !c->pbin.pipelineBinaries) {
         rt_log("vk: pipeline binaries: the driver has the extension without its feature: off");
         pbin = 0;
@@ -1565,16 +1587,28 @@ static const char *fault_address_type(VkDeviceFaultAddressTypeEXT t) {
 }
 
 // A hang seen before any loss (vk_sync.c completion_main: no submission finished for seconds while work was pending):
-// the breadcrumbs and the pass and draw marks that are on, once per run, while the GPU still holds them. The line's
-// "GPU hang" counts as a lost device for the runs after it (report.c), which mark their passes and draws (vk_crumbs.c
+// the breadcrumbs and the pass and draw marks that are on, while the GPU still holds them. The line's "GPU hang"
+// counts as a lost device for the runs after it (report.c), which mark their passes and draws (vk_crumbs.c
 // marks_after_loss): the Deck's faults ended in a kill before the game saw a loss, so no run after them had the marks.
+// A hang the GPU comes out of (vk_gpu_hang_over) does not count: an RX 7700S laptop stood 3 s without a finished
+// submission while other programs took 1.5 GiB of its card and the game's budget fell 660 MiB under what it held, then
+// played on and closed cleanly; its next three runs marked every pass and draw (2026-12-10). Four reports a run at most.
+static int hang_reports, hang_open;
 void vk_gpu_hang_report(double secs, uint64_t reached, uint64_t issued) {
-    static int said;
-    if (__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) return;
+    if (__atomic_load_n(&hang_open, __ATOMIC_RELAXED) || hang_reports >= 4) return;
+    hang_reports++, __atomic_store_n(&hang_open, 1, __ATOMIC_RELAXED);
     rt_log("vk: GPU hang: no submission finished for %.1f s while %llu waited (the last finished %llu); where the GPU "
            "stopped:", secs, (unsigned long long)(issued - reached), (unsigned long long)reached);
     vk_crumbs_report();
     vk_pass_marks_report();
+}
+
+// The GPU finished a submission again after a reported hang (vk_sync.c completion_main): the words report.c looks for
+// after the last "GPU hang" line, so the runs after this one do not take it for a lost device.
+void vk_gpu_hang_over(double secs, uint64_t reached) {
+    if (!__atomic_exchange_n(&hang_open, 0, __ATOMIC_RELAXED)) return;
+    rt_log("vk: GPU went on after the hang: submission %llu finished after %.1f s without progress; a stall, not a lost device",
+           (unsigned long long)reached, secs);
 }
 
 // The query runs once per process. Threads that hit the loss at the same time wait on the lock until it is logged, so
@@ -1646,8 +1680,13 @@ void vk_device_fault_report(VkResult r) {
             if (ai[i].addressType != VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_UNKNOWN_EXT &&
                 ai[i].addressType != VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_INVALID_EXT &&
                 ai[i].addressType != VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_FAULT_EXT)
+            {
                 vk_mem_fault_report(ai[i].reportedAddress, ai[i].addressPrecision), addr_fault_report(ai[i].reportedAddress, ai[i].addressPrecision);
-            else
+#ifdef GAME_NS2
+                void vk_exec_gmem_fault(uint64_t addr, uint64_t precision);   // vk_exec_draw.c (DEBUG-GMEMFAULT)
+                vk_exec_gmem_fault(ai[i].reportedAddress, ai[i].addressPrecision);
+#endif
+            } else
                 addr_ip_report(ai[i].reportedAddress);   // DEBUG-FAULTIP
         for (uint32_t i = 0; i < n.vendorInfoCount; i++)
             rt_log("vk: device fault vendor info %u: \"%s\" code %#llx data %#llx", i, vi[i].description,

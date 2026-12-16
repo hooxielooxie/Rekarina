@@ -50,6 +50,7 @@ void vk_caps_driver(VkPhysicalDevice p) {
     vk_caps.amd_sc = hw_pol.amd_sc;
     vk_caps.amd_prop = hw_pol.amd_prop;
     vk_caps.mesa = hw_pol.mesa;
+    vk_caps.vendor = p2.properties.vendorID;
 }
 _Static_assert(HW_DRV_AMD_PROPRIETARY == VK_DRIVER_ID_AMD_PROPRIETARY && HW_DRV_AMD_OPEN_SOURCE == VK_DRIVER_ID_AMD_OPEN_SOURCE &&
                HW_DRV_MESA_RADV == VK_DRIVER_ID_MESA_RADV && HW_DRV_NVIDIA_PROPRIETARY == VK_DRIVER_ID_NVIDIA_PROPRIETARY &&
@@ -124,6 +125,7 @@ void vk_caps_init(VkCtx *c) {
     int pin = f13.subgroupSizeControl && cfg_bool("REKARINA_VK_SUBGROUP_PIN") && p13.minSubgroupSize <= want &&
               want <= p13.maxSubgroupSize;
     vk_caps.sg_size = want;
+    vk_caps.sg_quad = (sg.supportedOperations & VK_SUBGROUP_FEATURE_QUAD_BIT) && (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT);
     vk_caps.sg_pin_stages = pin ? p13.requiredSubgroupSizeStages : 0;
     static const VkShaderStageFlags stage[3] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_COMPUTE_BIT};
     uint32_t told[3];

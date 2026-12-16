@@ -212,7 +212,9 @@ Vega 7 of a Ryzen 5 4600G at about 34 fps). Long play sessions and the Steam Dec
 
 Requirements:
 
-- Linux 6.7 or later: the write watch uses userfaultfd write protection with `PAGEMAP_SCAN`. SteamOS 3.8 qualifies.
+- Linux 6.7 or later: guest memory from the GPU driver (`runtime/platform/linux.c` `plat_mem_back`) and the OS's write
+  watch (`REKARINA_SOFT_WW=0`) use userfaultfd write protection with `PAGEMAP_SCAN`. On an older kernel the default soft
+  write watch still tells which pages the CPU wrote (`docs/oot-architecture.md`). SteamOS 3.8 qualifies.
 - A Vulkan 1.3 driver with `VK_EXT_external_memory_host` (RADV, NVIDIA).
 - Packages on Arch:
 

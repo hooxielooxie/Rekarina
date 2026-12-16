@@ -90,6 +90,7 @@ struct GfxShader {
     volatile uint32_t code_used;   // park_now_s of the last reader, 0 never
     uint8_t parkable;              // in the memory cache (mem_insert): never freed in a game run
     uint8_t dbg;                   // DEBUG-UVDEBUG: the module was patched to write (u, v, alpha)
+    uint8_t pf_early;              // the read marks gave the fragment module its early tests (patch_pool_feedback)
     uint64_t words;
     char *reflection;                                      // the service's .res.json text, parsed into the fields below
     uint64_t reflection_size;
@@ -99,6 +100,8 @@ struct GfxShader {
     int nres[GFX_RES_KINDS];
     uint32_t in_mask, out_mask;                            // user Locations of Input / Output variables
     GfxShaderIo in[32], out[32];
+    uint32_t np_mask;                                      // Input Locations decorated NoPerspective (screen-linear)
+    uint8_t writes_position;                               // an Output variable decorated BuiltIn Position
     uint32_t local[3];
     uint8_t mesh_prim;                                     // a mesh shader's output: 1 points, 2 lines, 3 triangles, 0 other
     uint32_t mvprev_banks;                                // .res.json "mvprev_banks" (patch 0015), 0 none
@@ -155,6 +158,9 @@ static char xlate_exe[PATH_CAP];
 static uint8_t xlate_id[32];                               // translator identity (see the keys at the top)
 static int host_f64 = 1, host_zero_locals, host_set;                         // gfx_shader_set_host
 static uint32_t host_sbuf, host_sg[3] = {32, 32, 32}, host_gather;
+// DEBUG-REDUCED: REKARINA_XLATE_REDUCED=ps|cs|ps,cs: those stages' jobs ask for relaxed precision ("reduced": the translator
+// marks NoContraction only on the operations it forces precise, so the driver may fuse multiplies and adds); own cache keys.
+static int host_reduced;
 uint32_t gfx_shader_mesh_subgroup;   // gfx.h
 static PlatOnce paths_once = PLAT_ONCE_INIT;
 
@@ -653,6 +659,10 @@ void gfx_shader_set_host(int float64, uint32_t sbuf_align, const uint32_t subgro
     if (host_set++) return;
     host_f64 = float64, host_sbuf = sbuf_align, host_gather = gather_bits, host_zero_locals = zero_locals;
     memcpy(host_sg, subgroup, sizeof host_sg);
+    {
+        const char *r = cfg_env("REKARINA_XLATE_REDUCED");
+        if (r) host_reduced = (strstr(r, "ps") ? 1 : 0) | (strstr(r, "cs") ? 2 : 0);
+    }
 #ifdef GAME_NS2
     int gmem = gfx_shader_gmem;   // with the pool table the same shaders translate otherwise: their own identity
     int fatom = gfx_shader_float_atomics, coop = gfx_shader_coop_matrix;
@@ -660,7 +670,7 @@ void gfx_shader_set_host(int float64, uint32_t sbuf_align, const uint32_t subgro
     int gmem = 0, fatom = 0, coop = 0;
 #endif
     if (float64 && !sbuf_align && subgroup[0] == 32 && subgroup[1] == 32 && subgroup[2] == 32 && !gather_bits && !zero_locals &&
-        !gmem && !fatom && !coop)
+        !gmem && !fatom && !coop && !host_reduced)
         return;
     uint8_t buf[32 + 96];
     int n = snprintf((char *)buf + 32, 96, "TKHO f64=%d sbuf=%u sg=%u,%u,%u", float64, sbuf_align, subgroup[0], subgroup[1],
@@ -673,6 +683,7 @@ void gfx_shader_set_host(int float64, uint32_t sbuf_align, const uint32_t subgro
     if (gmem) n += snprintf((char *)buf + 32 + n, (size_t)(96 - n), " gmem_map");
     if (fatom) n += snprintf((char *)buf + 32 + n, (size_t)(96 - n), " float_atomics");
     if (coop) n += snprintf((char *)buf + 32 + n, (size_t)(96 - n), coop == 2 ? " coop_matrix_khr" : " coop_matrix");
+    if (host_reduced) n += snprintf((char *)buf + 32 + n, (size_t)(96 - n), " reduced=%d", host_reduced);
     memcpy(buf, xlate_id, 32);
     rt_sha256(buf, 32 + (size_t)n, xlate_id);
     rt_log("gfx_shader: host options %s: own shader cache keys", (char *)buf + 37);
@@ -686,8 +697,18 @@ static void child_stop(Svc *v) {
     v->in_len = 0;
 }
 
+// Windows refused to run the translator by a policy, not by chance: 4551 (an Application Control policy, Smart App
+// Control among them), 1260 (a software restriction policy), 225/226 (an antivirus took it). Every later start fails the
+// same way, and each try cost Smart App Control's check ~6-10 s: a Windows 11 player's shader step ran 17 hours for
+// 72621 translations that all failed (2.0.10, 2026-12-14). Once seen, no translator is started again in this process,
+// and the setup's shader step stops with the reason (gfx_shader_prepare_seed).
+static volatile uint32_t xlate_policy_error;
+
+static int policy_refusal(uint32_t err) { return err == 4551 || err == 1260 || err == 225 || err == 226; }
+
 static int child_start(Svc *v) {
     paths();
+    if (xlate_policy_error) return 0;
     if (!xlate_exe[0] || !file_exists(xlate_exe)) {
         rt_log("gfx_shader: translator not found (%s); set REKARINA_XLATE", xlate_exe[0] ? xlate_exe : "<none>");
         return 0;
@@ -696,6 +717,12 @@ static int child_start(Svc *v) {
     v->child = plat_child_start(xlate_exe, "--serve", &err);
     if (!v->child) {
         rt_log("gfx_shader: cannot start %s (error %lu)", xlate_exe, (unsigned long)err);
+        if (policy_refusal(err) && !xlate_policy_error) {
+            xlate_policy_error = err;
+            rt_log("gfx_shader: Windows refuses to run the translator (error %lu: %s); no translator is started again",
+                   (unsigned long)err, err == 4551 ? "Smart App Control or another application control policy"
+                                       : err == 1260 ? "a software restriction policy" : "the antivirus");
+        }
         return 0;
     }
     v->in_len = 0;
@@ -1149,6 +1176,71 @@ static void gmem_rev_fresh(const char *res) {   // a translation the translator 
            "patch 0048; cached translations that use the table are kept as they are", rev, GMEM_REV);
 }
 
+// A mesh emulation kernel cached with its address markers (two constants the runtime patched the buffer's base into,
+// vk.h VK_MESH_EMU_ADDRESS_LO and _HI) is from a translator before patch 0045 whose runtime already keyed kernels by
+// MESHC_REVISION 4: such a kernel writes at the buffer's base whatever is pushed, so its draws go one by one and end
+// every batch of emulated draws in a chunk they meet (vk_exec_draw.c chunk_batch_take; our own test folder's cache
+// had them, 2026-12-10: 18 % of the chunks' emulated draws, and all the others behind them). Translated again, as the
+// pool table's stale copies are; where the translator itself still writes the markers they are kept.
+// Translator patch 0049 writes each vertex attribute of a mesh kernel (stage "msc") with one 16-byte store, where the
+// kernels before it wrote four 4-byte ones, each in a 32-byte sector of its own (a thread writes one vertex, vec4s x 16
+// bytes from its neighbours'); the buffer's bytes are the same. A cached mesh kernel without a store aligned to 16 is
+// from before the patch and is translated again under the same key: the boot's prewarm of the compute shaders play used
+// (vk_pipeline.c, compute-used.bin) takes it again before play, where a new MESHC_REVISION would have left every kernel
+// to its first draw, the draw skipped until it is built (an RX 6600's 80 s of builds in the village).
+#ifdef GAME_NS2
+#define MESHC_MARKER_LO 0xC0DE5A71u   // vk.h VK_MESH_EMU_ADDRESS_LO
+#define MESHC_MARKER_HI 0xC0DE5A72u
+#define MESHC_OLD_MARKERS 1   // meshc_old: the address markers
+#define MESHC_OLD_STORES 2    // meshc_old: a mesh kernel's vertices a word at a time
+static volatile int meshc_off;   // meshc_old bits the translator itself still writes: cached kernels with them are kept
+static volatile int64_t n_meshc_stale[2];
+static int meshc_old(const char *res, const uint8_t *spv, uint64_t size) {
+    if (!strstr(res, "\"as_compute\"") || size < 20 || (size & 3)) return 0;
+    const uint32_t *w = (const uint32_t *)spv;
+    uint64_t n = size / 4;
+    if (w[0] != 0x07230203u) return 0;
+    int markers = 0, wide = 0;
+    for (uint64_t j = 5; j < n;) {
+        uint32_t len = w[j] >> 16, op = w[j] & 0xffff;
+        if (!len || j + len > n) break;
+        if (op == 43 && len == 4 && (w[j + 3] == MESHC_MARKER_LO || w[j + 3] == MESHC_MARKER_HI)) markers = 1;
+        // OpStore pointer object memory-access: Aligned (bit 1) has the first literal, as no lower bit takes one
+        if (op == 62 && len >= 5 && (w[j + 3] & 2) && w[j + 4] == 16) wide = 1;
+        j += len;
+    }
+    return (markers ? MESHC_OLD_MARKERS : 0) | (!wide && strstr(res, "\"msc\"") ? MESHC_OLD_STORES : 0);
+}
+static int meshc_stale(const char *res, const uint8_t *spv, uint64_t size) {
+    // DEBUG-MESHC_AGAIN: REKARINA_MESHC_AGAIN=1: every cached mesh emulation kernel is translated again, once a start
+    // (a translator change to the kernels alone, measured against the cache's kernels under the same keys)
+    static int again = -1;
+    if (again < 0) again = cfg_env("REKARINA_MESHC_AGAIN") != NULL;
+    if (again && strstr(res, "\"as_compute\"")) return 1;
+    int old = meshc_old(res, spv, size) & ~__atomic_load_n(&meshc_off, __ATOMIC_RELAXED);
+    if (!old) return 0;
+    int i = old & MESHC_OLD_MARKERS ? 0 : 1;
+    int64_t k = plat_inc64(&n_meshc_stale[i]);
+    if (k <= 1 || !(k & (k - 1)))
+        rt_log(i ? "gfx_shader: %lld cached mesh emulation kernels write their vertices a word at a time (from before "
+                   "translator patch 0049): translated again"
+                 : "gfx_shader: %lld cached mesh emulation kernels hold the buffer's address in constants (from before "
+                   "translator patch 0045): translated again", (long long)k);
+    return 1;
+}
+static void meshc_fresh(const char *res, const uint8_t *spv, uint64_t size) {
+    int old = meshc_old(res, spv, size);
+    if (!old) return;
+    int was = __atomic_fetch_or(&meshc_off, old, __ATOMIC_RELAXED);
+    if ((old & MESHC_OLD_MARKERS) && !(was & MESHC_OLD_MARKERS))
+        rt_log("gfx_shader: the translator writes the mesh emulation buffer's address as constants (from before patch "
+               "0045): cached kernels with them are kept as they are");
+    if ((old & MESHC_OLD_STORES) && !(was & MESHC_OLD_STORES))
+        rt_log("gfx_shader: the translator writes the mesh emulation kernels' vertices a word at a time (from before "
+               "patch 0049): cached kernels that do are kept as they are");
+}
+#endif
+
 // <key>.spv and <key>.res.json from the pack, the store or the loose files; NULL if either is missing or malformed.
 static GfxShader *disk_load_from(const uint8_t key[32], const uint8_t *iid, int from, int early) {
     uint64_t spv_size = 0, res_size = 0;
@@ -1166,8 +1258,9 @@ static GfxShader *disk_load_from(const uint8_t key[32], const uint8_t *iid, int 
         spv = res ? loose_read(0, hex, ".spv", &spv_size) : NULL;
     }
 #ifdef GAME_NS2
-    if (res && spv && fresh_read) gmem_rev_fresh((const char *)res);
-    else if (res && spv && gmem_rev_stale((const char *)res)) return free(res), free(spv), NULL;
+    if (res && spv && fresh_read) gmem_rev_fresh((const char *)res), meshc_fresh((const char *)res, spv, spv_size);
+    else if (res && spv && (gmem_rev_stale((const char *)res) || meshc_stale((const char *)res, spv, spv_size)))
+        return free(res), free(spv), NULL;
 #endif
     return shader_of(key, iid, res, res_size, spv, spv_size, early);
 }
@@ -1318,8 +1411,9 @@ static void add_res(GfxShader *s, int kind, const char *o, const char *e) {
 
 // SPIR-V opcodes and enumerants used below (SPIR-V 1.6 specification, section 3).
 enum { OP_ENTRY_POINT = 15, OP_EXECUTION_MODE = 16, OP_TYPE_INT = 21, OP_TYPE_FLOAT = 22, OP_TYPE_VECTOR = 23,
-       OP_TYPE_ARRAY = 28, OP_TYPE_POINTER = 32, OP_VARIABLE = 59, OP_DECORATE = 71,
-       DEC_BUILTIN = 11, DEC_LOCATION = 30, DEC_COMPONENT = 31, SC_INPUT = 1, SC_OUTPUT = 3, EM_LOCAL_SIZE = 17 };
+       OP_TYPE_ARRAY = 28, OP_TYPE_POINTER = 32, OP_VARIABLE = 59, OP_DECORATE = 71, OP_MEMBER_DECORATE = 72,
+       DEC_BUILTIN = 11, DEC_LOCATION = 30, DEC_COMPONENT = 31, DEC_NOPERSPECTIVE = 13, BUILTIN_POSITION = 0, SC_INPUT = 1,
+       SC_OUTPUT = 3, EM_LOCAL_SIZE = 17 };
 
 // Interface Locations and the compute workgroup size from the module. Ids beyond 2^20 are ignored (Ryujinx modules stay
 // far below).
@@ -1331,9 +1425,10 @@ static void reflect_spirv(GfxShader *s) {
     uint32_t bound = w[3] < (1u << 20) ? w[3] : (1u << 20);
     // per id: location + 1 (0 = none), component flag, scalar/vector description of types, pointee of pointers
     int32_t *loc = calloc(bound, sizeof *loc);
-    uint8_t *packed = calloc(bound, 1), *ttype = calloc(bound, 1), *tcomps = calloc(bound, 1);
+    uint8_t *packed = calloc(bound, 1), *ttype = calloc(bound, 1), *tcomps = calloc(bound, 1), *np = calloc(bound, 1),
+            *pos = calloc(bound, 1);
     uint32_t *pointee = calloc(bound, sizeof *pointee);
-    if (!loc || !packed || !ttype || !tcomps || !pointee) goto out;
+    if (!loc || !packed || !ttype || !tcomps || !pointee || !np || !pos) goto out;
     for (uint64_t i = 5; i < n;) {
         uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
         if (!len || i + len > n) break;
@@ -1346,9 +1441,13 @@ static void reflect_spirv(GfxShader *s) {
             if (a[1] == 27) s->mesh_prim = 1;
             else if (a[1] == 5269) s->mesh_prim = 2;
             else if (a[1] == 5298) s->mesh_prim = 3;
-        } else if (op == OP_DECORATE && len >= 4 && id < bound) {
-            if (a[1] == DEC_LOCATION) loc[id] = (int32_t)a[2] + 1;
-            else if (a[1] == DEC_COMPONENT) packed[id] = 1;
+        } else if (op == OP_DECORATE && len >= 3 && id < bound) {   // (NoPerspective has no operand: 3 words)
+            if (a[1] == DEC_LOCATION && len >= 4) loc[id] = (int32_t)a[2] + 1;
+            else if (a[1] == DEC_COMPONENT && len >= 4) packed[id] = 1;
+            else if (a[1] == DEC_NOPERSPECTIVE) np[id] = 1;
+            else if (a[1] == DEC_BUILTIN && len >= 4 && a[2] == BUILTIN_POSITION) pos[id] = 1;
+        } else if (op == OP_MEMBER_DECORATE && len >= 5 && id < bound && a[2] == DEC_BUILTIN && a[3] == BUILTIN_POSITION) {
+            pos[id] = 1;   // the member of gl_PerVertex: its struct type is marked
         } else if (op == OP_TYPE_INT && len >= 4 && id < bound) {
             ttype[id] = a[2] ? GFX_TYPE_SINT : GFX_TYPE_UINT, tcomps[id] = 1;
         } else if (op == OP_TYPE_FLOAT && len >= 3 && id < bound) {
@@ -1361,6 +1460,10 @@ static void reflect_spirv(GfxShader *s) {
             pointee[id] = a[2];
         } else if (op == OP_VARIABLE && len >= 4) {
             uint32_t type = a[0], var = a[1], sc = a[2];
+            if (sc == SC_OUTPUT && var < bound && type < bound && (pos[var] || (pointee[type] < bound && pos[pointee[type]])))
+                s->writes_position = 1;
+            if (sc == SC_INPUT && var < bound && type < bound && np[var] && loc[var] > 0 && loc[var] <= 32)
+                s->np_mask |= 1u << (loc[var] - 1);
             if ((sc == SC_INPUT || sc == SC_OUTPUT) && var < bound && type < bound && loc[var] > 0 && loc[var] <= 32) {
                 int l = loc[var] - 1;
                 uint32_t t = pointee[type] < bound ? pointee[type] : 0;
@@ -1372,7 +1475,7 @@ static void reflect_spirv(GfxShader *s) {
         i += len;
     }
 out:
-    free(loc), free(packed), free(ttype), free(tcomps), free(pointee);
+    free(loc), free(packed), free(ttype), free(tcomps), free(pointee), free(np), free(pos);
 }
 
 // Storage buffers the shader adds into with float atomics get GFX_SSBO_FADD: an OpAtomicFAddEXT whose pointer leads
@@ -2040,6 +2143,189 @@ out:
     return ok;
 }
 
+// ---- the pool's read marks (REKARINA_POOL_FEEDBACK, vk_texpool.c vk_tpool_feedback_on and vk_tpool_fb_read)
+// The game's material tables name every texture it has loaded, the maps it left too, so the handle tables
+// (vk_texture.c ht_take) keep every texture no draw binds: a 4 GB GTX 1650 Ti's log had 2,030 such textures of 887 MiB
+// in video memory that no draw had ever bound, never cold, while the card sat over its budget for a minute and lost
+// its device (2.0.11-rc.35). What the shaders read through the pool shows only on the GPU: with the marks on, each
+// access chain into the pool's texture arrays (GFX_POOL_2D, GFX_POOL_2D_ARRAY) is followed by a store of 1 at the
+// texture id in a storage buffer at GFX_POOL_FB, and vk_texpool.c reads those marks back. A store, not an atomic:
+// every lane writes the same value. Every stage marks; the vertex, tessellation and geometry stages only where the
+// device can store from them (vertexPipelineStoresAndAtomics). A pool reader left unmarked is counted
+// (pf_other_stage, pf_old_version) and voids the marks' word (vk_tpool_fb_read: the tables speak then).
+// 1: the module was changed.
+enum { PF_TYPE_INT = 21, PF_TYPE_RUNTIME_ARRAY = 29, PF_TYPE_STRUCT = 30, PF_STORE = 62, PF_ENTRY_POINT = 15,
+       PF_DEC_BLOCK = 2, PF_DEC_ARRAY_STRIDE = 6, PF_DEC_OFFSET = 35, PF_SC_STORAGE_BUFFER = 12 };
+static volatile int32_t pf_marked, pf_other_stage, pf_old_version;   // shaders marked / pool readers left unmarked
+static volatile int32_t pf_early_n, pf_late_n;                       // marked fragment modules with / without early tests
+
+// The marks are a store, and a fragment program that stores without early tests runs for every fragment the depth test
+// then rejects (the rule spirv_early_tests' comment gives): the hardware's early depth rejection is off for its draws.
+// Measured with the marks on every stage, the benchmark tour at 1440 on an RTX 5070 ran 3.5 % slower (the forest 6.5
+// %, ABBA, scratch n57 fbc). Where the early tests change nothing the program shows, the marks bring them: a fragment
+// module that discards no fragment, writes no depth, sample mask or stencil reference and stores nothing else outside
+// its own variables and outputs. A pipeline that turns alpha to coverage on takes the mode out again (vk_pipeline.c
+// spirv_drop_early): there coverage comes from the program's alpha after it runs. 1: the early tests suit it.
+static int pf_early_suits(const uint32_t *w, uint64_t n, uint32_t bound) {
+    enum { SC_PRIVATE = 6, SC_FUNCTION = 7, BI_SAMPLE_MASK = 20, BI_FRAG_DEPTH = 22, BI_STENCIL_REF = 5014,
+           MODE_DEPTH_REPLACING = 12, MODE_STENCIL_REF_REPLACING = 5027 };
+    uint16_t *tsc = calloc(bound, sizeof *tsc), *vsc = calloc(bound, sizeof *vsc);   // storage class + 1 of types, values
+    uint8_t *bi = calloc(bound, 1);   // 1: decorated with a builtin that must not be written under early tests
+    int ok = tsc && vsc && bi, in_fn = 0;
+    for (uint64_t i = 5; ok && i < n;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (!len || i + len > n) { ok = 0; break; }
+        if (op == PO_FUNCTION) in_fn = 1;
+        if (op == 16 && len >= 3 && (w[i + 2] == MODE_DEPTH_REPLACING || w[i + 2] == MODE_STENCIL_REF_REPLACING)) ok = 0;
+        else if (op == OP_DECORATE && len >= 4 && w[i + 2] == 11 && w[i + 1] < bound &&
+                 (w[i + 3] == BI_SAMPLE_MASK || w[i + 3] == BI_FRAG_DEPTH || w[i + 3] == BI_STENCIL_REF)) bi[w[i + 1]] = 1;
+        else if (op == OP_MEMBER_DECORATE && len >= 5 && w[i + 3] == 11 &&
+                 (w[i + 4] == BI_SAMPLE_MASK || w[i + 4] == BI_FRAG_DEPTH || w[i + 4] == BI_STENCIL_REF)) ok = 0;
+        else if ((op == OP_TYPE_POINTER || op == 39) && len >= 3 && w[i + 1] < bound) tsc[w[i + 1]] = (uint16_t)(w[i + 2] + 1);
+        else if (op == OP_VARIABLE && len >= 4 && w[i + 2] < bound) {
+            vsc[w[i + 2]] = (uint16_t)(w[i + 3] + 1);
+            if (bi[w[i + 2]] && w[i + 3] == SC_OUTPUT) ok = 0;   // (SampleMask on an input is the mask the fragment came with)
+        } else if (op == 252 || op == 4416 || op == 5380) ok = 0;   // OpKill, OpTerminateInvocation, OpDemoteToHelperInvocation
+        else if (op == 99 || (op >= 227 && op <= 242) || op == 318 || op == 319 || op == 5614 || op == 5615 || op == 6035)
+            ok = 0;   // an image write, an atomic
+        else if ((op == PF_STORE || op == 63 || op == 64) && len >= 3) {   // OpStore, OpCopyMemory(Sized): where to
+            uint32_t sc = w[i + 1] < bound ? vsc[w[i + 1]] : 0;   // 0: not known (a pointer from a later block): not suited
+            if (sc != SC_FUNCTION + 1 && sc != SC_PRIVATE + 1 && sc != SC_OUTPUT + 1) ok = 0;
+        } else if (in_fn && len >= 3 && w[i + 1] < bound && tsc[w[i + 1]] && w[i + 2] < bound)
+            vsc[w[i + 2]] = tsc[w[i + 1]];   // a value of pointer type: its storage class
+        i += len;
+    }
+    free(tsc), free(vsc), free(bi);
+    return ok;
+}
+
+static int patch_pool_feedback(GfxShader *s) {
+    int fb = vk_tpool_feedback_on();
+    if (!(s->pool_mask & (1u << GFX_POOL_2D | 1u << GFX_POOL_2D_ARRAY)) || !fb) return 0;
+    int vertex_pipe = s->stage == GFX_STAGE_VS || s->stage == GFX_STAGE_TCS || s->stage == GFX_STAGE_TES ||
+                      s->stage == GFX_STAGE_GS;
+    if (vertex_pipe && !(fb & 2)) {
+        plat_inc32(&pf_other_stage);
+        return 0;
+    }
+    uint32_t *w = s->spirv;
+    uint64_t n = s->words;
+    if (n < 5 || w[3] >= (1u << 22)) return 0;
+    if (w[1] < 0x10300) {   // StorageBuffer storage class: SPIR-V 1.3
+        plat_inc32(&pf_old_version);
+        return 0;
+    }
+    uint32_t bound = w[3], u32 = 0;
+    uint64_t first_type = 0, first_fn = 0, nacc = 0;
+    uint8_t *pool = calloc(bound, 1);   // 1: decorated set GFX_POOL_SET; 2: with a texture binding too (both: 3)
+    uint8_t *tex_var = calloc(bound, 1);
+    int ok = 0;
+    uint32_t *o = NULL;
+    if (!pool || !tex_var) goto out;
+    for (uint64_t i = 5; i < n;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (!len || i + len > n) goto out;
+        if (op == OP_DECORATE && len >= 4 && w[i + 1] < bound) {
+            if (w[i + 2] == PO_DEC_SET && w[i + 3] == GFX_POOL_SET) pool[w[i + 1]] |= 1;
+            if (w[i + 2] == PO_DEC_BINDING && (w[i + 3] == GFX_POOL_2D || w[i + 3] == GFX_POOL_2D_ARRAY)) pool[w[i + 1]] |= 2;
+        }
+        if (!first_type && op >= 19 && op <= 39) first_type = i;
+        if (op == PF_TYPE_INT && len == 4 && w[i + 2] == 32 && w[i + 3] == 0 && !u32) u32 = w[i + 1];
+        if (op == PO_FUNCTION && !first_fn) first_fn = i;
+        i += len;
+    }
+    if (!first_type || !first_fn) goto out;
+    for (uint32_t id = 1; id < bound; id++) tex_var[id] = pool[id] == 3;
+    for (uint64_t i = first_fn; i < n;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if ((op == PO_ACCESS || op == PO_ACCESS_IB) && len >= 5 && w[i + 3] < bound && tex_var[w[i + 3]]) nacc++;
+        i += len;
+    }
+    if (!nacc) goto out;
+    // new ids: [u32], c0, c1, the runtime array, the struct, its pointer, the element's pointer, the variable; one
+    // pointer per access
+    uint32_t next = bound, nu32 = u32 ? 0 : next++, tu = u32 ? u32 : nu32;
+    uint32_t c0 = next++, c1 = next++, rta = next++, st = next++, pst = next++, pu = next++, fbv = next++;
+    uint32_t dec[24], nd = 0, decl[32], ndl = 0;   // 20 and 30 words written
+    dec[nd++] = 4u << 16 | OP_DECORATE, dec[nd++] = rta, dec[nd++] = PF_DEC_ARRAY_STRIDE, dec[nd++] = 4;
+    dec[nd++] = 3u << 16 | OP_DECORATE, dec[nd++] = st, dec[nd++] = PF_DEC_BLOCK;
+    dec[nd++] = 5u << 16 | OP_MEMBER_DECORATE, dec[nd++] = st, dec[nd++] = 0, dec[nd++] = PF_DEC_OFFSET, dec[nd++] = 0;
+    dec[nd++] = 4u << 16 | OP_DECORATE, dec[nd++] = fbv, dec[nd++] = PO_DEC_SET, dec[nd++] = GFX_POOL_SET;
+    dec[nd++] = 4u << 16 | OP_DECORATE, dec[nd++] = fbv, dec[nd++] = PO_DEC_BINDING, dec[nd++] = GFX_POOL_FB;
+    if (nu32) decl[ndl++] = 4u << 16 | PF_TYPE_INT, decl[ndl++] = nu32, decl[ndl++] = 32, decl[ndl++] = 0;
+    decl[ndl++] = 4u << 16 | PO_CONSTANT, decl[ndl++] = tu, decl[ndl++] = c0, decl[ndl++] = 0;
+    decl[ndl++] = 4u << 16 | PO_CONSTANT, decl[ndl++] = tu, decl[ndl++] = c1, decl[ndl++] = 1;
+    decl[ndl++] = 3u << 16 | PF_TYPE_RUNTIME_ARRAY, decl[ndl++] = rta, decl[ndl++] = tu;
+    decl[ndl++] = 3u << 16 | PF_TYPE_STRUCT, decl[ndl++] = st, decl[ndl++] = rta;
+    decl[ndl++] = 4u << 16 | OP_TYPE_POINTER, decl[ndl++] = pst, decl[ndl++] = PF_SC_STORAGE_BUFFER, decl[ndl++] = st;
+    decl[ndl++] = 4u << 16 | OP_TYPE_POINTER, decl[ndl++] = pu, decl[ndl++] = PF_SC_STORAGE_BUFFER, decl[ndl++] = tu;
+    decl[ndl++] = 4u << 16 | OP_VARIABLE, decl[ndl++] = pst, decl[ndl++] = fbv, decl[ndl++] = PF_SC_STORAGE_BUFFER;
+    if (nd > sizeof dec / sizeof *dec || ndl > sizeof decl / sizeof *decl) rt_fatal("gfx_shader: the read marks' declarations overflow");
+    // DEBUG-PFFS: REKARINA_POOL_FEEDBACK_FS=early: only the fragment modules the early tests suit are marked (a
+    // measurement of what the others cost; the rest count as unmarked readers, so the texture code keeps the tables)
+    int early = s->stage == GFX_STAGE_FS && pf_early_suits(w, n, bound);
+    {
+        static int fs_early_only = -1;
+        if (fs_early_only < 0) {
+            const char *e = cfg_get("REKARINA_POOL_FEEDBACK_FS");
+            fs_early_only = e && !strcmp(e, "early");
+        }
+        if (fs_early_only && s->stage == GFX_STAGE_FS && !early) {
+            plat_inc32(&pf_other_stage);
+            goto out;
+        }
+    }
+    int iface = w[1] >= 0x10400;   // from SPIR-V 1.4 an entry point lists every global variable it uses
+    o = malloc((n + nd + ndl + nacc * 9 + 64) * sizeof *o);
+    if (!o) goto out;
+    uint64_t k = 0;
+    for (uint64_t i = 0; i < 5; i++) o[k++] = w[i];
+    for (uint64_t i = 5; i < n;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (i == first_type) memcpy(o + k, dec, nd * sizeof *o), k += nd;
+        if (i == first_fn) memcpy(o + k, decl, ndl * sizeof *o), k += ndl;
+        for (uint32_t j = 0; j < len; j++) o[k++] = w[i + j];
+        if (op == PF_ENTRY_POINT && iface) o[k++] = fbv, o[k - len - 1] = (len + 1) << 16 | PF_ENTRY_POINT;
+        if (i >= first_fn && (op == PO_ACCESS || op == PO_ACCESS_IB) && len >= 5 && w[i + 3] < bound && tex_var[w[i + 3]]) {
+            uint32_t p = next++;
+            o[k++] = 6u << 16 | PO_ACCESS, o[k++] = pu, o[k++] = p, o[k++] = fbv, o[k++] = c0, o[k++] = w[i + 4];
+            o[k++] = 3u << 16 | PF_STORE, o[k++] = p, o[k++] = c1;
+        }
+        i += len;
+    }
+    o[3] = next;
+    free(s->spirv);
+    s->spirv = o, s->words = k, o = NULL;
+    ok = 1;
+    if (s->stage == GFX_STAGE_FS) {
+        if (early && spirv_early_tests(&s->spirv, &s->words)) s->pf_early = 1;
+        plat_inc32(early ? &pf_early_n : &pf_late_n);
+    }
+    static const char *const sname[] = {"vs", "tcs", "tes", "gs", "fs", "cs", "ts", "ms", "msc", "tsc"};
+    const char *sn = s->stage >= 0 && s->stage < (int)(sizeof sname / sizeof *sname) ? sname[s->stage] : "other";
+    {   // DEBUG-PFDUMP: REKARINA_POOL_FEEDBACK_DUMP=<dir>: the marked modules (the first 400 of each stage), for spirv-val
+        static const char *dir = (const char *)1;
+        static volatile int32_t nd[16];
+        if (dir == (const char *)1) dir = cfg_get("REKARINA_POOL_FEEDBACK_DUMP");
+        int32_t i;
+        if (dir && *dir && (i = plat_inc32(&nd[s->stage & 15])) <= 400) {
+            char path[512];
+            snprintf(path, sizeof path, "%s/pf%03d_%s_v%x.spv", dir, (int)i, sn, (unsigned)(s->spirv[1] >> 8));
+            FILE *f = fopen(path, "wb");
+            if (f) fwrite(s->spirv, 4, (size_t)s->words, f), fclose(f);
+        }
+    }
+    if (plat_inc32(&pf_marked) <= 3)
+        rt_log("gfx_shader: the pool's read marks: %llu texture reads of a shader (%s) marked (REKARINA_POOL_FEEDBACK)",
+               (unsigned long long)nacc, sn);
+out:
+    free(pool), free(tex_var), free(o);
+    return ok;
+}
+void gfx_shader_pool_feedback_counts(int32_t out[5]) {   // marked, readers left unmarked, too old; fragment early, late
+    out[0] = pf_marked, out[1] = pf_other_stage, out[2] = pf_old_version, out[3] = pf_early_n, out[4] = pf_late_n;
+}
+
 // ---- non-uniform descriptor indexing (gfx_shader_nonuniform, REKARINA_NONUNIFORM)
 // The translator indexes arrays of textures and samplers (the texture pool's, patch_pool_arrays, and bound-slot
 // arrays) with an index it computes from a handle, and never decorates such an access NonUniform: tools/xlate/Program.cs
@@ -2206,6 +2492,9 @@ out:
     free(f), free(base), free(pfirst), free(pcount), free(params), free(imgtype), free(arrtype), free(ptrarr);
 }
 
+#ifndef GAME_NS2
+int gfx_shader_strict_fmul(void) { return 0; }
+#endif
 #ifdef GAME_NS2
 // REKARINA_MESH_STRICT_FMUL=auto|0|1: in the mesh emulation's kernels (GFX_STAGE_MSC, GFX_STAGE_TSC) every 32-bit float
 // multiply the translator marked NoContraction becomes fma(a, b, -0.0), still marked NoContraction: the same value,
@@ -2219,14 +2508,24 @@ out:
 // only), and none in two runs with REKARINA_MESH_STRICT_FMUL=0 (2026-11-26). Those runs had the fma without the
 // NoContraction mark, which the one Longshot writes keeps: =1 now writes theirs. Scalar multiplies only (the translator
 // writes no vector ones).
+// auto is on with NVIDIA's driver where mesh draws run emulated (GTX 10 and older, or REKARINA_MESH_EMULATE=1): Longshot
+// found NVIDIA's compiler rounding the grass's depth and colour kernels apart too (white blade tips on the compute path,
+// 10.5 % of frames at their fountain on an RTX 5080), none with these multiplies (their #4015, 2026-12-14), and a GTX
+// 1050 Ti here showed leaf cards outlined in the haze under the depth relax that stood in for it (vk_exec_draw.c
+// mesh_emu_depth_relax, which auto leaves off while this is on). AMD keeps it off (the tester's runs above).
+int vk_exec_mesh_emulated(void);
 static int strict_fmul_on(void) {
     static int on = -1;
     if (on < 0) {
         const char *e = cfg_get("REKARINA_MESH_STRICT_FMUL");
-        on = e && *e && strcmp(e, "auto") ? atoi(e) != 0 : 0;
+        int set = e && *e && strcmp(e, "auto");
+        on = set ? atoi(e) != 0 : hw_pol.nvidia && vk_exec_mesh_emulated();
+        if (on && !set) rt_log("gfx_shader: the mesh emulation's NoContraction multiplies are written as fma(a, b, -0.0) "
+                               "(NVIDIA, mesh draws emulated; mesh_strict_fmul = 0 turns it off)");
     }
     return on;
 }
+int gfx_shader_strict_fmul(void) { return strict_fmul_on(); }
 // Grass distance (REKARINA_GRASS_DISTANCE 1-4, read at start): how far the short grass blades reach, times the game's.
 // A compute program picks the blade patches around the hero within word 75 of its scene buffer c3 (22 m), and where it
 // does not run the game's GPU culling hands them out within the same word (30 m there); the task stage of the programs
@@ -2254,25 +2553,26 @@ static const struct {
     {0xfd368cd488c7ea12ull, 0},
 };
 
-static int grass_reach(void) {
-    static int n = -1;
+// The reach as a multiple of the game's: 1 to 4, or 0.5 (half the game's: fewer blades for slower cards).
+static float grass_reach(void) {
+    static float n = -1;
     if (n < 0) {
         const char *e = cfg_get("REKARINA_GRASS_DISTANCE");
-        n = e && *e ? atoi(e) : 1;
-        if (n < 1 || n > 4) n = 1;
-        if (n > 1) rt_log("gfx_shader: grass distance %dx (REKARINA_GRASS_DISTANCE)", n);
+        n = e && *e ? (float)atof(e) : 1.0f;
+        if (n != 0.5f && (n < 1 || n > 4)) n = 1;
+        if (n != 1) rt_log("gfx_shader: grass distance %gx (REKARINA_GRASS_DISTANCE)", (double)n);
     }
     return n;
 }
 
 static void grass_scale(GfxShader *s) {
-    int n = grass_reach();
-    if (n <= 1) return;
+    float n = grass_reach();
+    if (n == 1) return;
     uint64_t k = 0;
     for (int i = 0; i < 8; i++) k = k << 8 | s->key[i];   // the key's first 8 bytes in the logs' order
     for (size_t i = 0; i < sizeof GRASS_KEYS / sizeof *GRASS_KEYS; i++) {
         if (GRASS_KEYS[i].key != k) continue;
-        GfxSpvWord radius[] = {{75, (float)n}}, fades[] = {{46, 1.0f / (float)n}, {47, 1.0f / (float)n}};
+        GfxSpvWord radius[] = {{75, n}}, fades[] = {{46, 1.0f / n}, {47, 1.0f / n}};
         int got = GRASS_KEYS[i].radius ? gfx_spv_scale_words(&s->spirv, &s->words, 3, radius, 1)
                                        : gfx_spv_scale_words(&s->spirv, &s->words, 3, fades, 2);
         rt_log("gfx_shader: grass shader %016llx: %d reads of its %s scaled", (unsigned long long)k, got,
@@ -2402,6 +2702,7 @@ static void reflect(GfxShader *s) {
         no_pool = 0;
     }
     patch_nonuniform(s);
+    patch_pool_feedback(s);
     if (private_shrink_on()) {   // spv_private.c: the guest's local memory array cut to the words the shader reaches
         uint32_t from[16], to[16];
         int c = gfx_spv_private_shrink(&s->spirv, &s->words, from, to);
@@ -3140,6 +3441,8 @@ static size_t build_request(char *o0, const char *hex, const char *stage, const 
     if (lanes != 32) o += sprintf(o, ",\"subgroup\":%u", lanes);
     if (host_gather) o += sprintf(o, ",\"gather_bias\":%u", host_gather);
     if (host_zero_locals) o += sprintf(o, ",\"zero_locals\":true");
+    if (((host_reduced & 1) && !strcmp(stage, "ps")) || ((host_reduced & 2) && !strcmp(stage, "cs")))
+        o += sprintf(o, ",\"reduced\":true");
 #ifdef GAME_NS2
     if (gfx_shader_float_atomics) o += sprintf(o, ",\"float_atomics\":true");
     if (gfx_shader_coop_matrix) o += sprintf(o, ",\"coop_matrix\":%s", gfx_shader_coop_matrix == 2 ? "\"khr\"" : "true");
@@ -3549,7 +3852,8 @@ static GfxShader *translated_into_store(const Req *r, const GfxShaderAnswers *a,
     uint8_t *spv_kept = res && spv ? malloc(spv_size) : NULL, *res_kept = spv_kept ? malloc(res_size) : NULL;
     if (res_kept) memcpy(spv_kept, spv, spv_size), memcpy(res_kept, res, res_size);
 #ifdef GAME_NS2
-    if (res_kept && strlen((const char *)res) == res_size) gmem_rev_fresh((const char *)res);   // (NUL after the last byte)
+    if (res_kept && strlen((const char *)res) == res_size)   // (NUL after the last byte)
+        gmem_rev_fresh((const char *)res), meshc_fresh((const char *)res, spv, spv_size);
 #endif
     // (0: a translation made now has the tests if its request asked for them, build_request)
     GfxShader *s = res_kept ? shader_of(r->key, r->iid, res, res_size, spv, spv_size, 0) : (free(res), free(spv), NULL);
@@ -4032,6 +4336,7 @@ void gfx_shader_prewarm(const uint8_t (*iids)[32], size_t n, const GfxShader **o
 // REKARINA_CODE_PARK=0: every shader keeps its words, as before.
 #define PARK_BUSY (-1)
 #define PARK_IDLE_S 20u
+#define PARK_SHORT_IDLE_S 3u
 static int park_on_ = -1;
 static PlatMutex park_lock = PLAT_MUTEX_INIT;   // unpacking, one shader at a time
 static volatile int64_t park_n, park_raw, park_packed, park_unpacks, park_unpack_ns, park_made;
@@ -4084,9 +4389,9 @@ void gfx_shader_code_release(void) {
     park_pins.n = 0;
 }
 
-static int park_one(GfxShader *s, uint32_t now) {   // the parking thread; 1 when it parked s
+static int park_one(GfxShader *s, uint32_t now, uint32_t idle) {   // the parking thread; 1 when it parked s
     if (!s->spirv || __atomic_load_n(&s->pins, __ATOMIC_ACQUIRE) != 0 ||
-        now - __atomic_load_n(&s->code_used, __ATOMIC_RELAXED) < PARK_IDLE_S)
+        now - __atomic_load_n(&s->code_used, __ATOMIC_RELAXED) < idle)
         return 0;
     int32_t free_ = 0;
     if (!__atomic_compare_exchange_n(&s->pins, &free_, PARK_BUSY, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;
@@ -4125,8 +4430,22 @@ static void park_main(void *arg) {
         const char *e = cfg_get("REKARINA_CODE_PARK_DELAY_S");
         if (e && atoi(e) > 0) plat_sleep_ms((uint32_t)atoi(e) * 1000u);
     }
+    // The PC's memory short (vk_memory.c vk_mem_pipes_short: nearly full, or the commit short on an integrated GPU): a
+    // shader idle for PARK_SHORT_IDLE_S is parked, sweeps come every second and run without the pauses between buckets.
+    // A player's laptop (Intel Arc built-in GPU, 24 GB shared, 2.0.11-rc.29) ran out of memory in the field with the
+    // memory nearly full from frame 600 on, while the first sweep, 20 s after the entry step and paced, took 20 to 35 s
+    // to free its 1.2 to 1.6 GiB of SPIR-V.
+    extern int vk_mem_pipes_short(void);
+    int short_said = 0;
     for (;;) {
-        plat_sleep_ms(2000);
+        int short_ = vk_mem_pipes_short();
+        plat_sleep_ms(short_ ? 1000 : 2000);
+        if (short_ && !short_said) {
+            short_said = 1;
+            rt_log("gfx_shader: the PC's memory is short: shader code idle for %u s is parked at once (REKARINA_CODE_PARK)",
+                   PARK_SHORT_IDLE_S);
+        }
+        uint32_t idle = short_ ? PARK_SHORT_IDLE_S : PARK_IDLE_S;
         uint32_t now = park_now_s();
         double proc0 = 0, proc1 = 0, used, limit;
         int64_t raw0 = park_raw;
@@ -4136,16 +4455,22 @@ static void park_main(void *arg) {
             int n = 0;
             plat_mutex_lock_shared(&cache_lock);
             for (GfxShader *s = buckets[b]; s && n < 32; s = s->next)
-                if (s->parkable && s->spirv && !s->pins && now - s->code_used >= PARK_IDLE_S) c[n++] = s;
+                if (s->parkable && s->spirv && !s->pins && now - s->code_used >= idle) c[n++] = s;
             plat_mutex_unlock_shared(&cache_lock);
             int did = 0;
-            for (int i = 0; i < n; i++) did += park_one(c[i], now);
-            if (did) plat_sleep_ms(1);   // a few hundred microseconds of packing at a time, then the core goes back
+            for (int i = 0; i < n; i++) did += park_one(c[i], now, idle);
+            if (did && !short_) plat_sleep_ms(1);   // a few hundred microseconds of packing at a time, then the core goes back
         }
         if (!sweep++ && park_raw > raw0) {   // the first sweep takes what the entry step never read: the process's commit around it
             plat_commit_info(&proc1, &used, &limit);
+            // and the C library's free memory goes back to the system (platform plat_heap_trim; REKARINA_MEM_TRIM=0 keeps
+            // it, as up to 2.0.11-rc.42): the SPIR-V just freed stayed in the process's commit on Windows
+            uint64_t gave = 0, t0 = plat_now_ns();
+            if (rt_knob("MEM_TRIM", "1")) plat_heap_trim(&gave);
             rt_log("gfx_shader: shader code parked, the first sweep: %.1f MiB of SPIR-V freed in %.1f s; the process's commit %.0f MB "
-                   "before it, %.0f MB after", (park_raw - raw0) / 1048576.0, (double)(park_now_s() - now), proc0, proc1);
+                   "before it, %.0f MB after; the C library gave %.0f MiB of free memory back in %.1f ms (REKARINA_MEM_TRIM)",
+                   (park_raw - raw0) / 1048576.0, (double)(park_now_s() - now), proc0, proc1, gave / 1048576.0,
+                   (plat_now_ns() - t0) / 1e6);
         }
         int64_t pn = park_n;
         if (pn != said && now - said_s >= 30) {
@@ -4166,6 +4491,7 @@ void gfx_shader_park_start(void) {
 }
 
 int gfx_shader_stage(const GfxShader *s) { return s->stage; }
+int gfx_shader_pf_early(const GfxShader *s) { return s && s->pf_early; }
 
 int gfx_shader_resources(const GfxShader *s, int kind, const GfxShaderRes **res) {
     if (kind < 0 || kind >= GFX_RES_KINDS) return 0;
@@ -4183,6 +4509,8 @@ uint32_t gfx_shader_inputs(const GfxShader *s, GfxShaderIo io[32]) {
 }
 
 uint32_t gfx_shader_mvprev_banks(const GfxShader *s) { return s->mvprev_banks; }
+uint32_t gfx_shader_np_inputs(const GfxShader *s) { return s->np_mask; }
+int gfx_shader_writes_position(const GfxShader *s) { return s->writes_position; }
 
 uint32_t gfx_shader_outputs(const GfxShader *s, GfxShaderIo io[32]) {
     if (io) memcpy(io, s->out, sizeof s->out);
@@ -4535,6 +4863,13 @@ int gfx_shader_prepare_seed(const char *dir, int threads, int procs) {
     uint64_t fail0 = (uint64_t)n_failures;
     uint8_t *ab = NULL, (*iid)[32] = NULL;
     long long n = prepare_files(ans, prg, threads, procs, "seed variants", &ab, &iid);
+    if (xlate_policy_error) {   // the setup shows this line as the step's error (installer: the last FATAL line)
+        free(iid), free(ab);
+        rt_fatal("Windows does not let the shader translator run (error %lu): %s blocked %s. Turn it off for this "
+                 "folder or allow the file, then run the setup again", (unsigned long)xlate_policy_error,
+                 xlate_policy_error == 4551 ? "Smart App Control (or another application control policy)"
+                 : xlate_policy_error == 1260 ? "a software restriction policy" : "the antivirus", xlate_exe);
+    }
     if (n < 0) return 1;
     uint8_t *recs = calloc((size_t)n + 1, PRP_REC);
     static const uint8_t zero[32];

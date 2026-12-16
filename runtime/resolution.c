@@ -425,10 +425,38 @@ int res_wants_wide_overlay(const unsigned out[2]) {
 // window_settings_live), the first time at the first present.
 #define FOV_MIN 70
 #define FOV_MAX 140
+// Events keep the game's own angle: the set is off while the event manager plays one (a conversation, a cutscene),
+// checked at every present (res_present). Their cameras are framed for the game's angle, and their depth of field with
+// them: at a lower field of view a tester's conversations were soft all over, the speaker included, and sharp at 100 %
+// (Ciao, 2.0.11-rc.1). The ReLink port keeps event cameras at their authored angle the same way (its oot_fov.c, the
+// event manager's +104; GPL-3.0, read for behaviour). REKARINA_FOV_EVENTS=1 scales them as before.
+// The pause screen keeps it too (oot_menu_mouse.c oot_pause_age_ms: its last update within FOV_PAUSE_MS): its hero and
+// item previews are 3D views framed for the game's angle, and at 70 % the hero's head left the top of his frame and
+// an item's model sat at the right edge, cut off (Forgejo issue 14, an RX 580 at FOV 70; 2.0.10). The window is tight
+// so that play comes back at the player's angle within a few frames of closing it.
+__attribute__((weak)) int oot_event_playing(void) { return -1; }   // oot_warp.c
+__attribute__((weak)) int oot_pause_age_ms(void) { return -1; }    // oot_menu_mouse.c
+#define FOV_PAUSE_MS 100
+static int fov_set = -2, fov_scaled, fov_on;
+static void fov_gate(void) {
+    if (fov_set < 0) return;
+    static int events_too = -1;
+    if (events_too < 0) events_too = rt_knob("FOV_EVENTS", "0") != 0;
+    int pa = oot_pause_age_ms(), paused = pa >= 0 && pa < FOV_PAUSE_MS;
+    int want = fov_scaled && (events_too || (oot_event_playing() != 1 && !paused));
+    if (want == fov_on) return;
+    int was = fov_on;   // -1: a settings change (res_fov_live), not an event's start or end
+    fov_on = want;
+    rt_patch_switch(fov_set, want);
+    static int said;
+    if (fov_scaled && (was >= 0 || !want) && said < 4)
+        said++, rt_log("resolution: field of view %s", want ? "back on after an event or a pause screen"
+                                                             : "the game's own while an event or a pause screen plays");
+}
 void res_fov_live(void) {
-    static int set = -2, shown = 100;
+    static int shown = 100;
+    int set = fov_set == -2 ? (fov_set = rt_patch_set("fov")) : fov_set;
     static double shown_vert = 1.0;
-    if (set == -2) set = rt_patch_set("fov");
     int pct = cfg_int("REKARINA_FOV");
     pct = pct < FOV_MIN ? FOV_MIN : pct > FOV_MAX ? FOV_MAX : pct;
     // a picture narrower than 16:9 widens the vertical angle as well (widescreen.c wide_fov_factor)
@@ -441,7 +469,8 @@ void res_fov_live(void) {
     }
     float k = (float)(pct / 100.0 * vert);
     memcpy((uint8_t *)rt_patch_page() + 60, &k, sizeof k);   // before the switch: a site that sees it on reads k
-    rt_patch_switch(set, k != 1.0f);
+    fov_scaled = k != 1.0f, fov_on = -1;   // fov_gate switches the set now and at each present
+    fov_gate();
     rt_log("resolution: field of view %d%% of the game's%s (factor %.3f)", pct,
            vert != 1.0 ? ", the vertical view widened for a picture narrower than 16:9" : "", k);
 }
@@ -469,6 +498,7 @@ void res_fn_hit(uint64_t addr, uint64_t x0) {
 }
 
 void res_present(Cpu *c) {
+    fov_gate();   // events keep the game's angle
     // The hook runs on every guest function entry while it waits: should the game set its render size before
     // res_init or never, it stops after 1800 presents (half a minute at 60 fps) and modes change at the next start.
     static unsigned waited;

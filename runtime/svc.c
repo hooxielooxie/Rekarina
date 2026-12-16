@@ -121,7 +121,7 @@ static void get_info(Cpu *c, uint64_t pc) {
         return;
     }
     switch (id) {
-    case 0: v = APP_CORE_MASK; break;           // core mask
+    case 0: v = kern_app_core_mask(); break;    // core mask: APP_CORE_MASK, or more cores (kernel.c kern_core_count)
     case 1: v = 0x0ffffffff0000000ull; break;   // priority mask
     case 8: v = 0; break;                       // debugger attached
     case 10: v = 0; break;                      // idle tick count
@@ -212,7 +212,7 @@ static void svc_body(Cpu *c, uint32_t imm, uint64_t pc) {
         RtMemoryInfo mi;
         uint32_t r = mem_query(x[2], &mi);
         main_stack_query(x[2], &mi);
-        if (!r && x[0]) memcpy((void *)(uintptr_t)x[0], &mi, sizeof mi);
+        if (!r && x[0]) rk_gmemcpy(x[0], &mi, sizeof mi);
         x[0] = r;
         x[1] = 0;
         return;
