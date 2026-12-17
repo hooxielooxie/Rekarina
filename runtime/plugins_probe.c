@@ -1,5 +1,6 @@
-// --probe-plugins: the plugin folder's rules (mods.c find_plugin) and the loader's refusals (plugins.c), on a mods
-// folder of its own next to rekarina.exe that it removes again. Needs no game files.
+// --probe-plugins: the plugin folder's rules (mods.c find_plugin), the player's allowance of a library by its hash
+// (mods_plugin_allowed, mods_plugin_allow) and the loader's refusals (plugins.c), on a mods folder of its own next to
+// rekarina.exe that it removes again. Needs no game files.
 //
 // REKARINA_PLUGIN_PROBE=<library>: that plugin is copied into the folder too, must load, and is then driven: its
 // input callback on made-up game states (plugins_probe_hooks: no game runs, the port's menu is a counter) with the
@@ -18,6 +19,7 @@
 #include "mods.h"
 #include "platform/platform.h"
 #include "plugins.h"
+#include "sha256.h"
 
 #ifdef _WIN32
 #define EXT ".dll"
@@ -68,7 +70,8 @@ int probe_plugins(void) {
     remove_tree(root);
     plat_file_mkdir_p(root);
     // Junk: a file named like a library that is none. Two: two libraries, neither named plugin.dll. Named: two
-    // libraries, one named plugin.dll (junk too). Off: switched off. Art: RomFS only.
+    // libraries, one named plugin.dll (junk too). Off: switched off. Art: RomFS only. New: a plugin nobody allowed.
+    // Changed: allowed, then its file changed (the allowance holds another hash).
     put(root, "Junk/plugin/junk" EXT, "not a library", 13);
     put(root, "Two/plugin/a" EXT, "a", 1);
     put(root, "Two/plugin/b" EXT, "b", 1);
@@ -77,6 +80,15 @@ int probe_plugins(void) {
     put(root, "Off/plugin/off" EXT, "o", 1);
     put(root, "Off/plugin/readme.txt", "o", 1);
     put(root, "Art/romfs/x.bin", "x", 1);
+    put(root, "New/plugin/new" EXT, "n", 1);
+    put(root, "Changed/plugin/changed" EXT, "c1", 2);
+    uint8_t old[32];
+    char allowed[200];
+    sha256("c0", 2, old);   // the file as it was when the player allowed it
+    int k = 0;
+    for (int i = 0; i < 32; i++) k += snprintf(allowed + k, sizeof allowed - (size_t)k, "%02x", old[i]);
+    snprintf(allowed + k, sizeof allowed - (size_t)k, ":Changed");
+    cfg_set("REKARINA_MODS_PLUGINS_ALLOWED", allowed);
     const char *lib = cfg_env("REKARINA_PLUGIN_PROBE");
     if (lib && *lib) {
         uint64_t n = 0;
@@ -89,10 +101,21 @@ int probe_plugins(void) {
     cfg_set("REKARINA_MODS_ORDER", "");
     cfg_set("REKARINA_MODS_DISABLED", "Off");
     mods_scan();
+    ModInfo *junk = mod_named("Junk"), *two = mod_named("Two"), *named = mod_named("Named"), *off = mod_named("Off"),
+            *art = mod_named("Art"), *real = mod_named("Real"), *fresh = mod_named("New"), *changed = mod_named("Changed");
+    CHECK(changed && strlen(changed->plugin_sha) == 64 && !mods_plugin_allowed(changed),
+          "an allowance of another file (another hash) does not count");
+    CHECK(fresh && !mods_plugin_allowed(fresh), "a new plugin is not allowed");
+    // the player allows these (the Mods tab's question); Junk twice: its entry is replaced, not repeated
+    if (junk) mods_plugin_allow(junk), mods_plugin_allow(junk);
+    if (named) mods_plugin_allow(named);
+    if (real) mods_plugin_allow(real);
+    const char *list = cfg_get("REKARINA_MODS_PLUGINS_ALLOWED");
+    CHECK(junk && mods_plugin_allowed(junk), "an allowed plugin is allowed");
+    CHECK(list && strstr(list, ":Changed|") && strstr(list, ":Junk") && !strstr(strstr(list, ":Junk") + 1, ":Junk"),
+          "the allowance keeps the other entries and one per folder");
     plugins_load();
 
-    ModInfo *junk = mod_named("Junk"), *two = mod_named("Two"), *named = mod_named("Named"), *off = mod_named("Off"),
-            *art = mod_named("Art"), *real = mod_named("Real");
     CHECK(junk && junk->kind == MOD_DLL && junk->problem == MOD_OK, "a plugin alone makes a usable mod");
     CHECK(junk && junk->plugin_state == MOD_PLUGIN_REFUSED && strstr(junk->plugin_note, "does not load"),
           "a file that is no library is refused");
@@ -103,6 +126,10 @@ int probe_plugins(void) {
     CHECK(off && !off->enabled && off->kind == MOD_DLL && off->plugin_state == MOD_PLUGIN_NONE,
           "a switched-off mod's plugin is not loaded");
     CHECK(art && art->kind == MOD_ROMFS && !art->plugin[0], "a RomFS mod has no plugin");
+    CHECK(fresh && fresh->plugin_state == MOD_PLUGIN_WAITING, "a plugin nobody allowed is not loaded: it waits");
+    CHECK(changed && changed->plugin_state == MOD_PLUGIN_WAITING, "a plugin whose file changed waits again");
+    if (changed) mods_plugin_allow(changed);
+    CHECK(changed && mods_plugin_allowed(changed), "allowing the changed file records its new hash");
     for (int i = 0; i < mods_count(); i++)
         if (mods_at(i)->plugin_note[0]) printf("plugins: %s: %s\n", mods_at(i)->name, mods_at(i)->plugin_note);
 

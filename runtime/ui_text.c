@@ -295,6 +295,17 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_MODS_PLUGIN_ON] = "Plugin: %s, running.",
     [UI_MENU_MODS_PLUGIN_REFUSED] = "Its plugin was not loaded: %s.",
     [UI_MENU_MODS_PLUGIN_NEXT_START] = "Its plugin starts with the game: after a restart.",
+    [UI_MENU_MODS_PLUGIN_WAITING] = "Its plugin %s waits for your permission and is not loaded. Press A or Enter on "
+                                    "this row to decide.",
+    [UI_MENU_MODS_PLUGIN_ASK_NOTE] = "needs permission",
+    [UI_MENU_MODS_PLUGIN_CONFIRM] =
+        "Allow the plugin of \"%s\"?\n\n"
+        "%s is a program, not game files. It runs inside the game with your rights and can do\n"
+        "what any program you start can do, such as read and change your files or use the network.\n"
+        "Game files, code patches and cheats cannot. Allow it only if you trust where this mod comes from.\n\n"
+        "It starts with the next start of the game. If the file changes, you are asked again.",
+    [UI_MENU_MODS_PLUGIN_ALLOW] = "Allow",
+    [UI_MENU_MODS_PLUGIN_KEEP_OFF] = "Keep it off",
     [UI_MENU_MODS_FPS60] = "60 FPS patch",
     [UI_MENU_MODS_FPS60_DESC] = "The port's own patch for 60 frames per second. Set it with Frame rate limit on the "
                                 "Game tab.",

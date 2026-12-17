@@ -2478,8 +2478,57 @@ static void mods_builtin_rows(void) {
 #endif
 }
 
+// The question before a mod's plugin library may run (plugins.c, "The allowance"): the mod, its library's file name and
+// what a plugin can do that game files cannot. "Keep it off" has the cursor first. Allow records the file's hash
+// (mods_plugin_allow) and switches the mod on; the plugin loads at the next start. Keep it off switches the mod off.
+// Esc or B leaves both as they were.
+static int g_allow_mod = -1;   // the mod the question is about (its index in the list)
+static void plugin_allow_confirm(void) {
+    g_modal = false;
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    if (!ImGui::BeginPopupModal("##plugin_allow", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize))
+        return;
+    g_modal = true;
+    const ModInfo *m = mods_at(g_allow_mod);
+    bool close = m == nullptr;
+    if (m) {
+        const char *file = m->plugin;
+        for (const char *p = m->plugin; *p; p++)
+            if (*p == '/' || *p == '\\') file = p + 1;
+        char ask[2048];
+        snprintf(ask, sizeof ask, menu_text(UI_MENU_MODS_PLUGIN_CONFIRM), m->name, file);
+        const char *yes = menu_text(UI_MENU_MODS_PLUGIN_ALLOW), *no = menu_text(UI_MENU_MODS_PLUGIN_KEEP_OFF);
+        float bw, width = confirm_text(ask, yes, no, false, false, &bw);
+        ImGui::Spacing();
+        opt_center(bw * 2 + ImGui::GetStyle().ItemSpacing.x, width);
+        if (ImGui::Button(no, ImVec2(bw, 0))) {
+            if (m->enabled) mods_set_enabled(g_allow_mod, 0);
+            opt_save_soon();
+            close = true;
+        }
+        if (ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
+        ImGui::SameLine();
+        if (ImGui::Button(yes, ImVec2(bw, 0))) {
+            mods_plugin_allow(m);
+            if (!m->enabled) mods_set_enabled(g_allow_mod, 1);
+            opt_save_soon();
+            close = true;
+        }
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) close = true;
+    if (close) {
+        ImGui::CloseCurrentPopup();
+        char id[32];
+        snprintf(id, sizeof id, "##mod%d", g_allow_mod);
+        opt_focus_key(id);   // back on the mod's row
+        g_allow_mod = -1;
+    }
+    ImGui::EndPopup();
+}
+
 static void tab_mods(float scale) {
     opt_begin("##mods", scale);
+    bool ask_allow = false;
     opt_group(UI_MENU_MODS_INSTALLED);
     int n = mods_count();
     if (!n) opt_text(UI_MENU_MODS_NONE);
@@ -2515,21 +2564,36 @@ static void tab_mods(float scale) {
         case MOD_BAD_NAME: snprintf(problem, sizeof problem, "%s", menu_text(UI_MENU_MODS_BAD_NAME)); break;
         default: break;
         }
-        char plugin[384] = "";   // its plugin library (plugins.c): running, refused and why, or waiting for a start
-        if (m->plugin_state == MOD_PLUGIN_RUNNING)
+        // its plugin library (plugins.c): running, refused and why, waiting for the player's permission (asks: a
+        // switch of the row opens the question), or waiting for a start
+        bool usable = m->problem == MOD_OK || m->problem == MOD_EXEFS_UNSUPPORTED;
+        bool asks = m->kind & MOD_DLL && m->plugin[0] && usable && m->plugin_state != MOD_PLUGIN_REFUSED &&
+                    m->plugin_state != MOD_PLUGIN_RUNNING && !mods_plugin_allowed(m);
+        char plugin[384] = "";
+        if (m->plugin_state == MOD_PLUGIN_RUNNING) {
             snprintf(plugin, sizeof plugin, menu_text(UI_MENU_MODS_PLUGIN_ON), m->plugin_note);
-        else if (m->plugin_state == MOD_PLUGIN_REFUSED)
+        } else if (m->plugin_state == MOD_PLUGIN_REFUSED) {
             snprintf(plugin, sizeof plugin, menu_text(UI_MENU_MODS_PLUGIN_REFUSED), m->plugin_note);
-        else if (m->kind & MOD_DLL && m->enabled && (m->problem == MOD_OK || m->problem == MOD_EXEFS_UNSUPPORTED))
+        } else if (asks) {
+            const char *file = m->plugin;
+            for (const char *p = m->plugin; *p; p++)
+                if (*p == '/' || *p == '\\') file = p + 1;
+            snprintf(plugin, sizeof plugin, menu_text(UI_MENU_MODS_PLUGIN_WAITING), file);
+        } else if (m->kind & MOD_DLL && m->enabled && usable) {
             snprintf(plugin, sizeof plugin, "%s", menu_text(UI_MENU_MODS_PLUGIN_NEXT_START));
+        }
         int k = snprintf(desc, sizeof desc, menu_text(UI_MENU_MODS_ROW_DESC), m->replaced, m->added);
         const char *parts[] = {over, other, cheat, code, plugin, problem, menu_text(UI_MENU_MODS_MOVE_HINT)};
         for (const char *part : parts)
             if (*part && k >= 0 && k < (int)sizeof desc) k += snprintf(desc + k, sizeof desc - k, "\n\n%s", part);
         const char *note = m->enabled && m->problem != MOD_OK && m->problem != MOD_EXEFS_UNSUPPORTED   // (its files used)
-                               ? menu_text(UI_MENU_MODS_UNUSED) : after;
+                               ? menu_text(UI_MENU_MODS_UNUSED) : m->enabled && asks ? menu_text(UI_MENU_MODS_PLUGIN_ASK_NOTE)
+                               : after;
         int s = opt_text_row(id, m->name, menu_text(m->enabled ? UI_MENU_ON : UI_MENU_OFF), note, desc, true);
-        if (s == 2 || s == -1 || s == 1) {
+        if ((s == 2 || s == -1 || s == 1) && asks) {   // a plugin nobody allowed yet: the question first
+            g_allow_mod = i;
+            ask_allow = true;
+        } else if (s == 2 || s == -1 || s == 1) {
             mods_set_enabled(i, !m->enabled);
             opt_save_soon();
         } else if ((s == 3 && i > 0) || (s == 4 && i + 1 < n)) {
@@ -2556,6 +2620,8 @@ static void tab_mods(float scale) {
         ImGui::OpenPopup("##restart_confirm");
     }
     restart_confirm();
+    if (ask_allow) ImGui::OpenPopup("##plugin_allow");
+    plugin_allow_confirm();
 }
 
 // ---- the screen: the band with the tabs (L / R or Q / E switch), the panel with the page's rows, the live picture and

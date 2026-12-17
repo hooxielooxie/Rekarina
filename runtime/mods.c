@@ -19,7 +19,9 @@
 //
 // A plugin library (the port's own, not Switch code): <mod>/plugin holds it, a .dll on Windows and a .so on Linux. A
 // folder with one library names it; with several (a plugin's own dependencies beside it) the one named plugin.dll
-// (plugin.so) is the plugin. plugins.c loads it at start; it counts as a part of the mod like its RomFS files.
+// (plugin.so) is the plugin. plugins.c loads it at start; it counts as a part of the mod like its RomFS files. A
+// plugin is a program with the player's rights, which game files, patches and cheats are not: it loads only once the
+// player allowed that file (its SHA-256 in REKARINA_MODS_PLUGINS_ALLOWED, the Mods tab's question or the launcher's).
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,6 +32,7 @@
 #include "host.h"
 #include "mods.h"
 #include "platform/platform.h"
+#include "sha256.h"
 
 #define TITLE MODS_TITLE
 #define MAX_MODS 512
@@ -129,7 +132,14 @@ static void find_plugin(ModInfo *m, const char *path) {
         m->plugin[0] = 0;
         m->plugin_state = MOD_PLUGIN_REFUSED;
         snprintf(m->plugin_note, sizeof m->plugin_note, "the path of its plugin library is too long");
+        return;
     }
+    uint64_t n = 0;
+    uint8_t *data = plat_file_read(m->plugin, &n), sum[32];
+    if (!data) return;   // plugin_sha stays "": never allowed, plugins.c says it cannot be read
+    sha256(data, (size_t)n, sum);
+    free(data);
+    for (int i = 0; i < 32; i++) snprintf(m->plugin_sha + 2 * i, 3, "%02x", sum[i]);
 }
 
 // 1 when name is one of the '|'-separated names of list.
@@ -497,6 +507,51 @@ void mods_move(int i, int delta) {
     mods[i] = mods[j];
     mods[j] = t;
     write_keys();
+}
+
+// ---- the allowance of plugin libraries
+
+// The entry of folder name in REKARINA_MODS_PLUGINS_ALLOWED ("<sha256>:<name>", '|' between entries): its hash into
+// sha (65 bytes); 0 when there is none.
+static int allowed_hash(const char *list, const char *name, char *sha) {
+    size_t n = strlen(name);
+    for (const char *p = list; p && *p;) {
+        const char *bar = strchr(p, '|');
+        size_t len = bar ? (size_t)(bar - p) : strlen(p);
+        if (len == 65 + n && p[64] == ':' && !memcmp(p + 65, name, n)) {
+            memcpy(sha, p, 64), sha[64] = 0;
+            return 1;
+        }
+        p = bar ? bar + 1 : NULL;
+    }
+    return 0;
+}
+
+int mods_plugin_allowed(const ModInfo *m) {
+    char sha[65];
+    return m->plugin_sha[0] && allowed_hash(cfg_get("REKARINA_MODS_PLUGINS_ALLOWED"), m->name, sha) &&
+           !strcasecmp(sha, m->plugin_sha);
+}
+
+void mods_plugin_allow(const ModInfo *m) {
+    if (!m->plugin_sha[0] || strchr(m->name, '|')) return;
+    const char *list = cfg_get("REKARINA_MODS_PLUGINS_ALLOWED");
+    size_t cap = (list ? strlen(list) : 0) + strlen(m->name) + 70;
+    char *out = calloc(cap, 1);
+    if (!out) return;
+    size_t n = strlen(m->name), k = 0;
+    for (const char *p = list; p && *p;) {   // the other folders' entries stay, in their order
+        const char *bar = strchr(p, '|');
+        size_t len = bar ? (size_t)(bar - p) : strlen(p);
+        if (len && !(len == 65 + n && p[64] == ':' && !memcmp(p + 65, m->name, n)))
+            k += (size_t)snprintf(out + k, cap - k, "%s%.*s", k ? "|" : "", (int)len, p);
+        p = bar ? bar + 1 : NULL;
+    }
+    snprintf(out + k, cap - k, "%s%s:%s", k ? "|" : "", m->plugin_sha, m->name);
+    cfg_set("REKARINA_MODS_PLUGINS_ALLOWED", out);
+    free(out);
+    rt_log("mods: %s: the player allowed its plugin %s (SHA-256 %s); it loads at the next start", m->name, m->plugin,
+           m->plugin_sha);
 }
 
 int mods_changed(void) {

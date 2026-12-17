@@ -105,6 +105,10 @@ typedef enum {
     UI_MENU_MODS_PLUGIN_ON,      // printf: its plugin's name and version (plugins.c)
     UI_MENU_MODS_PLUGIN_REFUSED, // printf: why its plugin was not loaded
     UI_MENU_MODS_PLUGIN_NEXT_START,   // a mod with a plugin switched on after the start
+    UI_MENU_MODS_PLUGIN_WAITING,      // printf: the library's file name; the player has not allowed it yet
+    UI_MENU_MODS_PLUGIN_ASK_NOTE,     // under the switch of such a mod
+    UI_MENU_MODS_PLUGIN_CONFIRM,      // printf: the mod's name, the library's file name (ui/menu.cpp plugin_allow_confirm)
+    UI_MENU_MODS_PLUGIN_ALLOW, UI_MENU_MODS_PLUGIN_KEEP_OFF,   // its two buttons
     UI_MENU_MODS_FPS60, UI_MENU_MODS_FPS60_DESC, UI_MENU_MODS_RES, UI_MENU_MODS_RES_DESC,
     UI_MENU_MODS_QUICKMENU, UI_MENU_MODS_QUICKMENU_DESC,
 

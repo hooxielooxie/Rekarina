@@ -5,7 +5,8 @@
 // files (.ips, .pchtxt) for the game's main are patch sets the setup builds into the game (tools/exefs_patches.py),
 // switched with their mod (mods_exefs_switch). The list is scanned once at start (romfs.c overlay_init);
 // its order and switches live in rekarina.ini [mods] (REKARINA_MODS_ORDER: names top first, separated by '|';
-// REKARINA_MODS_DISABLED: names switched off). The top mod wins a file two mods replace.
+// REKARINA_MODS_DISABLED: names switched off). The top mod wins a file two mods replace. A plugin library runs only once
+// the player allowed that file (REKARINA_MODS_PLUGINS_ALLOWED, mods_plugin_allow).
 #pragma once
 #include <stdint.h>
 
@@ -53,9 +54,11 @@ typedef struct {
     char plugin[2048];                      // UTF-8 path of its plugin library (MOD_DLL); "" none
     int plugin_state;                       // plugins.c: MOD_PLUGIN_* of that library at this start
     char plugin_note[256];                  // MOD_PLUGIN_RUNNING: its name and version; MOD_PLUGIN_REFUSED: why
+    char plugin_sha[65];                    // SHA-256 of the library, hex; "" when it could not be read
 } ModInfo;
-enum { MOD_PLUGIN_NONE, MOD_PLUGIN_RUNNING, MOD_PLUGIN_REFUSED };   // ModInfo.plugin_state; NONE also for a mod that was
-                                                                    // off at start
+// ModInfo.plugin_state. NONE also for a mod that was off at start; WAITING: the player has not allowed this library
+// (this file, by its hash) yet, so it was not loaded.
+enum { MOD_PLUGIN_NONE, MOD_PLUGIN_RUNNING, MOD_PLUGIN_REFUSED, MOD_PLUGIN_WAITING };
 
 void mods_scan(void);              // once; later calls return at once
 const char *mods_dir(void);        // the folder scanned (default: <dir of rekarina.exe>/mods)
@@ -66,6 +69,13 @@ ModInfo *mods_at(int i);           // 0 = top of the order; NULL out of range
 void mods_set_enabled(int i, int on);
 void mods_move(int i, int delta);  // -1 up, +1 down; nothing at the ends
 int mods_changed(void);            // 1 when the order or a switch differs from the start
+// The allowance of plugin libraries: REKARINA_MODS_PLUGINS_ALLOWED lists "<sha256>:<folder name>" entries separated by
+// '|'. A library runs only when its mod's entry holds its current hash, so a new plugin and a changed file wait for the
+// player. mods_plugin_allowed: 1 when m's library is allowed (now, cfg_get: an allowance given in the menu counts at
+// once). mods_plugin_allow: records m's library (replacing an older entry of the same folder), written with cfg_set;
+// it loads at the next start. Switching a mod off keeps its allowance.
+int mods_plugin_allowed(const ModInfo *m);
+void mods_plugin_allow(const ModInfo *m);
 // After rt_patches_init: the patch sets of the enabled mods' ExeFS patches on, the port's own sets they replace off.
 void mods_exefs_switch(void);
 // The ExeFS patch files of the enabled mods that the build lacks, their FNV-1a mixed into *key (cheats.c starts the

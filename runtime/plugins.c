@@ -2,13 +2,21 @@
 //
 // Loading. plugins_load runs once at start, from rt_boot after the mods' ExeFS patches are switched and before the
 // game's code runs: for each mod of the scan (mods.c) in the mods' order that is on, usable (MOD_OK, or
-// MOD_EXEFS_UNSUPPORTED, whose other files are used) and has a library, it loads the library (plat_lib_load: its own
+// MOD_EXEFS_UNSUPPORTED, whose other files are used), has a library and the player allowed that library (its
+// SHA-256 in REKARINA_MODS_PLUGINS_ALLOWED, mods.c mods_plugin_allowed), it loads the library (plat_lib_load: its own
 // imports from its folder), looks up rk_plugin_init and calls it with a host table of its own. A library without the
 // entry, one whose init returns NULL, one built for a newer interface (RkPluginInfo.api_version above ours), one with
 // a short RkPluginInfo, and one whose id is not usable or taken by a plugin above it is refused: the reason goes into
 // the log and onto its mod's row (ModInfo.plugin_note, the Mods tab of ui/menu.cpp). A refused library stays loaded,
 // unused: the platform layer has no unload, and init may have started something. A mod switched on in the menu loads
 // its plugin at the next start, like its other files.
+//
+// The allowance. A plugin is a program that runs with the player's rights; game files, ExeFS patches and cheats only
+// change the game. So a library loads only after the player said yes to that exact file: a new mod with a plugin, and
+// a plugin whose file changed since (another SHA-256), is left out with MOD_PLUGIN_WAITING, and its row in the Mods tab
+// asks (ui/menu.cpp plugin_allow_confirm; the launcher asks the same, installer/mods.py allow). An allowance given
+// while the game runs takes effect at the next start: loading at start alone keeps init on the main thread before the
+// game's threads run, as the interface promises.
 //
 // Calls into a plugin. input: from input.c poll_blocked, the game's pad read (the guest thread that reads the pad),
 // while the game has the input. draw: from ui/menu.cpp menu_overlay_frame on the present thread, under the present
@@ -346,6 +354,17 @@ void plugins_load(void) {
         }
         if (m->plugin_state == MOD_PLUGIN_REFUSED) {   // mods.c: the folder's libraries name no plugin
             rt_log("plugins: %s: not loaded: %s", m->name, m->plugin_note);
+            continue;
+        }
+        if (!m->plugin_sha[0]) {
+            refuse(m, "the library cannot be read");
+            continue;
+        }
+        if (!mods_plugin_allowed(m)) {
+            m->plugin_state = MOD_PLUGIN_WAITING;
+            snprintf(m->plugin_note, sizeof m->plugin_note, "%s", m->plugin);
+            rt_log("plugins: %s: %s waits for the player's permission (SHA-256 %s is not allowed): not loaded", m->name,
+                   m->plugin, m->plugin_sha);
             continue;
         }
         load_one(m);

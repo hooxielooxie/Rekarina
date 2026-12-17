@@ -559,6 +559,10 @@
 # mods_order =
 # Mods switched off, names separated by |.
 # mods_disabled =
+# Plugin libraries the player allowed to run, as <sha256 of the file>:<mod folder name>, separated by |. The Mods tab
+# and the launcher write it when the player says yes to a plugin; a plugin whose file has another hash is not loaded
+# until it is allowed again. Switching a mod off keeps its entry. Default: none.
+# mods_plugins_allowed =
 # auto: when an enabled mod has cheats that change the game's code and the game was built without them, the game starts
 # the setup's rebuild at start (a few minutes) and starts again after it. off: the game starts with the code it has.
 # A rebuild that failed or was cancelled is not started again for the same cheats. Default: auto.
