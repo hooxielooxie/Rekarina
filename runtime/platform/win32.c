@@ -2479,6 +2479,8 @@ void *plat_lib_load(const char *path, char *why, size_t cap) {
         while (n && (msg[n - 1] == L'\r' || msg[n - 1] == L'\n' || msg[n - 1] == L' ' || msg[n - 1] == L'.')) msg[--n] = 0;
         char text[512] = "";
         if (n) WideCharToMultiByte(CP_UTF8, 0, msg, -1, text, sizeof text, NULL, NULL);
+        char *ins = strstr(text, "%1");   // the message's place for the file name (error 193: "%1 is not a valid ...")
+        if (ins && strlen(text) + 7 < sizeof text) memmove(ins + 8, ins + 2, strlen(ins + 2) + 1), memcpy(ins, "the file", 8);
         snprintf(why, cap, "%s (error %lu)", *text ? text : "the system cannot load it", (unsigned long)err);
     }
     return (void *)m;
