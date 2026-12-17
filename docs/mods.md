@@ -91,7 +91,8 @@ each game update, the rebuild and which cheats cannot run.
 
 A plugin is code written for the port, not for the Switch: a library that the game loads at start and that talks to
 the port through a small C interface. It can draw over the game in the port's overlay, read the pad and the pointer,
-take a button press away from the game, open the settings menu and keep its own settings. Emulator mods with Switch
+take a button press away from the game, open the settings menu and keep its own settings. Because it is a program, it
+runs only after you allowed it ("Allowing a plugin" below). Emulator mods with Switch
 code (`exefs/subsdk*`, a replaced `exefs/main`) are something else; the port still cannot load those (see the table
 below).
 
@@ -106,15 +107,36 @@ mods\
 
 - One library in the folder is the plugin. A plugin that ships libraries of its own beside it names its main one
   `plugin.dll`; the others load from the same folder.
-- Plugins load at start, in the order of the Mods tab, for the mods that are switched on. Switching a mod with a plugin
-  on or off takes effect after a restart, like its other files. No rebuild is needed.
+- A plugin loads only after you allowed it (below). Then it loads at start, in the order of the Mods tab, when its mod
+  is switched on. Switching a mod with a plugin on or off takes effect after a restart, like its other files. No
+  rebuild is needed.
 - The mod's row on the Mods tab says whether its plugin runs (`Plugin: <name> <version>, running.`) or why it was not
   loaded. The log has the same at the start (lines starting with `plugins:`), and every line a plugin writes starts with
   `plugin <id>:`.
 - A plugin's settings are in `rekarina.ini` under `[plugins]`, as `plugin_<id>_<key>`.
-- A plugin runs with the game's rights, like any program: install plugins only from people you trust. When the game
-  stops inside a plugin, the crash lines at the end of `logs\rekarina.log` name the plugin and its library. Switch the
-  mod off to start without it.
+- When the game stops inside a plugin, the crash lines at the end of `logs\rekarina.log` name the plugin and its
+  library. Switch the mod off to start without it.
+
+### Allowing a plugin
+
+Game files, code patches and cheats can only change the game. A plugin is a program: it runs inside the game with
+your rights and can do what any program you start can do, such as read and change your files or use the network. So
+the game does not load a plugin until you allowed that exact file:
+
+- A new mod with a plugin is not loaded. Its row on the Mods tab says that its plugin waits for your permission, and
+  its value reads `needs permission`. Switching it on (or pressing A or Enter on its row) asks first, with the mod's
+  name, the library's file name and what a plugin can do. **Allow** switches the mod on and allows the file; the plugin
+  starts with the next start of the game, not at once (plugins load before the game's own threads run). **Keep it
+  off** leaves the mod off.
+- The launcher's Mods page asks the same when you switch such a mod on there, and its row says `plugin needs your
+  permission`.
+- The allowance is for the file as it is: the game keeps its SHA-256 in `rekarina.ini` under `[mods]`, as
+  `mods_plugins_allowed = <sha256>:<folder name>|...`. When the library changes (an update of the mod, or anything
+  else that wrote to it), it waits again until you allow the new file.
+- Switching the mod off keeps its allowance: switched on again, the same file runs without asking. To take an
+  allowance back, delete the mod's entry from `mods_plugins_allowed` (or remove the mod).
+- Allow plugins only from people you trust. The question protects you from a plugin you did not mean to run, not from
+  a plugin you allowed.
 
 Writing a plugin: [plugins.md](plugins.md).
 

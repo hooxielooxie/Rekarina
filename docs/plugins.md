@@ -17,6 +17,11 @@ What a plugin can do (interface version 1):
 
 It cannot read or write the game's memory or call the game's code: that stays with the port's own patches.
 
+A plugin runs only after the player allowed its file ([mods.md](mods.md), "Allowing a plugin"): the game asks once,
+names your mod and your library, and records the library's SHA-256. Every new build of your plugin is a new file, so
+players are asked again after an update; say so in your mod's notes. While you develop, allow your build once in the
+Mods tab after each change, or test it with `--probe-plugins` first, which needs no allowance.
+
 ## The entry
 
 The library exports one function, `rk_plugin_init`. The port calls it once at start, on the main thread, before the
