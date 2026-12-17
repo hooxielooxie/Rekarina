@@ -2,7 +2,8 @@
 
 The port loads the mods players make for the Switch emulators (Ryujinx, yuzu and its forks): texture and model
 packs, gameplay and text changes from GameBanana and similar sites, TKMM's merged output, code patches (`.ips`,
-`.pchtxt`) and Atmosphère cheat files. No mod or cheat file ships with the port.
+`.pchtxt`) and Atmosphère cheat files. A mod can also bring a plugin: a Windows DLL (a Linux `.so`) written for the
+port itself, which the game loads at start (see Plugins below). No mod or cheat file ships with the port.
 
 ## Install a mod
 
@@ -86,6 +87,37 @@ A cheat file is part of a mod: `mods\<mod>\cheats\<build id>.txt`, switched chea
 that change the game's code need the same rebuild as code patches. [cheats.md](cheats.md) explains the file names for
 each game update, the rebuild and which cheats cannot run.
 
+## Plugins
+
+A plugin is code written for the port, not for the Switch: a library that the game loads at start and that talks to
+the port through a small C interface. It can draw over the game in the port's overlay, read the pad and the pointer,
+take a button press away from the game, open the settings menu and keep its own settings. Emulator mods with Switch
+code (`exefs/subsdk*`, a replaced `exefs/main`) are something else; the port still cannot load those (see the table
+below).
+
+A plugin goes into its mod's `plugin` folder:
+
+```
+mods\
+  Menu Button\
+    plugin\
+      menu_button.dll
+```
+
+- One library in the folder is the plugin. A plugin that ships libraries of its own beside it names its main one
+  `plugin.dll`; the others load from the same folder.
+- Plugins load at start, in the order of the Mods tab, for the mods that are switched on. Switching a mod with a plugin
+  on or off takes effect after a restart, like its other files. No rebuild is needed.
+- The mod's row on the Mods tab says whether its plugin runs (`Plugin: <name> <version>, running.`) or why it was not
+  loaded. The log has the same at the start (lines starting with `plugins:`), and every line a plugin writes starts with
+  `plugin <id>:`.
+- A plugin's settings are in `rekarina.ini` under `[plugins]`, as `plugin_<id>_<key>`.
+- A plugin runs with the game's rights, like any program: install plugins only from people you trust. When the game
+  stops inside a plugin, the crash lines at the end of `logs\rekarina.log` name the plugin and its library. Switch the
+  mod off to start without it.
+
+Writing a plugin: [plugins.md](plugins.md).
+
 ## Renaming a mod folder
 
 The port keys a mod by its folder name. A renamed folder counts as a new mod:
@@ -103,7 +135,11 @@ Rename mod folders before you set them up in the menu, not after.
 | This folder has no romfs, exefs or cheats files. | The archive was unpacked one level too deep (`mods\Mod\Mod\romfs`), or it holds no game files. | Move the folders up so `romfs` sits directly in the mod's folder. |
 | ... files are made for another game version and are left out. | The mod's files carry another update's version in their names (`.Product.<number>.`). | Download the mod's release for your game update. |
 | Its code patches (exefs) are made for another game version. | The patch files name another update's build id. | Same: get the release for your update. |
-| This mod brings its own game code (a subsdk plugin or a replaced main). | Mods such as UltraCam ship compiled Switch code. The port cannot load it. | No workaround; the whole mod stays off. |
+| This mod brings Switch code of its own (a subsdk module or a replaced main). | Mods such as UltraCam ship compiled Switch code. The port cannot load it. | No workaround; the whole mod stays off. |
+| Its plugin was not loaded: the library does not load ... | The DLL is broken, built for another system (32-bit, Linux), or a library it needs is missing. | Get the plugin's build for Windows x64; put the libraries it needs beside it in `plugin`. |
+| Its plugin was not loaded: ... has no rk_plugin_init ... | The DLL is no plugin of this port. | Check the mod's instructions. |
+| Its plugin was not loaded: it is built for plugin interface ... | The plugin needs a newer Rekarina. | Update Rekarina. |
+| Its plugin was not loaded: its plugin folder holds ... libraries and none is named plugin.dll. | Several DLLs and no way to tell the plugin. | Rename the plugin's own library `plugin.dll`. |
 | This mod patches the game code (exefs) in a way the port cannot apply. | The patch writes the game's data, not its code, or changes code in a form the port cannot build. | No workaround; the reason follows on the row. |
 | The folder name contains \|. | The mod list uses `\|` between names. | Rename the folder. |
 
@@ -122,7 +158,7 @@ A mod never stops the game from starting. Whatever the port cannot use is left o
 
 `installer/mods.py` reads the `mods` folder by the game's rules and writes the same two settings (`mods_order`,
 `mods_disabled`), so the launcher and the game's Mods tab show one list. It adds a mod from a folder or a `.zip`
-(a wrapping folder inside the archive is taken off) and takes one out by moving its folder to `mods-removed` beside
+(a wrapping folder inside the archive is taken off; a folder with only a `plugin` folder counts as a mod) and takes one out by moving its folder to `mods-removed` beside
 `mods`. A mod's code patches and code cheats are part of the launcher's build: the translate step turns them into
 patch sets (`tools/exefs_patches.py`, `tools/cheats.py`), the compile and package steps follow, and the shader
 preparation is left alone, since it depends on the game's code without mods. The translate step records the files it
@@ -131,7 +167,7 @@ record lacks, or holds with other content, waits for a rebuild.
 
 The launcher's Mods page (`installer/gui_oot.py`, "mods"; the Mods plate of its home screen) shows that list: a row
 per mod with its mark, its name and, in the dark cell, whether it is on and what it holds (game files, a code patch,
-cheat files). Up and Down walk the list, Enter, the space bar or a click on the cell switches the mod; the plates
+cheat files, a plugin). Up and Down walk the list, Enter, the space bar or a click on the cell switches the mod; the plates
 under the list add a mod from a `.zip` or a folder, open the mods folder, move the chosen mod up or down (Ctrl+Up,
 Ctrl+Down), take it out and, when a mod that is on waits for a rebuild, start the setup on the game folder. A mod
 with a code module of its own (`main` or `subsdk*` in its `exefs` folder) or with nothing for this game is listed as
