@@ -109,6 +109,9 @@ typedef enum {
     UI_MENU_MODS_PLUGIN_ASK_NOTE,     // under the switch of such a mod
     UI_MENU_MODS_PLUGIN_CONFIRM,      // printf: the mod's name, the library's file name (ui/menu.cpp plugin_allow_confirm)
     UI_MENU_MODS_PLUGIN_ALLOW, UI_MENU_MODS_PLUGIN_KEEP_OFF,   // its two buttons
+    // the notice at the start while a switched-on mod's plugin waits (ui/menu.cpp plugin_notice_draw): one mod (%s: its
+    // name), several (%d: how many), and the line under either
+    UI_PLUGIN_NOTICE_ONE, UI_PLUGIN_NOTICE_MANY, UI_PLUGIN_NOTICE_HINT,
     UI_MENU_MODS_FPS60, UI_MENU_MODS_FPS60_DESC, UI_MENU_MODS_RES, UI_MENU_MODS_RES_DESC,
     UI_MENU_MODS_QUICKMENU, UI_MENU_MODS_QUICKMENU_DESC,
 

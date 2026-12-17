@@ -96,6 +96,17 @@ static _Thread_local const char *in_what;
 
 int plugins_count(void) { return __atomic_load_n(&nplugins, __ATOMIC_ACQUIRE); }
 
+int plugins_waiting(char *first, size_t cap) {
+    int n = 0;
+    if (first && cap) first[0] = 0;
+    for (int i = 0; i < mods_count(); i++) {
+        const ModInfo *m = mods_at(i);
+        if (m->plugin_state != MOD_PLUGIN_WAITING || !m->enabled || mods_plugin_allowed(m)) continue;
+        if (!n++ && first && cap) snprintf(first, cap, "%s", m->name);
+    }
+    return n;
+}
+
 void plugins_probe_hooks(const void *state, int *menu_opens) {
     probe_state = state;
     probe_opens = menu_opens;
@@ -370,6 +381,11 @@ void plugins_load(void) {
         load_one(m);
     }
     if (with) rt_log("plugins: %d running of %d mods with a plugin (interface %u)", nplugins, with, RK_PLUGIN_API_VERSION);
+    char first[256];
+    int waiting = plugins_waiting(first, sizeof first);
+    if (waiting)   // a mod switched on before its plugin was allowed never asked: the overlay says so (ui/menu.cpp)
+        rt_log("plugins: %d switched-on mod%s (%s%s) wait%s for the player's permission: the game shows a notice; "
+               "F1 > Mods asks", waiting, waiting == 1 ? "" : "s", first, waiting == 1 ? "" : ", ...", waiting == 1 ? "s" : "");
 }
 
 // ---- calls into the plugins

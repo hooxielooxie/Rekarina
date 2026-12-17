@@ -3034,6 +3034,15 @@ static void layout_menu(const MenuTarget *t, float scale) {
         if (g_focus_page == k) {
             opt_focus_first();
             g_focus_page = -1;
+            char first[128];
+            if (k == TAB_MODS && plugins_waiting(first, sizeof first))   // the first mod whose plugin waits takes it
+                for (int i = 0; i < mods_count(); i++)
+                    if (!strcmp(mods_at(i)->name, first)) {
+                        char id[32];
+                        snprintf(id, sizeof id, "##mod%d", i);
+                        opt_focus_key(id);
+                        break;
+                    }
         }
         if (g_restore_row > 0) {
             g_restore_row--;
@@ -3609,6 +3618,43 @@ static void report_notice_draw(float scale) {
     dl->AddText(ImVec2(p.x + pad, p.y + pad + s0.y + 4 * scale), IM_COL32(232, 219, 189, (int)(255 * a)), l1);
 }
 
+// While a switched-on mod's plugin waits for the player's permission (plugins.c plugins_waiting; a mod switched on
+// before its plugin was allowed, or whose library changed): two lines on a plate at the top left for the first
+// PLUGIN_NOTICE_S seconds of the start, below the update and report notices, saying where to allow it. Once per start,
+// counted at its first frame; not over the open menu. The Mods tab puts the cursor on the first such row.
+enum { PLUGIN_NOTICE_S = 20 };
+static uint64_t g_plugin_since;
+static int g_plugin_waiting = -1;   // counted at the notice's first frame; -1 before
+static char g_plugin_first[128];
+
+static bool plugin_notice_active(void) {
+    uint64_t now = plat_now_ns();
+    if (g_plugin_waiting < 0) {
+        g_plugin_waiting = plugins_waiting(g_plugin_first, sizeof g_plugin_first);
+        g_plugin_since = now;
+        if (g_plugin_waiting) rt_log("plugins: notice shown: %d plugin%s wait for the player's permission", g_plugin_waiting,
+                                     g_plugin_waiting == 1 ? "" : "s");
+    }
+    return g_plugin_waiting > 0 && now - g_plugin_since < PLUGIN_NOTICE_S * 1000000000ull;
+}
+
+static void plugin_notice_draw(float scale) {
+    char l0[256];
+    if (g_plugin_waiting == 1) snprintf(l0, sizeof l0, menu_text(UI_PLUGIN_NOTICE_ONE), g_plugin_first);
+    else snprintf(l0, sizeof l0, menu_text(UI_PLUGIN_NOTICE_MANY), g_plugin_waiting);
+    const char *l1 = menu_text(UI_PLUGIN_NOTICE_HINT);
+    float left = PLUGIN_NOTICE_S - (float)((plat_now_ns() - g_plugin_since) / 1e9), a = left < 1 ? (left < 0 ? 0 : left) : 1;
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    ImVec2 s0 = ImGui::CalcTextSize(l0), s1 = ImGui::CalcTextSize(l1);
+    float pad = 12 * scale, w = (s0.x > s1.x ? s0.x : s1.x) + pad * 2, h = s0.y + s1.y + pad * 2 + 4 * scale;
+    float y = 18 * scale + (update_notice_active() ? h + 12 * scale : 0) + (report_notice_active() ? h + 12 * scale : 0);
+    ImVec2 p(18 * scale, y);
+    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), IM_COL32(14, 20, 15, (int)(235 * a)), 10 * scale);
+    dl->AddRect(p, ImVec2(p.x + w, p.y + h), IM_COL32(232, 219, 189, (int)(60 * a)), 10 * scale, 0, 1.0f);
+    dl->AddText(ImVec2(p.x + pad, p.y + pad), IM_COL32(238, 180, 100, (int)(255 * a)), l0);
+    dl->AddText(ImVec2(p.x + pad, p.y + pad + s0.y + 4 * scale), IM_COL32(232, 219, 189, (int)(255 * a)), l1);
+}
+
 static void perf_draw(const MenuTarget *t, float scale) {
     // Not while the menu is open: drawn after its panes on the same layer, the overlay lay over the description pane
     // (the full one) and the title line (the frame rate). The menu shows the numbers itself: the live picture's frame
@@ -3694,7 +3740,8 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
             g_tab_request = kTabs[0];
             set_open(1);
             open = true;
-        } else if (!g_perf_mode && !g_vram_short && !update_notice_active() && !report_notice_active() && !g_script.active &&
+        } else if (!g_perf_mode && !g_vram_short && !update_notice_active() && !report_notice_active() &&
+                   !plugin_notice_active() && !g_script.active &&
                    !ach_toast_waiting() && !atlas_now && !plugins_draw_wanted()) {
             pic_sampling(t, false);
             return 0;
@@ -3786,6 +3833,7 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
     if (g_vram_short) vram_notice_draw(t, scale);
     if (update_notice_active()) update_notice_draw(scale);
     if (report_notice_active() && !open) report_notice_draw(scale);
+    if (plugin_notice_active() && !open) plugin_notice_draw(scale);
     ach_toast_frame(t, scale, open);   // an achievement's toast (ui/achievements_page.cpp)
     if (!open && plugins_draw_wanted()) plugin_overlay(t);   // what the mods' plugins draw (plugins.c)
     ImGui::Render();

@@ -114,7 +114,13 @@ int probe_plugins(void) {
     CHECK(junk && mods_plugin_allowed(junk), "an allowed plugin is allowed");
     CHECK(list && strstr(list, ":Changed|") && strstr(list, ":Junk") && !strstr(strstr(list, ":Junk") + 1, ":Junk"),
           "the allowance keeps the other entries and one per folder");
+    char first[64];
+    CHECK(plugins_waiting(first, sizeof first) == 0, "before the start no plugin waits (no notice)");
     plugins_load();
+    // the start's notice (ui/menu.cpp plugin_notice_active): the switched-on mods whose plugin waits, New and Changed;
+    // not Off (switched off)
+    CHECK(plugins_waiting(first, sizeof first) == 2 && !strcmp(first, "Changed"),
+          "the notice counts the two switched-on mods whose plugin waits");
 
     CHECK(junk && junk->kind == MOD_DLL && junk->problem == MOD_OK, "a plugin alone makes a usable mod");
     CHECK(junk && junk->plugin_state == MOD_PLUGIN_REFUSED && strstr(junk->plugin_note, "does not load"),
@@ -130,6 +136,9 @@ int probe_plugins(void) {
     CHECK(changed && changed->plugin_state == MOD_PLUGIN_WAITING, "a plugin whose file changed waits again");
     if (changed) mods_plugin_allow(changed);
     CHECK(changed && mods_plugin_allowed(changed), "allowing the changed file records its new hash");
+    CHECK(plugins_waiting(first, sizeof first) == 1 && !strcmp(first, "New"), "an allowed plugin no longer counts");
+    if (fresh) mods_plugin_allow(fresh);
+    CHECK(plugins_waiting(NULL, 0) == 0, "with every plugin allowed there is no notice");
     for (int i = 0; i < mods_count(); i++)
         if (mods_at(i)->plugin_note[0]) printf("plugins: %s: %s\n", mods_at(i)->name, mods_at(i)->plugin_note);
 

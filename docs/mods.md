@@ -128,6 +128,10 @@ the game does not load a plugin until you allowed that exact file:
   name, the library's file name and what a plugin can do. **Allow** switches the mod on and allows the file; the plugin
   starts with the next start of the game, not at once (plugins load before the game's own threads run). **Keep it
   off** leaves the mod off.
+- A mod that is already switched on (switched on before, or its library changed) never got the question: at the
+  start the game shows a short notice at the top left for a few seconds, `The plugin of the mod "<name>" needs your
+  permission.` (or how many mods, when several), and the log says the same. Opening the Mods tab then puts the cursor
+  on the first such row.
 - The launcher's Mods page asks the same when you switch such a mod on there, and its row says `plugin needs your
   permission`.
 - The allowance is for the file as it is: the game keeps its SHA-256 in `rekarina.ini` under `[mods]`, as

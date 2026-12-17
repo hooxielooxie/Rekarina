@@ -306,6 +306,9 @@ static const char *const text_en[UI_TEXT_COUNT] = {
         "It starts with the next start of the game. If the file changes, you are asked again.",
     [UI_MENU_MODS_PLUGIN_ALLOW] = "Allow",
     [UI_MENU_MODS_PLUGIN_KEEP_OFF] = "Keep it off",
+    [UI_PLUGIN_NOTICE_ONE] = "The plugin of the mod \"%s\" needs your permission.",
+    [UI_PLUGIN_NOTICE_MANY] = "The plugins of %d mods need your permission.",
+    [UI_PLUGIN_NOTICE_HINT] = "It is not loaded until you allow it: Esc or F1, then Mods.",
     [UI_MENU_MODS_FPS60] = "60 FPS patch",
     [UI_MENU_MODS_FPS60_DESC] = "The port's own patch for 60 frames per second. Set it with Frame rate limit on the "
                                 "Game tab.",

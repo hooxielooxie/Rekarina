@@ -11,6 +11,10 @@ extern "C" {
 // mods' order. Each mod's row gets the result (ModInfo.plugin_state, plugin_note). Once.
 void plugins_load(void);
 int plugins_count(void);   // the plugins running; any thread
+// The switched-on mods whose plugin waits for the player's permission (MOD_PLUGIN_WAITING) and is still not allowed:
+// their count, and the first one's folder name into first (may be NULL). The menu's thread (it reads the mods list and
+// rekarina.ini's allowance as the Mods tab does): the notice at the start and the Mods tab's cursor (ui/menu.cpp).
+int plugins_waiting(char *first, size_t cap);
 
 // input.c poll_blocked: the game's pad read while the game has the input. The plugins' input callbacks in the mods'
 // order; the bits they consume leave *buttons.
