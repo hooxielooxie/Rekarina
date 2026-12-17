@@ -102,6 +102,9 @@ typedef enum {
     UI_MENU_MODS_UNUSED,         // under the switch of a mod the port cannot use
     UI_MENU_MODS_CHEATS,         // printf: its cheats as read at start
     UI_MENU_MODS_CHEATS_FILE,    // printf: <build id>.txt, when none were read
+    UI_MENU_MODS_PLUGIN_ON,      // printf: its plugin's name and version (plugins.c)
+    UI_MENU_MODS_PLUGIN_REFUSED, // printf: why its plugin was not loaded
+    UI_MENU_MODS_PLUGIN_NEXT_START,   // a mod with a plugin switched on after the start
     UI_MENU_MODS_FPS60, UI_MENU_MODS_FPS60_DESC, UI_MENU_MODS_RES, UI_MENU_MODS_RES_DESC,
     UI_MENU_MODS_QUICKMENU, UI_MENU_MODS_QUICKMENU_DESC,
 

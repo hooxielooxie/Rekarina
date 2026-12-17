@@ -3,6 +3,8 @@
 //   rekarina.exe [--exefs DIR] [--romfs DIR] [--profile DIR] <mode>
 //     --selftest        layout, dispatch table and host-function registry; needs no game files
 //     --probe-mods      the mods folder scan, order and switches (mods.c); needs no game files
+//     --probe-plugins   the plugin folder's rules, the refusals and, with REKARINA_PLUGIN_PROBE=<library>, that plugin
+//                       driven on made-up states (plugins.c, plugins_probe.c); needs no game files
 //     --probe-loader    load and relocate the modules, check them against the measured 1.2.1 values
 //     --probe-kernel, --probe-ipc, --probe-services, --probe-fs    host probes
 //     --probe-discord  the Rich Presence IPC exchange; skips without a Discord client; no game files
@@ -31,6 +33,7 @@
 #include "cfg.h"
 #include "host.h"
 #include "platform/platform.h"
+#include "plugins.h"
 #include "sha256.h"
 #include "sysinfo.h"
 #include "update_note.h"
@@ -345,6 +348,7 @@ static void crash_handler(const PlatCrash *x) {
         rt_logf("  not on a guest thread\n");
     }
     kern_free_cores_note();
+    plugins_crash_note();    // a crash inside a mod's plugin names it (plugins.c)
     fg_guard_crashed();      // a frame generation set-up that stopped the game is left out at the next start (report.c)
     fflush(stderr);
     report_crash_notice();   // the player is told where the log is and how to make a report (report.c)
@@ -593,7 +597,7 @@ static int probe_crash(int null) {
 
 static int usage(const char *argv0) {
     fprintf(stderr, "usage: %s [--exefs DIR] [--romfs DIR] [--profile DIR] [--selftest | --probe-loader | "
-                    "--probe-cfg | --probe-dpi | --probe-mods | --probe-kernel | --probe-ipc | --probe-services | --probe-fs | --probe-gfx-abi | "
+                    "--probe-cfg | --probe-dpi | --probe-mods | --probe-plugins | --probe-kernel | --probe-ipc | --probe-services | --probe-fs | --probe-gfx-abi | "
                     "--probe-nvn | --probe-nvn-tex | --probe-window | --probe-shader | --probe-vkmem | "
                     "--probe-vkexec | --probe-astc | --probe-color | --probe-movie | --probe-codec FILE | --probe-crash-call | --probe-crash-null | --probe-discord | "
                     "--prepare-shaders | --warm-shaders | --warm-libraries | --prepare-textures | --scan-textures | --boot |--seconds S [--shot PNG]]\n", argv0);
@@ -851,6 +855,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "--probe-dpi")) return probe_dpi();   // the Win32 DPI awareness of rekarina.manifest
 #endif
     if (!strcmp(mode, "--probe-mods")) return probe_mods();
+    if (!strcmp(mode, "--probe-plugins")) return probe_plugins();
     if (!strcmp(mode, "--probe-discord")) return probe_discord();
 #ifdef GAME_OOT
     if (!strcmp(mode, "--probe-achievements")) return probe_achievements();

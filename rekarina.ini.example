@@ -552,8 +552,8 @@
 # bind_Y = pad:north, key:mouse_l
 
 [mods]
-# Folder with the player's mods, one subfolder per mod (<name>/romfs, <name>/exefs, <name>/cheats). Default: mods next
-# to rekarina.exe.
+# Folder with the player's mods, one subfolder per mod (<name>/romfs, <name>/exefs, <name>/cheats, <name>/plugin).
+# Default: mods next to rekarina.exe.
 # mods_dir =
 # Load order, top first, names separated by |. The in-game menu (Mods) writes it; a mod not listed goes to the bottom.
 # mods_order =
@@ -591,6 +591,11 @@
 # OoT: 1 ends story cutscenes about a second after they start, through the game's own skip (the patch set cinematic):
 # conversations and the walks through doors and gates play as usual. The menu's Game tab sets it too. Default: 0.
 # skip_cinematics = 0
+
+[plugins]
+# The settings of the mods' plugins (mods\<mod>\plugin, docs/plugins.md): plugin_<id>_<key> = value, written by the
+# plugins themselves. Each plugin's documentation lists its keys.
+# plugin_example_key = 1
 
 [diagnostics]
 # Extra lines in the log, comma separated: svc, host, ipc, fs, gfx, perf, sched, audio, present or all. The menu's

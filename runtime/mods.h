@@ -1,6 +1,7 @@
 // Player mods (mods.c): one folder per mod under mods/ next to rekarina.exe (REKARINA_MODS_DIR), unpacked as emulators take
 // them: <mod>/romfs, <mod>/exefs and <mod>/cheats, the Atmosphere layout (atmosphere/contents/<title id>/romfs,
-// atmosphere/exefs_patches/<name>/*.ips) or TKMM's merged output (romfs or romfslite, exefs, cheats). ExeFS patch
+// atmosphere/exefs_patches/<name>/*.ips) or TKMM's merged output (romfs or romfslite, exefs, cheats), and the port's
+// own <mod>/plugin (a plugin library, plugins.c and rekarina_plugin.h). ExeFS patch
 // files (.ips, .pchtxt) for the game's main are patch sets the setup builds into the game (tools/exefs_patches.py),
 // switched with their mod (mods_exefs_switch). The list is scanned once at start (romfs.c overlay_init);
 // its order and switches live in rekarina.ini [mods] (REKARINA_MODS_ORDER: names top first, separated by '|';
@@ -16,12 +17,14 @@
 #define MODS_TITLE "0100F2C0115B6000"
 #endif
 
-enum { MOD_ROMFS = 1, MOD_EXEFS = 2, MOD_SUBSDK = 4, MOD_CHEATS = 8 };   // ModInfo.kind bits
+// ModInfo.kind bits. MOD_SUBSDK: Switch code modules in its exefs; MOD_DLL: a plugin library of the port's own.
+enum { MOD_ROMFS = 1, MOD_EXEFS = 2, MOD_SUBSDK = 4, MOD_CHEATS = 8, MOD_DLL = 16 };
 typedef enum {
     MOD_OK,
     MOD_EMPTY,          // no RomFS file, no ExeFS patch, no cheat file
-    MOD_PLUGIN,         // has code modules (exefs/subsdk*, a replaced exefs/main): the port has no module loader, so the
-                        // whole mod stays off (its RomFS files may expect that code)
+    MOD_PLUGIN,         // has Switch code modules (exefs/subsdk*, a replaced exefs/main): the port cannot load the Switch's
+                        // modules, so the whole mod stays off (its RomFS files may expect that code). A plugin library
+                        // of the port's own (MOD_DLL) is not this: plugins.c loads it
     MOD_EXEFS_LATER,    // has ExeFS patches for this game's main that the game was built without: the rebuild at the
                         // next start builds them in; the whole mod stays off until then
     MOD_EXEFS_UNSUPPORTED,   // an ExeFS patch file the port cannot apply (note says why): its ExeFS patches are left
@@ -47,7 +50,12 @@ typedef struct {
     int nsets;
     uint32_t sets[16];                      // the built patch sets mod_<hash> of its ExeFS patch files
     char overrides[256];                    // the port's own patch sets its patches replace, comma separated
+    char plugin[2048];                      // UTF-8 path of its plugin library (MOD_DLL); "" none
+    int plugin_state;                       // plugins.c: MOD_PLUGIN_* of that library at this start
+    char plugin_note[256];                  // MOD_PLUGIN_RUNNING: its name and version; MOD_PLUGIN_REFUSED: why
 } ModInfo;
+enum { MOD_PLUGIN_NONE, MOD_PLUGIN_RUNNING, MOD_PLUGIN_REFUSED };   // ModInfo.plugin_state; NONE also for a mod that was
+                                                                    // off at start
 
 void mods_scan(void);              // once; later calls return at once
 const char *mods_dir(void);        // the folder scanned (default: <dir of rekarina.exe>/mods)

@@ -20,6 +20,9 @@
 // - The pause screen's object has the vtable at main+0x4bebaa8; its tab bar has no buttons of the list: the L sign at x
 //   -1100..-926, the R sign at 942..1100, y 900..1080. The Back prompt sits at x 1600..1900, y -1080..-960 on the
 //   screens that have one.
+// Plugins (plugins.c) see the pause screen's page in front (oot_pause_page) and the front screen's buttons
+// (oot_menu_boxes), and may claim boxes for the pointer: a click or a hover in one is theirs (plugins_pointer), not
+// the game's.
 // REKARINA_MENU_CURSOR (live, default 1; the TotK row's key): 0 leaves the menus to the keys and the pad.
 // REKARINA_MENU_MOUSE_LOG=1: the screens, the focus changes and the clicks into the log.
 #include <math.h>
@@ -35,6 +38,7 @@
 #include "input_map.h"
 #include "input_wsys.h"
 #include "platform/platform.h"
+#include "plugins.h"
 
 #if __has_include("patches.h")
 #include "layout.h"
@@ -249,6 +253,45 @@ int oot_pause_turn_ms(void) {
     return at ? (int)((plat_now_ns() - at) / 1000000ull) : -1;
 }
 
+// For the plugins (plugins.c): the pause screen's page in front, kept while it is known (a page sliding in has no
+// focused button yet), and the boxes of the front screen's shown buttons, refreshed every sixth update of it. Both are
+// read only while a plugin runs.
+static volatile int32_t g_page = -1;
+static volatile uint64_t g_page_ns;
+static float g_boxes[MAX_BUTTONS][4];
+static int g_nboxes;
+static uint64_t g_boxes_ns;
+static PlatMutex boxes_lock = PLAT_MUTEX_INIT;
+
+// The pause screen's page in front, 0 Collection .. 3 System (page_of); -1 when it is not shown or not known.
+int oot_pause_page(void) {
+    uint64_t at = __atomic_load_n(&g_page_ns, __ATOMIC_RELAXED);
+    return oot_pause_shown() == 1 && at && plat_now_ns() - at < 300000000ull ? __atomic_load_n(&g_page, __ATOMIC_RELAXED)
+                                                                            : -1;
+}
+
+// The front menu screen's shown buttons, {x0, y0, x1, y1} in the layout's units, at most max; 0 when no menu screen
+// was in front in the last 300 ms.
+int oot_menu_boxes(float (*out)[4], int max) {
+    plat_mutex_lock(&boxes_lock);
+    int n = plat_now_ns() - g_boxes_ns < 300000000ull ? g_nboxes : 0;
+    if (n > max) n = max;
+    memcpy(out, g_boxes, (size_t)n * sizeof *g_boxes);
+    plat_mutex_unlock(&boxes_lock);
+    return n;
+}
+
+static void boxes_take(uint64_t screen, uint64_t now) {
+    uint64_t all[MAX_BUTTONS];
+    Box b;
+    int n = buttons_of(screen, all), k = 0;
+    plat_mutex_lock(&boxes_lock);
+    for (int i = 0; i < n; i++)
+        if (button_box(all[i], &b)) g_boxes[k][0] = b.x0, g_boxes[k][1] = b.y0, g_boxes[k][2] = b.x1, g_boxes[k++][3] = b.y1;
+    g_nboxes = k, g_boxes_ns = now;
+    plat_mutex_unlock(&boxes_lock);
+}
+
 static Seen *seen_of(uint64_t screen, uint64_t now) {
     Seen *old = NULL;
     for (int i = 0; i < 24; i++) {
@@ -337,6 +380,12 @@ static void menu_update(Cpu *c) {
     if (pause && (me->focus || now - me->lost < 500000000ull)) __atomic_store_n(&g_pause_ns, now, __ATOMIC_RELAXED);
     plat_mutex_unlock(&seen_lock);
     if (!mine) return;
+    if (plugins_count()) {   // the page and the buttons for the plugins
+        static unsigned looks;
+        int pg = pause ? page_now(screen) : -1;
+        if (pg >= 0) __atomic_store_n(&g_page, pg, __ATOMIC_RELAXED), __atomic_store_n(&g_page_ns, now, __ATOMIC_RELAXED);
+        if (looks++ % 6 == 0) boxes_take(screen, now);
+    }
     {   // REKARINA_MENU_MOUSE_LOG: the front screen's buttons and their boxes, when it comes in front and every 2 s
         static uint64_t logged, logged_ns;
         if (log_on() && (logged != screen || now - logged_ns > 2000000000ull)) {
@@ -384,6 +433,7 @@ static void menu_update(Cpu *c) {
     } else {
         if (!active || !ikb_pointer(&nx, &ny) || !gfx_picture_rect(rect) || rect[2] <= 0 || rect[3] <= 0) {
             was_active = 0;
+            plugins_pointer(0, 0, 0, 0);
             return;
         }
         px = (nx - rect[0]) / rect[2], py = (ny - rect[1]) / rect[3];
@@ -392,6 +442,8 @@ static void menu_update(Cpu *c) {
     int moved = was_active && (fabsf(x - last_x) > 2 || fabsf(y - last_y) > 2);
     if (!was_active) asked = 0;   // the pointer has just come: no hover until it moves
     was_active = 1, last_x = x, last_y = y;
+    if (plugins_pointer(px >= 0 && px <= 1 && py >= 0 && py <= 1, x, y, click_l))
+        click_l = 0, moved = 0;   // a plugin's box: the game's buttons under it are left alone
     if (px < 0 || px > 1 || py < 0 || py > 1) return;   // off the picture (a letterbox's bars)
 
     uint64_t hit = moved || click_l ? hit_test(screen, x, y) : 0;
@@ -488,4 +540,9 @@ int oot_menu_mouse_poll(uint64_t *buttons) {
 int oot_pause_shown(void) { return -1; }
 int oot_pause_age_ms(void) { return -1; }
 int oot_pause_turn_ms(void) { return -1; }
+int oot_pause_page(void) { return -1; }
+int oot_menu_boxes(float (*out)[4], int max) {
+    (void)out, (void)max;
+    return 0;
+}
 #endif

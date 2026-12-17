@@ -20,6 +20,7 @@
 #include "gfx.h"
 #include "mods.h"
 #include "nvn_api.h"
+#include "plugins.h"
 #include "prep.h"
 #include "platform/platform.h"
 #include "vk.h"
@@ -507,6 +508,7 @@ void rt_boot(void) {
     ldr_load(rt_config()->exefs);
     rt_patches_init();
     mods_exefs_switch();   // after the patch sets' settings: an enabled mod's ExeFS patches on
+    plugins_load();        // the enabled mods' plugins (plugins.c), before the game's code and its pad reads run
     frame_step_init();
     res_init();
     wide_init();   // widescreen sets (recomp/patches-oot-v111.txt)

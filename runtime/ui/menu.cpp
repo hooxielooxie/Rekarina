@@ -53,7 +53,10 @@ extern "C" {
 #include "perfmon.h"
 #include "report.h"
 #include "platform/platform.h"
+#include "plugins.h"
 #include "prep.h"
+#define RK_PLUGIN_PORT
+#include "rekarina_plugin.h"   // RK_FONT_* of the plugins' drawing
 #include "sysinfo.h"
 #include "ui/menu.h"
 #include "ui_text.h"
@@ -68,6 +71,7 @@ void res_sizes(unsigned out[2], unsigned scene[2]);
 double frame_step_limit_hz(void);
 int frame_step_realtime(void);   // host.h: the real-time step is on (fast forward scales it)
 const char *ov_language(void);   // ov.h: the game's language, a Switch language code
+int gfx_picture_rect(float out[4]);   // gfx.h: the picture's place, fractions of the swapchain (x, y, w, h)
 extern const int rt_game_version;
 extern "C" const char *rt_game_version_text(void);
 extern const char rt_port_version[];
@@ -2511,8 +2515,15 @@ static void tab_mods(float scale) {
         case MOD_BAD_NAME: snprintf(problem, sizeof problem, "%s", menu_text(UI_MENU_MODS_BAD_NAME)); break;
         default: break;
         }
+        char plugin[384] = "";   // its plugin library (plugins.c): running, refused and why, or waiting for a start
+        if (m->plugin_state == MOD_PLUGIN_RUNNING)
+            snprintf(plugin, sizeof plugin, menu_text(UI_MENU_MODS_PLUGIN_ON), m->plugin_note);
+        else if (m->plugin_state == MOD_PLUGIN_REFUSED)
+            snprintf(plugin, sizeof plugin, menu_text(UI_MENU_MODS_PLUGIN_REFUSED), m->plugin_note);
+        else if (m->kind & MOD_DLL && m->enabled && (m->problem == MOD_OK || m->problem == MOD_EXEFS_UNSUPPORTED))
+            snprintf(plugin, sizeof plugin, "%s", menu_text(UI_MENU_MODS_PLUGIN_NEXT_START));
         int k = snprintf(desc, sizeof desc, menu_text(UI_MENU_MODS_ROW_DESC), m->replaced, m->added);
-        const char *parts[] = {over, other, cheat, code, problem, menu_text(UI_MENU_MODS_MOVE_HINT)};
+        const char *parts[] = {over, other, cheat, code, plugin, problem, menu_text(UI_MENU_MODS_MOVE_HINT)};
         for (const char *part : parts)
             if (*part && k >= 0 && k < (int)sizeof desc) k += snprintf(desc + k, sizeof desc - k, "\n\n%s", part);
         const char *note = m->enabled && m->problem != MOD_OK && m->problem != MOD_EXEFS_UNSUPPORTED   // (its files used)
@@ -2664,6 +2675,73 @@ static bool plate_button(const char *id, const char *label, ImVec2 size, float s
     dl->AddText(font, fs, ImVec2(floorf(p.x + (size.x - tw) * 0.5f), mid_top(p.y + size.y * 0.5f, fs, true)),
                 amber ? kMenuOnAmber : kMenuCream, label);
     return clicked;
+}
+
+// ---- the plugins' drawing (plugins.h): the host table's draw functions, in the layout's units (3840 x 2160, the origin
+// at the middle, y up) on the game picture of this frame, into the foreground of the overlay. g_plug_on only while
+// plugin_overlay runs the draw callbacks.
+static float g_plug_pic[4];   // the game picture in pixels: x, y, w, h
+static bool g_plug_on;
+
+static ImVec2 plug_at(float lx, float ly) {
+    return ImVec2(floorf(g_plug_pic[0] + g_plug_pic[2] * (lx / 3840.0f + 0.5f)),
+                  floorf(g_plug_pic[1] + g_plug_pic[3] * (0.5f - ly / 2160.0f)));
+}
+static float plug_px(float units) { return units * g_plug_pic[3] / 2160.0f; }
+static ImFont *plug_font(int font) { return font == RK_FONT_TITLE ? menu_title_font() : ImGui::GetFont(); }
+
+extern "C" void menu_plugin_rect(const float box[4], uint32_t fill, uint32_t edge, float rounding) {
+    if (!g_plug_on) return;
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    ImVec2 p = plug_at(box[0], box[3]), q = plug_at(box[2], box[1]);
+    float r = fmaxf(0.0f, plug_px(rounding));
+    if (fill >> 24) dl->AddRectFilled(p, q, fill, r);
+    if (edge >> 24) dl->AddRect(p, q, edge, r, 0, 1.0f);
+}
+
+extern "C" float menu_plugin_text(float x, float y, float size, uint32_t color, int font, const char *utf8, int draw) {
+    if (!g_plug_on || !(size > 0)) return 0;
+    ImFont *f = plug_font(font);
+    float fs = floorf(plug_px(size)), w = f->CalcTextSizeA(fs, FLT_MAX, 0, utf8).x;
+    if (draw && fs >= 1) {
+        ImVec2 p = plug_at(x, y);
+        ImGui::GetForegroundDrawList()->AddText(f, fs, ImVec2(p.x, mid_top(p.y, fs, font == RK_FONT_TITLE)), color, utf8);
+    }
+    return w * 2160.0f / g_plug_pic[3];
+}
+
+// The plate of the menu's dark glass buttons (plate_button) at a box of the game picture: lit, its edge brighter and
+// its label amber; a key cap before the label, the two centred and the label shrunk to fit.
+extern "C" void menu_plugin_plate(const float box[4], const char *label, const char *key, int lit) {
+    if (!g_plug_on) return;
+    ImVec2 p = plug_at(box[0], box[3]), q = plug_at(box[2], box[1]);
+    float h = q.y - p.y, w = q.x - p.x;
+    if (h < 8 || w < 16) return;
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    float r = floorf(h * 0.22f);
+    dl->AddRectFilled(p, q, lit ? IM_COL32(34, 48, 36, 240) : IM_COL32(18, 25, 20, 225), r);
+    dl->AddRect(p, q, lit ? IM_COL32(255, 236, 200, 190) : IM_COL32(232, 219, 189, 90), r, 0, fmaxf(1.0f, floorf(h / 40)));
+    ImFont *font = menu_title_font();
+    bool cap = key && *key;
+    float pad_x = floorf(h * 0.3f), cap_h = floorf(h * 0.5f), gap = cap ? floorf(h * 0.22f) : 0;
+    float cap_w = cap ? key_cap(dl, ImVec2(0, 0), cap_h, key, false) : 0;
+    float fs = floorf(h * 0.42f), room = w - 2 * pad_x - cap_w - gap;
+    float tw = font->CalcTextSizeA(fs, FLT_MAX, 0, label).x;
+    if (tw > room && room > 0) fs = floorf(fs * room / tw), tw = font->CalcTextSizeA(fs, FLT_MAX, 0, label).x;
+    float x = floorf(p.x + (w - (cap_w + gap + tw)) * 0.5f), mid = p.y + h * 0.5f;
+    if (cap) key_cap(dl, ImVec2(x, floorf(mid - cap_h * 0.5f)), cap_h, key);
+    dl->AddText(font, fs, ImVec2(x + cap_w + gap, mid_top(mid, fs, true)), lit ? kMenuAmberHot : kMenuCream, label);
+}
+
+// The plugins' draw callbacks over the game picture, the menu closed.
+static void plugin_overlay(const MenuTarget *t) {
+    float pr[4];
+    if (!gfx_picture_rect(pr) || pr[2] <= 0 || pr[3] <= 0) return;
+    g_plug_pic[0] = pr[0] * t->width, g_plug_pic[1] = pr[1] * t->height;
+    g_plug_pic[2] = pr[2] * t->width, g_plug_pic[3] = pr[3] * t->height;
+    g_plug_on = true;
+    plugins_draw(g_plug_pic);
+    g_plug_on = false;
 }
 
 static int tab_index(int tab) {
@@ -3551,7 +3629,7 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
             set_open(1);
             open = true;
         } else if (!g_perf_mode && !g_vram_short && !update_notice_active() && !report_notice_active() && !g_script.active &&
-                   !ach_toast_waiting() && !atlas_now) {
+                   !ach_toast_waiting() && !atlas_now && !plugins_draw_wanted()) {
             pic_sampling(t, false);
             return 0;
         }
@@ -3643,6 +3721,7 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
     if (update_notice_active()) update_notice_draw(scale);
     if (report_notice_active() && !open) report_notice_draw(scale);
     ach_toast_frame(t, scale, open);   // an achievement's toast (ui/achievements_page.cpp)
+    if (!open && plugins_draw_wanted()) plugin_overlay(t);   // what the mods' plugins draw (plugins.c)
     ImGui::Render();
     if (open) g_save_pending = opt_save_tick(0);
     g_cost_ns += plat_now_ns() - t0;

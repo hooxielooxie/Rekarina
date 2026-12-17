@@ -21,6 +21,7 @@
 #include "input_map.h"
 #include "input_wsys.h"
 #include "nvn_api.h"
+#include "plugins.h"
 #include "rumble_rh.h"
 #include "ui/menu.h"
 #include "vk.h"
@@ -1880,6 +1881,7 @@ static int blocked(volatile int32_t *flag, volatile uint64_t *closed, const char
 static void poll_blocked(int game, uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
     poll_merged(game, buttons, lx, ly, rx, ry);
     if (!g_block && !g_menu) menu_cursor_poll(buttons);
+    if (game && !g_block && !g_menu) plugins_input(buttons);   // the game's read: a plugin may take buttons from it
     const int32_t axes[4] = {*lx, *ly, *rx, *ry};
     int text = blocked(&g_block, &g_block_closed, "text entry", *buttons, axes),
         menu = blocked(&g_menu, &g_menu_closed, "menu", *buttons, axes);

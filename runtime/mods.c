@@ -16,6 +16,10 @@
 // counted. The setup builds every mod's files into patch sets and writes build-cache/exefs.status next to rekarina.exe
 // (tools/exefs_patches.py has the format): a file whose line is missing or has another content hash waits for the
 // rebuild at start (cheats.c), and its mod stays off until then.
+//
+// A plugin library (the port's own, not Switch code): <mod>/plugin holds it, a .dll on Windows and a .so on Linux. A
+// folder with one library names it; with several (a plugin's own dependencies beside it) the one named plugin.dll
+// (plugin.so) is the plugin. plugins.c loads it at start; it counts as a part of the mod like its RomFS files.
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,6 +33,11 @@
 
 #define TITLE MODS_TITLE
 #define MAX_MODS 512
+#ifdef _WIN32
+#define LIB_EXT ".dll"
+#else
+#define LIB_EXT ".so"
+#endif
 
 static ModInfo *mods;
 static int nmods;
@@ -86,6 +95,41 @@ static int cheats_cb(const char *name, int kind, uint64_t size, void *ctx) {
     (void)size;
     if (kind == PLAT_FS_FILE && ends_with_ci(name, ".txt")) *(int *)ctx |= MOD_CHEATS;
     return 1;
+}
+
+// The libraries of a plugin folder: how many, the first by name and the one named plugin.dll (plugin.so).
+typedef struct { int n; char first[256], named[256]; } LibWalk;
+static int lib_cb(const char *name, int kind, uint64_t size, void *ctx) {
+    (void)size;
+    LibWalk *w = ctx;
+    if (kind != PLAT_FS_FILE || !ends_with_ci(name, LIB_EXT)) return 1;
+    w->n++;
+    if (!w->first[0] || strcmp(name, w->first) < 0) snprintf(w->first, sizeof w->first, "%s", name);
+    if (!strcasecmp(name, "plugin" LIB_EXT)) snprintf(w->named, sizeof w->named, "%s", name);
+    return 1;
+}
+
+// <mod>/plugin: the plugin library into m->plugin, MOD_DLL in m->kind; a folder with several libraries and none named
+// plugin.dll gets the kind and a refusal note, so its row says what to rename.
+static void find_plugin(ModInfo *m, const char *path) {
+    char folder[2100];
+    LibWalk w = {0};
+    if (snprintf(folder, sizeof folder, "%s/plugin", path) >= (int)sizeof folder || !plat_dir_exists(folder)) return;
+    plat_fs_list(folder, lib_cb, &w);
+    if (!w.n) return;
+    m->kind |= MOD_DLL;
+    const char *lib = w.n == 1 ? w.first : w.named;
+    if (!*lib) {
+        m->plugin_state = MOD_PLUGIN_REFUSED;
+        snprintf(m->plugin_note, sizeof m->plugin_note,
+                 "its plugin folder holds %d libraries and none is named plugin" LIB_EXT, w.n);
+        return;
+    }
+    if (snprintf(m->plugin, sizeof m->plugin, "%s/%s", folder, lib) >= (int)sizeof m->plugin) {
+        m->plugin[0] = 0;
+        m->plugin_state = MOD_PLUGIN_REFUSED;
+        snprintf(m->plugin_note, sizeof m->plugin_note, "the path of its plugin library is too long");
+    }
 }
 
 // 1 when name is one of the '|'-separated names of list.
@@ -325,6 +369,7 @@ static int scan_cb(const char *name, int kind, uint64_t size, void *ctx) {
     if (m->romfs[0] && has_file(m->romfs)) m->kind |= MOD_ROMFS;
     if (m->exefs[0]) plat_fs_list(m->exefs, exefs_cb, &m->kind);
     if (m->cheats[0]) plat_fs_list(m->cheats, cheats_cb, &m->kind);
+    find_plugin(m, path);
     int unsupported = exefs_check(m, path);
     // a mod with a code module of its own is off as a whole: its RomFS files may expect that code. One with an ExeFS
     // patch the port cannot apply keeps its RomFS files and cheats without its patches: an Arabic translation mod ran
@@ -333,7 +378,7 @@ static int scan_cb(const char *name, int kind, uint64_t size, void *ctx) {
                : m->kind & MOD_SUBSDK                                ? MOD_PLUGIN
                : unsupported                                         ? MOD_EXEFS_UNSUPPORTED
                : m->pending                                          ? MOD_EXEFS_LATER
-               : m->nsets || m->kind & (MOD_ROMFS | MOD_CHEATS)     ? MOD_OK
+               : m->nsets || m->kind & (MOD_ROMFS | MOD_CHEATS | MOD_DLL) ? MOD_OK
                : m->kind & MOD_EXEFS                                 ? MOD_EXEFS_OTHER
                                                                      : MOD_EMPTY;
     m->enabled = !listed(disabled, m->name);
@@ -371,9 +416,10 @@ void mods_scan(void) {
         snprintf(start_order[i], sizeof start_order[i], "%s", mods[i].name);
         start_enabled[i] = mods[i].enabled;
         const ModInfo *m = &mods[i];
-        rt_log("mods: %s: %s,%s%s%s%s%s, %s%s%s", m->name, m->enabled ? "on" : "off", m->kind & MOD_ROMFS ? " romfs" : "",
-               m->kind & MOD_EXEFS ? " exefs" : "", m->kind & MOD_SUBSDK ? " subsdk" : "",
-               m->kind & MOD_CHEATS ? " cheats" : "", m->kind ? "" : " no files", problem_name(m->problem),
+        rt_log("mods: %s: %s,%s%s%s%s%s%s, %s%s%s", m->name, m->enabled ? "on" : "off",
+               m->kind & MOD_ROMFS ? " romfs" : "", m->kind & MOD_EXEFS ? " exefs" : "",
+               m->kind & MOD_SUBSDK ? " subsdk" : "", m->kind & MOD_CHEATS ? " cheats" : "",
+               m->kind & MOD_DLL ? " plugin" : "", m->kind ? "" : " no files", problem_name(m->problem),
                m->note[0] ? ": " : "", m->note);
     }
     rt_log("mods: %d folders in %s", nmods, dir);

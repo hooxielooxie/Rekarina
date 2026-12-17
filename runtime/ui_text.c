@@ -281,9 +281,9 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_MODS_MOVE_HINT] = "The top face button or Ctrl+Up moves it up, the left face button or Ctrl+Down moves it "
                                "down. When two mods change the same file, the higher one wins. Changes apply after a "
                                "restart.",
-    [UI_MENU_MODS_EMPTY] = "This folder has no romfs, exefs or cheats files.",
-    [UI_MENU_MODS_SUBSDK] = "This mod brings its own game code (a subsdk plugin or a replaced main). The port cannot "
-                            "load code modules, so the whole mod stays off.",
+    [UI_MENU_MODS_EMPTY] = "This folder has no romfs, exefs, cheats or plugin files.",
+    [UI_MENU_MODS_SUBSDK] = "This mod brings Switch code of its own (a subsdk module or a replaced main). The port "
+                            "cannot load the Switch's code modules, so the whole mod stays off.",
     [UI_MENU_MODS_EXEFS_LATER] = "This mod patches the game code (exefs). The game builds the patches in when it "
                                  "starts next (a rebuild of a few minutes); until then the whole mod stays off.",
     [UI_MENU_MODS_CHEATS] = "Cheats: %d. Switch them on the Cheats tab.",
@@ -292,6 +292,9 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_MODS_OTHER_VERSION] = "%u of its files are made for another game version and are left out. Look for a "
                                    "version of this mod made for your game version.",
     [UI_MENU_MODS_UNUSED] = "not used",
+    [UI_MENU_MODS_PLUGIN_ON] = "Plugin: %s, running.",
+    [UI_MENU_MODS_PLUGIN_REFUSED] = "Its plugin was not loaded: %s.",
+    [UI_MENU_MODS_PLUGIN_NEXT_START] = "Its plugin starts with the game: after a restart.",
     [UI_MENU_MODS_FPS60] = "60 FPS patch",
     [UI_MENU_MODS_FPS60_DESC] = "The port's own patch for 60 frames per second. Set it with Frame rate limit on the "
                                 "Game tab.",
