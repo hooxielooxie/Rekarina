@@ -2556,6 +2556,16 @@ void *plat_lib_open_beside(const char *name, int *missing) {
     return dlopen(path, RTLD_NOW | RTLD_LOCAL);
 }
 
+void *plat_lib_load(const char *path, char *why, size_t cap) {
+    if (cap) why[0] = 0;
+    void *lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!lib) {
+        const char *e = dlerror();
+        snprintf(why, cap, "%s", e ? e : "dlopen failed");
+    }
+    return lib;
+}
+
 int plat_audio_out_volume(const char *const *names, int n, float *volume, int *muted, char *found, size_t cap) {
     (void)names, (void)n, (void)volume, (void)muted, (void)found, (void)cap;
     return 0;   // (PipeWire / PulseAudio volumes are not read: the cable path is Windows' for now)

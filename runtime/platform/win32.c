@@ -2459,6 +2459,31 @@ void *plat_lib_open_beside(const char *name, int *missing) {
     return (void *)m;
 }
 
+void *plat_lib_load(const char *path, char *why, size_t cap) {
+    wchar_t w[WPATH];
+    if (cap) why[0] = 0;
+    if (!widen(path, w, WPATH)) {
+        snprintf(why, cap, "the path is too long");
+        return NULL;
+    }
+    for (wchar_t *p = w; *p; p++)   // LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR takes the folder from a path with backslashes
+        if (*p == L'/') *p = L'\\';
+    DWORD mode = 0;
+    BOOL quiet = SetThreadErrorMode(SEM_FAILCRITICALERRORS, &mode);
+    HMODULE m = LoadLibraryExW(w, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    DWORD err = m ? 0 : GetLastError();
+    if (quiet) SetThreadErrorMode(mode, NULL);
+    if (!m) {
+        wchar_t msg[256];
+        DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, err, 0, msg, 256, NULL);
+        while (n && (msg[n - 1] == L'\r' || msg[n - 1] == L'\n' || msg[n - 1] == L' ' || msg[n - 1] == L'.')) msg[--n] = 0;
+        char text[512] = "";
+        if (n) WideCharToMultiByte(CP_UTF8, 0, msg, -1, text, sizeof text, NULL, NULL);
+        snprintf(why, cap, "%s (error %lu)", *text ? text : "the system cannot load it", (unsigned long)err);
+    }
+    return (void *)m;
+}
+
 // The Core Audio endpoint list (MMDevice) and each endpoint's volume (IAudioEndpointVolume); nothing is changed. The
 // identifiers are the SDK's (mmdeviceapi.h, endpointvolume.h, functiondiscoverykeys_devpkey.h), spelled out here so
 // no import library has to carry them.
