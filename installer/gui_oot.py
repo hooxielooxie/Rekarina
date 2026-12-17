@@ -2392,7 +2392,9 @@ class RekarinaApp(App):
             self.place_row(MODS_TOP + i * STEP_PITCH, name, shade, value)
             live = m.enabled and not m.problem
             waits = live and m.waits
-            hint = (self.cat('ui.mods_note_waits') if waits else self.cat('ui.mods_problem_' + m.problem) if m.problem else '')
+            asks = live and m.plugin is not None and not m.allowed   # its plugin waits for the player's yes
+            hint = (self.cat('ui.mods_note_waits') if waits else self.cat('ui.mods_note_plugin') if asks
+                    else self.cat('ui.mods_problem_' + m.problem) if m.problem else '')
             room = 722 - 54 - 16 - (self.fonts['RekSmall'].measure(hint) + 16 if hint else 0)
             text = self.clip(m.name, 'RekBody', room)
             c.itemconfigure(row, image=self.art['row-hot' if self.mod_first + i == at else 'row' if live else 'row-dim'])
@@ -2400,7 +2402,7 @@ class RekarinaApp(App):
                             fill=DONE_TEXT if live else DIM)
             c.itemconfigure(name, text=text, fill=CREAM if live else DIM)
             c.itemconfigure(shade, text=text if live else '')
-            c.itemconfigure(note, text=hint, fill=NOTE if waits else DIM)
+            c.itemconfigure(note, text=hint, fill=NOTE if waits or asks else DIM)
             self.at_middle(note, 34 + 54 + self.fonts['RekBody'].measure(text) + 16, MODS_TOP + i * STEP_PITCH + 23)
             c.itemconfigure(value, text=self.mod_value(m), fill=NOTE if waits else CREAM if live else DIM)
         c.itemconfigure(self.mods_cursor, state='hidden')   # the chosen row is lit instead
@@ -2508,10 +2510,25 @@ class RekarinaApp(App):
         if m.problem:   # it cannot be switched on: the line under the list says why
             self.mod_note = (NOTE, self.cat('ui.mods_cannot_' + m.problem, name=m.name))
             return self.refresh_mods(rescan=False)
+        if m.plugin and not m.allowed:   # a plugin nobody allowed (runtime/plugins.c): the question first
+            yes = self.ask_plugin(m)
+            def work():
+                if yes:
+                    mods.allow(self.mods_dest(), m.name)
+                    m.allowed = True
+                if yes != m.enabled:   # yes: on; no: off
+                    mods.set_enabled(self.mods_dest(), m.name, yes)
+                    m.enabled = yes
+            return self.mod_action(work, rescan=False)
         def work():
             mods.set_enabled(self.mods_dest(), m.name, not m.enabled)
             m.enabled = not m.enabled   # the list as a scan would give it, without describing every mod again
         self.mod_action(work, rescan=False)
+
+    def ask_plugin(self, m):
+        """The question before a mod's plugin may run, as the game's Mods tab asks it: True to allow it."""
+        return messagebox.askyesno(self.cat('ui.oot_title'), self.cat('ui.mods_plugin_ask', name=m.name, file=m.plugin.name),
+                                   icon='warning', default='no', parent=self.root)
 
     def move_mod(self, step):
         m = self.chosen_mod()

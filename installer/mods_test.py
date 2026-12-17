@@ -2,6 +2,7 @@
 
     python -m unittest installer.mods_test
 """
+import hashlib
 import tempfile
 import unittest
 import subprocess
@@ -51,6 +52,29 @@ class Scan(Sandbox):
         got = {m.name: m for m in mods.scan(self.dest)}
         self.assertEqual((got['Plugin'].kinds, got['Plugin'].libraries, got['Plugin'].problem), ((mods.LIBRARY,), 1, ''))
         self.assertEqual(got['Text'].problem, mods.EMPTY)
+
+    def test_a_plugin_waits_for_its_allowance_of_that_file(self):
+        lib = self.mod('Plugin', f'plugin/button{mods.LIBRARY_EXT}') / 'plugin' / f'button{mods.LIBRARY_EXT}'
+        self.mod('Two', f'plugin/a{mods.LIBRARY_EXT}', f'plugin/plugin{mods.LIBRARY_EXT}')
+        self.mod('Art')
+        got = {m.name: m for m in mods.scan(self.dest)}
+        self.assertEqual((got['Plugin'].plugin, got['Plugin'].allowed, got['Art'].plugin), (lib, False, None))
+        self.assertEqual(got['Two'].plugin.name, f'plugin{mods.LIBRARY_EXT}')   # as the game picks it
+        mods.set_enabled(self.dest, 'Art', False)
+        mods.allow(self.dest, 'Two')
+        mods.allow(self.dest, 'Plugin')
+        mods.allow(self.dest, 'Plugin')   # one entry per folder
+        allowed = mods.read_allowed(self.dest)
+        self.assertEqual([n for n, _ in allowed], ['Two', 'Plugin'])
+        self.assertEqual(dict(allowed)['Plugin'], hashlib.sha256(lib.read_bytes()).hexdigest())
+        text = mods.ini_path(self.dest).read_text(encoding='utf-8')
+        self.assertIn('mods_disabled = Art', text)   # the other keys stay
+        self.assertTrue(all(m.allowed for m in mods.scan(self.dest) if m.plugin))
+        lib.write_bytes(b'changed')   # another file: asked again
+        got = {m.name: m for m in mods.scan(self.dest)}
+        self.assertEqual((got['Plugin'].allowed, got['Two'].allowed), (False, True))
+        with self.assertRaises(mods.ModError):
+            mods.allow(self.dest, 'Art')
 
     def test_problems(self):
         self.mod('Plugin', 'exefs/subsdk9', 'romfs/a.bin')

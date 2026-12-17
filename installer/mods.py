@@ -7,12 +7,16 @@ names switched off), in rekarina.ini. A mod the settings do not name yet goes be
 
     scan(dest)                       -> [Mod], in the game's order
     set_enabled(dest, name, on)      switch one mod
+    allow(dest, name)                allow the mod's plugin library as it is now (its hash)
     move(dest, name, delta)          -1 up, +1 down
     add(dest, source)                a folder or a .zip, .7z or .rar, copied into mods/ under its own name; returns the Mod
     remove(dest, name)               the mod's folder goes to mods-removed/ beside mods/ (nothing is deleted)
 
 A mod may also bring a plugin of the port's own: a library in <mod>/plugin (a .dll on Windows, a .so on Linux) that the
-game loads at start (runtime/plugins.c). It counts as a part of the mod; it needs no rebuild.
+game loads at start (runtime/plugins.c). It counts as a part of the mod; it needs no rebuild. A plugin is a program
+with the player's rights, so the game loads it only once the player allowed that file: `mods_plugins_allowed` lists
+"<sha256>:<folder name>" entries separated by '|' (runtime/mods.c mods_plugin_allow). allow(dest, name) records one;
+Mod.allowed says whether the mod's library is allowed as it is now.
 
 A mod's code patches and code cheats are built into the game by the setup (installer/oot.py Lift). The lift writes
 build-cache/mods-built.txt, the files it was given with their hashes; a mod with a patch file that list lacks, or
@@ -34,7 +38,7 @@ TITLE = '0400486024DEC000'   # the game's title id: the folder name in the Atmos
 MODS, REMOVED = 'mods', 'mods-removed'
 BUILT = Path('build-cache') / 'mods-built.txt'   # what the last lift was given: "<path under mods/>\t<sha256>" a line
 INI, OLD_INI = 'rekarina.ini', 'totk.ini'
-KEY_ORDER, KEY_OFF = 'mods_order', 'mods_disabled'
+KEY_ORDER, KEY_OFF, KEY_ALLOWED = 'mods_order', 'mods_disabled', 'mods_plugins_allowed'
 PARTS = ('romfs', 'exefs', 'cheats')
 PLUGIN_DIR = 'plugin'                                # a plugin library's folder (runtime/mods.c find_plugin)
 LIBRARY_EXT = '.dll' if os.name == 'nt' else '.so'   # the libraries the game loads there
@@ -55,6 +59,9 @@ class Mod:
     patches: int = 0           # code patch files (.ips, .pchtxt)
     cheats: int = 0            # cheat files
     libraries: int = 0         # plugin libraries in its plugin folder
+    plugin: Path = None        # the plugin library among them (one, or the one named plugin.dll); None when none is
+    plugin_hash: str = ''      # its SHA-256, hex
+    allowed: bool = False      # the player allowed that file (mods_plugins_allowed holds this hash for this folder)
     problem: str = ''          # '' or EMPTY, PLUGIN, NAME
     waits: bool = False        # a code patch or cheat file of it is not in the build yet
     roots: dict = field(default_factory=dict)   # part -> its folder
@@ -111,10 +118,18 @@ def describe(path, enabled=True):
             kinds.append(CHEATS)
     plugin_dir = path / PLUGIN_DIR
     if plugin_dir.is_dir():
-        m.libraries = sum(1 for f in plugin_dir.iterdir() if f.is_file() and f.suffix.lower() == LIBRARY_EXT)
+        libs = sorted(f for f in plugin_dir.iterdir() if f.is_file() and f.suffix.lower() == LIBRARY_EXT)
+        m.libraries = len(libs)
         if m.libraries:
             m.roots[PLUGIN_DIR] = plugin_dir
             kinds.append(LIBRARY)
+            named = [f for f in libs if f.name.lower() == 'plugin' + LIBRARY_EXT]
+            m.plugin = libs[0] if len(libs) == 1 else named[0] if named else None   # as runtime/mods.c find_plugin
+            if m.plugin:
+                try:
+                    m.plugin_hash = hashlib.sha256(m.plugin.read_bytes()).hexdigest()
+                except OSError:
+                    m.plugin = None
     m.kinds = tuple(kinds)
     if not m.problem:
         m.problem = PLUGIN if plugin else '' if kinds else EMPTY
@@ -178,24 +193,48 @@ def _line(key):
     return re.compile(r'^(\s*)(?:totk_)?' + key + r'(\s*=\s*)(.*?)\s*$', re.IGNORECASE)
 
 
-def read_keys(dest):
-    """(order, off): the names `mods_order` lists, top first, and the set `mods_disabled` names."""
+def _read_values(dest, keys):
+    """{key: value} of the [mods] keys the ini file sets (the last line of a key counts, as in the game)."""
     try:
         text = ini_path(dest).read_text(encoding='utf-8-sig', errors='replace')
     except OSError:
-        return [], set()
+        return {}
     found = {}
     for raw in text.splitlines():
-        for key in (KEY_ORDER, KEY_OFF):
+        for key in keys:
             m = _line(key).match(raw)
             if m and not raw.lstrip().startswith(('#', ';')):
-                found[key] = m.group(3)   # the last line of a key counts, as in the game
-    names = lambda v: [n for n in (v or '').split('|') if n]   # noqa: E731
-    return names(found.get(KEY_ORDER)), set(names(found.get(KEY_OFF)))
+                found[key] = m.group(3)
+    return found
+
+
+def _names(value):
+    return [n for n in (value or '').split('|') if n]
+
+
+def read_keys(dest):
+    """(order, off): the names `mods_order` lists, top first, and the set `mods_disabled` names."""
+    found = _read_values(dest, (KEY_ORDER, KEY_OFF))
+    return _names(found.get(KEY_ORDER)), set(_names(found.get(KEY_OFF)))
+
+
+def read_allowed(dest):
+    """[(folder name, sha256)] of `mods_plugins_allowed`, in its order."""
+    out = []
+    for entry in _names(_read_values(dest, (KEY_ALLOWED,)).get(KEY_ALLOWED)):
+        digest, sep, name = entry.partition(':')
+        if sep and len(digest) == 64 and name:
+            out.append((name, digest.lower()))
+    return out
 
 
 def write_keys(dest, order, off):
-    """The two keys into the ini file, every other line kept: a key's line is replaced where it stands, a key the file
+    """The two keys into the ini file (_write_values)."""
+    _write_values(dest, {KEY_ORDER: '|'.join(order), KEY_OFF: '|'.join(sorted(off))})
+
+
+def _write_values(dest, values):
+    """[mods] keys into the ini file, every other line kept: a key's line is replaced where it stands, a key the file
     lacks goes into its [mods] section (made at the end when there is none). Written through a temporary file."""
     path = ini_path(dest)
     try:
@@ -206,7 +245,6 @@ def write_keys(dest, order, off):
     text = raw[3:].decode('utf-8', errors='replace') if bom else raw.decode('utf-8', errors='replace')
     eol = '\r\n' if '\r\n' in text else '\n'
     lines = text.splitlines()
-    values = {KEY_ORDER: '|'.join(order), KEY_OFF: '|'.join(sorted(off))}
     for key, value in values.items():
         at = [i for i, raw_line in enumerate(lines) if _line(key).match(raw_line) and not raw_line.lstrip().startswith(('#', ';'))]
         new = f'{key} = {value}'
@@ -266,9 +304,10 @@ def scan(dest):
         folders, off = _ordered(dest)
     except OSError:
         return []
-    found, built = [describe(p, p.name not in off) for p in folders], read_built(dest)
+    found, built, allowed = [describe(p, p.name not in off) for p in folders], read_built(dest), set(read_allowed(dest))
     for m in found:
         m.waits = not m.problem and waits(dest, m, built)
+        m.allowed = bool(m.plugin_hash) and (m.name, m.plugin_hash) in allowed
     return found
 
 
@@ -283,6 +322,18 @@ def set_enabled(dest, name, on):
             m.enabled = bool(on)
     _save(dest, mods)
     return mods
+
+
+def allow(dest, name):
+    """Records the plugin library of mod name, as the file is now, in `mods_plugins_allowed` (an older entry of the same
+    folder is replaced, the others stay). Returns the Mod; ModError when it has no plugin library."""
+    m = describe(mods_dir(dest) / name)
+    if not m.plugin_hash or '|' in name:
+        raise ModError('mods.no_plugin', name=name)
+    entries = [(n, d) for n, d in read_allowed(dest) if n != name] + [(name, m.plugin_hash)]
+    _write_values(dest, {KEY_ALLOWED: '|'.join(f'{d}:{n}' for n, d in entries)})
+    m.allowed = True
+    return m
 
 
 def move(dest, name, delta):
