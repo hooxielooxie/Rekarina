@@ -11,6 +11,9 @@ names switched off), in rekarina.ini. A mod the settings do not name yet goes be
     add(dest, source)                a folder or a .zip, .7z or .rar, copied into mods/ under its own name; returns the Mod
     remove(dest, name)               the mod's folder goes to mods-removed/ beside mods/ (nothing is deleted)
 
+A mod may also bring a plugin of the port's own: a library in <mod>/plugin (a .dll on Windows, a .so on Linux) that the
+game loads at start (runtime/plugins.c). It counts as a part of the mod; it needs no rebuild.
+
 A mod's code patches and code cheats are built into the game by the setup (installer/oot.py Lift). The lift writes
 build-cache/mods-built.txt, the files it was given with their hashes; a mod with a patch file that list lacks, or
 holds with another content, waits for a rebuild (Mod.waits).
@@ -33,10 +36,12 @@ BUILT = Path('build-cache') / 'mods-built.txt'   # what the last lift was given:
 INI, OLD_INI = 'rekarina.ini', 'totk.ini'
 KEY_ORDER, KEY_OFF = 'mods_order', 'mods_disabled'
 PARTS = ('romfs', 'exefs', 'cheats')
+PLUGIN_DIR = 'plugin'                                # a plugin library's folder (runtime/mods.c find_plugin)
+LIBRARY_EXT = '.dll' if os.name == 'nt' else '.so'   # the libraries the game loads there
 BAD_NAME = re.compile(r'[|<>:"/\\?*\x00-\x1f]')
 
 # what a mod holds (Mod.kinds) and why it cannot be used (Mod.problem), as catalog ids: ui.mods_kind_<id>, ui.mods_problem_<id>
-FILES, PATCH, CHEATS = 'files', 'patch', 'cheats'
+FILES, PATCH, CHEATS, LIBRARY = 'files', 'patch', 'cheats', 'library'
 EMPTY, PLUGIN, NAME = 'empty', 'plugin', 'name'
 
 
@@ -49,6 +54,7 @@ class Mod:
     files: int = 0             # game files its RomFS folder holds
     patches: int = 0           # code patch files (.ips, .pchtxt)
     cheats: int = 0            # cheat files
+    libraries: int = 0         # plugin libraries in its plugin folder
     problem: str = ''          # '' or EMPTY, PLUGIN, NAME
     waits: bool = False        # a code patch or cheat file of it is not in the build yet
     roots: dict = field(default_factory=dict)   # part -> its folder
@@ -103,6 +109,12 @@ def describe(path, enabled=True):
         m.cheats = sum(1 for f in cheats.iterdir() if f.is_file() and f.suffix.lower() == '.txt')
         if m.cheats:
             kinds.append(CHEATS)
+    plugin_dir = path / PLUGIN_DIR
+    if plugin_dir.is_dir():
+        m.libraries = sum(1 for f in plugin_dir.iterdir() if f.is_file() and f.suffix.lower() == LIBRARY_EXT)
+        if m.libraries:
+            m.roots[PLUGIN_DIR] = plugin_dir
+            kinds.append(LIBRARY)
     m.kinds = tuple(kinds)
     if not m.problem:
         m.problem = PLUGIN if plugin else '' if kinds else EMPTY
@@ -309,7 +321,8 @@ def free_name(root, name):
 
 
 def _is_mod_root(p):
-    return any(find_root(p, part) for part in PARTS + ('romfslite',)) or (p / 'atmosphere' / 'exefs_patches').is_dir()
+    return (any(find_root(p, part) for part in PARTS + ('romfslite',)) or (p / 'atmosphere' / 'exefs_patches').is_dir()
+            or (p / PLUGIN_DIR).is_dir())
 
 
 def _mod_root(top):

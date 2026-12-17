@@ -360,6 +360,7 @@
  "ui.mods_kind_files": "files: {count}",
  "ui.mods_kind_patch": "code patch",
  "ui.mods_kind_cheats": "cheat files: {count}",
+ "ui.mods_kind_library": "plugin",
  "ui.mods_kind_plugin": "code module",
  "ui.mods_kind_empty": "nothing for this game",
  "ui.mods_note_waits": "built in at the next rebuild",

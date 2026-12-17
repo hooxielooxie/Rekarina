@@ -45,6 +45,13 @@ class Scan(Sandbox):
         self.assertEqual(got['Atmos'].kinds, (mods.FILES, mods.CHEATS))
         self.assertTrue(all(m.enabled and not m.problem for m in got.values()))
 
+    def test_a_plugin_library_is_a_part(self):
+        self.mod('Plugin', f'plugin/button{mods.LIBRARY_EXT}', 'plugin/readme.txt')
+        self.mod('Text', 'plugin/readme.txt')
+        got = {m.name: m for m in mods.scan(self.dest)}
+        self.assertEqual((got['Plugin'].kinds, got['Plugin'].libraries, got['Plugin'].problem), ((mods.LIBRARY,), 1, ''))
+        self.assertEqual(got['Text'].problem, mods.EMPTY)
+
     def test_problems(self):
         self.mod('Plugin', 'exefs/subsdk9', 'romfs/a.bin')
         self.mod('Main', 'exefs/main')

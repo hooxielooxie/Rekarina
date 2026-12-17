@@ -2362,7 +2362,7 @@ class RekarinaApp(App):
         if m.problem in (mods.EMPTY, mods.PLUGIN):
             holds = [self.cat('ui.mods_kind_' + m.problem)]
         else:
-            count = {mods.FILES: m.files, mods.PATCH: m.patches, mods.CHEATS: m.cheats}
+            count = {mods.FILES: m.files, mods.PATCH: m.patches, mods.CHEATS: m.cheats, mods.LIBRARY: m.libraries}
             holds = [self.cat('ui.mods_kind_' + k, count=count[k]) for k in m.kinds]
         room, parts = self.art['cursor-cell'].width() - 2 * CURSOR_MARGIN - 24, [self.cat(state)] + holds
         while len(parts) > 2 and self.fonts['RekText'].measure(' \u00b7 '.join(parts)) > room:
