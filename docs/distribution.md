@@ -218,7 +218,7 @@ reads it. A file only in the repository is never read, and one inside the zip's 
 The sources' home is GitHub, `https://github.com/hooxielooxie/Rekarina` (public since 2026-12-16): the public history
 (one commit per release), the `dev` branch for contributions, the releases with their files and the issues. Until
 2026-12-16 it was the project's own Forgejo at `https://git.rekarina.dev`; its releases and issues were copied over
-(issue texts with place and game names replaced). How that server was set up: [deploy/forgejo/README.md](../deploy/forgejo/README.md).
+(issue texts with place and game names replaced), and its old links lead to GitHub.
 
 ## Community links
 

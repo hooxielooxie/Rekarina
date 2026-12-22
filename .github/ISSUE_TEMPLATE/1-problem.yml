@@ -1,0 +1,44 @@
+name: Something is broken
+description: A crash, a glitch in the picture, stutter, a problem with the setup or the controls.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The problem report has nearly everything we need: the logs, the settings and your hardware. It holds no saves, and your user name is taken out of every path.
+
+        - **In the game:** Esc, Menu, *Make a problem report*. Do it in the same run, or right after a crash (the next start keeps the crashed run's log too).
+        - **The game doesn't start, or the setup fails:** the launcher's *Problem report* button.
+
+        Please don't attach or link game files, keys or firmware. Issues that do are closed.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens
+      description: What you see, and what you expected. One problem per issue, please.
+    validations:
+      required: true
+  - type: textarea
+    id: where
+    attributes:
+      label: Where and when
+      description: The place in the game and what you were doing. Does it happen every time there? Did it start with an update, a new driver or a changed setting?
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Problem report
+      description: Drag the .zip into this field. If you can't make one, attach logs/rekarina.log from the game's folder and say which graphics card and version you have.
+    validations:
+      required: true
+  - type: textarea
+    id: picture
+    attributes:
+      label: Screenshot or clip
+      description: For anything you can see. Flicker needs a video, a few seconds are enough.
+  - type: textarea
+    id: mods
+    attributes:
+      label: Mods
+      description: Their names, if you use any, and whether it happens without them too.

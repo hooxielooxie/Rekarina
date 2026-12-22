@@ -1,30 +1,73 @@
 # Performance
 
-Measured 2026-11-12 with Rekarina 1.0.0 at 2560x1440, by `tools/bench_oot.py` (its header says how a run is made).
+![Frames a second in the built-in benchmark on real PCs](media/perf-pcs.jpg)
 
-| | |
-|---|---|
-| GPU | NVIDIA GeForce RTX 5070, 12227 MiB, 610.88 |
-| CPU | AMD Ryzen 7 9700X 8-Core Processor |
-| Memory | 62 GB |
-| System | Microsoft Windows 11 Pro |
+## Real PCs
 
-| Location | Mode | Mean fps | 1 % low | Shown on screen | Frames over 25 ms |
+Every number here comes from the benchmark built into the game. It loads five of the heaviest places at noon, turns the
+camera for 20 seconds in each and writes down every frame. Your fps limit does not apply while it runs, and frame
+generation is off in all of these. The RTX 5070 is the PC the project is developed on; players sent the rest, with the
+settings they play with. So read it as "what does a PC like mine give", not as a contest between cards.
+
+<!-- pcs -->
+| PC | Settings | Average | 1 % low | Build |
+|---|---|---|---|---|
+| **RTX 4060 Laptop**, Ryzen 7 7840HS | 1080p, DLAA | **78** | 60 | 2.0.11-rc.19 |
+| **RTX 3080 Ti**, Core i5-13400 | 1440p, DLAA | **73** | 60 | 2.0.11-rc.31 |
+| **GTX 1650 SUPER**, Ryzen 5 3600 | 1080p, FSR | **60** | 45 | 2.0.12-rc.21 |
+| **RTX 3050 Laptop**, Ryzen 7 5800H | 1080p, DLSS Quality | **57** | 45 | 2.0.11-rc.35 |
+| **Steam Deck**, SteamOS | 800p, FSR | **49** | 35 | 2.0.12-rc.29 |
+| **GTX 1650 Laptop**, Core i5-9300H | 1080p, native | **44** | 35 | 2.0.12-rc.21 |
+| **GTX 1050 Ti**, Core i5-4690, 2014 | 1080p, native | **33** | 26 | 2.0.12-rc.19 |
+<!-- /pcs -->
+
+"Average" is the mean of the five places. "1 % low" is the frame rate of the slowest hundredth of the frames: the number
+that says how smooth it feels.
+
+### By place
+
+Average / 1 % low, one run each:
+
+<!-- places -->
+| PC | Market | Open field | Mountain village | Forest | Lake |
 |---|---|---|---|---|---|
-| The forest | Native | 98.8 | 63.5 | the same | 0 of 5928 |
-| The forest | DLSS Quality + frame generation | 79.6 | 58.0 | 159 (1 % low 116) | 0 of 4778 |
-| The field | Native | 101.3 | 67.8 | the same | 0 of 6077 |
-| The field | DLSS Quality + frame generation | 79.0 | 53.3 | 158 (1 % low 107) | 2 of 4743 |
-| The Market | Native | 110.8 | 65.6 | the same | 0 of 6650 |
-| The Market | DLSS Quality + frame generation | 82.5 | 48.2 | 165 (1 % low 96) | 3 of 4953 |
+| RTX 4060 Laptop, 1080p, DLAA | 84 / 64 | 80 / 69 | 82 / 51 | 81 / 66 | 74 / 56 |
+| RTX 3080 Ti, 1440p, DLAA | 68 / 31 | 74 / 66 | 76 / 71 | 75 / 69 | 72 / 61 |
+| GTX 1650 SUPER, 1080p, FSR | 65 / 48 | 54 / 46 | 58 / 45 | 65 / 50 | 55 / 37 |
+| RTX 3050 Laptop, 1080p, DLSS Quality | 67 / 44 | 54 / 48 | 56 / 46 | 57 / 49 | 50 / 39 |
+| Steam Deck, 800p, FSR | 50 / 31 | 50 / 39 | 50 / 38 | 54 / 40 | 46 / 30 |
+| GTX 1050 Ti, 1080p, native | 34 / 26 | 32 / 27 | 32 / 26 | 35 / 29 | 30 / 22 |
+<!-- /places -->
 
-## Measuring on your machine
+## Add your PC
 
-Make a plan file as the header of `tools/bench_oot.py` shows (a copy of your profile folder per location and an input script that loads the save and turns the camera), then:
+1. Set the game the way you play it and close other programs that use the graphics card.
+2. Press Esc, open the menu and choose *Run the benchmark*. It takes about three minutes and leaves your save alone.
+3. Post `rekarina-benchmark.txt` from the `logs` folder beside the game in `#performance` on
+   [Discord](https://discord.gg/6N8PKr9zZA), or attach it to [an issue](https://github.com/hooxielooxie/Rekarina/issues/new/choose).
+
+## If it is slower than you want
+
+In this order, each from the in-game menu, most with the result beside it at once:
+
+- **An upscaler**: DLSS on an RTX card, FSR on everything else. *Quality* costs little to look at and is worth the most.
+- **Picture height**: the game's own drawing size. One step down is worth more than any effect you could switch off.
+- **Texture quality**: *Half* or *Quarter* on cards with 3 to 6 GB. Too little video memory shows as long hitches and as
+  a frame rate that keeps falling the longer you play.
+- **Shadow resolution** and **Grass distance**, back to the game's own if you had raised them: the field and the forest
+  gain the most.
+- **Frame generation**, once the frame rate itself is 50 or more: it makes motion smoother, not the controls quicker.
+
+A limit your PC can hold feels better than a rate that jumps about: *Frame rate limit*, one of the fixed steps or
+*Monitor rate*. Without a limit the game draws as fast as the PC can.
+
+For the Steam Deck, the ROG Ally and the Legion Go, see [handhelds.md](handhelds.md).
+
+## How the project measures its own changes
+
+`tools/bench_oot.py` runs the game in each place of a plan file and writes down the frame rates; its header says
+how a run is made. It refuses to start while something else keeps the graphics card busy.
 
 ```
 python tools/bench_oot.py --game <game folder> --plan plan.json --out results.json
-python tools/make_perf_charts.py results.json
 ```
-
-Close other programs that use the GPU first: the tool refuses to start while the GPU is busy.

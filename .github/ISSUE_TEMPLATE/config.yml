@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Question or help with setup
+  - name: Help with the setup, or a question
     url: https://discord.gg/6N8PKr9zZA
-    about: Installing, updating and configuring the port. Ask in the help channel of the Discord server.
+    about: The fastest way to an answer is the help forum on Discord. A bot reads your log within a minute.
+  - name: Known issues and what is being worked on
+    url: https://rekarina.dev/roadmap/
+    about: What is fixed in the test build, what is in progress and what comes next.

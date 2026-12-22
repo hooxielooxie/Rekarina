@@ -1,0 +1,11 @@
+name: Idea
+description: A setting, an option or support for something Rekarina doesn't do yet.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like, and why?
+      description: The roadmap (https://rekarina.dev/roadmap/) shows what is already planned. If another issue asks for the same thing, a thumbs up there counts as a vote.
+    validations:
+      required: true

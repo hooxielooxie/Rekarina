@@ -1,6 +1,9 @@
 # Architecture
 
-How the Switch build of TotK becomes a native Windows x86-64 program. The upstream projects it builds on are listed under Credits in the [README](../README.md).
+The recompiler and the runtime Rekarina is built on, as they were written for the game they were made for, TotK: how its
+Switch build becomes a native Windows x86-64 program. Most of it holds here too. What is different in this port, and where
+to start reading, is [oot-architecture.md](oot-architecture.md); the projects behind it all are under Credits in the
+[README](../README.md).
 
 ## Starting points
 

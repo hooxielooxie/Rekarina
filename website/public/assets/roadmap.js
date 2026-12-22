@@ -14,7 +14,9 @@
     return row;
   }
   function counted(c, all) {
-    return c.d + ' of ' + all + ' done' + (c.n ? ' · ' + c.n + ' in progress' : '') + (c.p ? ' · ' + c.p + ' planned' : '');
+    if (c.d === all) return all + ' done';
+    return [c.d ? c.d + ' of ' + all + ' done' : '', c.n ? c.n + ' in progress' : '', c.p ? c.p + ' planned' : '']
+        .filter(Boolean).join(' · ');
   }
 
   // ---- the counts and the bar at the top

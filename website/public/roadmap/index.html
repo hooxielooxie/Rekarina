@@ -3,16 +3,16 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Rekarina: big update 2.0</title>
-<meta name="description" content="Everything going into Rekarina's big update: what is done, what is being worked on, what is planned.">
+<title>Rekarina: roadmap</title>
+<meta name="description" content="What is done in Rekarina since 2.0, what you can try in the test build today, what is being worked on and what comes next.">
 <meta name="theme-color" content="#0b100c">
 <link rel="canonical" href="https://rekarina.dev/roadmap/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Rekarina">
-<meta property="og:title" content="Rekarina: the big update">
-<meta property="og:description" content="Everything going into the big update: what is done, what is being worked on, what is planned.">
+<meta property="og:title" content="Rekarina: roadmap">
+<meta property="og:description" content="What has been done since 2.0, what is in testing, what is being worked on and what comes next.">
 <meta property="og:url" content="https://rekarina.dev/roadmap/">
-<meta property="og:image" content="https://rekarina.dev/assets/share.jpg">
+<meta property="og:image" content="https://rekarina.dev/assets/share-2.jpg">
 <link rel="icon" href="/assets/icon-32.png" sizes="32x32" type="image/png">
 <link rel="icon" href="/assets/icon-64.png" sizes="64x64" type="image/png">
 <link rel="apple-touch-icon" href="/assets/icon-180.png">
@@ -22,7 +22,7 @@
 <link rel="stylesheet" href="/assets/site.css?v=20261129d">
 <link rel="stylesheet" href="/assets/roadmap.css?v=20261129d">
 <script src="/assets/site.js?v=20261129c" defer></script>
-<script src="/assets/roadmap.js?v=20261129c" defer></script>
+<script src="/assets/roadmap.js?v=20261222a" defer></script>
 </head>
 <body>
 <a class="skip" href="#top">Skip to content</a>
@@ -34,7 +34,7 @@
       <a href="/#install">How it works</a>
       <a href="/#features">Features</a>
       <a href="/#requirements">Requirements</a>
-      <a href="/roadmap/">2.0</a>
+      <a href="/roadmap/">Roadmap</a>
       <a href="/releases/">Releases</a>
       <a href="/#help">Help</a>
     </nav>
@@ -45,24 +45,25 @@
 <main id="top">
 <section class="rm-hero">
   <div class="in">
-    <p class="eyebrow">The big update</p>
-    <h1>Rekarina 2.0</h1>
-    <p class="rm-lead">Instead of small hotfixes, everything goes into one big release: crashes, smoothness, memory,
-    shadows, the picture, controls, the launcher, Linux. This is all of it, with where each piece stands. No date: it
-    goes out when it is tested. You can try it already: turn on Test builds in the launcher's "Versions and test builds..." page, and go back in one click.</p>
+    <p class="eyebrow">After 2.0</p>
+    <h1>Roadmap</h1>
+    <p class="rm-lead">There has been an update every few days since 2.0. 2.0.11 is the current one, and 2.0.12 is in
+    its last test builds. Here is what is done, what you can try today, what I am working on and what comes next. To try
+    the test build, turn on Test builds on the launcher's "Versions and test builds..." page. Going back takes one
+    click.</p>
     <div class="sum" aria-label="Progress">
-      <div class="row d"><div class="l">Done, in testing</div><div class="c" id="n-d">48</div></div>
+      <div class="row d"><div class="l">Done since 2.0</div><div class="c" id="n-d">48</div></div>
       <div class="row"><div class="l">In progress</div><div class="c" id="n-n">12</div></div>
       <div class="row"><div class="l">Planned</div><div class="c" id="n-p">7</div></div>
     </div>
     <div class="bar" aria-hidden="true"><i class="d" id="b-d"></i><i class="n" id="b-n"></i></div>
-    <div class="legend"><span><i class="pl d">Done</i>in the update, being tested</span><span><i class="pl n">In progress</i>being worked on now</span><span><i class="pl p">Planned</i>coming in the update</span></div>
+    <div class="legend"><span><i class="pl d">Done</i>released</span><span><i class="pl n">In progress</i>in the test build or being worked on</span><span><i class="pl p">Planned</i>next</span></div>
   </div>
 </section>
 
 <section class="block rm-asked">
   <div class="in">
-    <h2>What you asked for</h2>
+    <h2>What you asked for, in 2.0</h2>
     <ul class="asked">
       <li class="rv"><span class="ic"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="7" width="19" height="10" rx="3"/><circle cx="6.5" cy="12" r="1.5"/><circle cx="17.5" cy="12" r="1.5"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/></svg></span>
         <h3>Linux and Steam Deck</h3><p>An AppImage that sets up by itself, DLSS on RTX cards, handheld settings on a Deck or an Ally.</p></li>
@@ -86,234 +87,113 @@
 
 <section class="block rm-top">
   <div class="in">
-    <h2 class="rm-all">Everything in it</h2>
+    <h2 class="rm-all">Area by area</h2>
     <div class="areas">
 
       <div class="sheet area">
-        <h2>Crashes <small>the most reported problem</small></h2>
+        <h2>In the test build <small>next update</small></h2>
         <ul class="items">
-          <li class="d"><i class="mk d"></i><div><h3>Full video memory no longer closes the game</h3><p>On 4 GB cards the
-            game frees what it can and tries again. A tour with the memory cut to a 4 GB card's used to crash on the way
-            into the field; now it plays through.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Radeon RX 6000 in the first dungeon</h3><p>The way shaders were put
-            together on AMD's older driver tripped it; that is now off there.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Long sessions stay healthy</h3><p>After 15 or more hours of play a
-            counter would have run out and textures would start missing updates. It no longer can.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Quitting always quits</h3><p>Closing the game ends it even if
-            something hung, so it no longer stays in the background with frame generation on.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Shaders the driver refuses get another try</h3><p>Instead of being
-            left out (the white plants on Intel Arc).</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Radeon RX 6000 in the village and the forest</h3><p>The draws that
-            stopped these cards take our compute path since the test builds. Testers report the village crash gone, and
-            the forest held on an RX 6800.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Full screen at its own picture height</h3><p>The game no longer makes
-            its window while the driver builds shaders, where an RTX 3080 stopped at the start.</p></div></li>
-          <li class="n"><i class="mk n"></i><div><h3>Alt+Tab crashes</h3><p>A lost device right after switching windows, on Radeon and on NVIDIA laptops. The fix is on in the next test build; confirming it on the players' machines.</p></div></li>
-          <li class="p"><i class="mk p"></i><div><h3>Radeon RX 9000 freezes</h3><p>The whole PC freezing on the newest
-            Radeon cards.</p></div></li>
-          <li class="n"><i class="mk n"></i><div><h3>Rare device loss on NVIDIA</h3><p>One kind is found: right after switching windows on laptops (see Alt+Tab). Most of the rest come from video memory running out (the 4 GB line below).</p></div></li>
+          <li class="n"><i class="mk n"></i><div><h3>Fewer hitches when you arrive somewhere</h3><p>The game remembers which shaders each place draws and builds them while the place is still loading. The setup also prepares about 15,000 more of them ahead.</p></div></li>
+          <li class="n"><i class="mk n"></i><div><h3>A faster Steam Deck</h3><p>In the benchmark a Deck went from 36 to 50 fps. The gyro works without a settings line, and vibration plays on the motors behind the trackpads.</p></div></li>
+          <li class="n"><i class="mk n"></i><div><h3>Settings in the launcher</h3><p>A Settings page with what the game reads at its start, a one-click set for low-end PCs, a way back to the defaults, and a button that starts the game from there.</p></div></li>
+          <li class="n"><i class="mk n"></i><div><h3>Switches without a restart</h3><p>The upscaler and its kind, texture quality, console mode and grass distance change while you play. "Restart now" takes you back into your newest save.</p></div></li>
+          <li class="n"><i class="mk n"></i><div><h3>No stutter from an achievement</h3><p>The box pops up and the frame rate stays. Changing a setting no longer costs a frame either.</p></div></li>
+          <li class="n"><i class="mk n"></i><div><h3>Tools</h3><p>Travel to any area, dungeon or boss room, set the time of day, and more. In the menu under Cheats.</p></div></li>
+          <li class="n"><i class="mk n"></i><div><h3>Mouse and keyboard</h3><p>The wheel turns the item wheel and the quick lists, a key for the spin attack, a run toggle, and aiming no longer gets stuck at the edge.</p></div></li>
+          <li class="n"><i class="mk n"></i><div><h3>Cards with 4 GB or less</h3><p>No white flashes and black walls on arrival, no flat white planks and rocks, and FSR 3.1 no longer crashes there.</p></div></li>
+          <li class="n"><i class="mk n"></i><div><h3>Radeon cards</h3><p>On Windows they no longer get slower the longer you play. Far buildings and plants no longer glow white on the RX 400, 500 and 5000, and PCs with 16 GB of memory no longer run full.</p></div></li>
+          <li class="n"><i class="mk n"></i><div><h3>Steadier light and shadow</h3><p>Walls no longer flicker between lit and shadowed in low sun with DLSS or FSR, the red lines along the water are gone, and Steady far shadows keeps distant ones from crawling.</p></div></li>
+          <li class="n"><i class="mk n"></i><div><h3>SMAA</h3><p>A cleaner edge smoothing for playing without DLSS or FSR.</p></div></li>
+          <li class="n"><i class="mk n"></i><div><h3>Add to Steam</h3><p>The launcher puts the game in your Steam library, so it starts from Big Picture and the Deck&rsquo;s game mode.</p></div></li>
         </ul>
       </div>
 
       <div class="sheet area">
-        <h2>Smoothness and frame rate</h2>
+        <h2>Being worked on</h2>
         <ul class="items">
-          <li class="d"><i class="mk d"></i><div><h3>No more waiting on the graphics card</h3><p>A stall after frames is
-            gone. In the busy market on a 4-core processor the 1 % low went from <span class="num">41</span> to
-            <span class="num">56 fps</span>, frames over 25 ms from <span class="num">77</span> to
-            <span class="num">11</span>.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Faster everywhere we measured</h3><p>The market
-            <span class="num">97.5 → 100.4 fps</span>, the field <span class="num">96.8 → 98.7</span>, the village
-            <span class="num">110.7 → 112.4</span>, each with a higher 1 % low.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Steadier in the field</h3><p>Buffers are kept instead of made
-            again: the field's 1 % low <span class="num">60.9 → 66.4</span>.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Less processor load</h3><p>Helper threads sleep instead of
-            spinning: a quarter to half a core freed for the game.</p></div></li>
-          <li class="n"><i class="mk n"></i><div><h3>Less GPU work with DLSS and FSR</h3><p>Skipping steps whose result is
-            never shown.</p></div></li>
-          <li class="n"><i class="mk n"></i><div><h3>Movies faster on Radeon RX 7000 / 9000</h3><p>The game's video network
-            on the cards' matrix units.</p></div></li>
-          <li class="n"><i class="mk n"></i><div><h3>Using more processor cores</h3><p>Spreading the frame's work so strong
-            graphics cards stop waiting on one thread and 4-core processors keep up. The biggest step left. Test build rc.17:
-            on processors with four threads the game's workers stop handing their core to each other at every turn (in our
-            test the market 6 % faster, the field 3 %); rc.19: with up to eight threads, the Steam Deck's count, they hand the
-            processor over while they wait for work.</p></div></li>
-          <li class="n"><i class="mk n"></i><div><h3>Fewer hitches the first time</h3><p>Getting what a new place needs
-            ready before you walk into it. Test build rc.15 builds the grass programs of Radeon RX 5000 / 6000 and the
-            Steam Deck before the title; rc.16 prepares the places several testers played (graphics programs 10,180 to
-            14,066).</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Even frame pacing</h3><p>Frames are held to even intervals by default since the test builds: about half the jumps between intervals in the market at the same frame rate.</p></div></li>
-          <li class="n"><i class="mk n"></i><div><h3>Settings that fit your processor</h3><p>The draw recording threads already weigh slower cores; the rest of the thread counts is next.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Radeon: no shader preparation at every start</h3><p>On RX 5000 and
-            6000 the preparation before the title took minutes at every start, not just the first: the driver built every
-            graphics program again. The game now keeps the compiled programs itself. On an RX 6600 the second start
-            prepared in about a second instead of <span class="num">5</span> minutes. In test build rc.13.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Hard disks without stalls</h3><p>On a slow disk a new texture no longer waits for its file inside the frame (a laptop's title screen ran at 5 fps). In our test with a hard disk's delays the market went from <span class="num">12</span> to <span class="num">100 fps</span>. In test build rc.9.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Faster updates</h3><p>The game code compiles about 40 % faster after an update (12 minutes down to about 7 on our PC).</p></div></li>
+          <li class="n"><i class="mk n"></i><div><h3>60 fps on the Steam Deck</h3><p>It is at about 50 in the benchmark. The game still waits a few times a frame until its draws are handed over; a version without those waits is being tested.</p></div></li>
+          <li class="n"><i class="mk n"></i><div><h3>More fps on fast PCs</h3><p>Two things: DLSS running beside the start of the next frame instead of before it, which helps most at 4K, and leaner game code so the processor finishes sooner.</p></div></li>
+          <li class="n"><i class="mk n"></i><div><h3>Leaves and effects that flicker</h3><p>Clusters of leaves that blink as you turn, and the edge where an effect touches the ground with DLSS or FSR.</p></div></li>
+          <li class="n"><i class="mk n"></i><div><h3>White plants on cards without mesh shaders</h3><p>Far trees or grass can still flash white on the RX 5000 and 6000, the Deck, the GTX 10 and Intel Arc.</p></div></li>
+          <li class="n"><i class="mk n"></i><div><h3>3 and 4 GB cards in the busiest places</h3><p>More room in video memory where the night village and other heavy places still run over it.</p></div></li>
         </ul>
       </div>
 
       <div class="sheet area">
-        <h2>Memory</h2>
+        <h2>Next</h2>
         <ul class="items">
-          <li class="d"><i class="mk d"></i><div><h3>4 GB cards: a fast drive taken for a slow one</h3><p>rc.9 could take a
-            fast drive for a slow one on a 4 GB card and hold up to 600 MB more video memory. Fixed in test build rc.10.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>About 2.5 GB less memory</h3><p>Taken only when it is used; a save
-            loads 3 to 4 seconds sooner.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Half a gigabyte back on NVIDIA</h3><p>The shader cache is let go of
-            after the start.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Fewer texture swaps on small cards</h3><p>With the memory of a
-            4 GB card, textures thrown out and loaded again went down by about half.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Texture quality that reaches the ground</h3><p>Half and Quarter now
-            shrink the largest ground textures too: <span class="num">0.4 – 0.7 GB</span> less in the field.</p></div></li>
-          <li class="n"><i class="mk n"></i><div><h3>4 GB cards under their budget</h3><p>Textures and copies of the place you left now give their memory back. More of the way down is still to come.</p></div></li>
+          <li class="p"><i class="mk p"></i><div><h3>NVIDIA frame generation on Linux for RTX 30</h3><p>Through the open community version of it.</p></div></li>
+          <li class="p"><i class="mk p"></i><div><h3>Your saves where you want them</h3><p>A folder of your choice, a synced one for example, picked in the launcher.</p></div></li>
+          <li class="p"><i class="mk p"></i><div><h3>More ways to aim</h3><p>Finer settings for the gyro camera.</p></div></li>
+          <li class="p"><i class="mk p"></i><div><h3>Your ideas</h3><p>Quality-of-life ideas from Discord, one by one. Ask there.</p></div></li>
         </ul>
       </div>
 
       <div class="sheet area">
-        <h2>Shadows and picture</h2>
+        <h2>Faster since 2.0</h2>
         <ul class="items">
-          <li class="d"><i class="mk d"></i><div><h3>Water that went darker above 60 fps</h3><p>The pond by the temple no
-            longer goes darker for a few frames when you turn the camera. In test build rc.10.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>White spots on Radeon RX 6000</h3><p>The white spots with dark edges
-            in the field since rc.7 came from a rounding change, which is off now. In test build rc.10.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>White specks for one frame</h3><p>A frame could read a texture
-            the next frame was still filling. Each frame now has its own copy of the texture table.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Shadow resolution setting</h3><p>1600, 2200 or 3072, Automatic by
-            video memory. At 3072 the shadows near you stay still as you walk instead of crawling.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Tree shadows on NVIDIA</h3><p>Full distance again, and less
-            shimmer in motion.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>The painted block puzzle</h3><p>The block tops show their picture
-            instead of a flat green.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Sharpness for DLSS, DLAA and FSR</h3><p>Each upscaler gets its own,
-            applied before the HUD; DLSS tries again if it fails to start.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>HUD on every frame with frame generation in HDR</h3><p>It no longer
-            drops out of the generated frames.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Ground fog drawn in full</h3><p>A few of the fog's own draws were
-            left out every frame; they are back, at no measurable cost.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Calmer distant shadows</h3><p>The far shadows are smoothed over frames: about half the flicker when you turn.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Far sunlight on Radeon RX 7000 / 9000</h3><p>The first fix did not end it on those cards. Since the fourth test build the depth clamp is off there, which a tester's runs showed to be the only setting without whole places losing their sun.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Ghost portraits</h3><p>The portraits and the painted blocks in that dungeon show their pictures again.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Dark pause screens</h3><p>The wall behind the item board is lit again.</p></div></li>
-          <li class="p"><i class="mk p"></i><div><h3>DLSS without smearing</h3><p>Proper motion for the hat and other
-            moving parts, and better handling of fire, water and particles.</p></div></li>
-          <li class="p"><i class="mk p"></i><div><h3>Radeon RX 6600 artefacts</h3><p>Red stripes near water and patterned
-            roads.</p></div></li>
-          <li class="p"><i class="mk p"></i><div><h3>HDR glow edges</h3><p>A glow that flickers in HDR instead of
-            shining.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>More fps in busy places</h3><p>2.0.11: the game's code marks the memory it writes itself instead of asking Windows, and it runs its float math natively. About 8 % more fps, and 1 % lows from 89 to 97 fps at 1440p in my tour. On processors with more than 12 threads, 10-15 % more.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Faster shaders</h3><p>2.0.10: the shaders that look up the game's memory read it in one go instead of 4 bytes at a time. About 10 % more fps on average in my tour.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Steadier in the Market and the field</h3><p>2.0.9 and 2.0.10: no neighbouring place loaded ahead during play, and the texture heap tidied once a second instead of every frame. The Market's 1 % low went from 50 to 66 fps.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Six- and four-core processors</h3><p>2.0.10: helper threads wait instead of spinning. About 4 % more fps on six cores and better 1 % lows on four.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Fewer hitches</h3><p>Texture reads that held two locks (8-11 ms every few seconds in the field), freezes of seconds at a new effect on AMD, and the asynchronous replay's waits at loading screens are gone.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Linux and Steam Deck much faster</h3><p>2.0.5: the game's code is built with the same profile as on Windows, and on AMD the game's memory comes straight from the driver. An RX 6800 went from about 35 to 80-90 fps in the Market.</p></div></li>
         </ul>
       </div>
 
       <div class="sheet area">
-        <h2>Controls and comfort <small>what you asked for</small></h2>
+        <h2>Shorter loading</h2>
         <ul class="items">
-          <li class="d"><i class="mk d"></i><div><h3>Sprint on a stick press</h3><p>As a toggle, right in the
-            settings.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Instant text and camera speed</h3><p>Dialogue pages at once, and how
-            fast the stick turns the camera.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Voice language that sticks</h3><p>The voice follows its setting at
-            every start.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Ledges and backflips above 60 fps</h3><p>Pulling yourself up a ledge
-            no longer falls short, and a backflip rises as at 60. In test build rc.9.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>16:10 screens</h3><p>The picture fills them, the HUD in
-            proportion.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>FSR 4 on more Radeon cards</h3><p>Wherever AMD's library runs
-            it.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>A stray click changes nothing</h3><p>The click that brings the window
-            back no longer flips a setting.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Frame generation on RTX 20 and 30</h3><p>NVIDIA's own frame generation
-            needs an RTX 40 or 50, so on these cards the same row runs AMD FSR frame generation instead, with DLSS still
-            scaling the picture. Since test build rc.26 the launcher's home screen also offers a community mod (the Vulkan
-            build of dlssg_for_sm86) that runs NVIDIA's frame generation on these cards: one button installs it, another
-            removes it.</p></div></li>
-          <li class="n"><i class="mk n"></i><div><h3>DualShock 4 right stick</h3><p>On some pads it moved the hero; a test
-            for the players who have it.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Your controller on the controls page</h3><p>Xbox, DualSense,
-            DualShock 4, Steam Deck and both Steam Controllers, drawn in the game's own style; the picture changes with
-            the controller in your hands, as the button prompts do.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Pause screen tabs follow your device</h3><p>After switching between keyboard
-            and controller, the tab keys of the pause screen change with the rest of its buttons when it opens next (test
-            build rc.21).</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Newer DLSS</h3><p>NVIDIA's DLSS 310.9.16 in place of 310.9.1, downloaded
-            once by the update on RTX cards; a DLSS file you put in the game folder yourself stays (test build
-            rc.21).</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Save playthroughs</h3><p>Start a new game without losing the old one and
-            switch between them on the launcher's Saves page; choose how many save backups the game keeps, 1 to 50 (test
-            build rc.22).</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>No stutter when the pause screen closes</h3><p>The world's textures stay
-            while the pause screen is open, so closing it no longer loads them again on cards with little video memory
-            (test build rc.23).</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Clearer controller pictures and prompts</h3><p>Lighter controllers with
-            easy-to-read button letters and their makers' marks, an Xbox Elite picture, and trigger prompts shaped like
-            triggers (test build rc.22).</p></div></li>
-          <li class="p"><i class="mk p"></i><div><h3>Quit from the game's own menu</h3><p>Where you expect it, with the
-            game's own wording.</p></div></li>
-          <li class="p"><i class="mk p"></i><div><h3>Achievements</h3><p>The game's own event log, shown the way
-            achievements are.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Gyro that stays centred</h3><p>Calibration with the controller at
-            rest.</p></div></li>
-          <li class="n"><i class="mk n"></i><div><h3>High-DPI mice</h3><p>No frame rate drop from a fast-reporting
-            mouse. Test build rc.18 no longer asks Windows about every key at each read of the controller, a cost that grew
-            several times with a mouse sending thousands of reports a second.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>The picture comes up sooner</h3><p>2.0.11: after a load the last picture stays up only until frames run light again. Under a second in most places, and loads are 3-10 % shorter.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Textures behind the loading screen</h3><p>2.0.7: a new place's textures load before you see it. 2.75 slow frames per arrival instead of 6.5.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>NVIDIA's shader cache past 4 GB</h3><p>2.0.10: once the driver's cache file passed 4 GB, everything after it was built again at every start. It's started anew once now and works.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Slow disks</h3><p>2.0.11: the game's own reads go before the texture cache's.</p></div></li>
         </ul>
       </div>
 
       <div class="sheet area">
-        <h2>Launcher, mods, Linux</h2>
+        <h2>Crashes and memory</h2>
         <ul class="items">
-          <li class="p"><i class="mk p"></i><div><h3>The game's update 1.1.2</h3><p>Support for it beside 1.1.1. The tool
-            that carries our changes to a new version of the game is ready; keep your 1.1.1 files meanwhile.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Back to an earlier version</h3><p>Right from the launcher, checked
-            like an update.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Linux checks running again</h3><p>Every change is now built and
-            tested on Linux on our server, which already caught two bugs.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Downloads that pick up where they stopped</h3><p>For DLSS and FSR,
-            when a connection drops.</p></div></li>
-          <li class="n"><i class="mk n"></i><div><h3>Linux and Steam Deck</h3><p>The Linux test build (an AppImage) sets up from test build rc.11 on: the AppImages of rc.9 and rc.10 stopped
-            in their first second. Together with abduznik (GavlanWantSoul on Discord), who builds and tests on a Deck. Test build
-            rc.16 gives back about a gigabyte that the preparation before the title kept in memory on Linux; rc.17 fixes two
-            timing faults of the Deck profile that could crash the game or fault the graphics; rc.20 makes the copies of the
-            game's memory for the graphics card only when the card needs them, about 3 GB less (1.8 GB instead of 5.1 GB in our
-            test).</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Songs by voice</h3><p>With the game's option to play by voice on,
-            humming a song into your microphone plays it, and the Sound tab picks the microphone (test build rc.25).</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Pause anywhere</h3><p>The Pause key stops the whole game, cutscenes
-            too, and Pause in the background stops it while another window is in front (test build rc.25).</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Amiibo key</h3><p>F4 taps the last amiibo without the menu, handy on
-            a handheld PC with no NFC reader (test build rc.25).</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Amiibo and cheats pages</h3><p>The menu's Amiibo page takes your
-            amiibo dumps, and its Cheats page lists the cheats of the cheat files you add as a mod (test build rc.26).</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>A sharper Steam Deck picture</h3><p>The Deck's 3D scene is 640x360
-            again instead of 480x270, at the same frame rate (test build rc.26).</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Field of view without popping</h3><p>At a wide or narrow field of view
-            the camera's second copy, which the game keeps from frame to frame, now takes the same angle as the picture:
-            our lead for foliage popping beyond 85 % and 115 % (test build rc.27).</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Frame counter with the RTX 20/30 mod</h3><p>The overlay counts the
-            frames on the screen again when the community frame generation mod runs (test build rc.27).</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Faster Steam Deck and Linux handhelds</h3><p>The game shares its memory
-            with the graphics card through the driver instead of copying it, on the Deck and on handheld PCs under Linux: a
-            ROG Ally X went from 18-20 to 24-28 fps in the field with 3.3 GB of memory in use instead of 8 (test build rc.28;
-            rc.29 fixes a stop leaving the castle town with this memory on Linux).</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>The 2.0 look</h3><p>The launcher, the in-game menu and the performance
-            overlay in the look of this site: grouped settings, the default named in each description, and twenty rows
-            translated into all thirteen languages (test build rc.30).</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Title screen movie and the Linux launcher</h3><p>The title screen plays
-            its movie again after a few trips back to it, and the Linux launcher no longer closes on a language switch and
-            fits the system's fonts in all thirteen languages (test build rc.31).</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Faster Linux on NVIDIA</h3><p>The game shares its memory with the
-            graphics card through NVIDIA's driver instead of copying it: a tester's laptop went from 55 to 78 fps and the
-            frame flicker went away (test build rc.24).</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Handheld settings on Linux</h3><p>The launcher recognises the graphics
-            of a Steam Deck or a ROG Ally on Linux and picks the handheld settings, and its Mods page stays quick with many
-            mods (test build rc.23).</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>DLSS on Linux</h3><p>On an RTX card the Linux setup downloads NVIDIA's
-            DLSS library for Linux, so DLSS and DLAA can be chosen there too (test build rc.22).</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Test builds from the launcher</h3><p>Opt in to try a fix before it is released, go back in one click. Live now.</p></div></li>
-          <li class="n"><i class="mk n"></i><div><h3>More mod formats</h3><p>Mods in .rar and .7z go in through Windows' own unpacker since test build rc.9; setting up the game from unpacked folders is next.</p></div></li>
-          <li class="d"><i class="mk d"></i><div><h3>Setup that never stalls</h3><p>The shader step writes one file instead of thousands, which was what stalled it under Proton.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Lost device on 6- to 11-thread processors</h3><p>2.0.8: also on the Steam Deck.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Less video memory on 3 to 8 GB cards</h3><p>2.0.11: 200-450 MB less in the field and the towns, and unused programs and textures are let go when memory runs short. Fewer crashes on 4 GB cards.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Walls no longer turn black</h3><p>2.0.7: when video memory ran full, shaded walls turned black after a while.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Shadow maps no longer pile up</h3><p>2.0.9: on 8 GB cards they made the driver stop for seconds.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Steam Deck and built-in graphics</h3><p>The Deck no longer keeps every prepared shader in memory (5-7 GB of its 16), and integrated graphics no longer crash when memory runs low.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Crash fixes</h3><p>Closing with NVIDIA frame generation, FSR 3.1 after a resolution change on 4 GB cards, HDR with frame generation on an SDR display, closing during the first start on Intel Arc.</p></div></li>
         </ul>
       </div>
 
+      <div class="sheet area">
+        <h2>Picture</h2>
+        <ul class="items">
+          <li class="d"><i class="mk d"></i><div><h3>No smear on characters with DLSS and FSR</h3><p>2.0.11: characters get motion of their own, so they no longer leave trails, and DLSS is sharper before the HUD.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>The HUD at the edges of wide monitors</h3><p>2.0.9: hearts, items, minimap and prompts move out to the edges; menus stay in the middle.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>FSR 4 on more cards</h3><p>2.0.10: AMD's lighter FSR 4 model on NVIDIA and Intel cards on Windows, and FSR 4 on Linux.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Fixes on Radeon, Intel, the Deck and GTX 10</h3><p>Red lines along water, grass in one flat colour on Intel Arc, and leaf squares through the haze on GTX 10 cards.</p></div></li>
+        </ul>
+      </div>
+
+      <div class="sheet area">
+        <h2>Linux and Steam Deck</h2>
+        <ul class="items">
+          <li class="d"><i class="mk d"></i><div><h3>DLSS frame generation on Linux</h3><p>2.0.9: on RTX 40 and 50 cards, and AMD's FSR 3.1 frame generation since 2.0.10.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>The launcher updates itself</h3><p>2.0.5: the AppImage installs new versions itself, and the Versions page installs older ones, like on Windows.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>The Market on the Deck</h3><p>2.0.11: it no longer drops from 45 to 23 fps, and the Deck's gyro can reach the game (deck_gyro = 1).</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Black shadows and black textures</h3><p>Fixed in 2.0.5 and 2.0.6.</p></div></li>
+        </ul>
+      </div>
+
+      <div class="sheet area">
+        <h2>New options</h2>
+        <ul class="items">
+          <li class="d"><i class="mk d"></i><div><h3>Achievements</h3><p>2.0.7: in the game's own look, with toasts and sounds, read live while you play.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>A built-in benchmark</h3><p>Esc, Menu, Run the benchmark: heavy places with a turning camera, results in a file.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Skip the title and cutscenes</h3><p>2.0.10: and damage taken from none to four times.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Controls</h3><p>Notes of the instrument on keys of their own, camera centering off, inverted camera axes, the mouse in the game's menus.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>Screen options</h3><p>Colour vision correction, grass distance, edge smoothing, nearest neighbour scaling, NVIDIA Reflex and AMD Anti-Lag 2.</p></div></li>
+          <li class="d"><i class="mk d"></i><div><h3>DualSense</h3><p>2.0.10: triggers that follow your item, a light bar that follows your health, and the controller's speaker.</p></div></li>
+        </ul>
+      </div>
       <p class="rm-foot">Numbers come from our own runs on an RTX 5070 and on a 4-core setting of the same PC; your PC
       will differ. Something missing? Tell us on Discord.</p>
     </div>
@@ -324,7 +204,7 @@
 <footer>
   <div class="in">
     <div>
-      <img src="assets/logo-band.png" alt="Rekarina" width="360" height="66">
+      <img src="/assets/logo-band.png" alt="Rekarina" width="360" height="66">
       <p>Rekarina is an independent, non-commercial fan project. It is not affiliated with, endorsed by or sponsored by the game's publisher or any platform holder. All trademarks belong to their owners.</p>
       <p>This site hosts no game files, dumps or keys. You need your own copy of the game.</p>
       <p>Rekarina stands on <a href="https://github.com/valentderah/totk-pc-recomp" rel="noopener">the recompiler</a> by Valiantsin Dzerakh. Rekarina is free software under the <a href="https://www.gnu.org/licenses/gpl-3.0.html" rel="noopener">GNU General Public License, version 3</a> (GPL-3.0). This site sets no cookies and loads nothing from other sites.</p>
@@ -333,7 +213,7 @@
       <a href="https://discord.gg/6N8PKr9zZA" rel="noopener">Discord</a>
       <a href="/#help">Help</a>
       <a href="/releases/">Releases</a>
-      <a href="/roadmap/">Big update 2.0</a>
+      <a href="/roadmap/">Roadmap</a>
       <a href="https://github.com/hooxielooxie/Rekarina" rel="noopener">Source code</a>
     </nav>
   </div>
