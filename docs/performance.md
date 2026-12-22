@@ -12,6 +12,9 @@ settings they play with. So read it as "what does a PC like mine give", not as a
 <!-- pcs -->
 | PC | Settings | Average | 1 % low | Build |
 |---|---|---|---|---|
+| **RTX 5070**, Ryzen 7 9700X | 1440p, native | **113** | 77 | 2.0.12-rc.30 |
+| **RTX 5070**, Ryzen 7 9700X | 1440p, DLSS Quality | **105** | 69 | 2.0.12-rc.30 |
+| **RTX 5070**, Ryzen 7 9700X | 4K, DLSS Quality | **99** | 70 | 2.0.12-rc.30 |
 | **RTX 4060 Laptop**, Ryzen 7 7840HS | 1080p, DLAA | **78** | 60 | 2.0.11-rc.19 |
 | **RTX 3080 Ti**, Core i5-13400 | 1440p, DLAA | **73** | 60 | 2.0.11-rc.31 |
 | **GTX 1650 SUPER**, Ryzen 5 3600 | 1080p, FSR | **60** | 45 | 2.0.12-rc.21 |
@@ -31,6 +34,9 @@ Average / 1 % low, one run each:
 <!-- places -->
 | PC | Market | Open field | Mountain village | Forest | Lake |
 |---|---|---|---|---|---|
+| RTX 5070, 1440p, native | 106 / 74 | 117 / 82 | 118 / 83 | 119 / 80 | 105 / 66 |
+| RTX 5070, 1440p, DLSS Quality | 100 / 68 | 108 / 70 | 113 / 76 | 105 / 69 | 96 / 64 |
+| RTX 5070, 4K, DLSS Quality | 96 / 61 | 102 / 71 | 103 / 77 | 98 / 70 | 97 / 71 |
 | RTX 4060 Laptop, 1080p, DLAA | 84 / 64 | 80 / 69 | 82 / 51 | 81 / 66 | 74 / 56 |
 | RTX 3080 Ti, 1440p, DLAA | 68 / 31 | 74 / 66 | 76 / 71 | 75 / 69 | 72 / 61 |
 | GTX 1650 SUPER, 1080p, FSR | 65 / 48 | 54 / 46 | 58 / 45 | 65 / 50 | 55 / 37 |

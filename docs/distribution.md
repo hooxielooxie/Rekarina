@@ -209,6 +209,16 @@ reads it. A file only in the repository is never read, and one inside the zip's 
   asks nothing and offers `{data}/game`, where the step builds.
 - **Settings, saves, logs:** `{data}/game/rekarina.ini` (a few of its keys as rows on its settings screen),
   `{data}/game/profile`, `{data}/game/logs`.
+- **Mods:** `mods` names the game's page on GameBanana, so the game's page in RecompLauncher has a Mods tab that installs
+  a mod with a click, into `{data}/game/mods` (`folders.mods`), one folder for each mod, which is how the game reads
+  them ([mods.md](mods.md)). `starts_with` tells it where a download's mod begins: the shallowest folder with `romfs`,
+  `exefs` or `cheats` in it. Checked on 2026-12-22 against the file lists of all 494 downloads of the page's 300 mods:
+  394 go in as they are, 46 hold several versions of one mod (it refuses those and says so; unpack the wanted one by
+  hand), and the other 54 are no mods of this kind (programs, saves, mods for another loader). A mod that changes the
+  game's code gets its rebuild from the game, as with every other install.
+- **Big Picture mode:** the game starts in fullscreen when RecompLauncher's full-screen view started it
+  (`RECOMPLAUNCHER_MODE=bigpicture`, `runtime/cfg.c` from_big_picture), unless the player chose otherwise.
+- **Discord:** the game shows its own status, so the launcher shows none of its own (`handles_discord_presence`).
 - **No self-update** under `RECOMPLAUNCHER=1`, which it sets for everything it starts: the launcher asks for no update
   and installs none (`installer/update.py` under_recomplauncher), the game's notice asks nothing
   (`runtime/update_note.c`), and the launcher's own files and the setup's timings go to `RECOMPLAUNCHER_DATA`.
