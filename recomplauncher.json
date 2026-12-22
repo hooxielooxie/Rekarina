@@ -3,6 +3,7 @@
   "format": 1,
   "name": "Rekarina",
   "repo": "hooxielooxie/Rekarina",
+  "handles_discord_presence": true,
   "inputs": [
     {
       "id": "game",
