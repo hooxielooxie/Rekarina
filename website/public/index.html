@@ -22,7 +22,7 @@
 <link rel="preload" href="/assets/fonts/AlegreyaSans-Regular.woff" as="font" type="font/woff" crossorigin>
 <link rel="preload" href="/assets/fonts/AlegreyaSC-ExtraBold.woff" as="font" type="font/woff" crossorigin>
 <link rel="preload" href="/assets/night.jpg" as="image">
-<link rel="stylesheet" href="/assets/site.css?v=20261129d">
+<link rel="stylesheet" href="/assets/site.css?v=20261222b">
 <script src="/assets/site.js?v=20261129c" defer></script>
 </head>
 <body class="front">
@@ -66,6 +66,7 @@
         <!-- /release:linux -->
         </div>
       </div>
+      <a class="rl" href="https://recomplauncher.com/game/rekarina" rel="noopener"><img src="/assets/recomplauncher-badge.svg" width="291" height="52" alt="Get it on RecompLauncher"><span>One launcher for all your PC recomps.<br>It installs the same files.</span></a>
       <p class="own">No game files inside, and none are downloaded: you need your own dump of the game. <a href="#help">Every release is signed.</a></p>
     </div>
   </div>
@@ -73,22 +74,40 @@
 
 <section class="numbers" id="performance">
   <div class="in">
-    <div class="stats">
-      <div class="stat rv"><b>99</b><span>fps at 2560 &times; 1440, native</span></div>
-      <div class="stat rv d1"><b>159</b><span>fps with DLSS Quality and frame generation</span></div>
-      <div class="stat rv d2"><b>240</b><span>fps limit, or your monitor&rsquo;s rate</span></div>
+    <div class="head rv"><h2>Real PCs, real numbers</h2>
+      <p>Frames a second in the game&rsquo;s own benchmark, which visits five of its heaviest places with the camera turning. No frame generation, no capped runs. Most of these were sent by players.</p></div>
+    <div class="rv">
+      <!-- perf:rigs -->
+      <ul class="rigs">
+      <li class="rig"><div class="who"><b>RTX 4060 Laptop</b><span>Ryzen 7 7840HS</span></div><span class="how">1080p, DLAA</span>
+        <svg viewBox="0 0 1000 10" preserveAspectRatio="none" aria-hidden="true"><rect class="t" width="1000" height="10"/><rect class="f" width="943" height="10"/><rect class="l" x="723" width="4" height="10"/></svg>
+        <span class="n"><b>78</b> fps</span><span class="lo"><i>1&nbsp;% low </i>60</span></li>
+      <li class="rig"><div class="who"><b>RTX 3080 Ti</b><span>Core i5-13400</span></div><span class="how">1440p, DLAA</span>
+        <svg viewBox="0 0 1000 10" preserveAspectRatio="none" aria-hidden="true"><rect class="t" width="1000" height="10"/><rect class="f" width="879" height="10"/><rect class="l" x="718" width="4" height="10"/></svg>
+        <span class="n"><b>73</b> fps</span><span class="lo"><i>1&nbsp;% low </i>60</span></li>
+      <li class="rig"><div class="who"><b>GTX 1650 SUPER</b><span>Ryzen 5 3600</span></div><span class="how">1080p, FSR</span>
+        <svg viewBox="0 0 1000 10" preserveAspectRatio="none" aria-hidden="true"><rect class="t" width="1000" height="10"/><rect class="f" width="718" height="10"/><rect class="l" x="546" width="4" height="10"/></svg>
+        <span class="n"><b>60</b> fps</span><span class="lo"><i>1&nbsp;% low </i>45</span></li>
+      <li class="rig"><div class="who"><b>RTX 3050 Laptop</b><span>Ryzen 7 5800H</span></div><span class="how">1080p, DLSS Quality</span>
+        <svg viewBox="0 0 1000 10" preserveAspectRatio="none" aria-hidden="true"><rect class="t" width="1000" height="10"/><rect class="f" width="685" height="10"/><rect class="l" x="542" width="4" height="10"/></svg>
+        <span class="n"><b>57</b> fps</span><span class="lo"><i>1&nbsp;% low </i>45</span></li>
+      <li class="rig"><div class="who"><b>Steam Deck</b><span>SteamOS</span></div><span class="how">800p, FSR</span>
+        <svg viewBox="0 0 1000 10" preserveAspectRatio="none" aria-hidden="true"><rect class="t" width="1000" height="10"/><rect class="f" width="590" height="10"/><rect class="l" x="424" width="4" height="10"/></svg>
+        <span class="n"><b>49</b> fps</span><span class="lo"><i>1&nbsp;% low </i>35</span></li>
+      <li class="rig"><div class="who"><b>GTX 1650 Laptop</b><span>Core i5-9300H</span></div><span class="how">1080p, native</span>
+        <svg viewBox="0 0 1000 10" preserveAspectRatio="none" aria-hidden="true"><rect class="t" width="1000" height="10"/><rect class="f" width="528" height="10"/><rect class="l" x="428" width="4" height="10"/></svg>
+        <span class="n"><b>44</b> fps</span><span class="lo"><i>1&nbsp;% low </i>35</span></li>
+      <li class="rig"><div class="who"><b>GTX 1050 Ti</b><span>Core i5-4690, 2014</span></div><span class="how">1080p, native</span>
+        <svg viewBox="0 0 1000 10" preserveAspectRatio="none" aria-hidden="true"><rect class="t" width="1000" height="10"/><rect class="f" width="396" height="10"/><rect class="l" x="316" width="4" height="10"/></svg>
+        <span class="n"><b>33</b> fps</span><span class="lo"><i>1&nbsp;% low </i>26</span></li>
+      </ul>
+      <!-- /perf:rigs -->
     </div>
+    <p class="key"><i class="avg"></i>average<i class="low"></i>1&nbsp;% low: the slowest moments</p>
     <details class="perf">
-      <summary>All the numbers</summary>
-      <table>
-        <thead><tr><th></th><th>Native 2560 &times; 1440</th><th>DLSS Quality + frame generation</th></tr></thead>
-        <tbody>
-          <tr><th>Forest village</th><td><b>99 fps</b> <small>1 % low 64</small></td><td><b>159 fps</b> <small>1 % low 116</small></td></tr>
-          <tr><th>Open field</th><td><b>101 fps</b> <small>1 % low 68</small></td><td><b>158 fps</b> <small>1 % low 107</small></td></tr>
-          <tr><th>Town market</th><td><b>111 fps</b> <small>1 % low 66</small></td><td><b>165 fps</b> <small>1 % low 96</small></td></tr>
-        </tbody>
-      </table>
-      <p>The second minute of a run in each place, the camera turning in place; running through the field or the market gives 73 to 80 fps. With frame generation the number is frames on screen: the game draws half of them. NVIDIA GeForce RTX 5070, AMD Ryzen 7 9700X, Windows 11.</p>
+      <summary>How this was measured, and how to add yours</summary>
+      <p>Each row is the benchmark&rsquo;s average over all five places, on the 2.0.11 and 2.0.12 test builds of December 2026. The settings are the ones each player uses, so the rows show what a PC like yours gives, not a contest between cards. The RTX 5070 is the PC Rekarina is developed on. Quiet places run faster, and frame generation comes on top.</p>
+      <p>To add your PC: in the game, Esc, <i>Run the benchmark</i>, then post <code>rekarina-benchmark.txt</code> from the <code>logs</code> folder in <a href="https://discord.gg/6N8PKr9zZA">#performance</a>.</p>
     </details>
   </div>
 </section>

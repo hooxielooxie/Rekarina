@@ -3,15 +3,18 @@
 </p>
 
 <p align="center">
-  <a href="https://rekarina.dev/download"><img src="docs/media/btn-windows.png" alt="Download for Windows" width="240"></a>&nbsp;
-  <a href="https://rekarina.dev/download/linux"><img src="docs/media/btn-linux.png" alt="Download for Linux and the Steam Deck" width="240"></a>&nbsp;
-  <a href="https://discord.gg/6N8PKr9zZA"><img src="docs/media/btn-discord.png" alt="Join the Discord" width="240"></a>
+  <a href="https://rekarina.dev/download"><img src="docs/media/btn-windows.png" alt="Download for Windows" width="31%"></a>&nbsp;
+  <a href="https://rekarina.dev/download/linux"><img src="docs/media/btn-linux.png" alt="Download for Linux and the Steam Deck" width="31%"></a>&nbsp;
+  <a href="https://discord.gg/6N8PKr9zZA"><img src="docs/media/btn-discord.png" alt="Join the Discord" width="31%"></a>
+</p>
+
+<p align="center">
+  <a href="https://recomplauncher.com/game/rekarina"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 </p>
 
 <p align="center">
   <a href="https://github.com/hooxielooxie/Rekarina/releases/latest"><img src="https://img.shields.io/github/v/release/hooxielooxie/Rekarina?label=release&color=d9951f&labelColor=141c16" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-6f5a35?labelColor=141c16" alt="GPL-3.0 license"></a>
-  <a href="https://recomplauncher.com/game/rekarina"><img src="https://img.shields.io/badge/also_on-RecompLauncher-6f5a35?labelColor=141c16" alt="Also on RecompLauncher"></a>
 </p>
 
 <p align="center">

@@ -98,19 +98,33 @@ h1{margin:0 0 22px;font:800 clamp(44px,5.2vw,76px)/1 var(--title);letter-spacing
 .dl{display:flex;flex-wrap:wrap;align-items:flex-start;gap:18px 20px;margin:36px 0 0}
 .dl-item{display:flex;flex-direction:column;gap:10px;width:330px}
 .dl-item .play{width:100%;white-space:nowrap;padding:8px 22px}
+.rl{display:inline-flex;align-items:center;gap:18px;margin:24px 0 0;color:var(--dim);font-size:15px;line-height:1.4;text-decoration:none}
+.rl img{height:52px;width:auto;border-radius:12px;transition:filter .2s}
+.rl:hover img,.rl:focus-visible img{filter:brightness(1.18)}
+.rl:hover{color:var(--soft)}
 .meta{font-size:14.5px;line-height:1.5;color:var(--dim)}
 .meta a{color:var(--soft)}
 .own{margin:30px 0 0;font-size:16px;color:var(--dim)}
 .own a{color:var(--soft)}
 .own a:hover{color:#fff}
 
-/* ---- the numbers: one band, the measured three large */
-.numbers{position:relative;border-top:1px solid var(--rule);border-bottom:1px solid var(--rule);background:var(--night-2)}
-.stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0}
-.stat{display:flex;flex-direction:column;gap:6px;padding:40px 28px 34px 0}
-.stat+.stat{padding-left:32px;border-left:1px solid var(--rule)}
-.stat b{font:800 clamp(52px,6vw,76px)/1 var(--title);color:var(--amber);font-variant-numeric:tabular-nums}
-.stat span{font:500 17px/1.4 var(--text);color:var(--soft)}
+/* ---- the numbers: what real PCs reach, one row each (design/promo/devices.py fills them) */
+.numbers{position:relative;border-top:1px solid var(--rule);border-bottom:1px solid var(--rule);background:var(--night-2);padding:64px 0 8px}
+.numbers .head{max-width:760px;margin-bottom:30px}
+.numbers .head h2{margin:0 0 8px}
+.numbers .head p{margin:0;color:var(--soft);font-size:19px;line-height:1.5}
+.rigs{list-style:none;margin:0;padding:0}
+.rig{display:grid;grid-template-columns:minmax(0,220px) minmax(0,176px) minmax(0,1fr) 92px 84px;align-items:center;gap:18px;padding:12px 0;border-top:1px solid var(--rule)}
+.rig .who b{display:block;font:800 21px/1.1 var(--title);color:var(--cream)}
+.rig .who span{font-size:15px;line-height:1.3;color:var(--dim)}
+.rig .how{font-size:16.5px;color:var(--soft)}
+.rig svg{width:100%;height:16px;border-radius:5px}
+.rig .t{fill:rgba(232,219,189,.07)} .rig .f{fill:var(--amber)} .rig .l{fill:var(--cream)}
+.rig .n,.rig .lo{font-size:16px;color:var(--dim);text-align:right;white-space:nowrap;font-variant-numeric:lining-nums tabular-nums;font-feature-settings:"lnum","tnum"}
+.rig .n b{font:700 27px/1 var(--text);color:#fff}
+.rig .lo i{font-style:normal;font-size:14px}
+.key{display:flex;align-items:center;gap:9px;margin:14px 0 22px;font-size:15.5px;color:var(--dim)}
+.key i{width:14px;height:14px;border-radius:4px;background:var(--amber)} .key i.low{width:4px;border-radius:2px;background:var(--cream);margin-left:16px}
 details.perf{border-top:1px solid var(--rule);padding:14px 0 18px}
 details.perf summary{cursor:pointer;width:max-content;font:700 16px var(--text);color:var(--soft);list-style:none;display:flex;align-items:center;gap:10px}
 details.perf summary::-webkit-details-marker{display:none}
@@ -302,11 +316,13 @@ footer a:hover,footer a:focus-visible{color:#fff;text-decoration:underline}
                linear-gradient(180deg,rgba(8,11,9,.2) 0%,rgba(8,11,9,0) 30%,rgba(8,11,9,0) 70%,var(--night) 100%)}
   .lead{font-size:19px}
   .dl{flex-direction:column;align-items:stretch}
+  .rl{flex-direction:column;align-items:flex-start;gap:10px}
   .dl-item{max-width:none}
   .dl-item .play{min-width:0;width:100%}
-  .stats{grid-template-columns:minmax(0,1fr)}
-  .stat{padding:24px 0}
-  .stat+.stat{padding-left:0;border-left:0;border-top:1px solid var(--rule)}
+  .numbers{padding-top:44px}
+  .rig{grid-template-columns:minmax(0,1fr) auto;gap:4px 14px;padding:14px 0}
+  .rig .how{grid-column:1} .rig svg{grid-column:1/-1;order:5;margin-top:4px}
+  .rig .n{grid-column:2;grid-row:1} .rig .lo{grid-column:2;grid-row:2}
   .block{padding-top:64px}
   .three,.feats,.steps,.asked{grid-template-columns:minmax(0,1fr);gap:30px}
   .asked{gap:12px}
