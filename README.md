@@ -1,69 +1,44 @@
-<p align="center">
-  <a href="https://rekarina.dev"><img src="docs/media/hero.jpg" alt="Rekarina: the game, native on your PC. Static recompilation, not emulation, built on your own PC from your own copy. Windows, Linux and Steam Deck; DLSS, FSR 4 and frame generation." width="100%"></a>
-</p>
+<div align="center">
 
-<p align="center">
-  <a href="https://rekarina.dev/download"><img src="docs/media/btn-windows.png" alt="Download for Windows" width="31%"></a>&nbsp;
-  <a href="https://rekarina.dev/download/linux"><img src="docs/media/btn-linux.png" alt="Download for Linux and the Steam Deck" width="31%"></a>&nbsp;
-  <a href="https://discord.gg/6N8PKr9zZA"><img src="docs/media/btn-discord.png" alt="Join the Discord" width="31%"></a>
-</p>
+[![Rekarina: the game, native on your PC. Static recompilation, not emulation, built on your own PC from your own copy. Windows, Linux and Steam Deck; DLSS, FSR 4 and frame generation.](docs/media/hero.jpg)](https://rekarina.dev)
 
-<p align="center">
-  <a href="https://recomplauncher.com/game/rekarina"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
-</p>
+[![Download for Windows](docs/media/btn-windows.svg)](https://rekarina.dev/download) [![Download for Linux and the Steam Deck](docs/media/btn-linux.svg)](https://rekarina.dev/download/linux) [![Join the Discord](docs/media/btn-discord.svg)](https://discord.gg/6N8PKr9zZA)
 
-<p align="center">
-  <a href="https://github.com/hooxielooxie/Rekarina/releases/latest"><img src="https://img.shields.io/github/v/release/hooxielooxie/Rekarina?label=release&color=d9951f&labelColor=141c16" alt="Latest release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-6f5a35?labelColor=141c16" alt="GPL-3.0 license"></a>
-</p>
+<a href="https://recomplauncher.com/game/rekarina"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 
-<p align="center">
-  <a href="https://rekarina.dev">Website</a> ·
-  <a href="https://rekarina.dev/roadmap/">Roadmap</a> ·
-  <a href="#install">Install</a> ·
-  <a href="#performance">Performance</a> ·
-  <a href="#everything-it-does">Features</a> ·
-  <a href="#known-issues">Known issues</a> ·
-  <a href="CONTRIBUTING.md">Contributing</a>
-</p>
+[![Latest release](https://img.shields.io/github/v/release/hooxielooxie/Rekarina?label=release&color=d9951f&labelColor=141c16)](https://github.com/hooxielooxie/Rekarina/releases/latest) [![GPL-3.0 license](https://img.shields.io/badge/license-GPL--3.0-6f5a35?labelColor=141c16)](LICENSE)
+
+[Website](https://rekarina.dev) · [Roadmap](https://rekarina.dev/roadmap/) · [Install](https://github.com/hooxielooxie/Rekarina#install) · [Performance](https://github.com/hooxielooxie/Rekarina#performance) · [Features](https://github.com/hooxielooxie/Rekarina#everything-it-does) · [Known issues](https://github.com/hooxielooxie/Rekarina#known-issues) · [Contributing](CONTRIBUTING.md)
+
+</div>
 
 Rekarina turns **your own copy of the game** into a real PC program. Its code is translated ahead of time and compiled
 into an ordinary executable, its graphics go to a Vulkan renderer written for this one game, and the shaders are
 prepared before you play. There is no emulator underneath, and that is where the frame rate comes from.
 
 > [!IMPORTANT]
-> **No game files are included, and none are downloaded.** You need your own legally obtained copy, dumped from your
-> own console as a `.nup` (base game 1.0.0 with update 1.1.1). What the launcher builds from it contains the game, so
-> it is for you alone: don't share it. Please don't ask for game files here; issues that link or attach them are closed.
+> **No game files are included, and none are downloaded.** You need your own legally obtained copy, dumped from your own console as a `.nup` (base game 1.0.0 with update 1.1.1). What the launcher builds from it contains the game, so it is for you alone: don't share it. Please don't ask for game files here; issues that link or attach them are closed.
 
 ## Why play it here
 
-<table>
-  <tr>
-    <td width="33%" valign="top"><img src="docs/media/ic-fast.svg" width="34" alt=""><br><b>Fast, and right at any speed</b><br>60, 120, 240 or whatever your monitor does. The game's clock follows real time, so nothing runs too fast above 60.</td>
-    <td width="33%" valign="top"><img src="docs/media/ic-frames.svg" width="34" alt=""><br><b>DLSS, FSR 4, frame generation</b><br>For NVIDIA, AMD and Intel cards, with Reflex and Anti-Lag 2. Or a sharp native picture without any of it.</td>
-    <td width="33%" valign="top"><img src="docs/media/ic-deck.svg" width="34" alt=""><br><b>Linux and the Steam Deck</b><br>An AppImage that sets itself up. A Deck or a ROG Ally starts with handheld settings.</td>
-  </tr>
-  <tr>
-    <td valign="top"><img src="docs/media/ic-sliders.svg" width="34" alt=""><br><b>A menu that shows its changes</b><br>Esc or F1. Most settings apply while you play, with a live picture beside them.</td>
-    <td valign="top"><img src="docs/media/ic-save.svg" width="34" alt=""><br><b>Your save comes along</b><br>From other ports and emulators, in one press. Several playthroughs side by side.</td>
-    <td valign="top"><img src="docs/media/ic-pad.svg" width="34" alt=""><br><b>Your controller, or keys and mouse</b><br>Gyro, HD rumble, DualSense triggers, a raw mouse camera, and prompts that follow what you hold.</td>
-  </tr>
-  <tr>
-    <td valign="top"><img src="docs/media/ic-medal.svg" width="34" alt=""><br><b>Achievements</b><br>In the game's own look, read live from the game's own counters.</td>
-    <td valign="top"><img src="docs/media/ic-mods.svg" width="34" alt=""><br><b>Mods and cheats</b><br>Add, order and switch them in the launcher or in the game.</td>
-    <td valign="top"><img src="docs/media/ic-shield.svg" width="34" alt=""><br><b>Signed updates</b><br>The launcher installs a new version in one press and refuses anything not signed by the project.</td>
-  </tr>
-</table>
+| ![](docs/media/ic-fast.svg) | ![](docs/media/ic-frames.svg) | ![](docs/media/ic-deck.svg) |
+|:---:|:---:|:---:|
+| **Fast, and right at any speed** | **DLSS, FSR 4, frame generation** | **Linux and the Steam Deck** |
+| 60, 120, 240 or whatever your monitor does. The game's clock follows real time, so nothing runs too fast above 60. | For NVIDIA, AMD and Intel cards, with Reflex and Anti-Lag 2. Or a sharp native picture without any of it. | An AppImage that sets itself up. A Deck or a ROG Ally starts with handheld settings. |
 
-<p align="center">
-  <img src="docs/media/launcher-home.jpg" alt="The launcher, ready to play" width="49%">
-  <img src="docs/media/launcher-install.jpg" alt="The launcher building the game, each step with its time left" width="49%">
-</p>
-<p align="center">
-  <img src="docs/media/launcher-saves.jpg" alt="The launcher's Saves page" width="49%">
-  <img src="docs/media/launcher-mods.jpg" alt="The launcher's Mods page" width="49%">
-</p>
+| ![](docs/media/ic-sliders.svg) | ![](docs/media/ic-save.svg) | ![](docs/media/ic-pad.svg) |
+|:---:|:---:|:---:|
+| **A menu that shows its changes** | **Your save comes along** | **Your controller, or keys and mouse** |
+| Esc or F1. Most settings apply while you play, with a live picture beside them. | From other ports and emulators, in one press. Several playthroughs side by side. | Gyro, HD rumble, DualSense triggers, a raw mouse camera, and prompts that follow what you hold. |
+
+| ![](docs/media/ic-medal.svg) | ![](docs/media/ic-mods.svg) | ![](docs/media/ic-shield.svg) |
+|:---:|:---:|:---:|
+| **Achievements** | **Mods and cheats** | **Signed updates** |
+| In the game's own look, read live from the game's own counters. | Add, order and switch them in the launcher or in the game. | The launcher installs a new version in one press and refuses anything not signed by the project. |
+
+| ![The launcher, ready to play](docs/media/launcher-home.jpg) | ![The launcher building the game, each step with its time left](docs/media/launcher-install.jpg) |
+|:---:|:---:|
+| ![The launcher's Saves page](docs/media/launcher-saves.jpg) | ![The launcher's Mods page](docs/media/launcher-mods.jpg) |
 
 ## Install
 
@@ -71,9 +46,9 @@ prepared before you play. There is no emulator underneath, and that is where the
    (make the AppImage executable first). It is one file; every version is also under
    [Releases](https://github.com/hooxielooxie/Rekarina/releases).
 2. **Point it** at the folder with your `.nup` dump and choose where the game goes.
-3. **Press *Start*.** It checks the dump, builds the game and prepares the shaders and textures. That takes about an
+3. **Press Start.** It checks the dump, builds the game and prepares the shaders and textures. That takes about an
    hour on most PCs, once, and every step shows the time it has left.
-4. **Press *Play*.** The first start finishes the graphics driver's part, with its own progress bar.
+4. **Press Play.** The first start finishes the graphics driver's part, with its own progress bar.
 
 Windows may show an "unknown publisher" page for the launcher: it has no paid certificate. Its SHA-256 is on
 [the site](https://rekarina.dev/#help) and in each release's `SHA256SUMS`. Rekarina is also on
@@ -97,9 +72,7 @@ them better comes from players' reports. Cards with 3 or 4 GB work with lower se
 
 ## Performance
 
-<p align="center">
-  <a href="docs/performance.md"><img src="docs/media/perf-pcs.jpg" alt="Frames a second in the built-in benchmark on real PCs, from a GTX 1050 Ti and the Steam Deck to an RTX 5070" width="100%"></a>
-</p>
+[![Frames a second in the built-in benchmark on real PCs, from a GTX 1050 Ti and the Steam Deck to an RTX 5070](docs/media/perf-pcs.jpg)](https://github.com/hooxielooxie/Rekarina/blob/main/docs/performance.md)
 
 These are real runs of the benchmark built into the game: five of its heaviest places, the camera turning, no frame
 generation. Quiet places run faster. Each PC place by place, and what to change if yours is slower than you want:
