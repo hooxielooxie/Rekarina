@@ -9,6 +9,7 @@
 // reserved write-watched (platform.h plat_mem_reserve): mem_written_pages reports the pages the CPU wrote, which
 // the Vulkan back end uploads again.
 #include <errno.h>
+#include <immintrin.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -140,6 +141,7 @@ void mem_thaw(uint64_t a, uint64_t n) {
     plat_mutex_lock(&frz_lock);   // also when nothing is frozen: the hold keeps a read's buffer writable
     thaw_range_locked(a, n, 2);
     plat_mutex_unlock(&frz_lock);
+    src_need(a, n);   // after the hold, which keeps mem_take_same away from here on
     lazy_touch_range(a, n);
     swt_open(a, n);   // DEBUG-SWWTRAP
 }
@@ -178,6 +180,49 @@ static int freeze_locked(uint64_t r) {
     return n > 0 ? FRZ_RUNS : 0;
 }
 
+// [a, a + n) stays in memory for FRZ_HOLD_MS (mem_source.c takes none of it) and all of it is there now.
+static void keep_here(uint64_t a, uint64_t n) {
+    if (src_mode() != 3 || !n || a >= RT_ADDRESS_LIMIT) return;
+    const uint64_t last = (a + n - 1 < RT_ADDRESS_LIMIT ? a + n - 1 : RT_ADDRESS_LIMIT - 1) >> FRZ_SHIFT;
+    plat_mutex_lock(&frz_lock);
+    for (uint64_t r = a >> FRZ_SHIFT; r <= last; r++) thaw_ms[r] = (uint32_t)plat_now_ms() | 1;
+    plat_mutex_unlock(&frz_lock);
+    src_need(a, n);
+}
+
+// mem_source.c lets [a, a + n) go, whole pages, when it still holds the bytes `same`. Step 0: the pages are made
+// read-only and compared; 1 the same (they stay read-only: a writer faults and waits in src_fault), 0 other bytes or
+// pages that are not plain memory, -1 not now: a mem_thaw was here less than FRZ_HOLD_MS ago, and what asked for it may
+// still be at work on the pages. Step 1: given back to the system; 0 when it refuses. Step 2: writable again. Step 3:
+// compared and nothing else. The lock keeps the pages from going away meanwhile (decommit takes it).
+static uint64_t take_lo, take_hi;   // frz_lock: from step 0 to 1 or 2, no region over it freezes
+int mem_take_same(uint64_t a, uint64_t n, const void *same, int step) {
+    int r = 1;
+    uint64_t end;
+    plat_mutex_lock(&frz_lock);
+    if (step == 3) {
+        const int st = plat_mem_state(a, a + n, &end);
+        r = (st == PLAT_PROT_RW || st == PLAT_PROT_READ) && end >= a + n && !memcmp((const void *)(uintptr_t)a, same, n);
+    } else if (step == 0) {
+        const uint32_t now = (uint32_t)plat_now_ms();
+        for (uint64_t k = a >> FRZ_SHIFT; k <= (a + n - 1) >> FRZ_SHIFT && r > 0; k++)
+            if (thaw_ms[k] && (int32_t)(now - thaw_ms[k]) < (int32_t)FRZ_HOLD_MS) r = -1;
+        if (r > 0) {
+            thaw_range_locked(a, n, 3);
+            // looked at once before the protection changes: that costs every processor its translations of the pages
+            if (plat_mem_state(a, a + n, &end) != PLAT_PROT_RW || end < a + n || memcmp((const void *)(uintptr_t)a, same, n)) r = 0;
+            else if (!plat_mem_protect(a, n, PLAT_PROT_READ)) r = 0;
+            else if (memcmp((const void *)(uintptr_t)a, same, n)) plat_mem_protect(a, n, PLAT_PROT_RW), r = 0;
+            else take_lo = a, take_hi = a + n;
+        }
+    } else {
+        r = step == 1 ? plat_mem_decommit(a, n) : plat_mem_protect(a, n, PLAT_PROT_RW);
+        if (r || step == 2) take_lo = take_hi = 0;
+    }
+    plat_mutex_unlock(&frz_lock);
+    return r;
+}
+
 int mem_freeze(uint64_t a) {
     if ((a & (FRZ_SIZE - 1)) || !watched(a, FRZ_SIZE)) return 0;
     uint64_t r = a >> FRZ_SHIFT;
@@ -186,6 +231,7 @@ int mem_freeze(uint64_t a) {
     plat_mutex_lock(&frz_lock);
     sec_end(SEC_FZ_LOCK, sec0);
     if (frz[r]) ok = 1;
+    else if (take_lo < a + FRZ_SIZE && take_hi > a) ok = 0;   // mem_take_same is at work in it
     else if (thaw_ms[r] && (int32_t)((uint32_t)plat_now_ms() - thaw_ms[r]) < (int32_t)FRZ_HOLD_MS) ok = 0;   // |1 may be ahead
     // Not a region with driver-backed pages (Linux plat_mem_back): their write watch is the platform's dirty table, which
     // a freeze saves nothing on, and its protections would go through those pages' composed ones (a tester's NVIDIA PC
@@ -394,7 +440,22 @@ static void commit(uint64_t a, uint64_t n, const char *what) {
     sww_committed(a, n);
 }
 
+void (*volatile mem_unmap_hook)(uint64_t a, uint64_t n);
+
+// Before pages go away: outside the memory lock, since the hook may wait for the renderer's replay thread, which takes
+// that lock itself (a heap region committed at its first access).
+static void unmap_note(uint64_t a, uint64_t n) {
+    void (*h)(uint64_t, uint64_t) = mem_unmap_hook;
+    if (h && n) h(a, n);
+}
+
 static void decommit(uint64_t a, uint64_t n, const char *what) {
+    if (src_mode() == 3 && n && a < RT_ADDRESS_LIMIT) {   // no take from here on, then what is gone there is forgotten
+        plat_mutex_lock(&frz_lock);
+        for (uint64_t r = a >> FRZ_SHIFT; r <= (a + n - 1) >> FRZ_SHIFT; r++) thaw_ms[r] = (uint32_t)plat_now_ms() | 1;
+        plat_mutex_unlock(&frz_lock);
+    }
+    src_forget(a, n);
     plat_mutex_lock(&frz_lock);
     thaw_range_locked(a, n, 3);
     int ok = !n || plat_mem_decommit(a, n);
@@ -403,6 +464,7 @@ static void decommit(uint64_t a, uint64_t n, const char *what) {
 }
 
 static void protect(uint64_t a, uint64_t n, int prot, const char *what) {
+    keep_here(a, n);   // a page that is gone has no protection to change
     plat_mutex_lock(&frz_lock);
     thaw_range_locked(a, n, 3);
     if (prot != PLAT_PROT_RW) frz_mark_odd(a, n);
@@ -443,6 +505,7 @@ static int hz_commit(uint64_t r) {
 // plat_mem_commit_hook: an access to a reserved page of the heap commits its region. A region committed meanwhile by
 // another thread: the access runs again if it would pass now (a write to a frozen page goes on to thaw_fault).
 static int heap_fault(uint64_t a) {
+    if (src_fault(a)) return 1;   // a range mem_source.c let go, in the heap or the alias region
     uint64_t off = a - L.heap.base;
     if (a < L.heap.base || off >= __atomic_load_n(&hz_size, __ATOMIC_ACQUIRE)) return 0;
     if (__atomic_load_n(&hz_made[off >> HZ_SHIFT], __ATOMIC_ACQUIRE)) {
@@ -461,7 +524,10 @@ int64_t mem_heap_committed(void) {
     return hz_on ? __atomic_load_n(&hz_regions, __ATOMIC_RELAXED) << HZ_SHIFT : -1;
 }
 
+int mem_fault_hooked(void) { return hz_on; }
+
 void mem_heap_need(uint64_t a, uint64_t n) {
+    keep_here(a, n);
     if (!hz_on || !n) return;
     uint64_t size = __atomic_load_n(&hz_size, __ATOMIC_ACQUIRE), b = L.heap.base;
     if (a + n <= b || a >= b + size) return;
@@ -654,19 +720,40 @@ int mem_soft_watch(void) { return sww_mode() != 0; }
 // The marked pages of [addr, addr+size), in address order, up to max; reset: those reported are cleared. A mark set
 // after its byte was read stays for the next call. The fence at the end puts the clears before the reads of the data
 // that follow (a store that marks again meanwhile wrote its data first: either the reader sees it or the mark stays).
+// A store marks the page of its first byte only (cpu.h RK_MARK), so a marked page stands for the next one too: a store
+// that crossed into it wrote there unmarked. The mark of the page before the range is read (never cleared: it is that
+// page's own); a mark cleared on the range's last page is handed to the page after it, which another range may hold.
 static uint64_t sww_collect(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max, int reset) {
     uint8_t *t = (uint8_t *)(uintptr_t)RK_WMARK_BASE;
     uint64_t p = addr >> 12, e = (addr + size + PAGE - 1) >> 12, n = 0;
+    int prev = p && __atomic_load_n(&t[p - 1], __ATOMIC_RELAXED);   // the page before was marked
     while (p < e) {
-        if (!(p & 7) && p + 8 <= e && !__atomic_load_n((uint64_t *)(t + p), __ATOMIC_RELAXED)) {
+        if (!prev && !(p & 63) && p + 64 <= e) {   // a line of marks at a time: most of a query's range is clean
+            const __m128i *l = (const __m128i *)(t + p);
+            __m128i any = _mm_or_si128(_mm_or_si128(_mm_loadu_si128(l), _mm_loadu_si128(l + 1)),
+                                       _mm_or_si128(_mm_loadu_si128(l + 2), _mm_loadu_si128(l + 3)));
+            if (_mm_movemask_epi8(_mm_cmpeq_epi8(any, _mm_setzero_si128())) == 0xffff) {
+                p += 64;
+                continue;
+            }
+        }
+        if (!prev && !(p & 7) && p + 8 <= e && !__atomic_load_n((uint64_t *)(t + p), __ATOMIC_RELAXED)) {
             p += 8;
             continue;
         }
-        if (__atomic_load_n(&t[p], __ATOMIC_RELAXED)) {
-            if (n == max) break;
-            if (reset) __atomic_store_n(&t[p], 0, __ATOMIC_RELAXED);
+        int own = __atomic_load_n(&t[p], __ATOMIC_RELAXED) != 0;
+        if (own || prev) {
+            if (n == max) {   // the next call starts here: a mark cleared on the page before is handed on to this one
+                if (reset && prev && !own) __atomic_store_n(&t[p], 1, __ATOMIC_RELAXED);
+                break;
+            }
+            if (reset && own) {
+                __atomic_store_n(&t[p], 0, __ATOMIC_RELAXED);
+                if (p + 1 == e && p + 1 < (RT_ADDRESS_LIMIT >> 12)) __atomic_store_n(&t[p + 1], 1, __ATOMIC_RELAXED);
+            }
             pages[n++] = p << 12;
         }
+        prev = own;
         p++;
     }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -744,6 +831,40 @@ static void sww_check(uint64_t addr, uint64_t size, const uint64_t *soft, uint64
     plat_mutex_unlock(&swc_lock);
 }
 
+// Linux: the game's memory from 2 MiB pages (platform/linux.c plat_mem_large_pages). Most of the lifted code's time goes
+// into waiting for its data, 72 % of the samples stood right behind a load from the game's memory (the Market, RTX PC,
+// 2026-12-23), and 3.6 GB in 4 KiB pages are many times what a processor's address cache covers (2048 entries on the
+// Steam Deck's), so many of those loads walk the page tables first. The memory sat in small pages for the OS's write
+// watch; with the stores' own marks nothing needs that. Not with driver-backed or imported pools (memory = import):
+// their pages are the driver's, or pinned. which 0: the modules and the marks' table, before they are filled; 1: the
+// stack and heap block and the alias region, called once the memory mode is known (vk_memory.c mirror_mode) and before
+// the game runs. REKARINA_HEAP_LARGE_PAGES=0: small pages; 2: malloc's memory in large ones as well, which the replay
+// walks (a test: threads then hold more memory than they use).
+void mem_large_pages(int which) {
+#ifdef __linux__
+    int plat_mem_large_pages(uint64_t addr, uint64_t n);
+    void plat_malloc_large_pages(void);
+    const char *e = cfg_get("REKARINA_HEAP_LARGE_PAGES");
+    if (e && !strcmp(e, "2") && !which) plat_malloc_large_pages();
+    if (sww_mode() != 1 || (e && !strcmp(e, "0"))) return;
+    int a, b;
+    if (!which) a = plat_mem_large_pages(mods_lo, mods_hi - mods_lo), b = plat_mem_large_pages(RK_WMARK_BASE, RT_ADDRESS_LIMIT >> 12);
+    else a = plat_mem_large_pages(L.stack.base, L.heap.base + L.heap.size - L.stack.base), b = plat_mem_large_pages(L.alias.base, L.alias.size);
+    rt_log("memory: %s asked for in 2 MiB pages%s (REKARINA_HEAP_LARGE_PAGES)", which ? "the game's heap and mapped memory" : "the modules and the write marks",
+           a && b ? "" : a || b ? ", partly refused" : ", refused: the kernel gives none");
+#else
+    (void)which;
+#endif
+}
+
+// The host functions' window, right above the modules. By the layout alone: the first of them are registered before main.
+uint64_t rt_hostfn_base;   // host.h
+void rt_hostfn_place(void) {
+    if (rt_hostfn_base) return;
+    const uint64_t end = align_up(rt_layout[rt_layout_count - 1].base + rt_layout[rt_layout_count - 1].size, RT_HOSTFN_SIZE);
+    rt_hostfn_base = end + RT_HOSTFN_SIZE <= RT_KERNEL_BASE ? end : RT_KERNEL_BASE + RT_KERNEL_SIZE;
+}
+
 void mem_init(void) {
     if (L.pool) return;
     // The soft write watch's table first, at its fixed address (runtime/cpu.h RK_WMARK_BASE: the lifted code's marks
@@ -759,6 +880,7 @@ void mem_init(void) {
                                            (unsigned long long)mods_hi);
     if (!reserve_at(mods_lo, mods_hi - mods_lo, 0)) reexec_or_fail("the module window");
     if (!reserve_at(RT_KERNEL_BASE, RT_KERNEL_SIZE, 0)) reexec_or_fail("the kernel region");
+    rt_hostfn_place();
     if (!reserve_at(RT_HOSTFN_BASE, RT_HOSTFN_SIZE, 0)) reexec_or_fail("the host-function window");
 
     // Stack and heap block, then the alias region above it, both searched below the module window.
@@ -791,6 +913,7 @@ void mem_init(void) {
         .pool = pool ? strtoull(pool, NULL, 0) : DEFAULT_POOL + res_heap_extra_bytes(),   // resolution.c
     };
     if (!L.pool) rt_fatal("memory: REKARINA_APP_POOL is 0");
+    mem_large_pages(0);
     const char *hc = cfg_get("REKARINA_HEAP_COMMIT");
     hz_on = !(hc && !strcmp(hc, "all")) && plat_mem_commit_hook(heap_fault);
 }
@@ -1183,6 +1306,8 @@ static int inside(uint64_t a, uint64_t n, RtRange r) { return a >= r.base && n <
 
 // ---- 0x01 SetHeapSize
 uint32_t mem_set_heap_size(uint64_t size, uint64_t *addr) {
+    uint64_t was = __atomic_load_n(&hz_size, __ATOMIC_ACQUIRE);   // (heap_size, which the lock below guards)
+    if (size < was && size <= HEAP_CAP) unmap_note(L.heap.base + size, was - size);
     plat_mutex_lock(&lock);
     if (size > HEAP_CAP || size % 0x200000 || size + image_bytes() > L.pool) {
         plat_mutex_unlock(&lock);
@@ -1295,6 +1420,7 @@ static uint32_t stack_move(int unmap, uint64_t dst, uint64_t src, uint64_t n) {
     int in_heap = inside(src, n, (RtRange){L.heap.base, heap_size});
     int in_alias = inside(src, n, L.alias);
     if (!in_heap && !in_alias) return R_INVALID_REGION;
+    if (!unmap) unmap_note(src, n);   // the source is made inaccessible while the stack is moved
     plat_mutex_lock(&lock);
     uint32_t r = R_OK;
     if (in_alias && !alias_all_mapped(src, n)) {
@@ -1359,6 +1485,7 @@ static uint32_t alias_map(int unmap, uint64_t a, uint64_t n) {
     if (!n || ((a | n) & (PAGE - 1))) return R_INVALID_ADDRESS;
     if (!inside(a, n, L.alias)) return R_INVALID_REGION;
     uint64_t first = (a - L.alias.base) / PAGE, count = n / PAGE;
+    if (unmap) unmap_note(a, n);
     plat_mutex_lock(&lock);
     uint32_t r = R_OK;
     if (unmap) {
@@ -1612,10 +1739,10 @@ void mem_kernel_free(void *p, uint64_t size) {
 // that touch, from memory). Two kinds, and nothing a frame reads while the game is played:
 // - Texture storage, every 2 s: the pools the texture code alone reads (vk_mem_cold_pools), 256 MiB a pass. One that
 //   came back (a texture made again from its source) waits twice as long each time.
-// - Everything, once when the game loads a map (oot_map_loading; a game without the flag: any loading screen): the
-//   heap and the alias region in 2 MiB pieces. What the loading and the game's own threads use comes back behind the
-//   screen; the pieces seen back within 20 s are the ones in use and sit out the next 2, 4, 8... loading screens, so
-//   the working core settles and is left alone.
+// - Everything, once when the game loads a map (oot_map_loading; a game without the flag: any loading screen; only a
+//   test by now, the last paragraph): the heap and the alias region in 2 MiB pieces. What the loading and the game's
+//   own threads use comes back behind the screen; the pieces seen back within 20 s are the ones in use and sit out
+//   the next 2, 4, 8... loading screens, so the working core settles and is left alone.
 // Up to 2.0.9-rc.8 the line was a quarter of the PC, 4 GiB at most, and the sweep ran at any page without a scene
 // (the conversation log, for one). Two players with 16 GB (a GTX 1650 with an i3, an RX 580 with a Xeon)
 // sat at 12.2 to 12.7 GB of 16.2 in use from the start, so it ran all through their play: 4 to 5 GiB at each sweep,
@@ -1628,10 +1755,11 @@ void mem_kernel_free(void *p, uint64_t size) {
 // three to five times as many (the Market and the field, 2026-11-26): pieces a frame reads were taken again and
 // again. Nothing here changes what any page holds.
 // REKARINA_COLD_TRIM=auto (the default since 2.0.0-rc.6, on the owner's word: the testers with 16 GB are who can say
-// what it gives): by the line above; pools: the texture storage alone, by the line; 1: always, a test on a PC with
-// room; 0: never; REKARINA_COLD_TRIM_MB: the line. What it frees is measured: as a 16 GB PC the
-// process's working set in the Market was 4.7 to 4.9 GiB against 9.8, the heap's resident part 1.4 GiB against 4.1
-// and the alias region's 0.45 against 2.7 (2,646 MiB of texture storage taken in play, twelve pools came back).
+// what it gives): by the line above, the texture storage alone; sweep: with the loading screens' sweeps, as auto was
+// up to 2.0.12-rc.46; 1: always, a test on a PC with room; 0: never; REKARINA_COLD_TRIM_MB: the line. What it frees
+// is measured: as a 16 GB PC the process's working set in the Market was 4.7 to 4.9 GiB against 9.8, the heap's
+// resident part 1.4 GiB against 4.1 and the alias region's 0.45 against 2.7 (2,646 MiB of texture storage taken in
+// play, twelve pools came back).
 // What it costs is not: three stays of one pair read 75.7 / 81.1 / 79.9 fps against 79.3 / 88.3 / 75.1 with 11 / 7 /
 // 30 frames over 25 ms against 8 / 1 / 16 on a PC whose two runs without it differed by more than that, and a PC
 // that is really short of memory, where the gain would show, is not one a run here can stand in for.
@@ -1641,10 +1769,26 @@ void mem_kernel_free(void *p, uint64_t size) {
 // read since (2.0.11-rc.25; 8 frames over 100 ms in the 12,000 after it, 1 in the 50,000 before). The next map
 // load takes the next piece if the PC is still short. REKARINA_COLD_SWEEP_MB: what a sweep may take; 0 every
 // resident piece, as before.
+// The loading screens' sweeps are a test since 2.0.12-rc.47 (REKARINA_COLD_TRIM=sweep), and texture storage goes at the
+// disk's pace. A PC with 16 GB, an RX 580 with 8 GB and its page file on an SSD without memory of its own, had 2,953 MiB of
+// texture storage and a sweep of 1,022 taken within 170 frames at 15.2 of 15.9 GB in use: the system counts what waits to
+// be written as in use, so the line stayed out of reach for as long as the disk wrote, and more went every 2 s. The four
+// minutes after it had 21 to 44 frames over 100 ms each, up to a second, the disk answering no read meanwhile. In another
+// session of that PC 877 MiB of texture storage went and no sweep ran: 14 such frames in that minute, none in the next. A
+// sweep takes the heap's pieces by their address, in use or not; left to itself, Windows takes what nothing has touched
+// for longest. So no more than COLD_FLIGHT_MB is on its way to the disk at a time (plat_paging counts the pages written).
+// And on a card of 7 GiB or more it starts before the PC is short: with a fifth of its memory, 3 GiB at most, available,
+// COLD_SLOW_MB a pass, so that the pages are written while nothing waits for them. (A smaller card lets textures go and
+// makes them again from that storage while the game is played.) REKARINA_COLD_EARLY_MB: that line; 0: none.
 #define COLD_CHUNK (2ull << 20)
 #define COLD_TICK_MS 250
 #define COLD_PASS_TICKS 8         // the pools' pass and the look at what came back: every 2 s
 #define COLD_POOL_MB 256          // texture storage taken a pass
+#define COLD_SLOW_MB 64           // the same before the PC is short
+#define COLD_FLIGHT_MB 256        // taken and not written by the system yet, at most
+#define COLD_DRAIN_MB 16          // of that forgotten a pass whatever the system wrote: a clean page needs no write
+#define COLD_SLICE (32ull << 20)  // a larger pool goes in such pieces: the game has some of hundreds of MiB
+#define COLD_SRC_MB 64            // of it let go by mem_source.c a pass, each byte unpacked again first
 #define COLD_WATCH 10             // passes after a loading screen's sweep in which a piece back in use is seen
 #define COLD_BACK_MAX 6
 #define COLD_POOLS 8192
@@ -1652,6 +1796,25 @@ static volatile int cold_stop;
 __attribute__((weak)) uint32_t vk_mem_cold_pools(uint64_t *lo, uint64_t *size, uint32_t max) {
     (void)lo, (void)size, (void)max;
     return 0;
+}
+__attribute__((weak)) double vk_mem_card_gib(void) { return -1; }   // vk_memory.c: the card's own memory, -1 not known yet
+
+// Memory about to be written over (REKARINA_MEM_RENEW=auto|1|0). A page in the page file is read back at its next use, also
+// when that use writes all of it: a map that loads its textures over the last map's waited for those from the disk first.
+// Where a file read, an unpacked file or a large copy is about to fill a range, the system is told that what is there is of
+// no use (plat_mem_renew). auto: from the time the PC is short of memory, or reads 16 MiB from its page file within 2 s
+// (the thread below looks: never with REKARINA_COLD_TRIM=0).
+// A range whose first, middle and last page are in the working set is left alone: nothing of it would be read.
+static volatile int renew_on;
+static uint64_t renew_bytes;
+int mem_renew_on(void) { return renew_on; }
+void mem_renew(uint64_t a, uint64_t n) {
+    if (!renew_on || n < (64u << 10) || a >= RT_ADDRESS_LIMIT || n > RT_ADDRESS_LIMIT - a) return;
+    const uint64_t lo = (a + 0xfff) >> 12, hi = (a + n) >> 12;   // its whole pages
+    const uint64_t pg[3] = {lo << 12, (lo + hi) / 2 << 12, (hi - 1) << 12};
+    uint8_t in[3];
+    if (plat_mem_resident(pg, 3, in) && in[0] && in[1] && in[2]) return;
+    if (plat_mem_renew(a, n)) __atomic_add_fetch(&renew_bytes, n, __ATOMIC_RELAXED);
 }
 
 // [a, a + n): whole, or run by run of its resident pages when it has holes (512 pages at most)
@@ -1678,11 +1841,17 @@ static void cold_main(void *arg) {
     (void)arg;
     plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);
     const char *e = cfg_get("REKARINA_COLD_TRIM"), *lm = cfg_get("REKARINA_COLD_TRIM_MB"), *sb = cfg_get("REKARINA_COLD_SWEEP_MB");
-    int force = e && *e == '1', pools_only = e && *e == 'p', active = 0, said = 0, swept = 0, watch = 0;
+    const char *el = cfg_get("REKARINA_COLD_EARLY_MB"), *rn = cfg_get("REKARINA_MEM_RENEW");
+    const int force = e && *e == '1', sweeps_on = force || (e && *e == 's'), renew_ask = rn && (*rn == '0' || *rn == '1') ? *rn - '0' : -1;
+    int active = 0, said = 0, swept = 0, watch = 0, early = 0, early_said = 0, counted = 0;
+    uint32_t in0 = 0, out0 = 0;       // the system's pages read from and written to the page file, at the last pass
+    double flight = 0;                // MiB taken and, as far as those counters tell, not written yet
+    if (renew_ask == 1) renew_on = 1;
     uint32_t nheap = (uint32_t)(L.heap.size / COLD_CHUNK), nall = nheap + (uint32_t)(L.alias.size / COLD_CHUNK);
-    uint8_t *st = calloc(nall, 1), *back = calloc(nall, 1), *got = malloc((size_t)nall * 2);
+    const size_t samples = (size_t)(nall > COLD_POOLS ? nall : COLD_POOLS) * 2;   // two pages of a piece or of a pool
+    uint8_t *st = calloc(nall, 1), *back = calloc(nall, 1), *got = malloc(samples);
     uint32_t *due = calloc(nall, sizeof *due), *who = malloc((size_t)nall * 2 * sizeof *who);
-    uint64_t *pg = malloc((size_t)nall * 2 * sizeof *pg);
+    uint64_t *pg = malloc(samples * sizeof *pg);
     ColdPool *ht = calloc(COLD_POOLS * 2, sizeof *ht);
     uint64_t *plo = malloc(COLD_POOLS * sizeof *plo), *psz = malloc(COLD_POOLS * sizeof *psz);
     if (!st || !back || !got || !due || !who || !pg || !ht || !plo || !psz) return;
@@ -1705,6 +1874,22 @@ static void cold_main(void *arg) {
                        "(REKARINA_COLD_TRIM)", active ? "is given back from here on" : "stays again", used, total, proc,
                        line, (unsigned long long)pool_mb, sweeps, (unsigned long long)sweep_mb);
             }
+            const float eline = el && *el ? (float)atof(el) : vk_mem_card_gib() < 7.0 ? 0 : total / 5 < 3072 ? total / 5 : 3072;
+            was = early;
+            early = !active && total - used < eline * (was ? 1.25f : 1.0f);
+            if (early && !was && early_said++ < 4)
+                rt_log("mem: texture storage that nothing reads goes out slowly: the PC has %.0f of %.0f MiB in use, this process "
+                       "%.0f MiB of it (the line: under %.0f MiB available); taken so far %llu MiB (REKARINA_COLD_EARLY_MB)",
+                       used, total, proc, eline, (unsigned long long)pool_mb);
+            uint32_t in, rd, out;
+            double out_mb = 0, in_mb = 0;
+            if (plat_paging(&in, &rd, &out)) {
+                if (counted) out_mb = (uint32_t)(out - out0) / 256.0, in_mb = (uint32_t)(in - in0) / 256.0;
+                in0 = in, out0 = out, counted = 1;
+            }
+            flight -= out_mb > COLD_DRAIN_MB ? out_mb : COLD_DRAIN_MB;
+            if (flight < 0 || !counted) flight = 0;
+            if (!renew_on && renew_ask != 0 && (active || early || in_mb >= 16)) renew_on = 1;
             pass++;
         }
         // a sweep once a stretch without a scene, and only while the game loads a map (the comment above)
@@ -1716,8 +1901,19 @@ static void cold_main(void *arg) {
 #else
         int map_load = ml != 0;
 #endif
-        int edge = loading && !swept && map_load && !pools_only && active;
-        if (!active) continue;
+        int edge = loading && !swept && map_load && sweeps_on && active;
+        if (do_pass && !loading && src_mode() >= 2) {   // mem_source.c: what the game's file can give back goes unwritten
+            static uint32_t from;   // where the last pass stopped
+            uint32_t np = vk_mem_cold_pools(plo, psz, COLD_POOLS), i = 0;
+            for (uint64_t left = (uint64_t)COLD_SRC_MB << 20; i < np && left; i++) {
+                const uint32_t k = (from + i) % np;
+                const uint64_t got = src_take(plo[k], psz[k], left);
+                left = left > got ? left - got : 0;
+            }
+            from = np ? (from + i) % np : 0;
+        }
+        if (do_pass && pass % 30 == 0) src_say();
+        if (!active && !early) continue;
         if (edge || (do_pass && watch)) {
             // two sample pages of each piece: the heap up to its size, the alias region where a sample is mapped
             uint32_t n = 0;
@@ -1762,19 +1958,30 @@ static void cold_main(void *arg) {
         }
         if (do_pass && !loading) {
             uint32_t np = vk_mem_cold_pools(plo, psz, COLD_POOLS), n = 0;
+            for (uint32_t i = 0, pools = np; i < pools; i++)
+                while (psz[i] > COLD_SLICE && np < COLD_POOLS) {
+                    psz[i] -= COLD_SLICE;
+                    plo[np] = plo[i] + psz[i], psz[np++] = COLD_SLICE;
+                }
             for (uint32_t i = 0; i < np; i++) {
                 uint64_t a = (plo[i] + 0xfff) & ~0xfffull, b = (plo[i] + psz[i]) & ~0xfffull;
                 plo[i] = a, psz[i] = b > a ? b - a : 0;
                 pg[n++] = a, pg[n++] = a + ((psz[i] / 2) & ~0xfffull);
             }
             if (np && plat_mem_resident(pg, n, got)) {
-                uint64_t left = (uint64_t)COLD_POOL_MB << 20;
+                double room = COLD_FLIGHT_MB - flight;
+                const double most = active ? COLD_POOL_MB : COLD_SLOW_MB;
+                if (room > most) room = most;
+                uint64_t left = room >= 1 ? (uint64_t)room << 20 : 0;
                 for (uint32_t i = 0; i < np && left; i++) {
                     if (!psz[i]) continue;
                     uint32_t h = (uint32_t)((plo[i] >> 12) * 0x9E3779B1u) & (COLD_POOLS * 2 - 1);
                     while (ht[h].lo && ht[h].lo != plo[i]) h = (h + 1) & (COLD_POOLS * 2 - 1);
                     if (!ht[h].lo) {
-                        if (ht_n >= COLD_POOLS) continue;   // the table full: the pools it knows
+                        if (ht_n >= COLD_POOLS) {   // the table full, of pools long gone too: it starts again
+                            memset(ht, 0, COLD_POOLS * 2 * sizeof *ht);
+                            ht_n = 0, h = (uint32_t)((plo[i] >> 12) * 0x9E3779B1u) & (COLD_POOLS * 2 - 1);
+                        }
                         ht[h].lo = plo[i], ht_n++;
                     }
                     int r = got[2 * i] || got[2 * i + 1];
@@ -1787,14 +1994,16 @@ static void cold_main(void *arg) {
                     for (uint64_t a = plo[i]; a < plo[i] + psz[i]; a += COLD_CHUNK)
                         cold_take(a, plo[i] + psz[i] - a < COLD_CHUNK ? plo[i] + psz[i] - a : COLD_CHUNK);
                     ht[h].st = 1, pool_mb += psz[i] >> 20, left = left > psz[i] ? left - psz[i] : 0;
+                    flight += psz[i] / 1048576.0;
                 }
             }
         }
         if (do_pass && pass % ((rt_trace & RT_TRACE_PERF) ? 15 : 300) == 0)
             rt_log("mem: cold memory: texture storage %llu MiB taken (%llu pools came back), at %u loading screens %llu MiB "
-                   "(%llu pieces came back); the PC %.0f of %.0f MiB in use, this process %.0f MiB",
-                   (unsigned long long)pool_mb, (unsigned long long)pool_returned, sweeps, (unsigned long long)sweep_mb,
-                   (unsigned long long)returned, used, total, proc);
+                   "(%llu pieces came back); %llu MiB written over without being read back first; the PC %.0f of %.0f MiB in use, "
+                   "this process %.0f MiB", (unsigned long long)pool_mb, (unsigned long long)pool_returned, sweeps,
+                   (unsigned long long)sweep_mb, (unsigned long long)returned,
+                   (unsigned long long)(__atomic_load_n(&renew_bytes, __ATOMIC_RELAXED) >> 20), used, total, proc);
     }
 }
 
@@ -1804,5 +2013,6 @@ void mem_cold_start(void) {
     uint64_t probe = (uint64_t)(uintptr_t)&cold_stop & ~0xfffull;
     uint8_t in;
     if (!plat_mem_resident(&probe, 1, &in)) return;   // a platform without the calls
+    src_mode();   // its tables, before the game's first file read
     plat_thread_spawn(cold_main, NULL, "cold memory", 0);
 }

@@ -24,7 +24,8 @@
 static PFN_vkCmdWriteBufferMarkerAMD write_marker;
 static VkBuffer buf;
 static VmaAllocation alloc;
-static volatile uint32_t *words;   // 0, 1: crumbs; 2, 3: pass marks; 4, 5: draw marks (vk_exec_draw.c)
+static volatile uint32_t *words;   // 0, 1: crumbs; 2, 3: pass marks; 4, 5: draw marks (vk_exec_draw.c); 6, 7: the frame ends' queue's
+                                   // crumbs, 8, 9: DLSS's (VK_CRUMB_ON); 10: the entry step's first binds (vk_crumb_binds)
 
 // Pass marks (below)
 int vk_pass_marks_on;
@@ -34,7 +35,7 @@ static void pass_marks_init(VkCtx *c);
 
 static void buffer_init(VkCtx *c) {
     write_marker = (PFN_vkCmdWriteBufferMarkerAMD)vkGetDeviceProcAddr(c->device, "vkCmdWriteBufferMarkerAMD");
-    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 32,
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 48,
                              .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
                                   .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
@@ -46,7 +47,7 @@ static void buffer_init(VkCtx *c) {
         return;
     }
     words = info.pMappedData;
-    for (int i = 0; i < 8; i++) words[i] = 0;
+    for (int i = 0; i < 12; i++) words[i] = 0;
     rt_log("vk: GPU breadcrumbs on (VK_AMD_buffer_marker)");
 }
 
@@ -63,6 +64,12 @@ void vk_crumbs_release(void) {
     vk_pass_marks_on = pm_amd = 0, set_checkpoint = NULL;
 }
 
+// The entry step's first binds (vk_pipeline.c pipe_warm): a mark after n of them, and the last mark the GPU has reached.
+void vk_crumb_binds(VkCommandBuffer cb, uint32_t n) {
+    if (write_marker) write_marker(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, buf, 40, n);
+}
+uint32_t vk_crumb_binds_passed(void) { return words ? words[10] : 0; }
+
 int rec_crumb(VkCommandBuffer cb, int kind, uint64_t n);   // vk_rec.c
 static int draw_top_only;   // the draws' marks are written at the top of the pipe only (vk_draw_marks_top_only)
 
@@ -74,7 +81,9 @@ void vk_crumb(VkCommandBuffer cb, int kind, uint64_t n) {
 void vk_crumb_now(VkCommandBuffer cb, int kind, uint64_t n) {
     if (!write_marker || !cb) return;
     uint32_t code = (uint32_t)kind << 28 | (uint32_t)(n & 0x0fffffff);
-    VkDeviceSize at = kind == VK_CRUMB_DRAW ? 16 : 0;   // a draw's mark has words of its own: the parts' stay readable
+    unsigned q = (unsigned)(n >> 60);   // VK_CRUMB_ON
+    // a draw's mark has words of its own: the parts' stay readable
+    VkDeviceSize at = kind == VK_CRUMB_DRAW ? 16 : q ? 16 + q * 8 : 0;
     write_marker(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, buf, at, code);
     if (kind == VK_CRUMB_DRAW && draw_top_only) return;   // (vk_draw_marks_top_only below)
     write_marker(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, buf, at + 4, code);
@@ -129,12 +138,23 @@ int vk_crumbs_progress(uint32_t *sub, int *ended, uint32_t *raw) {
 }
 
 void vk_crumbs_report(void) {
+#ifdef GAME_NS2
+    void vk_exec_mesh_args_report(void);   // vk_exec_draw.c
+    vk_exec_mesh_args_report();
+#endif
     if (!words) return;
     char reached[1100], finished[1100];
     describe(words[0], reached, sizeof reached);
     describe(words[1], finished, sizeof finished);
     rt_log("vk: GPU breadcrumbs: the GPU last reached %s", reached);
     rt_log("vk: GPU breadcrumbs: everything before %s had finished", finished);
+    for (int q = 1; q < 3; q++) {   // (VK_CRUMB_ON)
+        if (!words[4 + 2 * q]) continue;
+        describe(words[4 + 2 * q], reached, sizeof reached);
+        describe(words[5 + 2 * q], finished, sizeof finished);
+        rt_log("vk: GPU breadcrumbs: beside that graphics queue, %s last reached %s; everything before %s had finished there",
+               q == 1 ? "the queue of the frames' ends" : "DLSS's compute queue", reached, finished);
+    }
     void vk_exec_draw_marks_report(uint32_t reached, uint32_t finished);   // vk_exec_draw.c
     vk_exec_draw_marks_report(words[4] & 0x0fffffff, words[5] & 0x0fffffff);
 }
@@ -260,8 +280,14 @@ static int pt_cmp_begin(const void *a, const void *b) {
     const uint64_t *x = a, *y = b;
     return x[0] < y[0] ? -1 : x[0] > y[0];
 }
+// The longest stretches outside every mark go by name, with the marks before and behind them: at the edge of a submission the
+// GPU waited for the next one, inside one it is barriers and work without a mark.
 static void pt_cover(VkCtx *c, uint32_t n, double per, uint64_t first, uint64_t last) {
-    uint64_t (*iv)[2] = calloc(n ? n : 1, sizeof *iv);
+    uint64_t (*iv)[3] = calloc(n ? n : 1, sizeof *iv);   // begin, end, the mark
+    enum { GAPS = 12 };
+    struct { uint64_t t; uint32_t before, behind; } gap[GAPS] = {0};
+    double edge_ms = 0, in_ms = 0;
+    uint32_t edge_n = 0, in_n = 0, end_id = 0;
     if (!iv) return;
     double kind_ms[VK_MARK_EMU + 1] = {0};
     uint32_t kind_n[VK_MARK_EMU + 1] = {0}, k = 0, emu_draws = 0, emu_in_chunks = 0;
@@ -272,7 +298,7 @@ static void pt_cover(VkCtx *c, uint32_t n, double per, uint64_t first, uint64_t 
                                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) < 0 || !r[1] || !r[3] ||
             r[2] < r[0])
             continue;
-        iv[k][0] = r[0], iv[k][1] = r[2], k++;
+        iv[k][0] = r[0], iv[k][1] = r[2], iv[k][2] = id, k++;
         const VkPassMark *m = vk_pass_mark_record(id);
         int kd = m && m->kind <= VK_MARK_EMU ? m->kind : 0;
         kind_ms[kd] += (double)(r[2] - r[0]) * per, kind_n[kd]++;
@@ -282,11 +308,23 @@ static void pt_cover(VkCtx *c, uint32_t n, double per, uint64_t first, uint64_t 
     uint64_t covered = 0, s = 0, e = 0;
     for (uint32_t i = 0; i < k; i++) {
         if (i && iv[i][0] <= e) {
-            if (iv[i][1] > e) e = iv[i][1];
+            if (iv[i][1] > e) e = iv[i][1], end_id = (uint32_t)iv[i][2];
             continue;
         }
         covered += e - s;   // the run before (none before the first)
-        s = iv[i][0], e = iv[i][1];
+        if (i) {
+            const uint64_t t = iv[i][0] - e;
+            const VkPassMark *a = vk_pass_mark_record(end_id), *b = vk_pass_mark_record((uint32_t)iv[i][2]);
+            if (a && b && a->fence != b->fence) edge_ms += (double)t * per, edge_n++;
+            else in_ms += (double)t * per, in_n++;
+            uint32_t at = 0;
+            while (at < GAPS && gap[at].t >= t) at++;
+            if (at < GAPS) {
+                memmove(gap + at + 1, gap + at, (GAPS - 1 - at) * sizeof *gap);
+                gap[at].t = t, gap[at].before = end_id, gap[at].behind = (uint32_t)iv[i][2];
+            }
+        }
+        s = iv[i][0], e = iv[i][1], end_id = (uint32_t)iv[i][2];
     }
     covered += e - s;
     double span = first && last > first ? (double)(last - first) * per : 0.0, cov = (double)covered * per;
@@ -298,6 +336,12 @@ static void pt_cover(VkCtx *c, uint32_t n, double per, uint64_t first, uint64_t 
            kind_ms[VK_MARK_EMU], kind_n[VK_MARK_EMU], emu_draws, emu_in_chunks,
            kind_ms[VK_MARK_PROLOGUE] + kind_ms[VK_MARK_WRITEBACK] + kind_ms[VK_MARK_MERGE] + kind_ms[VK_MARK_WBCOPY],
            kind_n[VK_MARK_PROLOGUE] + kind_n[VK_MARK_WRITEBACK] + kind_n[VK_MARK_MERGE] + kind_n[VK_MARK_WBCOPY]);
+    rt_log("GPU_PASSTIME outside: %.2f ms between two submissions (%u stretches), %.2f ms inside one (%u)", edge_ms, edge_n, in_ms, in_n);
+    for (uint32_t i = 0; i < GAPS && gap[i].t; i++) {
+        char a[256], b[256];
+        describe_mark(gap[i].before, a, sizeof a), describe_mark(gap[i].behind, b, sizeof b);
+        rt_log("GPU_PASSTIME outside %.3f ms  behind %.110s  |  before %.110s", (double)gap[i].t * per, a, b);
+    }
     free(iv);
 }
 
@@ -469,11 +513,14 @@ VkPassMark *vk_pass_mark_begin(VkCommandBuffer cb, int kind, uint64_t fence) {
     // while a profile records)
     if (kind != VK_MARK_CHUNK && kind != VK_MARK_EMU && kind != VK_MARK_UPSCALE) pt_mark(id);
     VkPassMark *m = &ring[id & (VK_PASS_MARKS - 1)];
-    m->id = id, m->kind = (uint8_t)kind, m->fence = fence, m->draws = UINT32_MAX;
+    m->id = id, m->kind = (uint8_t)kind, m->fence = fence, m->draws = UINT32_MAX, m->step = 0;
     m->chunk = m->nchunks = 0, m->mesh_draws = m->cond_draws = m->stretch_draws = 0;
     rec_pass_mark(cb, id, 0);
     return m;
 }
+
+// vk_pass_mark_begin would make a mark now.
+int vk_pass_marks_wanted(void) { return vk_pass_marks_on || pt_window || __atomic_load_n(&pt_asked, __ATOMIC_RELAXED); }
 
 void vk_pass_mark_end(VkCommandBuffer cb, const VkPassMark *m) {
     if (m && cb) rec_pass_mark(cb, m->id, 1);
@@ -519,6 +566,11 @@ static void describe_mark(uint32_t id, char *o, size_t size) {
     }
     if (!m) {
         snprintf(o, size, "no record (a later mark took its slot)");
+        return;
+    }
+    if (m->kind == VK_MARK_PROLOGUE && m->step >= 1 && m->step <= 3) {   // DEBUG-PROPARTS (vk_memory.c pro_part_begin)
+        static const char *const p[] = {"copies from guest memory (pools a shader writes)", "uploads", "snapshot copies"};
+        snprintf(o, size, "mirror prologue part: %s, %u copies, %u KiB", p[m->step - 1], m->w, m->h);
         return;
     }
     if (m->kind >= VK_MARK_PROLOGUE && m->kind <= VK_MARK_WBCOPY) {
@@ -630,11 +682,12 @@ static void log_lines(char *t) {
     }
 }
 
-// vkGetQueueCheckpointData2NV, else vkGetQueueCheckpointDataNV, on the graphics queue (the replay's): one entry per
+// vkGetQueueCheckpointData2NV, else vkGetQueueCheckpointDataNV, on queue vq (the replay's graphics queue; beside it the
+// queue of the frames' ends once one ran, vk_sync.c vk_sync_tail_open): one entry per
 // stage with the last checkpoint that stage executed. A checkpoint is the mark's id times 2, plus 1 at its end, so the
 // top-of-pipe entry names the last start or end the GPU reached, and the bottom-of-pipe entry the last one before which
 // everything had finished: at a start, that is the end of the mark before it.
-static void nv_report(void) {
+static void nv_report(VkQueue vq, const char *name) {
     VkCtx *c = vk_ctx();
     if (!c || !set_checkpoint) return;
     PFN_vkGetQueueCheckpointData2NV get2 =
@@ -646,17 +699,17 @@ static void nv_report(void) {
     uint32_t n = 0;
     if (get2) {
         VkCheckpointData2NV d[MAXN];
-        get2(c->gfx_queue, &n, NULL);
+        get2(vq, &n, NULL);
         if (n > MAXN) n = MAXN;
         for (uint32_t i = 0; i < n; i++) d[i] = (VkCheckpointData2NV){.sType = VK_STRUCTURE_TYPE_CHECKPOINT_DATA_2_NV};
-        get2(c->gfx_queue, &n, d);
+        get2(vq, &n, d);
         for (uint32_t i = 0; i < n; i++) stage[i] = d[i].stage, marker[i] = (uint64_t)(uintptr_t)d[i].pCheckpointMarker;
     } else if (get1) {
         VkCheckpointDataNV d[MAXN];
-        get1(c->gfx_queue, &n, NULL);
+        get1(vq, &n, NULL);
         if (n > MAXN) n = MAXN;
         for (uint32_t i = 0; i < n; i++) d[i] = (VkCheckpointDataNV){.sType = VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV};
-        get1(c->gfx_queue, &n, d);
+        get1(vq, &n, d);
         for (uint32_t i = 0; i < n; i++) stage[i] = d[i].stage, marker[i] = (uint64_t)(uintptr_t)d[i].pCheckpointMarker;
     } else {
         rt_log("vk: pass marks: no vkGetQueueCheckpointDataNV entry point");
@@ -670,7 +723,8 @@ static void nv_report(void) {
         if (stage[i] == VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT) started = id;
         if (stage[i] == VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT) finished = end ? id : id ? id - 1 : 0;
     }
-    if (!n) rt_log("vk: pass marks: the driver reported no checkpoints");
+    if (!n) rt_log("vk: pass marks: the driver reported no checkpoints%s", name);
+    else if (*name) rt_log("vk: pass marks: the checkpoints above and the marks below are%s", name);
     char t[2048];
     vk_pass_marks_format("VK_NV_device_diagnostic_checkpoints", started, finished, t, sizeof t);
     log_lines(t);
@@ -690,5 +744,6 @@ void vk_pass_marks_report(void) {
             if (t[0]) rt_log("%s", t);
         }
     }
-    nv_report();
+    nv_report(vk_ctx() ? vk_ctx()->gfx_queue : VK_NULL_HANDLE, "");
+    if (words && words[6]) nv_report(vk_ctx()->tail_queue, " of the queue of the frames' ends");
 }

@@ -104,7 +104,10 @@ static PlatMutex init_lock = PLAT_MUTEX_INIT;
 // On by default where the room is short: the benchmark tour with a 4 GB card's settings (game_res 1440, TAA fsr3,
 // texture quality half, a 3497 MiB budget cap) sat at 3,600-3,800 MiB from the field on with 690 MiB of such
 // textures resident (2.0.11-rc.38, scratch n57 c4a), as two players' 4 GB GeForce cards did before they lost the device.
-#define FB_FRAMES 30
+// Every FB_FRAMES frames: 30 until 2026-12-17, when a shader's read of an evicted texture's slot began to bring it back
+// at the copy that shows it (vk_texture.c vk_texture_standins_read), and a second of stand-in became a few frames. A
+// copy is 256 KiB on the GPU and one pass over the words on the CPU.
+#define FB_FRAMES 4
 // Whether the marks are asked for: the switch, else the card's size (vk_texpool.c fb_setup; vk_pipeline.c, which keeps
 // alpha to coverage out of the dynamic state for them). After the device.
 int vk_tpool_feedback_wanted(void) {
@@ -215,9 +218,15 @@ static void fb_tick(void) {
         if (!vk_upload_done(T.fb_seq)) return;
         vmaInvalidateAllocation(c->vma, T.fb_rd_alloc, 0, VK_WHOLE_SIZE);
         __atomic_store_n(&T.fb_round, T.fb_round + 1, __ATOMIC_RELAXED);
+        static int standin[1024];   // read slots that show the stand-in (vk_texture_standins_read)
+        int ns = 0;
         for (int id = 0; id < T.ntex; id++)
-            if (T.fb_map[id]) __atomic_store_n(&T.fb_last[id], (uint32_t)T.fb_round, __ATOMIC_RELAXED);
+            if (T.fb_map[id]) {
+                __atomic_store_n(&T.fb_last[id], (uint32_t)T.fb_round, __ATOMIC_RELAXED);
+                if (!T.img[id] && ns < (int)(sizeof standin / sizeof *standin)) standin[ns++] = id;
+            }
         T.fb_seq = 0;
+        vk_texture_standins_read(standin, ns);
         uint64_t now = plat_now_ns();
         if (now - T.fb_said_ns > 10000000000ull) {
             T.fb_said_ns = now;
@@ -390,9 +399,7 @@ static uint32_t live_writes;           // in the writes waiting for the flush
 static uint64_t race_flushes, race_slots, race_waits, race_depth_sum, race_depth_max;
 static void flush_race_check(void) {
     if (!live_writes) return;
-    VkCtx *c = vk_ctx();
-    uint64_t issued = vk_sync_fence_issued(), gpu = 0;
-    vkGetSemaphoreCounterValue(c->device, c->timeline, &gpu);
+    uint64_t issued = vk_sync_fence_issued(), gpu = vk_sync_fence_done();   // (the driver is not asked for a count)
     if (gpu < issued) {   // with copies these go into a copy no pending submission binds (sync_copy)
         race_flushes++, race_slots += live_writes;
         race_depth_sum += issued - gpu;
@@ -400,9 +407,7 @@ static void flush_race_check(void) {
         static int wait = -1;
         if (wait < 0) wait = rt_knob("TPOOL_WAIT", "0") != 0;
         if (wait && T.ncopies == 1) {
-            VkSemaphoreWaitInfo wi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1,
-                                      .pSemaphores = &c->timeline, .pValues = &issued};
-            vkWaitSemaphores(c->device, &wi, 1000000000ull);
+            vk_sync_gpu_wait(issued, 1000000000ull);
             race_waits++;
         }
     }
@@ -459,9 +464,8 @@ static void sync_copy(void) {
     }
     flush_race_check();
     if (T.ncopies > 1) {
-        VkCtx *c = vk_ctx();
-        uint64_t gpu = 0;
-        vkGetSemaphoreCounterValue(c->device, c->timeline, &gpu);
+        uint64_t gpu = vk_sync_fence_done();   // asking the driver is a system call on Mesa's: only where this is not enough
+        if (__atomic_load_n(&T.copy_fence[k], __ATOMIC_ACQUIRE) > gpu) vk_sync_gpu_value(&gpu);
         if (__atomic_load_n(&T.copy_fence[k], __ATOMIC_ACQUIRE) > gpu) {
             int best = -1;   // of the copies the GPU is done with, the one with the fewest changes to take in
             for (int i = 0; i < T.ncopies; i++)
@@ -473,9 +477,7 @@ static void sync_copy(void) {
                     if (T.copy_fence[i] < T.copy_fence[best]) best = i;
                 uint64_t v = __atomic_load_n(&T.copy_fence[best], __ATOMIC_ACQUIRE);
                 if (v <= vk_sync_fence_issued()) {   // a value not submitted yet (being recorded) is never waited for
-                    VkSemaphoreWaitInfo wi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1,
-                                              .pSemaphores = &c->timeline, .pValues = &v};
-                    vkWaitSemaphores(c->device, &wi, 1000000000ull);
+                    vk_sync_gpu_wait(v, 1000000000ull);
                 }
                 T.copy_waits++;
             }
@@ -752,6 +754,24 @@ static uint64_t knob_ms(const char *name, int def) {
     return (uint64_t)(ms > 0 ? ms : 2) * 1000000ull;
 }
 
+// Between two slots of an update: the texture lock goes to a thread that waits for it when this one has held it for
+// REKARINA_TPOOL_BREATHE microseconds (1000; 0: held from the first slot to the last, as before). At an arrival an update
+// resolves new textures for up to 50 ms, and the game's threads that register the next ones stood behind it: single
+// holds of 16 ms on a Ryzen 7 9700X, 44 to 76 ms on a player's four-core laptop, where they came to a second in a
+// three-minute benchmark. Updates themselves run one at a time (the submission's replay makes them).
+static uint64_t n_breaths;
+static void breathe(uint64_t *since) {
+    static int64_t ns = -1;
+    if (ns < 0) {
+        const char *e = cfg_get("REKARINA_TPOOL_BREATHE");
+        int us = e && *e ? atoi(e) : 1000;
+        ns = us > 0 ? us * 1000ll : 0;
+    }
+    if (!ns || plat_now_ns() - *since < (uint64_t)ns) return;
+    if (vk_texture_lock_breathe()) n_breaths++;
+    *since = plat_now_ns();
+}
+
 // The slots to resolve, within the time budget; a slot left over is next.
 static uint64_t n_updates;
 static void update(void) {
@@ -853,6 +873,12 @@ static void update(void) {
     uint32_t sweep_lo = n ? T.sweep % (uint32_t)n : 0, sweep_n = n < SWEEP ? (uint32_t)n : SWEEP;
     const uint64_t *regs = vk_texture_slot_regs();   // n > 0: a slot was registered, so the words exist
     int nw = (n + 63) / 64;
+    // Cleared before the scans, not after them: a slot registered or marked while the lock is with another thread
+    // (breathe), or by a slot's own upload, keeps its bit for the next update. One that stops early makes the next look
+    // at every slot (update_stopped).
+    T.dirty_any = 0;
+    if (full && nw) memset(T.regbits, 0, (size_t)nw * sizeof *T.regbits);
+    uint64_t held = t0;
     if (!full && regs) {   // the slots the bits name, those that showed an image first (the long budget), then the rest
         for (int pass = 0; pass < 2 && !stopped; pass++)
             for (int w = 0; w < nw && !stopped; w++) {
@@ -869,9 +895,12 @@ static void update(void) {
                             stopped = 1;
                             break;
                         }
+                        T.regbits[w] &= ~bit;   // before the lock may go: a registration then sets it again
                         resolve_slot(id, reg);
+                        breathe(&held);
+                    } else {
+                        T.regbits[w] &= ~bit;
                     }
-                    T.regbits[w] &= ~bit;
                 }
             }
     }
@@ -883,6 +912,7 @@ static void update(void) {
             break;
         }
         resolve_slot(id, reg);
+        breathe(&held);
     }
     uint64_t t1 = plat_now_ns();
     if (movie_ns) budget = budget > t1 - t0 ? budget - (t1 - t0) : 0;   // a movie: one budget for both loops
@@ -897,12 +927,11 @@ static void update(void) {
             break;
         }
         resolve_slot(id, reg);
+        breathe(&held);
     }
-    if (full && !stopped) {
-        scan_gen = reg_gen, scan_n = n, T.dirty_any = 0;
-        memset(T.regbits, 0, (size_t)nw * sizeof *T.regbits);   // every slot was looked at
-    } else if (!full && !stopped) {
-        scan_gen = reg_gen, T.dirty_any = 0;   // the bits named every change
+    if (!stopped) {   // every slot was looked at, or the bits named every change
+        scan_gen = reg_gen;
+        if (full) scan_n = n;
     }
     backlog = 0;
     if (stopped)
@@ -981,12 +1010,13 @@ static void update(void) {
         last_log = f;
         rt_log("vk_texpool: frame %llu: %llu slots resolved, %llu descriptors written so far; %llu updates rewrote %llu "
                "slots that showed an image while earlier submissions were on the GPU (%s; %llu waited for it; submissions "
-               "on the GPU then: mean %.2f, at most %llu); %llu updates in all",
+               "on the GPU then: mean %.2f, at most %llu); %llu updates in all, which let a waiting thread have the lock %llu "
+               "times (REKARINA_TPOOL_BREATHE)",
                (unsigned long long)f, (unsigned long long)T.resolved, (unsigned long long)T.written,
                (unsigned long long)race_flushes, (unsigned long long)race_slots,
                T.ncopies > 1 ? "into a copy none of them binds" : "in place", (unsigned long long)race_waits,
                race_flushes ? (double)race_depth_sum / (double)race_flushes : 0.0, (unsigned long long)race_depth_max,
-               (unsigned long long)n_updates);
+               (unsigned long long)n_updates, (unsigned long long)n_breaths);
         if (T.ncopies > 1)
             rt_log("vk_texpool: %d copies of the set: %llu switches, %llu waits for the GPU, %llu copies written whole",
                    T.ncopies, (unsigned long long)T.copy_switches, (unsigned long long)T.copy_waits,

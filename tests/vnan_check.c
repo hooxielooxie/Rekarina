@@ -44,13 +44,13 @@ static const int OPS[] = {FOP_ADD, FOP_SUB, FOP_MUL, FOP_DIV, FOP_NMUL, FOP_ABD}
 static vf32 ref_s(Cpu *c, int op, vf32 a, vf32 b, vf32 d, vf32 r) {
     int fz = (c->fpcr & FPCR_FZ) != 0;
     for (int i = 0; i < 4; i++)
-        if (r[i] != r[i]) r[i] = fz ? fix_s(c, op, flush_s(a[i]), flush_s(b[i]), flush_s(d[i])) : fix_s(c, op, a[i], b[i], d[i]);
+        if (r[i] != r[i]) r[i] = fz ? fix_s(SIMD_FP(c), op, flush_s(a[i]), flush_s(b[i]), flush_s(d[i])) : fix_s(SIMD_FP(c), op, a[i], b[i], d[i]);
     return r;
 }
 static vf64 ref_d(Cpu *c, int op, vf64 a, vf64 b, vf64 d, vf64 r) {
     int fz = (c->fpcr & FPCR_FZ) != 0;
     for (int i = 0; i < 2; i++)
-        if (r[i] != r[i]) r[i] = fz ? fix_d(c, op, flush_d(a[i]), flush_d(b[i]), flush_d(d[i])) : fix_d(c, op, a[i], b[i], d[i]);
+        if (r[i] != r[i]) r[i] = fz ? fix_d(SIMD_FP(c), op, flush_d(a[i]), flush_d(b[i]), flush_d(d[i])) : fix_d(SIMD_FP(c), op, a[i], b[i], d[i]);
     return r;
 }
 
@@ -87,7 +87,7 @@ int main(void) {
             vu32 ua, ub, ud;
             for (int i = 0; i < 4; i++) ua[i] = pick32(), ub[i] = pick32(), ud[i] = pick32();
             vf32 a = (vf32)ua, b = (vf32)ub, d = (vf32)ud, r = calc_s(op, a, b);
-            vu32 got = (vu32)vnan_s(c, op, a, b, d, r), want = (vu32)ref_s(c, op, a, b, d, r);
+            vu32 got = (vu32)vnan_s(SIMD_FP(c), op, a, b, d, r), want = (vu32)ref_s(c, op, a, b, d, r);
             for (int i = 0; i < 4; i++) changed += want[i] != ((vu32)r)[i];
             for (int i = 0; i < 4; i++)
                 if (got[i] != want[i] && fails++ < 20)
@@ -96,7 +96,7 @@ int main(void) {
             vu64 xa, xb, xd;
             for (int i = 0; i < 2; i++) xa[i] = pick64(), xb[i] = pick64(), xd[i] = pick64();
             vf64 a2 = (vf64)xa, b2 = (vf64)xb, d2 = (vf64)xd, r2 = calc_d(op, a2, b2);
-            vu64 got2 = (vu64)vnan_d(c, op, a2, b2, d2, r2), want2 = (vu64)ref_d(c, op, a2, b2, d2, r2);
+            vu64 got2 = (vu64)vnan_d(SIMD_FP(c), op, a2, b2, d2, r2), want2 = (vu64)ref_d(c, op, a2, b2, d2, r2);
             for (int i = 0; i < 2; i++) changed += want2[i] != ((vu64)r2)[i];
             for (int i = 0; i < 2; i++)
                 if (got2[i] != want2[i] && fails++ < 20)

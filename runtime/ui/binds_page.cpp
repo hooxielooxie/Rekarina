@@ -19,6 +19,12 @@ void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 }
 
 static_assert(UI_BIND_SHAKE - UI_BIND_A == ACTION_COUNT - 1 && B_SHAKE == ACTION_COUNT - 1, "UI_BIND_* follow the actions");
+// OoT: the shake key's place is the spin key (input.c spin_stick), a row with the buttons
+#ifdef GAME_OOT
+#define SHAKE_IS_SPIN 1
+#else
+#define SHAKE_IS_SPIN 0
+#endif
 static_assert(UI_BIND_DESC_MINUS - UI_BIND_DESC_A == B_MINUS, "UI_BIND_DESC_* follow the actions");
 static_assert(UI_KEY_PAGEDOWN - UI_KEY_SPACE == KEY_PAGEDOWN - KEY_SPACE, "UI_KEY_* follow the key ids");
 static_assert(UI_PAD_RPADDLE2 - UI_PAD_SOUTH == PAD_RPADDLE2 - PAD_SOUTH && PAD_RPADDLE2 == PAD_COUNT - 1,
@@ -166,7 +172,8 @@ static void row_action(int a, const InputMap &m, int layout) {
     int np = a < B_SL_LEFT ? input_map_pads_of(&m, a, layout, p, INPUT_PAD_BINDING_MAX) : 0;
     char b0[48], b1[48];
     const char *cells[3] = {nk > 0 ? key_label(k[0], b0, sizeof b0) : "", nk > 1 ? key_label(k[1], b1, sizeof b1) : "",
-                            a >= B_SL_LEFT ? menu_text(a <= B_SL_DOWN ? UI_PAD_LSTICK : UI_PAD_RSTICK)
+                            a >= B_SL_LEFT ? menu_text(a <= B_SL_DOWN || (SHAKE_IS_SPIN && a == B_SHAKE) ? UI_PAD_LSTICK
+                                                                                                       : UI_PAD_RSTICK)
                             : np           ? pad_label(p[0])
                                            : ""};
     const bool enabled[3] = {true, true, a < B_SL_LEFT};   // the sticks stay sticks (and the shake is the right stick's)
@@ -233,11 +240,12 @@ void binds_rows(float scale) {
     opt_text(UI_BINDS_HELP);
     opt_bind_header(UI_BINDS_COL_KEY1, UI_BINDS_COL_KEY2, UI_BINDS_COL_PAD);
     for (int a : kButtons) row_action(a, m, layout);
+    if (SHAKE_IS_SPIN) row_action(B_SHAKE, m, layout);   // the spin key: keys only; a controller turns its left stick
     opt_group(UI_BINDS_GROUP_MOVE);
     for (int a : kMove) row_action(a, m, layout);
     opt_group(UI_BINDS_GROUP_CAMERA);
     for (int a : kCamera) row_action(a, m, layout);
-    row_action(B_SHAKE, m, layout);   // keys only; its controller cell shows the right stick, which the pad shakes itself
+    if (!SHAKE_IS_SPIN) row_action(B_SHAKE, m, layout);   // keys only; its controller cell shows the right stick, which the pad shakes itself
     ImGui::Dummy(ImVec2(0, 6 * scale));
     g_reset_asked = opt_button("##binds_reset", UI_BINDS_RESET, UI_BINDS_RESET_DESC);
 }

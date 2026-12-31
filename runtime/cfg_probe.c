@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "deck_haptics.h"
 #include "host.h"
 #include "input.h"
 #include "input_map.h"
@@ -14,6 +15,12 @@
 static int fails;
 #define CHECK(c, what) do { if (!(c)) { fails++; fprintf(stderr, "FAIL cfg: %s\n", what); } } while (0)
 #define EQ(a, b) ((a) && !strcmp((a), (b)))
+
+// The key at a US key's place on a French keyboard (input_key_placed there).
+static int azerty_at(int key) {
+    return key == KEY_Q ? KEY_A : key == KEY_A ? KEY_Q : key == KEY_W ? KEY_Z : key == KEY_Z ? KEY_W
+         : key == KEY_M ? KEY_COMMA : key == KEY_SEMICOLON ? KEY_M : key;
+}
 
 int probe_cfg(void) {
     char path[1024];
@@ -252,6 +259,19 @@ int probe_cfg(void) {
         }
         CHECK(rising && last == 100, "HD rumble: the amplitude step rises with the amplitude up to 100");
     }
+    {   // The Steam Deck's trackpad tones (deck_haptics.c): never over 0 dB, the stronger band's pitch, silence
+        int db = 1, hz = 0;
+        uint8_t b[DECK_HAPTICS_REPORT];
+        CHECK(!deck_haptics_tone(&(InputVibration){0, 160, 0, 320}, &db, &hz) && !deck_haptics_tone(&(InputVibration){0.02f, 160, NAN, 320}, &db, &hz),
+              "Deck haptics: neutral and values under -30 dB are silent");
+        CHECK(deck_haptics_tone(&(InputVibration){3, 160, 3, 320}, &db, &hz) && db == 0 && hz == 160, "Deck haptics: 0 dB is the top");
+        CHECK(deck_haptics_tone(&(InputVibration){0.1f, 160, 0.5f, 5000}, &db, &hz) && db == -6 && hz == 1000,
+              "Deck haptics: the stronger band's frequency, kept to 1000 Hz");
+        deck_haptics_report(1, &(InputVibration){0.5f, 300, 0, 320}, b);
+        CHECK(!memcmp(b, (uint8_t[]){0, 0xea, 8, 1, 3, 0, 0xfa, 0x2c, 0x01, 150, 0, 0}, 12), "Deck haptics: the tone's report");
+        deck_haptics_report(0, NULL, b);
+        CHECK(!memcmp(b, (uint8_t[]){0, 0xea, 8, 0, 3, 0, 0x80, 0, 0, 0, 0x80, 0}, 12), "Deck haptics: the report that ends a tone");
+    }
     // Keyboard and mouse bindings (input_map.c)
     uint8_t dn[KEY_COUNT] = {0};
     int32_t st[2];
@@ -437,6 +457,24 @@ int probe_cfg(void) {
               input_map_pad_buttons((uint8_t[PAD_COUNT]){[PAD_RPADDLE1] = 1}, PAD_LAYOUT_NINTENDO) == 1ull << B_ZL &&
               input_map_pad_buttons((uint8_t[PAD_COUNT]){[PAD_ZL] = 1}, PAD_LAYOUT_NINTENDO) == 1ull << B_ZL,
           "bind: pad:rpaddle1 adds a back paddle, pad:default keeps the trigger");
+    // A French keyboard: the default keys keep their places, M its letter, and nothing reads as changed
+    input_map_place(azerty_at);
+    input_map_reset();
+    memset(dn, 0, sizeof dn);
+    dn[KEY_Z] = dn[KEY_Q] = 1;
+    input_map_stick(dn, 0, st);
+    CHECK(st[1] > 0 && st[0] < 0 && !input_map_buttons(dn), "places: Z and Q move on a French keyboard");
+    memset(dn, 0, sizeof dn);
+    dn[KEY_A] = dn[KEY_W] = dn[KEY_M] = 1;
+    CHECK(input_map_buttons(dn) == (1ull << B_L | 1ull << B_ZL | 1ull << B_MINUS), "places: A is L, W is ZL, M stays the map");
+    {
+        char none[64];
+        InputMap fr = input_map;
+        input_map_line(&fr, B_SL_UP, none, sizeof none);
+        CHECK(!none[0], "places: the moved keys are the defaults there, no line is written");
+    }
+    memset(dn, 0, sizeof dn);
+    input_map_place(NULL);
     input_map_reset();
     // Bind lines for stick directions and default parts; the remapping rows' edits (input_map.c)
     memset(dn, 0, sizeof dn);

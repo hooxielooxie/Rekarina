@@ -21,19 +21,24 @@ The log names the layout in effect (`input: gamepad layout ...`); the menu shows
 | Left stick | left stick | W A S D | move |
 | Right stick | right stick | mouse; arrow keys as a second source | camera |
 | Y | west | left mouse button | attack |
-| ZL | left trigger (over 50%) | right mouse button, Z | shield, lock on |
-| ZR | right trigger (over 50%) | F, X | bow |
+| ZL | left trigger (over 50%) | right mouse button, Z | target |
+| ZR | right trigger (over 50%) | F, X | use the item |
 | X | north | Space | jump |
-| B | south | Left Shift | run, cancel |
-| A | east | E | interact, pick up |
-| L | left shoulder | Q | abilities |
-| R | right shoulder | R | throw weapon |
-| Left stick click | left stick click | Left Ctrl | crouch |
-| Right stick click | right stick click | C | first-person view |
-| D-pad left, up, right, down | D-pad | 1 2 3 4 | quick-select |
+| B | south | Left Shift | back, cancel |
+| A | east | E | actions (talk, open, check); held: dash |
+| L | left shoulder | Q | the item choice, open while held |
+| R | right shoulder | R | the item choice too: the key the game's own hint shows |
+| Left stick click | left stick click | Left Ctrl | none; the dash can use it (`REKARINA_STICK_DASH`) |
+| Right stick click | right stick click | C | the camera behind the hero |
+| D-pad left, up, right, down | D-pad | 1 2 3 4 | the instrument, head gear, the companion, boots |
 | Plus | Start | Tab | menu, inventory |
 | Minus | Back | M | map |
-| Right stick shaken left and right | shake the right stick | G | detach a fused part from what Ultrahand holds |
+| A spin attack | turn the left stick once around, then Y | G | spin attack |
+
+The G key (`bind_SHAKE`) is the spin key (GitHub #14, `input.c` `spin_stick`): a press turns the left
+stick through eight directions, one every 33 ms (a frame at 30 fps), then holds Y (attack) for two of those steps, so
+the hero spins the sword. Holding the key spins once; a press during a spin is ignored. Its row on the Controls tab is
+*Spin attack*, under the buttons, and its controller cell is the left stick, which a controller turns by hand.
 
 Esc is unbound in the game; it opens the settings menu and releases the mouse cursor (see Mouse camera). Z and X duplicate ZL and ZR so menu pages turn with two neighbouring keys; the menu tabs (L, R) are Q and R. The mouse wheel is unbound. The bindings are the tables of `input_map` in `runtime/input_map.c`: the keys (platform-neutral key ids) and one gamepad table per layout (gamepad inputs by position); `runtime/input_win.c` translates Win32 virtual keys and SDL buttons.
 
@@ -154,6 +159,8 @@ bind_X = pad:west, key:space
 bind_Y = pad:north, key:mouse_l
 ```
 
+The default keys are places on the keyboard, not letters. Windows names a key by the letter the keyboard in use has on it, so with a French keyboard the four movement keys used to lie apart and Z, Q, S and D aimed, opened the wheel and moved back and right. Now each default key is the one at the US key's place (`input_win.c` `input_key_placed`, a scan code through `MapVirtualKeyExW`; `input_map.c` `input_map_place`): Z Q S D to move and A for L on AZERTY, Y in Z's place on QWERTZ. M keeps its letter, as it opens the map. The tables are built again when the window's layout changes (`WM_INPUTLANGCHANGE`), so a player who switches between two layouts keeps the places. A key named in a `bind_` line stays that letter, and a default key that only moved onto it gives way. `key_places = 0` takes the US letters again. On Linux keys are read by their place anyway (SDL scan codes).
+
 ## Dash on its own input
 
 OoT dashes while its A button is held as the hero moves; a press of A does the action at hand (talk, open, check), a roll while the hero runs. The pause menu's controller guide names A "Actions" and "Dash (Hold)" (X is "Jump"); E is A on the keyboard. That is the game's own design, not a binding: no default binding puts two Switch buttons on one key or pad button. `REKARINA_STICK_DASH=1` (`stick_dash`, off by default, live; *Dash (sprint) on the left stick's press* on the Controls tab) gives the dash an input of its own: a press of the gamepad's left stick while the stick is tilted past half way dashes until the stick comes back under a quarter or is pressed again (a toggle, as players' L3 sprint mods for other ports work), and `REKARINA_DASH_KEY` (`dash_key`, `v` by default, any key name of the `bind_` lines; *Dash key*) held with a direction does the same on the keyboard (`runtime/input.c`, `dash_apply`). A press of the stick that starts or ends a dash does not reach the game as its own button. In an input script `LCLICK` is the stick's press and `DASH` the key.
@@ -187,15 +194,16 @@ while the cursor is captured); asked for by a player who plays on a pad.
 The orbit camera keeps its desired pitch at the final angular output, including stationary frames, so a later game
 filter cannot recenter it. The persistent filter state accounts for the camera's current vertical offset instead of
 accumulating corrections. A gamepad vertical input or the game's lock-on/override releases that mouse target.
-While L is held, mouse counts move the ability wheel's virtual cursor, which stays where it was when the mouse stops.
-The horizontal quick lists (D-pad up/left/right: materials, shields and weapons) use separate 32 ms right-stick steps,
-with at least 32 ms of neutral between them. At sensitivity 1, 32 horizontal counts request a step; a large flick
-cannot queue continued scrolling after the mouse stops. Vertical movement is ignored in these lists. Switching or
-releasing a selector resets its cursor/step state without sending the last movement to the camera. Selector input is
-not consumed by the direct camera or Ultrahand hooks.
-The mouse never stands in for a stick shake: to detach a fused part, press G (`bind_SHAKE`). A press swings the right
-stick left and right for 0.8 s, holding the key keeps it swinging. The arrow keys or the gamepad's right stick shaken by
-hand work too. A mouse gesture for it would also fire while a held object is turned back and forth.
+While the item choice is open (L or R held), the mouse steps it instead of turning the camera, with 32 ms right-stick
+steps and at least 32 ms of neutral between them; the wheel's notches are one step each, up to the right. The game
+says when it is open (`runtime/oot_menu_mouse.c` `oot_item_choice_open`: its screen is updated and takes pad input),
+not the button: with no item to choose, or while the button plays a note, the choice does not open and the mouse stays
+the camera's. Up to 2.0.12-rc.31 L held was enough (and R did not count, so the mouse did not step the choice under
+it), and so were the D-pad's keys, which open lists of this kind in another game only: the camera then turned in jerks
+for as long as one was held. At sensitivity 1, 32 horizontal counts request a step; a large flick cannot queue
+continued scrolling after the mouse stops. Vertical movement is ignored there. Letting go of the button resets the
+step state without sending the last movement to the camera, and the direct camera hook does not read the mouse while
+the choice is open.
 A step of the gamepad alone, with no mouse motion and no pitch the mouse holds, reaches the camera exactly as without
 the hooks.
 The mapping below is still used when the camera-input hook is unavailable or the game disables camera input.
@@ -252,11 +260,26 @@ A controller lying still reads a small rotation rate on its gyro, a few degrees 
 
 `REKARINA_SCREENSHOT_KEY` (`screenshot_key`: `f12` by default, `f9`, `f7`, `f6`, `f5` or `none`; *Screenshot key* on the Game tab) saves the next presented frame as `screenshots\rekarina-<date>-<time>.png` beside the game. By default the picture is the game alone: the settings menu and the overlays are left out of that one frame. `REKARINA_SCREENSHOT_OVERLAY=1` (*Screenshots with the menu and overlays*) keeps them (`runtime/gfx_present.c`, `screenshot_path`).
 
+## Free camera
+
+*Free camera* on the *Tools* tab of the menu (F1) stops the game, hides its display and lets the camera go from the hero; screenshots (F12) work as always. It is for looking around and for pictures: the hero stays where they were.
+
+| Switch input | Does |
+|---|---|
+| Left stick | moves the camera, along and across its view |
+| Right stick, mouse | turns it |
+| ZR / ZL | up / down |
+| R / L held | four times as fast / a quarter as fast |
+| X | lets the game run while the camera flies, and stops it again |
+| B | ends the flight: the camera is back behind the hero |
+
+The keys are the ones the game's own bindings give these buttons. The game draws only what it has loaded around the hero, so far from them the ground is coarse and things are missing. A change of map or a scene of the game ends the flight. `runtime/oot_freecam.c` writes the flown view over the game's first camera at a site in the lifted code (`freecam` in `recomp/patches-oot-v111.txt`; it costs one compare a frame while no flight is on).
+
 ## Mouse in the game's menus
 
 On game 1.4.3, while one of the game's menus has its focus box (the frame the d-pad moves: the title, the save list, the inventory and its System tab, Options, shops, dialogue choices), the cursor is released from the mouse camera and shown in the middle of the window. The item under the pointer takes the focus as if the d-pad had moved there, with the game's highlight, sound and description; a left click is A on it, a right click is B. The keys and the pad keep working, and the focus moves only when the pointer moves. This happens only while the keyboard and mouse are the device used last: after a gamepad button press or a stick pushed past half way the menus are as on the console, with no pointer, until the mouse moves or a key is pressed (`input_kbm_last` in `runtime/input.c`). The ability wheel, the d-pad strips, Autobuild, the tablet's camera and the map stay gameplay: the mouse keeps the camera there. When the menu closes the cursor is captured again.
 
-`runtime/menu_cursor.c` reads eui's screens at each pad read and moves the focus with the writes `eui::BoxCursorMgr::moveBoxCursor` makes, so no game code is called. `menu_cursor = 0` (`REKARINA_MENU_CURSOR=0`, live; the *Mouse in the game's menus* row of the Controls tab) turns it off; `REKARINA_MENU_CURSOR_LOG=1` logs every screen it reads (by default the first six), with the layout size, the node count and the hit panes it uses.
+`runtime/menu_cursor.c` reads eui's screens at each pad read and moves the focus with the writes `eui::BoxCursorMgr::moveBoxCursor` makes, so no game code is called. `menu_cursor = 0` (`REKARINA_MENU_CURSOR=0`, live; the *Mouse in the game's menus* row of the Controls tab) turns it off. On Linux (`runtime/input_sdl.c`) a click or a key makes the mouse the device used last, its motion alone does not: on a Steam Deck the gyro and the trackpads arrive as a mouse in many layouts. `REKARINA_MENU_CURSOR_LOG=1` logs every screen it reads (by default the first six), with the layout size, the node count and the hit panes it uses.
 
 ## Switch 2 controllers
 

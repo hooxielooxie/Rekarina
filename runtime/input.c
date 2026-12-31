@@ -15,12 +15,14 @@
 
 #include "amiibo.h"
 #include "cfg.h"
+#include "deck_haptics.h"
 #include "fs.h"
 #include "host.h"
 #include "input.h"
 #include "input_map.h"
 #include "input_wsys.h"
 #include "nvn_api.h"
+#include "oot_freecam.h"
 #include "rumble_rh.h"
 #include "ui/menu.h"
 #include "vk.h"
@@ -69,6 +71,7 @@ static int sensor_ok;                // ... and it has both sensors, enabled
 static int deck_gyro_on;
 static SDL_Gamepad *deck_sensors;
 static SDL_hid_device *deck_imu_dev;   // the same controller's HID device, ours, for its IMU setting (deck_imu_keep)
+static volatile int32_t deck_vib;    // the game's vibration goes to the Deck's trackpads (deck_haptics.c); any thread
 static int motion_thread;            // 0 not started, 1 running, -1 off (REKARINA_MOTION=0, no SDL)
 static volatile int32_t motion_on;   // input_motion_start ran: the gamepad thread feeds the six-axis sensor
 // Once the game runs, the gamepad thread (pad_main) alone calls SDL's gamepad functions. SDL holds its joystick lock while
@@ -183,6 +186,11 @@ static void script_load(void) {
             if (n < 1 || a <= 0) { rt_log("input: script line %d: SHOTS needs a count", ln); continue; }
             e.stick = 4; e.x = (int32_t)a; e.y = n >= 2 && b > 0 ? (int32_t)b : 1; e.hold = 1;
             snprintf(e.text, sizeof e.text, "SHOTS %d every %d", e.x, e.y);
+        } else if (!strcmp(name, "WHEEL")) {   // DEBUG-SCRIPTWHEEL: WHEEL <notches>: the mouse wheel turned (up positive), as
+            int n = sscanf(line + off, "%ld", &a);   // oot_menu_mouse_poll hands it to a row while a selector is held
+            if (n < 1 || !a) { rt_log("input: script line %d: WHEEL needs a number of notches", ln); continue; }
+            e.stick = 7; e.x = (int32_t)a; e.hold = 1;
+            snprintf(e.text, sizeof e.text, "WHEEL %d", e.x);
         } else if (!strcmp(name, "KEY")) {   // DEBUG-SCRIPTKEY: KEY <key name> [<hold>]: a keyboard key held, read as a key
             char kn[24] = "";                  // of a focused window would be (script_keys), background windows too
             int n = sscanf(line + off, "%23s %lf", kn, &c);
@@ -252,7 +260,7 @@ static void script_apply(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
     if (script_keys_any) memset(script_keys, 0, sizeof script_keys), script_keys_any = 0;
     for (int i = 0; i < script_n; i++) {
         ScriptEv *e = &script_ev[i];
-        int once = e->stick >= 3 && e->stick <= 5;   // a mouse move, SHOTS, SET: applied once
+        int once = (e->stick >= 3 && e->stick <= 5) || e->stick == 7;   // a mouse move, SHOTS, SET, WHEEL: applied once
         if (e->rel && !rel_base) continue;
         if (!e->rel && (e->timed ? w < 0 : script_mixed && w >= 0)) continue;
         uint64_t now = e->timed ? (uint64_t)w : e->rel ? tick + 1 - rel_base : tick;
@@ -280,6 +288,7 @@ static void script_apply(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
             script_mouse[0] = (int32_t)(x < INT32_MIN ? INT32_MIN : x > INT32_MAX ? INT32_MAX : x);
             script_mouse[1] = (int32_t)(y < INT32_MIN ? INT32_MIN : y > INT32_MAX ? INT32_MAX : y);
         } else if (e->stick == 6) script_keys[e->bit] = 1, script_keys_any = 1;
+        else if (e->stick == 7) input_wheel_spare(e->x);   // DEBUG-SCRIPTWHEEL
         else if (e->stick) { int32_t *s = e->stick == 1 ? sl : sr; s[0] = e->x; s[1] = e->y; }
         else *b |= 1ull << e->bit;
     }
@@ -614,7 +623,9 @@ static void walk_get(void) {
 // controller guide names A "Actions" and "Dash (Hold)"; E on the keyboard), a roll while the hero runs. With the
 // option on, a press of the gamepad's left stick while the stick is tilted, or the dash key held while a stick is
 // tilted, wants a dash: L3 latches until the stick comes back near the middle or the stick is pressed again (a toggle,
-// as the players' L3 sprint mods for other ports have it), the key dashes while held. A press of the stick that starts
+// as the players' L3 sprint mods for other ports have it), the key dashes while held, or with REKARINA_DASH_TOGGLE a
+// press of the key turns the dash on for every tilt of the stick until the next press (a run toggle, GitHub #17).
+// A press of the stick that starts
 // or ends a dash does not reach the game as its own button. A script's LCLICK counts as the stick's press and its DASH
 // as the key (input scripts drive no physical button).
 // With the patch set dash (recomp/patches-oot-v111.txt, on unless REKARINA_DASH_PATCH=0) no button is held for it:
@@ -631,7 +642,7 @@ static void walk_get(void) {
 #define DASH_MIN_NS 400000000ull
 #define DASH_GAP_NS 34000000ull      // two frames at 60 fps: the game reads its pad once a frame
 #define SCRIPT_DASH_BIT 62           // a script's DASH, carried in the buttons word until dash_apply takes it out
-static int dash_opt, dash_key = KEY_NONE;
+static int dash_opt, dash_key = KEY_NONE, dash_toggle;
 static unsigned dash_seen = ~0u;
 static int dash_wanted;   // the set dash's input (input_dash_wanted), written by dash_apply only
 
@@ -655,20 +666,28 @@ static void dash_get(void) {
             if (input_key_name(k) && name_matches(name, input_key_name(k))) key = k;
         if (key == KEY_NONE) rt_log("input: dash_key: unknown key '%s'", name);
     }
-    if (on != dash_opt || key != dash_key)
-        rt_log("input: dash on its own input %s (the left stick's press while it is tilted, key %s)", on ? "on" : "off",
-               key != KEY_NONE ? input_key_name(key) : "none");
-    dash_opt = on, dash_key = key;
+    int tg = cfg_bool("REKARINA_DASH_TOGGLE") != 0;
+    if (on != dash_opt || key != dash_key || tg != dash_toggle)
+        rt_log("input: dash on its own input %s (the left stick's press while it is tilted, key %s%s)", on ? "on" : "off",
+               key != KEY_NONE ? input_key_name(key) : "none", key != KEY_NONE && tg ? ", a press toggles it" : "");
+    dash_opt = on, dash_key = key, dash_toggle = tg;
 }
 
 // Under lock, after every source of input is merged: the dash, as input_dash_wanted with the set dash, else as the
 // hold of DASH_BUTTON in *b. l3: the gamepad's left stick pressed (or a script's LCLICK); key: the dash key (or a
 // script's DASH) held; sl: the left stick as the game gets it.
 static void dash_apply(uint64_t *b, const int32_t sl[2], int l3, int key) {
-    static int latched, l3_was, l3_ours, real_was, holding, told, wanted_was, stopped;
+    static int latched, l3_was, l3_ours, real_was, holding, told, wanted_was, stopped, key_was, key_on;
     static uint64_t since, gap_until;
+    if (!dash_toggle) key_on = 0;
+    if (dash_opt && dash_toggle && key && !key_was) {   // DASH_TOGGLE: a press of the key turns the run on or off
+        key_on = !key_on;
+        if (told++ < 8) rt_log("input: dash: the dash key turned the dash %s", key_on ? "on" : "off");
+    }
+    key_was = key;
+    if (dash_toggle) key = key_on;
     if (!dash_opt) {
-        latched = holding = wanted_was = l3_ours = 0;
+        latched = holding = wanted_was = l3_ours = key_on = 0;
         __atomic_store_n(&dash_wanted, 0, __ATOMIC_RELAXED);
         return;
     }
@@ -711,25 +730,78 @@ static void dash_apply(uint64_t *b, const int32_t sl[2], int l3, int key) {
 
 static int mouse_selector;
 int input_direct_mouse_selector_active(void) { return __atomic_load_n(&mouse_selector, __ATOMIC_RELAXED) != 0; }
+int input_direct_mouse_selector(void) { return __atomic_load_n(&mouse_selector, __ATOMIC_RELAXED); }
+
+// The wheel's notches the menu mouse did not use (oot_menu_mouse_poll hands them over while the item carousel or a
+// quick list is open), up positive: in a row each notch is one step, up to the right (GitHub #18).
+static volatile int32_t wheel_spare;
+void input_wheel_spare(int notches) { __atomic_add_fetch(&wheel_spare, notches, __ATOMIC_RELAXED); }
+
+// DEBUG-SELTEST: REKARINA_SELECTOR_TEST=1: a background test window counts as holding the mouse, and a script's KEY
+// lines open the selectors (poll_merged), so the item rows' steps can be tested from a script (WHEEL, MOUSE)
+static int sel_test_on(void) {
+    static int on = -1;
+    if (on < 0) on = rt_knob("SELECTOR_TEST", "0");
+    return on;
+}
 
 // Selector 1 is a radial wheel, 2..4 are distinct horizontal quick lists; only a wheel retains a virtual cursor.
+// OoT: L holds the item carousel open, a row as the quick lists are, so it takes the same steps (ROWS_FROM): with the
+// radial cursor the mouse held the stick over it, which runs its choice to the row's end (the Longshot project's
+// finding, its host/nn_hid.c item_choice_buttons; behaviour only), and the wheel's notches never reached it (GitHub #18).
 // Under `lock`.
+#ifdef GAME_OOT
+#define ROWS_FROM 1
+int oot_item_choice_open(void);   // oot_menu_mouse.c
+#else
+#define ROWS_FROM 2
+#endif
+// The selector the held buttons keep open, 0 none. OoT has the item carousel alone. L and R both open it (R is the one
+// the game's own hint names, and the mouse did not step the row under it up to 2.0.12-rc.31), and only when there is an
+// item to choose and nothing else has the button (a note of the instrument): with L alone taken for it, the mouse turned
+// the camera by the row's steps, in jerks, for as long as it was held, and so with the d-pad's keys, which open no list
+// here (the project's owner, 2026-12-22).
+static int selector_of(uint64_t b) {
+#ifdef GAME_OOT
+    return b & (1ull << B_L | 1ull << B_R) && oot_item_choice_open();
+#else
+    return b & (1ull << B_L) ? 1 : b & (1ull << B_UP) ? 2 : b & (1ull << B_LEFT) ? 3 : b & (1ull << B_RIGHT) ? 4 : 0;
+#endif
+}
 static void mouse_camera(int32_t out[2], int selector) {
     static uint64_t frame = ~0ull, t0;
     static int32_t held[2];
     static int was_selector;
     static float cursor[2];
     static InputMouseRow row;
+    static int wheel_steps;
     uint64_t now = plat_now_ns();
     int32_t dx, dy;
-    if (!input_direct_mouse_enabled() || !ikb_captured()) selector = 0;
+    if (!input_direct_mouse_enabled() || (!ikb_captured() && !sel_test_on())) selector = 0;
     __atomic_store_n(&mouse_selector, selector, __ATOMIC_RELAXED);
+    int notches = __atomic_exchange_n(&wheel_spare, 0, __ATOMIC_RELAXED);
+    if (oot_freecam_on()) {   // the free camera takes the counts, the game's own camera none
+        ikb_mouse_take(&dx, &dy);
+        if (ikb_captured()) oot_freecam_mouse(dx, dy, mouse_sens_get());
+        held[0] = held[1] = out[0] = out[1] = 0;
+        frame = ~0ull;
+        return;
+    }
+    if (selector < ROWS_FROM) wheel_steps = 0;
+    else wheel_steps = wheel_steps + notches > 4 ? 4 : wheel_steps + notches < -4 ? -4 : wheel_steps + notches;
     if (selector) {
-        if (was_selector != selector) cursor[0] = cursor[1] = 0, row = (InputMouseRow){0};
+        if (was_selector != selector) cursor[0] = cursor[1] = 0, row = (InputMouseRow){0}, wheel_steps = 0;
         was_selector = selector;
         ikb_mouse_take(&dx, &dy);
-        if (selector == 1) input_direct_mouse_radial(dx, dy, mouse_sens_get(), cursor, out);
-        else input_direct_mouse_row(dx, mouse_sens_get(), now, &row, out);
+        if (selector < ROWS_FROM) input_direct_mouse_radial(dx, dy, mouse_sens_get(), cursor, out);
+        else {
+            // a notch waiting: one step's worth of motion once the row is idle, so each notch is one step
+            float sens = mouse_sens_get();
+            int idle = !row.direction && now >= row.neutral_until, step = wheel_steps > 0 ? 1 : -1;
+            if (wheel_steps && idle && sens > 0) dx += step * (int32_t)ceilf(32.0f / sens);
+            input_direct_mouse_row(dx, sens, now, &row, out);
+            if (wheel_steps && idle && row.direction == step) wheel_steps -= step;
+        }
         held[0] = held[1] = 0; frame = ~0ull;
         return;
     }
@@ -1008,10 +1080,16 @@ static void pad_adopt(SDL_Gamepad *g) {
     snprintf(pad_name_shown, sizeof pad_name_shown, "%s", SDL_GetGamepadName(pad) ? SDL_GetGamepadName(pad) : "");
     plat_mutex_unlock(&snap_lock);
     pad_rumble = SDL_GetBooleanProperty(SDL_GetGamepadProperties(pad), SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false);
-    pad_east_a = SDL_GetGamepadButtonLabel(pad, SDL_GAMEPAD_BUTTON_EAST) == SDL_GAMEPAD_BUTTON_LABEL_A;
+    // HORI's Battle Pad for the Switch (0f0d:00dc) speaks the Xbox 360 pad's protocol: its button printed A arrives as
+    // the bottom one. SDL gives it a Switch pad's type and labels all the same, so the prompts and the layout picked by
+    // themselves had A and B, X and Y swapped. Its labels are an Xbox pad's (found by the Longshot project, #4412).
+    int as_xbox = SDL_GetGamepadVendor(pad) == 0x0f0d && SDL_GetGamepadProduct(pad) == 0x00dc;
+#define PAD_LABEL_OF(b) \
+    (as_xbox ? SDL_GetGamepadButtonLabelForType(SDL_GAMEPAD_TYPE_XBOX360, b) : SDL_GetGamepadButtonLabel(pad, b))
+    pad_east_a = PAD_LABEL_OF(SDL_GAMEPAD_BUTTON_EAST) == SDL_GAMEPAD_BUTTON_LABEL_A;
     int shapes = 0;
     for (int i = 0; i < 4; i++) {
-        SDL_GamepadButtonLabel lb = SDL_GetGamepadButtonLabel(pad, pad_sdl[PAD_SOUTH + i]);
+        SDL_GamepadButtonLabel lb = PAD_LABEL_OF(pad_sdl[PAD_SOUTH + i]);
         shapes |= lb >= SDL_GAMEPAD_BUTTON_LABEL_CROSS && lb <= SDL_GAMEPAD_BUTTON_LABEL_TRIANGLE;
         plat_xchg32(&pad_labels[i], lb == SDL_GAMEPAD_BUTTON_LABEL_A          ? PAD_LABEL_A
                                             : lb == SDL_GAMEPAD_BUTTON_LABEL_B        ? PAD_LABEL_B
@@ -1023,6 +1101,7 @@ static void pad_adopt(SDL_Gamepad *g) {
                                             : lb == SDL_GAMEPAD_BUTTON_LABEL_TRIANGLE ? PAD_LABEL_TRIANGLE
                                                                                       : PAD_LABEL_NONE);
     }
+#undef PAD_LABEL_OF
     // The prompts' kind goes by the labels SDL reports, which it takes from the pad's type (and, for Steam's virtual
     // pad, from the controller behind it): DualShock 4, DualSense and Edge have shapes; Switch Pro and Joy-Con have A on
     // the east button; Xbox and XInput pads, the Steam Deck's own controls (Valve, 0x28de) and Windows handhelds (ROG
@@ -1090,15 +1169,15 @@ static int pad_layout_get(void) {
 
 // The REKARINA_BIND_* values last applied, one per line; the tables are built again when one changes (the menu's remapping rows write
 // them while the game runs). Under lock.
-static unsigned binds_seen = ~0u;
+static unsigned binds_seen = ~0u, binds_layout;
 static char binds_applied[4096];
 
 static void binds_refresh(void) {
-    unsigned v = cfg_version();
-    if (v == binds_seen) return;
-    binds_seen = v;
+    unsigned v = cfg_version(), lay = input_key_layout();
+    if (v == binds_seen && lay == binds_layout) return;
+    binds_seen = v, binds_layout = lay;
     char now[sizeof binds_applied];
-    size_t len = 0;
+    size_t len = (size_t)snprintf(now, sizeof now, "%u %d\n", lay, cfg_bool("REKARINA_KEY_PLACES"));
     for (int a = 0; a < ACTION_COUNT; a++) {
         char var[32];
         snprintf(var, sizeof var, "REKARINA_BIND_%s", input_action_name(a));
@@ -1257,7 +1336,7 @@ static void test_pad_attach(void) {
 
 static void pad_main(void *arg);
 
-// REKARINA_DECK_GYRO=1 (deck_gyro in rekarina.ini; Linux, off by default until a Deck confirms it). Steam hides the Steam
+// REKARINA_DECK_GYRO=1 (deck_gyro in rekarina.ini; Linux; on by default on a Steam Deck, cfg.c DECK). Steam hides the Steam
 // Deck's own controller from the games it starts (SDL_GAMECONTROLLER_IGNORE_DEVICES lists it) and hands them its
 // virtual gamepad, which has no motion sensors: a Deck tester's gyro never reached the game (rc.8 log: "Steam Deck
 // Controller" ... "no motion sensors", /dev/input/event8). With the switch the Deck's controller (28de:1205) is taken
@@ -1307,6 +1386,7 @@ static void deck_sensors_scan(void) {
         SDL_CloseGamepad(deck_sensors);
         deck_sensors = NULL;
         if (deck_imu_dev) SDL_hid_close(deck_imu_dev), deck_imu_dev = NULL;
+        deck_haptics_node(NULL);
     }
     if (deck_sensors) return;
     int n = 0;
@@ -1320,11 +1400,19 @@ static void deck_sensors_scan(void) {
         if (deck_sensors && !deck_imu_dev) {
             deck_imu_dev = SDL_hid_open_path(SDL_GetGamepadPathForID(ids[i]));
             if (!deck_imu_dev) rt_log("input: deck_gyro: its HID device does not open for the IMU setting (%s)", SDL_GetError());
+            else if (rt_knob("DECK_HAPTICS", "1")) deck_haptics_node(SDL_GetGamepadPathForID(ids[i]));
         }
     }
     SDL_free(ids);
     static int said;
     if (!deck_sensors && !said++) rt_log("input: deck_gyro: the Deck's controller is not listed (no HID access?)");
+}
+
+// The gamepad the game reads is the Deck's own controls: their HID device, or the pad Steam Input gives in its place,
+// which names the same vendor and product. Gamepad thread.
+static int pad_is_deck(void) {
+    SDL_JoystickID id = pad ? SDL_GetGamepadID(pad) : 0;
+    return id && SDL_GetGamepadVendorForID(id) == 0x28de && SDL_GetGamepadProductForID(id) == 0x1205;
 }
 
 // The gamepad whose motion sensors are read: the one the game reads, or the Deck's own controller while that one has
@@ -1343,8 +1431,32 @@ static SDL_Gamepad *motion_pad(void) {
 // 0x08 | raw gyro 0x10, the controller protocol in SDL's steam/controller_constants.h), at most twice a second. The
 // Deck gyro tool SteamDeckGyroDSU does the same when its readings go to zero. Gamepad thread; 1 while the sensors read
 // all zero (the sample is no motion: the fusion gets nothing).
+// A reading that does not change for STALE_MS is taken the same way: a working accelerometer and gyro differ from one
+// sample to the next in their last bits, and SDL repeats the last values when the controller stops sending them. A Deck
+// tester lost the gyro again mid-session on 2.0.12-rc.6 (2026-12-17) with the zero check in place; the SDL sensors are
+// enabled again too then (sensors_ready), in case it was SDL that stopped streaming them.
+#define STALE_MS 1500
 static int deck_imu_keep(const float a[3], const float g[3]) {
-    if (!a[0] && !a[1] && !a[2] && !g[0] && !g[1] && !g[2]) {
+    static float last[6];
+    static uint64_t same_since_ms;
+    uint64_t now_ms = plat_now_ns() / 1000000u;
+    float cur[6] = {a[0], a[1], a[2], g[0], g[1], g[2]};
+    int stale = 0;
+    if (!same_since_ms || memcmp(cur, last, sizeof cur)) memcpy(last, cur, sizeof cur), same_since_ms = now_ms;
+    else if (now_ms - same_since_ms >= STALE_MS) {
+        stale = 1;
+        static unsigned stale_n;
+        static uint64_t next_reset_ms;
+        if (now_ms >= next_reset_ms) {   // every 2 s, every 30 s after eight; logged at the 1st, 2nd, 4th, 8th ... time
+            stale_n++;
+            next_reset_ms = now_ms + (stale_n < 8 ? 2000 : 30000);
+            if (!(stale_n & (stale_n - 1)))
+                rt_log("input: deck_gyro: the Deck's motion sensors repeat the same values for %u ms: turned on again "
+                       "(%u times)", (unsigned)(now_ms - same_since_ms), stale_n);
+            sensor_pad = 0, sensor_ok = 0;   // sensors_ready enables SDL's streaming again at the next poll
+        }
+    }
+    if (stale || (!a[0] && !a[1] && !a[2] && !g[0] && !g[1] && !g[2])) {
         static uint64_t next_ms;
         static unsigned sent, failed;
         uint64_t now = plat_now_ns() / 1000000u;
@@ -1405,6 +1517,7 @@ static void pick(int32_t *x, int32_t *y, int32_t kx, int32_t ky) {
     if (b > a) { *x = kx; *y = ky; }
 }
 
+#ifndef GAME_OOT
 // The shake key (B_SHAKE): the game detaches a part fused to what Ultrahand holds when the right stick swings left and
 // right a few times. A press swings it for SHAKE_NS, holding keeps it swinging; each side lasts SHAKE_SIDE_NS, two
 // frames at the game's 30 fps, so every side is read even at 20 fps. Returns the stick x, 0 while not shaking.
@@ -1422,6 +1535,38 @@ static int32_t shake_stick(int held) {
     if (now >= until && !held) return 0;
     return (now - from) / SHAKE_SIDE_NS % 2 ? STICK_MAX : -STICK_MAX;
 }
+
+#else
+// OoT: the shake key's place is the spin key (a player's request, GitHub #14). The game spins the hero's sword when the
+// left stick turns once around and attack (Y) follows. A press turns the stick through eight directions, SPIN_STEP_NS
+// each (a frame at 30 fps, so each is read even when the game runs that slow), then holds Y for two steps. A press
+// during a spin is ignored; holding the key spins once. Returns 1 while it drives the stick (x, y) and adds Y to *b at
+// the end. Under lock.
+#define SPIN_STEP_NS 33333333ull
+static int spin_keys;   // the spin key held on the keyboard this poll (the poll's keyboard part; a script's KEY adds to it)
+static int spin_stick(int held, int32_t *x, int32_t *y, uint64_t *b) {
+    static int was;
+    static uint64_t from;   // when the spin began; 0: none
+    static const int8_t dir[8][2] = {{0, 1}, {1, 1}, {1, 0}, {1, -1}, {0, -1}, {-1, -1}, {-1, 0}, {-1, 1}};
+    uint64_t now = plat_now_ns();
+    if (held && !was && !from) from = now;
+    was = held;
+    if (!from) return 0;
+    uint64_t step = (now - from) / SPIN_STEP_NS;
+    if (step < 8) {   // a diagonal at the same length as a straight push (cos 45 = 0.7071)
+        int32_t m = dir[step][0] && dir[step][1] ? STICK_MAX * 7071 / 10000 : STICK_MAX;
+        *x = dir[step][0] * m, *y = dir[step][1] * m;
+        return 1;
+    }
+    if (step < 10) {
+        *x = 0, *y = 0;
+        *b |= 1ull << B_Y;
+        return 1;
+    }
+    from = 0;
+    return 0;
+}
+#endif
 
 // State 1: the gamepad's inputs by position (pd[PAD_*] != 0 held) and its axes (ax may be NULL) as the gamepad thread
 // last read them; 0 without a connected gamepad.
@@ -1731,6 +1876,9 @@ static void poll_merged(int game, uint64_t *buttons, int32_t *lx, int32_t *ly, i
         int front = ikb_foreground();
         if (front) screenshot_key(), amiibo_key();
         pause_test();
+#ifdef GAME_OOT
+        spin_keys = 0;
+#endif
         if (front && !(pad_on && kbm_off())) {
             uint8_t down[KEY_COUNT] = {0};
             // Mouse buttons count only while the cursor is captured, and a button already held when the capture began
@@ -1763,12 +1911,14 @@ static void poll_merged(int game, uint64_t *buttons, int32_t *lx, int32_t *ly, i
             input_map_stick(down, 1, k);
             if (walk) k[0] = (int32_t)(k[0] * walk_scale), k[1] = (int32_t)(k[1] * walk_scale);
             pick(&sr[0], &sr[1], k[0], k[1]);
-            int selector = b & (1ull << B_L) ? 1 : b & (1ull << B_UP) ? 2 :
-                           b & (1ull << B_LEFT) ? 3 : b & (1ull << B_RIGHT) ? 4 : 0;
-            mouse_camera(k, selector);
+            mouse_camera(k, selector_of(b));
             pick(&sr[0], &sr[1], k[0], k[1]);
+#ifdef GAME_OOT
+            spin_keys = input_map_held(down, B_SHAKE);   // (spun after the script's keys, below)
+#else
             int32_t shake = shake_stick(input_map_held(down, B_SHAKE));
             if (shake) sr[0] = shake, sr[1] = 0;
+#endif
             static uint32_t travel_seen;
             uint32_t travel = ikb_mouse_travel();
             if (travel - travel_seen >= MOUSE_USED) kbm_used = 1;
@@ -1788,7 +1938,20 @@ static void poll_merged(int game, uint64_t *buttons, int32_t *lx, int32_t *ly, i
         b |= note_layer(script_keys, &bend_y);
         b |= input_map_buttons(script_keys);
         if (bend_y) sl[0] = 0, sl[1] = bend_y * STICK_MAX;
+        if (sel_test_on() && !ikb_foreground()) {   // DEBUG-SELTEST: the selectors from the script's keys
+            int selector = selector_of(input_map_buttons(script_keys));
+            int32_t k[2] = {0, 0};
+            mouse_camera(k, selector);
+            if (selector) sr[0] = k[0], sr[1] = k[1];
+        }
     }
+#ifdef GAME_OOT
+    {   // the spin key, from the keyboard or a script's KEY line (a test of it)
+        int32_t spx, spy;
+        if (spin_stick(spin_keys || (script_keys_any && input_map_held(script_keys, B_SHAKE)), &spx, &spy, &b))
+            sl[0] = spx, sl[1] = spy;
+    }
+#endif
     oot_warp_input(&b, sl, sr);
     rec_apply(b, sl, sr);
     l3 |= (int)((b & ~before_script) >> B_STICK_L & 1);   // a script's LCLICK is the stick's press
@@ -1883,8 +2046,8 @@ static void poll_blocked(int game, uint64_t *buttons, int32_t *lx, int32_t *ly, 
     const int32_t axes[4] = {*lx, *ly, *rx, *ry};
     int text = blocked(&g_block, &g_block_closed, "text entry", *buttons, axes),
         menu = blocked(&g_menu, &g_menu_closed, "menu", *buttons, axes);
-    if (!text && !menu) return;
-    *buttons = 0; *lx = *ly = *rx = *ry = 0;
+    if (text || menu) *buttons = 0, *lx = *ly = *rx = *ry = 0;
+    if (oot_freecam_input(*buttons, *lx, *ly, *rx, *ry)) *buttons = 0, *lx = *ly = *rx = *ry = 0;
 }
 
 void input_poll(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
@@ -1958,6 +2121,7 @@ void input_hd_rumble_encode(const InputVibration *v, uint8_t out[4]) {
 }
 
 int input_rumble_hd(void) {
+    if (__atomic_load_n(&deck_vib, __ATOMIC_RELAXED)) return 1;
     return __atomic_load_n(&pad_hd, __ATOMIC_RELAXED) && input_vibration_mode() == VIB_AUTO && rh_kind() == RH_NONE;
 }
 
@@ -2410,7 +2574,11 @@ static void pad_main(void *arg) {
             rh_extras(pad, plat_now_ns(), dualsense_extras(), depth, other);
         }
         pad_light_tick(pad, on, now);
-        int quiet = on && (vm == VIB_OFF || rh_kind());
+        // the Steam Deck's trackpads play the game's two bands themselves (deck_haptics.c), in place of Steam's rumble
+        int deck = on && vm == VIB_AUTO && !rh_kind() && deck_haptics_ready() && pad_is_deck();
+        __atomic_store_n(&deck_vib, deck, __ATOMIC_RELAXED);
+        if (deck && rumble && has_hd) deck_haptics_play(hd, ms);
+        int quiet = on && (vm == VIB_OFF || rh_kind() || deck);
         if (quiet) rumble = 0, r_wait = 0;
         if (quiet && !quiet_was) stop = 1;
         quiet_was = quiet;

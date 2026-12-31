@@ -131,6 +131,25 @@ static void dlss5_probe(NgxParam *caps) {
 }
 
 int vk_dlss5_offered(void) { return NR.offered && !NR.failed && vk_dlaa_available(); }
+
+// An RTX 40 or 50 card without NVIDIA's model file beside the executable: the menu shows the row greyed, with where the
+// file goes and a button to that folder (ui/menu.cpp). NGX looks for the file when it starts, so it counts from the next
+// start. Windows only, like the file.
+int vk_dlss5_missing(void) {
+#ifdef _WIN32
+    static int missing = -1;   // looked at once: a file put there later counts from the next start all the same
+    if (missing < 0) {
+        wchar_t path[MAX_PATH + 32];
+        DWORD len = GetModuleFileNameW(NULL, path, MAX_PATH);
+        while (len && path[len - 1] != L'\\') len--;
+        wcscpy(path + len, L"" DLSS5_FILE);
+        missing = GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES;
+    }
+    return missing && hw_pol.rtx_40plus && !NR.offered && !NR.failed;
+#else
+    return 0;
+#endif
+}
 const char *vk_dlss5_note(void) {
     if (NR.failed || (!NR.offered && NR.why[0])) return NR.why;
     return NR.state[0] ? NR.state : NULL;
@@ -148,6 +167,7 @@ static void dlss5_free_images(void) {
 
 // The feature and its images let go, once the GPU is done with the frames that used them (a stall of one frame: only
 // when DLSS 5 is turned off, its size changes or a model setting changes, all a player's own step).
+static int dlss5_live(void) { return NR.feat != NULL; }   // its feature runs in the frame (vk_dlaa.c make_ahead)
 static void dlss5_drop(const char *why) {
     if (!NR.feat && !NR.img[0] && !NR.p) return;
     const VkCtx *c = vk_ctx();

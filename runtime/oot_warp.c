@@ -52,12 +52,15 @@
 #include "host.h"
 #include "input_map.h"
 #include "nvn_api.h"
+#include "oot_tools.h"
 #include "platform/platform.h"
 #include "report.h"
 #include "sysinfo.h"
 
 void vk_passtime_request(const char *label);   // vk_crumbs.c (vk.h)
 double vk_passtime_last_ms(void);
+void vk_color_fade_out(unsigned ms, unsigned limit_ms, int keep);   // vk_color.c (vk.h)
+void vk_color_fade_back(unsigned ms);
 double vk_dlaa_bench_ms(const char **name);   // vk_dlaa.c: the upscaler's GPU time a frame since the last call
 
 void *rt_patch_page(void);
@@ -532,6 +535,8 @@ static int warp(Cpu *c, uint64_t base, const char *label, const char *map, const
             *c = saved;
         }
     }
+    void vk_dump_arm_warp(uint64_t frame);
+    vk_dump_arm_warp(__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED));   // REKARINA_DUMP=w<n>
     rt_log("warp: frame %llu: %s (%s at %s, %s %s): %s, the event manager answered %#llx",
            (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), label, map, start[0] ? start : "-",
            boot ? "arrival" : "by the carrier, no arrival event", boot ? boot : "", ok ? "asked" : "the request could not be built",
@@ -642,6 +647,10 @@ static int plan_resolve(const Plan *p, int child, char map[64], char start[64], 
         snprintf(boot, 96, "%s", p->named->boot);
         const ListPoint *q = p->pos_set ? list_pick(map, p->pos) : NULL;
         if (q) snprintf(start, 64, "%s", q->point), snprintf(boot, 96, "%s", q->arrive), spot_event(boot);   // "": the carrier
+        // A start no entrance leads to (the boss rooms) is reached the way the game's own warps reach it, with the
+        // carrier: the plain arrival there left the shadow dungeon's boss room on a black screen (joric, the Tools'
+        // travel, 2.0.12-rc.24).
+        else if ((q = list_find(map, start)) && !q->entrances) boot[0] = 0;
         return 1;
     }
     snprintf(map, 64, "%s", p->map);
@@ -677,7 +686,7 @@ static int plan_resolve(const Plan *p, int child, char map[64], char start[64], 
 
 enum { S_IDLE, S_LOADING, S_PLACE, S_TURN, S_TURNED, S_CAMERA, S_CHECK, S_CHECK2 };
 static struct {
-    int state, tries, turns, saw_loading, arrived, presses;
+    int state, tries, turns, saw_loading, arrived, presses, dark;
     uint64_t since, at, steady, ev_since, press_k;
     const Plan *p;
     char map[64], start[64];
@@ -707,6 +716,31 @@ void oot_warp_input(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
 static void stick_set(int32_t x, int32_t y) {
     __atomic_store_n(&inject_stick[0], x, __ATOMIC_RELAXED);
     __atomic_store_n(&inject_stick[1], y, __ATOMIC_RELAXED);
+}
+
+// The dark of a travel (REKARINA_WARP_FADE, 1 by default). An entrance of the game starts its fade to black in the third
+// frame and is black after a second, and only then the place is taken down. The carrier has no such event: the game takes
+// the place's effects down 34 frames after the request and starts to fade a frame later, so the player saw it. In the
+// woods the ground fog and the place's title went from one frame to the next, and two frames later the fog, set up anew,
+// was drawn once with the last picture of the one before (it is always drawn with the simulation's previous frame): a
+// flash (the owner, 2026-12-22; frames 834-837 of the recording). So the picture goes black over 0.4 s from the request.
+// And where the hero is put at a place of its own after the arrival, the picture stays black until he stands there with
+// the camera behind him: the arrival's point, the cut to the place and the camera's sweep were all shown.
+#define DARK_OUT_MS 400
+#define DARK_BACK_MS 400
+#define DARK_LIMIT_MS 8000
+static int dark_on(void) {
+    static int on = -1;
+    if (on < 0) on = rt_knob("WARP_FADE", "1");
+    return on && !bench_wanted();
+}
+static void dark_request(void) {   // the request was taken
+    if (W.carrier && dark_on()) vk_color_fade_out(DARK_OUT_MS, DARK_LIMIT_MS, 0);
+}
+static void dark_place_up(void) {   // looked at in every call while the map loads: its first frames are not to be seen
+    if (W.dark || !W.saw_loading || !W.p->pos_set || !dark_on() || perf_scene_frames_ago() > 2) return;
+    W.dark = 1;
+    vk_color_fade_out(0, DARK_LIMIT_MS, 1);
 }
 
 static uint64_t frame_now(void) { return __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED); }
@@ -849,11 +883,15 @@ static void place_tick(Cpu *c, uint64_t base, uint64_t now) {
     case S_LOADING: {
         int scene = perf_scene_frames_ago() <= 2, quiet = scene && !busy(base, c);
         float p[3], yaw;
-        if (!scene) W.saw_loading = 1;
+        if (!scene && !W.saw_loading) {
+            W.saw_loading = 1;
+            vk_color_fade_back(0);   // the loading screen is black itself, and has the game's own sign that it loads
+        }
         event_nudge(now, W.saw_loading && scene && !quiet);
         if (W.saw_loading && quiet && hero_pose(base, p, &yaw)) {
             if (!W.steady) W.steady = now;
-            if (now - W.steady < 1500000000ull) return;
+            // behind the dark half a second is enough: S_PLACE waits for an event that starts late too
+            if (now - W.steady < (W.dark ? 500000000ull : 1500000000ull)) return;
             event_nudge(now, 0);
             if (W.presses) rt_log("warp: the event let the hero go after %d presses of A", W.presses);
             arrival(c, base, now);
@@ -874,7 +912,11 @@ static void place_tick(Cpu *c, uint64_t base, uint64_t now) {
     case S_PLACE: {
         float yaw;
         if (busy(base, c) || !hero_pose(base, W.first, &yaw)) {
-            if (now - W.since > 30000000000ull) rt_log("warp: the hero was not found to put him"), W.state = S_IDLE;
+            if (now - W.since > 30000000000ull) {
+                rt_log("warp: the hero was not found to put him");
+                vk_color_fade_back(DARK_BACK_MS);
+                W.state = S_IDLE;
+            }
             return;
         }
         put(c, base, "there");
@@ -912,6 +954,7 @@ static void place_tick(Cpu *c, uint64_t base, uint64_t now) {
     case S_CAMERA:
         if (now - W.since < 250000000ull) return;
         __atomic_store_n(&inject_zl, 0, __ATOMIC_RELAXED);
+        if (W.dark) vk_color_fade_back(DARK_BACK_MS);
         W.state = S_CHECK, W.since = now;
         return;
     case S_CHECK: {   // a second later: falling (the ground not there yet in a map that streams it) puts him back
@@ -1113,6 +1156,8 @@ static void first_night_fix(Cpu *c, uint64_t base, const char *map, int child, u
            "it); REKARINA_FIRST_NIGHT_FIX=0 leaves it", map, child < 0 ? "age unknown" : child ? "child" : "grown-up");
 }
 
+void vk_pipeline_place_is(const char *map);   // vk_pipeline.c place sets: the map the game is in
+
 static void place_watch(Cpu *c, uint64_t base, uint64_t now) {
     static uint64_t next_read, next_log, steady;
     static char said_map[64];
@@ -1122,6 +1167,7 @@ static void place_watch(Cpu *c, uint64_t base, uint64_t now) {
     float p[3], yaw, cam = 0;
     // the hero first: memory reads only, and with a hero the game data the calls below ask is there (play, not boot)
     if (!hero_pose(base, p, &yaw) || !game_text(c, base, HASH_CURRENT_MAP, map, sizeof map) || !map[0]) return;
+    vk_pipeline_place_is(map);
     int child = -1, have_cam = camera_yaw(base, &cam), quiet = perf_scene_frames_ago() <= 2 && !busy(base, c);
     game_flag(c, base, HASH_IS_CHILD, &child);
     first_night_fix(c, base, map, child, now);
@@ -1164,6 +1210,392 @@ static void place_watch(Cpu *c, uint64_t base, uint64_t now) {
            map, p[0], p[1], p[2], yaw);
 }
 
+// ---- the in-game menu's Tools (ui/cheats_tab.cpp, oot_tools.h): travel, the hero's age, the time of day, a place kept
+//
+// The menu asks on its own thread; the game's thread takes the request at its next pad read (oot_warp_tick), as a warp
+// of the test plan is taken, and with the same machinery: the map change through the game's own event (warp), the
+// hero put where asked once he stands there (place_tick). One request is kept at a time; a newer one replaces it.
+// While an event plays or a map loads the request waits, for 15 s at most (the menu then says it was not taken).
+//
+// The places to travel to are the named places above in their order, each called by the game's own name of its map
+// (oot_place_names.c, the player's own dump, the game's language). A map whose name another place took already (the
+// lake's arrival is a point of the field's map) is called by the name of its arrival point instead; a boss's room,
+// which the game names nowhere, by the dungeon it closes. The age: the game data's Sequence_IsChildhood set, then the
+// map the hero is in loaded again in the other age with the hero put back where he stood (the Hookshot project's age
+// switch does the same: read for behaviour). The time: the world manager's own change of time (main+0x34522d0, the
+// event command that sets the clock: world, seconds since midnight; Hookshot found it); where the game's clock stands
+// still (a town takes its time of day as it loads), the map is loaded again so the change shows.
+
+int oot_place_name(const char *map, char *out, size_t n);   // oot_place_names.c
+
+enum {
+    WORLD_SLOT = 0x4c7e898,       // main+: -> holder -> the world manager
+    WORLD_CLOCK = 0x510,          // world+: its clock, 0 before the game made it
+    FN_WORLD_SET_TIME = 0x34522d0, // (world, seconds since midnight)
+    TOOLS_DESTS = 64,
+};
+enum { TR_NONE, TR_TRAVEL, TR_AGE, TR_TIME, TR_SPOT };
+
+static struct { int place, boss; char name[96]; } dests[TOOLS_DESTS];
+static int32_t dests_n = -1, dests_started;   // -1 while the names are read (dests_read)
+
+// The boss rooms by the dungeon they close (named places); final: the last fight's room.
+static const struct { const char *room, *of; int final; } boss_of[] = {
+    {"boss1", "dungeon1", 0}, {"boss2", "dungeon2", 0}, {"boss3", "dungeon3", 0}, {"boss4", "dungeon4", 0},
+    {"boss5", "dungeon5", 0}, {"boss6", "dungeon6", 0}, {"boss7", "dungeon7", 0}, {"boss8", "dungeon8", 0},
+    {"boss9", "tower", 0},    {"boss10", "tower", 1},
+};
+
+static const Place *place_named(const char *name) {
+    for (size_t i = 0; i < sizeof places / sizeof *places; i++)
+        if (!strcmp(places[i].name, name)) return &places[i];
+    return NULL;
+}
+
+// The named place whose map in that age is map; NULL none.
+static const Place *place_of_map(const char *map, int child) {
+    for (size_t i = 0; i < sizeof places / sizeof *places; i++)
+        if (!strcmp(places[i].banc[child ? 1 : 0], map)) return &places[i];
+    return NULL;
+}
+
+static int dest_taken(const char *name, int n) {
+    for (int i = 0; i < n; i++)
+        if (!dests[i].boss && !strcmp(dests[i].name, name)) return 1;
+    return 0;
+}
+
+static void dests_read(void *arg) {
+    (void)arg;
+    places_init();
+    int n = 0;
+    for (size_t i = 0; i < sizeof places / sizeof *places && n < TOOLS_DESTS; i++) {
+        const Place *pl = &places[i];
+        char name[96] = "";
+        int boss = 0, ok = oot_place_name(pl->banc[1], name, sizeof name);
+        if (ok && dest_taken(name, n)) ok = oot_place_name(pl->start, name, sizeof name) && !dest_taken(name, n);
+        else if (!ok)
+            for (size_t k = 0; k < sizeof boss_of / sizeof *boss_of && !ok; k++) {
+                const Place *of = strcmp(pl->name, boss_of[k].room) ? NULL : place_named(boss_of[k].of);
+                if (of && oot_place_name(of->banc[1], name, sizeof name)) ok = 1, boss = 1 + boss_of[k].final;
+            }
+        if (!ok) continue;
+        dests[n].place = (int)i, dests[n].boss = boss;
+        snprintf(dests[n].name, sizeof dests[n].name, "%s", name);
+        n++;
+    }
+    rt_log("tools: %d places to travel to, named by the game's own text (%s)", n, n ? "the menu's Tools" :
+           "none: the game's place names were not found, the travel row is off");
+    __atomic_store_n(&dests_n, n, __ATOMIC_RELEASE);
+}
+
+int oot_tools_dests(void) {
+    if (!__atomic_exchange_n(&dests_started, 1, __ATOMIC_ACQ_REL) &&
+        !plat_thread_spawn(dests_read, NULL, "places", 256 * 1024))
+        dests_read(NULL);
+    return __atomic_load_n(&dests_n, __ATOMIC_ACQUIRE);
+}
+
+// The names read at once when the Tools have not read them yet, else waited for (5 s at most): for the menu font of a
+// game in Japanese, Korean or Chinese, whose atlas holds only the letters it was given (oot_achievements.c words_load).
+int oot_tools_dests_wait(void) {
+    if (!__atomic_exchange_n(&dests_started, 1, __ATOMIC_ACQ_REL)) dests_read(NULL);
+    for (int i = 0; i < 500 && __atomic_load_n(&dests_n, __ATOMIC_ACQUIRE) < 0; i++) plat_sleep_ms(10);
+    return __atomic_load_n(&dests_n, __ATOMIC_ACQUIRE);
+}
+
+const char *oot_tools_dest(int i, int *boss) {
+    int n = __atomic_load_n(&dests_n, __ATOMIC_ACQUIRE);
+    if (i < 0 || i >= n) return "";
+    if (boss) *boss = dests[i].boss;
+    return dests[i].name;
+}
+
+// The place of the map the hero is in, -1 none (the menu's travel row starts there).
+int oot_tools_dest_here(void) {
+    char map[64];
+    int child = -1, n = __atomic_load_n(&dests_n, __ATOMIC_ACQUIRE);
+    if (n <= 0 || !oot_place_current(map, sizeof map, &child)) return -1;
+    for (int i = 0; i < n; i++) {
+        const Place *pl = &places[dests[i].place];
+        if (!strcmp(pl->banc[0], map) || !strcmp(pl->banc[1], map)) return i;
+    }
+    return -1;
+}
+
+static PlatMutex tools_lock = PLAT_MUTEX_INIT;
+static struct { int kind, arg; uint64_t asked; } treq;   // the request waiting for the game's thread
+static int32_t tools_state;                            // OOT_TOOLS_* (oot_tools.h)
+static struct { char map[64]; float p[3], yaw; uint64_t at; int set; } spot;   // the place kept
+static Plan tools_plan;
+
+static void tools_ask(int kind, int arg) {
+    plat_mutex_lock(&tools_lock);
+    treq.kind = kind, treq.arg = arg, treq.asked = plat_now_ns();
+    plat_mutex_unlock(&tools_lock);
+    __atomic_store_n(&tools_state, OOT_TOOLS_WAITING, __ATOMIC_RELEASE);
+}
+
+void oot_tools_travel(int i) {
+    if (i >= 0 && i < __atomic_load_n(&dests_n, __ATOMIC_ACQUIRE)) tools_ask(TR_TRAVEL, i);
+}
+void oot_tools_age(int child) { tools_ask(TR_AGE, child ? 1 : 0); }
+void oot_tools_time(int seconds) { tools_ask(TR_TIME, ((seconds % 86400) + 86400) % 86400); }
+void oot_tools_return(void) { tools_ask(TR_SPOT, 0); }
+
+int oot_tools_state(void) {
+    int s = __atomic_load_n(&tools_state, __ATOMIC_ACQUIRE);
+    if (s == OOT_TOOLS_GOING && __atomic_load_n(&W.state, __ATOMIC_RELAXED) == S_IDLE) {
+        __atomic_store_n(&tools_state, OOT_TOOLS_IDLE, __ATOMIC_RELEASE);
+        s = OOT_TOOLS_IDLE;
+    }
+    return s;
+}
+
+// Keeps where the hero stands now (memory reads only, any thread): 1 kept, 0 no hero in play.
+int oot_tools_remember(void) {
+    const RtLoaded *m = ldr_module(0);
+    char map[64];
+    int child = -1;
+    float p[3], yaw;
+    if (!m || !oot_place_current(map, sizeof map, &child) || !hero_pose(m->base, p, &yaw)) return 0;
+    plat_mutex_lock(&tools_lock);
+    snprintf(spot.map, sizeof spot.map, "%s", map);
+    memcpy(spot.p, p, sizeof spot.p), spot.yaw = yaw, spot.at = plat_now_ns(), spot.set = 1;
+    plat_mutex_unlock(&tools_lock);
+    rt_log("tools: the place kept: %s@%.2f,%.2f,%.2f,%.0f", map, p[0], p[1], p[2], yaw);
+    return 1;
+}
+
+// The place kept: its map's name in the game's words (the map itself when the game names it nowhere) and the minutes
+// since; 0 none kept.
+int oot_tools_kept(char *name, size_t n, int *minutes) {
+    plat_mutex_lock(&tools_lock);
+    int set = spot.set;
+    char map[64];
+    snprintf(map, sizeof map, "%s", spot.map);
+    uint64_t at = spot.at;
+    plat_mutex_unlock(&tools_lock);
+    if (!set) return 0;
+    if (!oot_place_name(map, name, n)) snprintf(name, n, "%.*s", (int)strcspn(map, "_"), map);
+    *minutes = (int)((plat_now_ns() - at) / 60000000000ull);
+    return 1;
+}
+
+// A game data flag set at once in place (oot_fps.c: the value a map's load reads, the hero's age among them; the game's
+// queued write alone came after the hero was made, and a grown-up arrived as a child), then through the game's own
+// setter, which queues the save's copy too.
+int oot_game_bool_write(uint32_t hash, int value);   // oot_fps.c
+static void set_flag(Cpu *c, uint64_t base, uint32_t hash, int value) {
+    uint64_t mgr = singleton(base, GAME_DATA_SLOT);
+    if (!mgr) return;
+    if (!oot_game_bool_write(hash, value)) rt_log("tools: the game data flag %#x was not found to write in place", hash);
+    Cpu saved = *c;
+    c->sp = (c->sp - 0x40) & ~0xfull;
+    rt_call(c, base + FN_GAME_DATA_SET_BOOL, 3, mgr, (uint64_t)(value ? 1 : 0), (uint64_t)hash);
+    *c = saved;
+}
+
+// The map in the other age: its name with that age's ending where it has one, else the same map.
+static void map_in_age(const char *map, int child, char *out, size_t n) {
+    static const char *const ends[2] = {"_Adult", "_Child"};
+    snprintf(out, n, "%s", map);
+    for (int a = 0; a < 2; a++) {
+        size_t l = strlen(map), e = strlen(ends[a]);
+        if (l > e && !strcmp(map + l - e, ends[a]) && l - e + strlen(ends[child ? 1 : 0]) < n) {
+            snprintf(out + l - e, n - (l - e), "%s", ends[child ? 1 : 0]);
+            return;
+        }
+    }
+}
+
+// tools_plan: the map (a named place where one has it, else the place list's map), the hero put at p facing yaw when
+// p; 1 ready, 0 no way to get there (no named place and no place list with the map).
+static int plan_for_map(const char *map, int child, const float *p, float yaw, const char *what) {
+    memset(&tools_plan, 0, sizeof tools_plan);
+    snprintf(tools_plan.text, sizeof tools_plan.text, "menu: %s (%s)", what, map);
+    const Place *pl = place_of_map(map, child);
+    list_load();
+    if (pl) tools_plan.named = pl;
+    else if (list_has_map(map)) snprintf(tools_plan.map, sizeof tools_plan.map, "%s", map);
+    else return 0;
+    if (p) memcpy(tools_plan.pos, p, sizeof tools_plan.pos), tools_plan.pos_set = 1, tools_plan.yaw = yaw,
+           tools_plan.yaw_set = 1;
+    return 1;
+}
+
+// The map change of tools_plan, as the plan's own request is made (oot_warp_tick): 1 taken, 0 not now, -1 not possible.
+static int tools_go(Cpu *c, uint64_t base, uint64_t now, int child) {
+    char why[200], boot[96];
+    memset(&W, 0, sizeof W);
+    W.p = &tools_plan, W.at = now, W.since = now;
+    if (tools_plan.pos_set) memcpy(W.target, tools_plan.pos, sizeof W.target), W.yaw = tools_plan.yaw;
+    if (!tools_plan.named && !tools_plan.map[0]) {   // a position in the map the hero is in
+        rt_log("tools: frame %llu: %s: the hero is put there in this map", (unsigned long long)frame_now(),
+               tools_plan.text);
+        W.state = S_PLACE;
+        return 1;
+    }
+    int r = plan_resolve(&tools_plan, child, W.map, W.start, boot, why, sizeof why) ? 1 : -1;
+    if (why[0]) rt_log("tools: %s: %s", tools_plan.text, why);
+    W.child_before = child, W.carrier = r > 0 && !boot[0];
+    if (r > 0) r = warp(c, base, tools_plan.text, W.map, W.start, W.carrier ? NULL : boot);
+    if (r > 0) W.state = S_LOADING, __atomic_add_fetch(&warps_made, 1, __ATOMIC_RELAXED), dark_request();
+    else memset(&W, 0, sizeof W);
+    return r;
+}
+
+static void tools_done(int state, const char *what) {
+    plat_mutex_lock(&tools_lock);
+    treq.kind = TR_NONE;
+    plat_mutex_unlock(&tools_lock);
+    __atomic_store_n(&tools_state, state, __ATOMIC_RELEASE);
+    if (what) rt_log("tools: %s", what);
+}
+
+// The game's thread: the menu's request, when the game is ready for it. 1 when it started a map change or a put.
+static void world_set_time(Cpu *c, uint64_t base, int seconds) {
+    uint64_t world = singleton(base, WORLD_SLOT);
+    if (!world || !g64(world + WORLD_CLOCK)) return;
+    Cpu saved = *c;
+    c->sp = (c->sp - 0x40) & ~0xfull;
+    rt_call(c, base + FN_WORLD_SET_TIME, 2, world, (uint64_t)seconds);
+    *c = saved;
+}
+
+// Whether the game holds its clock (main+0x345c020, which the clock's update asks each frame: then no time passes and
+// the time of day is the table's 06:00, 20:00 or 00:00): early in the story until a game-data bool is set, and on a
+// grown-up save's first night (first_night_fix). The game's own change of time comes to nothing then, so the Tools say
+// so rather than set story bools. Read on the game's thread every half second; -1 not known.
+#define FN_CLOCK_HELD 0x345c020
+static int clock_held = -1;
+int oot_tools_time_still(void) { return __atomic_load_n(&clock_held, __ATOMIC_RELAXED); }
+
+static int tools_tick(Cpu *c, uint64_t base, uint64_t now, int gap) {
+    static uint64_t check_at, held_next;
+    static int asked_t = -1, test_clock = -1;
+    if (test_clock < 0) {   // a test knob: the early story's hold let go in memory (not saved), for a run on an early save
+        const char *e = cfg_get("REKARINA_TOOLS_TEST_CLOCK");
+        test_clock = e && e[0] == '1';
+    }
+    if (test_clock == 1 && !gap && !busy(base, c) && hero_actor(base)) {
+        int oot_game_bool_write(uint32_t hash, int value);   // oot_fps.c
+        if (oot_game_bool_write(0x804aec99u, 1)) {
+            test_clock = 2;
+            rt_log("tools: REKARINA_TOOLS_TEST_CLOCK: the early story's clock hold let go in memory for this run");
+        }
+    }
+    if (now >= held_next && !gap && !busy(base, c) && hero_actor(base)) {
+        held_next = now + 500000000ull;
+        Cpu saved = *c;
+        c->sp = (c->sp - 0x40) & ~0xfull;
+        rt_call(c, base + FN_CLOCK_HELD, 0);
+        int held = (int)(c->x[0] & 1);
+        *c = saved;
+        if (held != __atomic_exchange_n(&clock_held, held, __ATOMIC_RELAXED) && held)
+            rt_log("tools: the game holds its clock now (the time of day cannot change)");
+    }
+    if (check_at && now >= check_at) {   // for a test run's log: where the clock went
+        int t = oot_day_seconds();
+        check_at = 0;
+        rt_log("tools: the clock reads %02d:%02d 1.5 s after it was set to %02d:%02d", t / 3600, t / 60 % 60,
+               asked_t / 3600, asked_t / 60 % 60);
+    }
+    plat_mutex_lock(&tools_lock);
+    int kind = treq.kind, arg = treq.arg;
+    uint64_t asked = treq.asked;
+    plat_mutex_unlock(&tools_lock);
+    if (!kind) return 0;
+    if (bench_wanted()) {
+        tools_done(OOT_TOOLS_FAILED, "a request of the menu while the benchmark runs: left");
+        return 0;
+    }
+    if (gap || busy(base, c) || !hero_actor(base)) {
+        if (now - asked > 15000000000ull) tools_done(OOT_TOOLS_NOT_NOW, "the menu's request waited 15 s for the game: left");
+        return 0;
+    }
+    int child = 1, r = -1;
+    game_flag(c, base, HASH_IS_CHILD, &child);
+    char map[64] = "", there[64];
+    game_text(c, base, HASH_CURRENT_MAP, map, sizeof map);
+    float p[3], yaw;
+    int have = hero_pose(base, p, &yaw);
+    switch (kind) {
+    case TR_TRAVEL: {
+        int n = __atomic_load_n(&dests_n, __ATOMIC_ACQUIRE);
+        if (arg < 0 || arg >= n) break;
+        memset(&tools_plan, 0, sizeof tools_plan);
+        tools_plan.named = &places[dests[arg].place];
+        snprintf(tools_plan.text, sizeof tools_plan.text, "menu: travel to %s", tools_plan.named->name);
+        r = tools_go(c, base, now, child);
+        break;
+    }
+    case TR_AGE: {
+        if (child == arg) {
+            tools_done(OOT_TOOLS_IDLE, NULL);
+            return 0;
+        }
+        map_in_age(map, arg, there, sizeof there);
+        if (!plan_for_map(there, arg, have ? p : NULL, yaw, "the age switched")) {
+            // a map of one age the place list does not know: the Market, where the game itself changes the age
+            const Place *m = place_named("market");
+            if (!m || !plan_for_map(m->banc[arg], arg, NULL, 0, "the age switched, at the Market")) break;
+        }
+        set_flag(c, base, HASH_IS_CHILD, arg);   // queued: the game applies it at its next update, before the map loads
+        r = tools_go(c, base, now, arg);
+        if (r <= 0) set_flag(c, base, HASH_IS_CHILD, child);
+        else rt_log("tools: the age switched to %s in %s", arg ? "child" : "grown-up", there);
+        break;
+    }
+    case TR_TIME: {
+        uint64_t world = singleton(base, WORLD_SLOT);
+        if (!world || !g64(world + WORLD_CLOCK)) break;
+        if (clock_held == 1) {
+            tools_done(OOT_TOOLS_FAILED, "the menu's time of day: the game holds its clock, left");
+            return 0;
+        }
+        // The game's own change of time alone (the one its song of the sun makes), which keeps its day and night in
+        // step. A time written into the clock, or the game data's bools the clock's hold reads, were tried and left the
+        // clock held at 06:00 for good.
+        int before = oot_day_seconds();
+        world_set_time(c, base, arg);
+        rt_log("tools: the time of day set to %02d:%02d (it was %02d:%02d)", arg / 3600, arg / 60 % 60,
+               before >= 0 ? before / 3600 : 0, before >= 0 ? before / 60 % 60 : 0);
+        check_at = now + 1500000000ull, asked_t = arg;
+        tools_done(OOT_TOOLS_IDLE, NULL);
+        return 0;
+    }
+    case TR_SPOT: {
+        plat_mutex_lock(&tools_lock);
+        int set = spot.set;
+        char kept[64];
+        snprintf(kept, sizeof kept, "%s", spot.map);
+        float sp[3] = {spot.p[0], spot.p[1], spot.p[2]}, syaw = spot.yaw;
+        plat_mutex_unlock(&tools_lock);
+        if (!set) break;
+        map_in_age(kept, child, there, sizeof there);
+        if (!strcmp(there, map)) {   // the same map: the hero put there without a load
+            memset(&tools_plan, 0, sizeof tools_plan);
+            snprintf(tools_plan.text, sizeof tools_plan.text, "menu: back to the place kept (%s)", there);
+            memcpy(tools_plan.pos, sp, sizeof sp), tools_plan.pos_set = 1, tools_plan.yaw = syaw, tools_plan.yaw_set = 1;
+        } else if (!plan_for_map(there, child, sp, syaw, "back to the place kept")) {
+            break;
+        }
+        r = tools_go(c, base, now, child);
+        break;
+    }
+    }
+    if (r > 0) {
+        tools_done(OOT_TOOLS_GOING, NULL);
+        return 1;
+    }
+    if (r < 0) {
+        tools_done(OOT_TOOLS_FAILED, NULL);
+        rt_log("tools: the menu's request (%d, %d) could not be made in %s", kind, arg, map[0] ? map : "?");
+    }
+    return 0;   // 0: not now, asked again at the next read
+}
+
 // ---- the pad read
 
 // ---- the benchmark (the launcher's Benchmark button)
@@ -1187,11 +1619,13 @@ static int32_t bench_turn(void) {
     long v = e && *e ? strtol(e, NULL, 10) : 16000;
     return (int32_t)(v < -32767 ? -32767 : v > 32767 ? 32767 : v);
 }
+double res_dynamic_mean(void);   // frame_rate.c: the dynamic scene's size since the last call
+void vk_clock_watch(int on, char *out, size_t n);   // vk_gpu_clock.c: the clocks and the power while a place counts (Linux)
 static struct {
     int state, cur;
     uint64_t since, play_since, t_start;
     int timed;   // the GPU time profile of this place asked (vk_crumbs.c vk_passtime_request)
-    struct { int tried, ok, child; char map[64]; PerfBench r; double gpu_ms, up_ms; const char *up; } at[BENCH_PLACES];
+    struct { int tried, ok, child; char map[64]; PerfBench r; double gpu_ms, up_ms, scene; const char *up; char clocks[120]; } at[BENCH_PLACES];
 } B;
 
 // A place's word in the results: the default tour's own names, else the plan's text (a tour from REKARINA_WARP_AT).
@@ -1288,9 +1722,9 @@ static void bench_write(void) {
         else snprintf(auto_path, sizeof auto_path, RT_FILE_STEM "-benchmark.txt");
         path = auto_path;
     }
-    double secs = 0, frames = 0, sum_ms = 0, low1 = 0, low01 = 0;
-    int n = 0;
-    char lines[BENCH_PLACES + 1][320];
+    double secs = 0, frames = 0, sum_ms = 0, low1 = 0, low01 = 0, slowest = 0, fastest = 0, ab[2] = {0};
+    int n = 0, nab = 0;
+    char lines[BENCH_PLACES + 1][400], held[260] = "";
     for (int i = 0; i < BENCH_PLACES; i++) {
         const char *name = bench_name(i);
         if (!B.at[i].ok) {
@@ -1307,22 +1741,54 @@ static void bench_write(void) {
             size_t l = strlen(lines[i]);
             snprintf(lines[i] + l, sizeof lines[i] - l, ", GPU %.1f ms a frame", B.at[i].gpu_ms);
         }
+        if (B.at[i].scene > 0) {   // REKARINA_DYNAMIC_SCALE
+            size_t l = strlen(lines[i]);
+            snprintf(lines[i] + l, sizeof lines[i] - l, ", the scene at %.0f %% of the picture", B.at[i].scene);
+        }
         // the upscaler's own GPU time a frame over the counted frames (its motion passes and its evaluation), which the
         // passes' profile above leaves out: DLSS's transformer models take a 3050 Laptop several times E's time
         if (B.at[i].up_ms > 0 && B.at[i].up) {
             size_t l = strlen(lines[i]);
             snprintf(lines[i] + l, sizeof lines[i] - l, ", %s %.1f ms a frame", B.at[i].up, B.at[i].up_ms);
         }
+        // what the processor's side of the frame is made of: the replay's own time, and what the game waited for it
+        if (r->replay_ms > 0) {
+            size_t l = strlen(lines[i]);
+            int k = snprintf(lines[i] + l, sizeof lines[i] - l, ", replay %.1f ms a frame", r->replay_ms);
+            if (r->copies_ms > 0 && k > 0)
+                snprintf(lines[i] + l + k, sizeof lines[i] - l - (size_t)k, ", the game's waits for its copies %.1f ms", r->copies_ms);
+        }
+        if (r->ab_ms[0] > 0 && r->ab_ms[1] > 0) {   // REKARINA_AB: a switch by turns within the place
+            size_t l = strlen(lines[i]);
+            snprintf(lines[i] + l, sizeof lines[i] - l, ", by turns off %.2f on %.2f ms", r->ab_ms[0], r->ab_ms[1]);
+            ab[0] += r->ab_ms[0], ab[1] += r->ab_ms[1], nab++;
+        }
+        size_t used = strlen(lines[i]);
+        snprintf(lines[i] + used, sizeof lines[i] - used, "%s", B.at[i].clocks);
         n++, secs += r->secs, frames += (double)r->frames;
         if (r->mean_fps > 0) sum_ms += r->frames * 1000.0 / r->mean_fps;
         low1 += r->low1_fps, low01 += r->low01_fps;
+        if (n == 1 || r->mean_fps < slowest) slowest = r->mean_fps;
+        if (n == 1 || r->mean_fps > fastest) fastest = r->mean_fps;
     }
+    // The tour lifts the game's own frame limit, but not the system's or the driver's. A handheld's two runs, made to compare
+    // a setting, both read 40 fps in every place (SteamOS's limit on a 120 Hz screen), and nothing in the file said that
+    // they could not show a difference. The places are never this alike by themselves.
+    if (n >= 3 && slowest > 0 && fastest - slowest < slowest * 0.006)
+        snprintf(held, sizeof held, "held: every place ran at %.0f fps, so a limit outside the game held the frames (the system's, the "
+                 "driver's or VSync): these numbers do not show how fast this machine is", slowest);
     // the whole: frames over time across the places; the lows as the places' average (each window's own percentile)
     if (n) snprintf(lines[BENCH_PLACES], sizeof lines[BENCH_PLACES], "all: %d of %d places, %.1f s, mean %.1f fps, "
                     "1%% low %.1f fps, 0.1%% low %.1f fps (the places' average)", n, BENCH_PLACES, secs,
                     sum_ms > 0 ? frames * 1000.0 / sum_ms : 0.0, low1 / n, low01 / n);
     else snprintf(lines[BENCH_PLACES], sizeof lines[BENCH_PLACES], "all: no place measured");
+    if (nab) {
+        size_t l = strlen(lines[BENCH_PLACES]);
+        snprintf(lines[BENCH_PLACES] + l, sizeof lines[BENCH_PLACES] - l, "; by turns: off %.2f ms, on %.2f ms a frame (%+.1f %% fps)",
+                 ab[0] / nab, ab[1] / nab, (ab[0] / ab[1] - 1) * 100);
+    }
     for (int i = 0; i <= BENCH_PLACES; i++) rt_log("benchmark: %s", lines[i]);
+    if (held[0]) rt_log("benchmark: %s", held);
     FILE *f = path ? fopen(path, "w") : NULL;
     if (!f) {
         rt_log("benchmark: could not write %s", path ? path : "(no file)");
@@ -1330,6 +1796,7 @@ static void bench_write(void) {
     }
     fprintf(f, "rekarina-benchmark 4\nbuild %s\ntook %.0f s\n", rt_port_version, (plat_now_ns() - B.t_start) / 1e9);
     for (int i = 0; i <= BENCH_PLACES; i++) fprintf(f, "%s\n", lines[i]);
+    if (held[0]) fprintf(f, "%s\n", held);
     char *info = malloc(16384);
     if (info && sysinfo_text(info, 16384) > 0) fprintf(f, "\n%s", info);   // OS, CPU, RAM, GPU, settings in effect
     free(info);
@@ -1338,6 +1805,7 @@ static void bench_write(void) {
 
 // 1 while a benchmark tour runs in this process (ui/menu.cpp: its row stops it)
 int oot_bench_running(void) { return __atomic_load_n(&bench_on, __ATOMIC_RELAXED) && B.state != B_DONE; }
+int oot_bench_counting(void) { return __atomic_load_n(&bench_on, __ATOMIC_RELAXED) && B.state == B_WINDOW; }   // prof_linux.c: a place's 20 s run
 
 // The menu's "Stop the benchmark" (any thread): the tour's next tick ends it without results (bench_tick).
 static int bench_stop_asked;
@@ -1358,7 +1826,7 @@ static int bench_tick(Cpu *c, uint64_t base, uint64_t now) {
     if (B.state != B_DONE && __atomic_load_n(&bench_stop_asked, __ATOMIC_RELAXED)) {
         // stopped from the menu: no results, and the game starts again for play (the line already left rekarina.ini)
         // or closes (a .bat's variable, which would run the tour again at a restart); the saves stay held to the end
-        if (B.state == B_WINDOW) perf_bench_end();
+        if (B.state == B_WINDOW) perf_bench_end(), vk_clock_watch(0, NULL, 0);
         __atomic_store_n(&inject_rstick[0], 0, __ATOMIC_RELAXED);
         B.state = B_DONE;
         int again = __atomic_load_n(&bench_from_ini, __ATOMIC_RELAXED);
@@ -1404,6 +1872,8 @@ static int bench_tick(Cpu *c, uint64_t base, uint64_t now) {
         B.at[B.cur].child = 1;
         game_flag(c, base, HASH_IS_CHILD, &B.at[B.cur].child);
         perf_bench_begin();
+        vk_clock_watch(1, NULL, 0);
+        res_dynamic_mean();
         vk_dlaa_bench_ms(NULL);   // the upscaler's time from here (none in base mode)
         // the camera turns at a steady pace while the place counts (version 3 of the file; version 2 held a stick too
         // gentle to start the camera, so its views stood still as in version 1): standing still with one
@@ -1417,7 +1887,9 @@ static int bench_tick(Cpu *c, uint64_t base, uint64_t now) {
     case B_WINDOW:
         if (now - B.since < BENCH_WINDOW_NS) return 1;
         perf_bench_end();
+        vk_clock_watch(0, B.at[B.cur].clocks, sizeof B.at[B.cur].clocks);
         B.at[B.cur].up_ms = vk_dlaa_bench_ms(&B.at[B.cur].up);
+        B.at[B.cur].scene = res_dynamic_mean();
         __atomic_store_n(&inject_rstick[0], 0, __ATOMIC_RELAXED);
         B.state = B_RESULT, B.since = now;
         return 1;
@@ -1461,6 +1933,8 @@ void oot_warp_tick(Cpu *c) {
     oot_sunfit_probe(base);
     void oot_title_skip_tick(Cpu *c, uint64_t base);   // Skip title screen: the save list's pick (oot_title_skip.c)
     oot_title_skip_tick(c, base);
+    void oot_freecam_tick(Cpu *c);   // the end of the free camera's flight (oot_freecam.c)
+    oot_freecam_tick(c);
     if (plan_n < 0) plan_parse();
     place_watch(c, base, now);
     if (now_seen_ns) {   // (once a hero was seen: the game data is there) whether the game loads a map now, ten looks a second
@@ -1473,6 +1947,7 @@ void oot_warp_tick(Cpu *c) {
         }
     }
     if (W.state != S_IDLE) {
+        if (W.state == S_LOADING) dark_place_up();
         static uint64_t next_look;   // the state's checks read the game a few dozen times: twenty times a second is enough
         if (now < next_look) return;
         next_look = now + 50000000ull;
@@ -1480,6 +1955,7 @@ void oot_warp_tick(Cpu *c) {
         if (W.state == S_IDLE) gap_until = now + 8000000000ull;   // the game needs a few seconds between two changes
         return;
     }
+    if (tools_tick(c, base, now, now < gap_until)) return;
     if (bench_wanted() && bench_tick(c, base, now)) return;
     if (plan_next >= plan_n || (double)(now - t0) / 1e9 < plan[plan_next].at || now < retry_at || now < gap_until) return;
     const Plan *p = &plan[plan_next];
@@ -1515,6 +1991,7 @@ void oot_warp_tick(Cpu *c) {
     } else {
         __atomic_add_fetch(&warps_made, 1, __ATOMIC_RELAXED);
         W.state = S_LOADING;
+        dark_request();
         if (bench_wanted() && plan_next < BENCH_PLACES) B.state = B_LOADING, B.cur = plan_next, B.at[plan_next].tried = 1;
         if (p->pos_set) {
             const ListPoint *q = list_find(W.map, W.start);

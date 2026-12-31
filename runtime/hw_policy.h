@@ -41,15 +41,18 @@ typedef struct HwPolicy {
     uint8_t intel_legacy;            // Intel at Vulkan 1.3.215 or older (UHD 630, Ice Lake)
     uint8_t rtx;                     // an NVIDIA RTX card (DLSS)
     uint8_t rtx_fg;                  // an RTX 40 / 50 / Ada / RTX PRO card (DLSS frame generation)
+    uint8_t rtx_40plus;              // an RTX 40 / 50 / Ada / RTX PRO card: the DLSS 5 row without its file
     // device creation (vk_device.c, vk_caps.c, vk_sync.c)
     uint8_t gpl;                     // graphics pipeline libraries (REKARINA_GPL)
     uint8_t coop_khr_allowed;        // VK_KHR_cooperative_matrix may be taken (REKARINA_COOP_MATRIX=khr)
     uint8_t fsr4_exts;               // FSR 4's device extensions asked for (REKARINA_FSR4_EXTS)
-    uint8_t feedback_layout;         // feedback loops through the layout extension (REKARINA_FEEDBACK=layout)
+    uint8_t feedback_layout;         // what a draw reads while it writes it is garbage otherwise: feedback loops through the layout
+                                     // extension (TotK), through copies of the targets (OoT, vk_exec_draw.c copies_take)
     uint8_t nonuniform;              // NonUniform on sampled-image indices (REKARINA_NONUNIFORM)
     uint8_t mesh_whole;              // mesh shaders store whole index vectors (REKARINA_MESH_INDICES)
     uint8_t gather_bias;             // sub-texel bits gather coordinates are biased by (REKARINA_GATHER_BIAS)
     uint8_t async_compute;           // the game's compute queue on a queue of its own
+    uint8_t keep_l2;                 // barriers leave the card's L2 cache as it is (REKARINA_KEEP_L2, vk_rec.c)
     // pipelines (vk_pipeline.c)
     uint8_t dyn_vertex;              // dynamic vertex input (REKARINA_VK_DYN_VERTEX)
     uint8_t dyn_a2c;                 // dynamic alpha to coverage (REKARINA_VK_DYN_A2C)

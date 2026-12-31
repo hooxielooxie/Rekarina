@@ -1,7 +1,8 @@
 # Handheld settings: how they were chosen
 
-The game recognises a Steam Deck (from the variable Steam sets, or the firmware's product names Jupiter and Galileo) and
-the Windows handhelds ROG Ally, ROG Xbox Ally, Legion Go and MSI Claw (from the BIOS's product name). It then uses a
+The game recognises a Steam Deck (by the firmware's product names Jupiter and Galileo) and the handhelds ROG Ally, ROG
+Xbox Ally, Legion Go and MSI Claw (by the firmware's names too). Steam sets `SteamDeck=1` on every handheld with SteamOS,
+so on one of another maker it only says that SteamOS runs there. The game then uses a
 device profile for every setting `rekarina.ini` doesn't set (`runtime/cfg.c`). A key in `rekarina.ini` or in the menu
 wins over the profile. `device_profile = desktop` turns the profile off; `deck` or `handheld` tries one on another PC.
 
@@ -23,6 +24,16 @@ hang the graphics chip.
 
 The benchmark of 2.0.12-rc.29 on a Deck gave 50 fps on average with a 1 % low of 36. The processor holds the frame there,
 not the graphics chip (12 to 15 ms a frame).
+
+## Other handhelds with SteamOS
+
+A Legion Go S had the Steam Deck's profile whole until 2.0.12-rc.32, and with it a 1280x800 picture on its 1920x1200
+screen. It now gets a picture of 1080 lines in the screen's own shape, the 3D scene at two thirds of the game's handheld
+size scaled up by FSR 1, a 60 fps limit and textures by the memory it has. What takes work off the processor stays as on
+the Deck: `replay_async`, `replay_threads = 3`, `mesh_emulate`, `pool_end`, `plain_scaler` and `memory = mirror`.
+
+A tester's Legion Go S (Ryzen Z2 Go) with a scene of the same 540 lines took 13 to 16 ms of GPU time a frame and held its
+40 fps limit in all five places of the benchmark (2.0.12-rc.30). What it does without a limit isn't measured yet.
 
 ## Windows handhelds
 

@@ -180,7 +180,7 @@ def cold_flags_of(flags):
         if f == '-mllvm' and i + 1 < len(flags) and flags[i + 1] == PGO_NAMES[1]:
             i += 2
             continue
-        if not (f.startswith('-fprofile-use') or f.startswith('-Wno-profile-instr') or f == '-Wno-backend-plugin'):
+        if not (f.startswith('-fprofile-use') or f.startswith('-Wno-profile-instr') or f in ('-Wno-backend-plugin', SPLIT)):
             out.append(f'-{COLD_LEVEL}' if f in ('-O1', '-O2') else f)
         i += 1
     return out
@@ -190,7 +190,31 @@ def cold_flags_of(flags):
 # hot/cold layout work at. A static function's profile name carries its source path by default; the base name alone
 # keeps the names equal between the training build and a build from another tree (a worktree, an install).
 PGO_NAMES = ['-mllvm', '-static-func-full-module-prefix=false']
+SPLIT = '-fsplit-machine-functions'
 PGO_INPUT = None   # the .profdata of --pgo FILE: every compile depends on it, so a new profile rebuilds them
+# The runtime's own, <name>-rt.profdata beside it when there is one. A function whose code changed since the training is
+# compiled without a profile, and the runtime changes with every release where the game's own code does not: by
+# 2.0.12-rc.40 104 functions had lost theirs, the draw recording's busiest among them. So the runtime is trained again
+# alone, and only its objects depend on this file: a new one costs a player the runtime's compile, not the whole game's.
+PGO_RT_INPUT = None
+
+
+# Windows has no such option in the compiler: tools/coff_split.py stands before it for the chunks compiled with the profile.
+# COFF_SPLIT goes up when the objects it writes change, so that they are made again. REKARINA_COFF_SPLIT=0: without it.
+COFF_SPLIT = 2
+
+
+def coff_splitter():
+    """What stands before the compiler's call for a chunk whose rare blocks are split off on Windows, '' where none are."""
+    if not WIN or not PGO_INPUT or os.environ.get('REKARINA_COFF_SPLIT') == '0' or os.environ.get('REKARINA_PGO_RUNTIME_ONLY') == '1':
+        return ''
+    return f'{cmd_arg(Path(sys.executable).as_posix())} -I {cmd_path(ROOT / "tools" / "coff_split.py")}'
+
+
+def runtime_profile(pgo):
+    """The profile the runtime is compiled with, given the whole game's."""
+    own = Path(pgo).with_name(Path(pgo).stem + '-rt.profdata')
+    return own if own.is_file() else Path(pgo)
 
 
 def set_lto(cpu):
@@ -206,7 +230,7 @@ def set_pgo(pgo, out):
     """--pgo gen: instrument the generated code and the runtime; rekarina.exe adds its counts to
     out/pgo/default_<id>.profraw every minute and at exit (runtime/platform win32.c), across runs. --pgo FILE: compile
     with that merged profile (tools/pgo.py merge). Functions the profile never saw run are optimised for size."""
-    global PGO_INPUT
+    global PGO_INPUT, PGO_RT_INPUT
     # REKARINA_PGO_RUNTIME_ONLY=1: only the host runtime takes the profile; the generated code keeps its flags and objects
     rt_only = os.environ.get('REKARINA_PGO_RUNTIME_ONLY') == '1'
     if not rt_only:
@@ -224,9 +248,21 @@ def set_pgo(pgo, out):
         # since the training, which then compile without a profile
         flags = [f'-fprofile-use={cmd_path(PGO_INPUT)}', '-Wno-profile-instr-unprofiled',
                  '-Wno-profile-instr-out-of-date', '-Wno-backend-plugin']
+        PGO_RT_INPUT = runtime_profile(PGO_INPUT)
+        rt_flags = [f'-fprofile-use={cmd_path(PGO_RT_INPUT)}', *flags[1:]]
+        if not WIN:
+            # Rarely run blocks go to a section of their own (the profile says which; ELF only): on a Steam Deck every
+            # thread waited for its code more than for anything but memory, about 10 lines from beyond the 512 KiB L2 in
+            # 1000 instructions (2.0.12-rc.42). The runtime, on that Deck's driver in WSL, eight runs in two ABBA quartets on
+            # a busy PC: +7.3 and +6.9 % frames. The game's own code: its hot functions shrink from 25 to 10 MiB, and by the
+            # processor's counters (n g g n, a Ryzen 7 9700X) its threads run 0.577 and 0.577 instructions a cycle without
+            # and 0.600 and 0.622 with it, the lines of code fetched from beyond the L2 10.2 and 9.3 in 1000 instructions.
+            rt_flags.append(SPLIT)
+            LINK_FLAGS.append(SPLIT)   # with ThinLTO the runtime is compiled at the link
+            flags.append(SPLIT)
     if not rt_only:
         GEN_FLAGS.extend(flags + PGO_NAMES)
-    RT_FLAGS.extend(flags + PGO_NAMES)
+    RT_FLAGS.extend((flags if pgo == 'gen' else rt_flags) + PGO_NAMES)
 if WIN:
     # _WIN32_WINNT: Windows 10, the port's minimum. MSYS2's headers default to it, llvm-mingw's (the release toolchain)
     # to Windows 7, which hides the per-monitor DPI functions gfx_window_win.c and dpi_probe_win.c call.
@@ -419,10 +455,10 @@ RUNTIME = ROOT / 'runtime'   # --runtime: a copy of runtime/ lets a task build w
 
 def other_os(name):
     """A runtime file for another OS: Win32 ones (*_win.*, platform/win32.c, rekarina.rc) off Windows, the SDL window's
-    (*_sdl.*) and platform/linux.c on Windows."""
+    (*_sdl.*), *_linux.* and platform/linux.c on Windows."""
     stem = name.rsplit('.', 1)[0]
     if WIN:
-        return stem.endswith('_sdl') or name == 'linux.c'
+        return stem.endswith(('_sdl', '_linux')) or name == 'linux.c'
     return stem.endswith('_win') or name in ('win32.c', 'rekarina.rc')
 
 
@@ -518,6 +554,7 @@ def ninja_file(gen, out, mods, pool_depth, skip=(), prebuilt=False, runtime_lib=
         'ninja_required_version = 1.10',
         f'builddir = {ninja_path(out)}',
         f'cc = {cache}{cmd_arg(CLANG.as_posix())}',
+        'gencc = $cc',
         f'genflags = {" ".join(GEN_FLAGS)} {inc}',
         f'rtflags = {" ".join(RT_FLAGS)} {rt_inc}',
         f'ldflags = {" ".join(LINK_FLAGS)}',
@@ -530,7 +567,7 @@ def ninja_file(gen, out, mods, pool_depth, skip=(), prebuilt=False, runtime_lib=
         f'  depth = {max(1, giant_depth)}',
         '',
         'rule cc_gen',
-        '  command = $cc $genflags -MD -MF $out.d -c $in -o $out',
+        '  command = $gencc $genflags -MD -MF $out.d -c $in -o $out',
         '  deps = gcc',
         '  depfile = $out.d',
         '  description = CC $in',
@@ -586,6 +623,9 @@ def ninja_file(gen, out, mods, pool_depth, skip=(), prebuilt=False, runtime_lib=
                 base = hot_flags if hot else cold_flags if cold else split_flags if never else ' '.join(GEN_FLAGS) + ' ' + inc
                 if hot or cold or never:   # REKARINA_HOT_OBJS, REKARINA_COLD_OBJS, the cold chunks
                     el.append(f'  genflags = {base}')
+                splitter = coff_splitter() if not never and not cache else ''
+                if splitter:
+                    el.append(f'  gencc = {splitter} $cc')
                 giant_x = ' ' + ' '.join(GIANT_EXTRA) if GIANT_EXTRA and f in giants else ''
                 if giant_x:   # REKARINA_FAST_COMPILE: a giant chunk without the machine LICM pass
                     base = giant_capture(base)
@@ -593,7 +633,7 @@ def ninja_file(gen, out, mods, pool_depth, skip=(), prebuilt=False, runtime_lib=
                 el.append('  pool = gen_giant' if f in giants else '  pool = gen')
                 gen_lines[f] = el
                 flags = base + giant_x
-                edges[o] = (f'{cache}{cmd_arg(CLANG.as_posix())} {flags}',
+                edges[o] = (f'{f"coff_split {COFF_SPLIT} " if splitter else ""}{cache}{cmd_arg(CLANG.as_posix())} {flags}',
                             [f] + ([gen_pgo] if gen_pgo and not never else []))
             objs[mod].append(o)
     if n_split:
@@ -618,9 +658,10 @@ def ninja_file(gen, out, mods, pool_depth, skip=(), prebuilt=False, runtime_lib=
             lines.append(f'build {ninja_path(o)}: rc {ninja_path(src)} | ' + ' '.join(ninja_path(e) for e in embeds))
             edges[o] = (f'{WINDRES.as_posix()} {" ".join(f for f in RT_FLAGS if f.startswith("-DGAME_"))}', [src] + embeds)
         else:
-            lines.append(f'build {ninja_path(o)}: cc_rt {ninja_path(src)}{pgo_dep}')
+            rt_dep = f' | {ninja_path(PGO_RT_INPUT)}' if PGO_RT_INPUT else ''
+            lines.append(f'build {ninja_path(o)}: cc_rt {ninja_path(src)}{rt_dep}')
             edges[o] = (f'{cache}{cmd_arg(CLANG.as_posix())} {" ".join(RT_FLAGS)} {rt_inc}',
-                        [src] + ([PGO_INPUT] if PGO_INPUT else []))
+                        [src] + ([PGO_RT_INPUT] if PGO_RT_INPUT else []))
         rt.append(o)
     objs['runtime'] = rt
     every = [o for v in objs.values() for o in v]
@@ -1442,7 +1483,8 @@ def main():
     dlls = SDL3_DLLS
     suffix = '.exe' if WIN else ''
     if args.toolchain:
-        TOOLCHAIN_BIN = (args.toolchain / 'bin').resolve()
+        # Linux: the setup hands a link whose path stays while what it leads to moves (installer/oot.py toolchain_link)
+        TOOLCHAIN_BIN = (args.toolchain / 'bin').resolve() if WIN else Path(os.path.abspath(args.toolchain / 'bin'))
         CLANG = TOOLCHAIN_BIN / f'clang{suffix}'
         AR = TOOLCHAIN_BIN / f'llvm-ar{suffix}'
         WINDRES = TOOLCHAIN_BIN / 'llvm-windres.exe'
@@ -1457,8 +1499,12 @@ def main():
     if args.version == 'oot' and not WIN:   # OoT's movies are AV1 (runtime/ns2_codec.c): dav1d, static from a release's deps
         LINK_LIBS.insert(LINK_LIBS.index('-l:libstdc++.a'), '-l:libdav1d.a' if DEPS else '-ldav1d')
     if args.sysroot and not WIN:
-        # Every compile and the link: the game then needs no newer glibc than the sysroot's (the Steam Runtime's)
-        sysroot = ['--target=x86_64-linux-gnu', f'--sysroot={cmd_path(args.sysroot.resolve())}']
+        # Every compile and the link: the game then needs no newer glibc than the sysroot's (the Steam Runtime's).
+        # -no-canonical-prefixes: the compiler names its own headers by the path it was called with. The setup calls it by a
+        # link whose path stays (installer/oot.py toolchain_link); it looked through the link otherwise, wrote the running
+        # AppImage's mount into every object's list of headers, and at the next update, in another mount, none of them was
+        # there and all of the game was compiled again.
+        sysroot = ['--target=x86_64-linux-gnu', f'--sysroot={cmd_path(args.sysroot.resolve())}', '-no-canonical-prefixes']
         GEN_FLAGS[:0] = sysroot
         RT_FLAGS[:0] = sysroot
         LINK_FLAGS[:0] = sysroot

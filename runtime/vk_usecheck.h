@@ -17,6 +17,13 @@ enum {
 // A command recorded into cb names image (or, through one of its views, view); site: the code that recorded it.
 void vk_uc_note(VkCommandBuffer cb, uint64_t image, int op, const void *site);
 void vk_uc_note_view(VkCommandBuffer cb, uint64_t view, int op, const void *site);
+// The frame's end beside the next frame (vk_sync.c "What a tail reads and writes"): the same hooks, while vk_tail_watch is
+// not 0; and the views made and destroyed, while vk_tail_views is.
+extern int vk_tail_watch, vk_tail_views;
+void vk_tail_image(VkCommandBuffer cb, uint64_t image, int op);
+void vk_tail_view(VkCommandBuffer cb, uint64_t view, int op);
+void vk_tail_view_born(uint64_t view, uint64_t image);
+void vk_tail_view_gone(uint64_t view);
 // The deferral took the image (vk_memory.c defer): its stamp, for the report.
 void vk_uc_deferred(uint64_t image, uint64_t tl, uint64_t seq, const void *site);
 // An image the runtime gets without making it (a swapchain's, gfx_present.c): a new image under its handle. The driver

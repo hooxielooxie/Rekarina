@@ -508,6 +508,20 @@ def build_entry(out):
     (out / '.DirIcon').symlink_to('totk-setup.png')
 
 
+def settle_times(out):
+    """One old time for all that a player's setup compiles from. A file copied for this release carries today's, and Ninja
+    took the game's whole code for older than its profile after every update. What a release did change is found by content
+    (tools/build_game.py, INPUTS)."""
+    then = 1767225600   # 2026-01-01
+    n = 0
+    for top in ('runtime', 'data', 'llvm'):
+        for p in (out / top).rglob('*'):
+            if p.is_file() and not p.is_symlink():
+                os.utime(p, (then, then))
+                n += 1
+    print(f'settle_times: {n} files')
+
+
 def write_appimage(out, path):
     # The folders a setup run leaves in the setup folder (its temp folder holds generated game code, which the content
     # check of tools/make_rekarina_release.py leaves alone because a player's own copy keeps them): never packed.
@@ -515,6 +529,7 @@ def write_appimage(out, path):
     if leftovers:
         sys.exit(f'write_appimage: {out} holds {", ".join(leftovers)} from running the setup there: remove it before packing '
                  '(it can hold files derived from the game)')
+    settle_times(out)
     tool = mr.fetch('appimagetool')
     tool.chmod(0o755)
     runtime = mr.fetch('appimage-runtime')

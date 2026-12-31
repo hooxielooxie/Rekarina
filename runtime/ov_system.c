@@ -40,16 +40,23 @@ static void need(int ok, const char *what) {
 static const char *caller(Cpu *c, char *buf, int n) { return ldr_describe(c->x[30] - 4, buf, n); }
 
 // ==== nn::oe (services.c)
-// REKARINA_OPERATION_MODE, read once: 1 handheld (OperationMode 0, PerformanceMode Normal 0), 0 docked (1, Boost 1).
+// REKARINA_OPERATION_MODE: 1 handheld (OperationMode 0, PerformanceMode Normal 0), 0 docked (1, Boost 1). Live: a
+// change posts the console's own messages (oe_mode_live), as putting it in the dock or taking it out does. What the
+// presents, the upscaler and the controllers go by (ov_handheld) is the mode the game was last told, so they change
+// when the game asks after a message, not in the middle of the frames it still draws in the old one.
+static volatile int32_t mode_told = -1, mode_wanted = -1;
+static int mode_setting(void) {
+    const char *e = cfg_value("REKARINA_OPERATION_MODE");
+    if (!strcmp(e, "docked")) return 0;
+    if (strcmp(e, "handheld")) rt_fatal("REKARINA_OPERATION_MODE must be docked or handheld, not '%s'", e);
+    return 1;
+}
 int ov_handheld(void) {
-    static volatile int32_t v = -1;
-    int32_t h = v;
+    int32_t h = mode_told;
     if (h < 0) {
-        const char *e = cfg_value("REKARINA_OPERATION_MODE");
-        if (!strcmp(e, "docked")) h = 0;
-        else if (!strcmp(e, "handheld")) h = 1;
-        else rt_fatal("REKARINA_OPERATION_MODE must be docked or handheld, not '%s'", e);
-        if (plat_cas32(&v, h, -1) == -1)
+        h = mode_setting();
+        plat_cas32(&mode_wanted, h, -1);
+        if (plat_cas32(&mode_told, h, -1) == -1)
             rt_log("oe: operation mode reported to the game: %s", h ? "handheld (performance normal)"
                                                                   : "docked (performance boost)");
     }
@@ -139,8 +146,17 @@ static void ov_cpu_boost(Cpu *c) {
     if (mode < 0 || mode > 2) rt_fatal("nn::oe::SetCpuBoostMode: unknown mode %lld", (long long)mode);
 }
 
-static void ov_operation_mode(Cpu *c) { ret_x(c, ov_handheld() ? 0 : 1); }
-static void ov_performance_mode(Cpu *c) { ret_x(c, ov_handheld() ? 0 : 1); }
+static int mode_tell(void) {   // the game asks: it hears the setting's mode, and the host goes by it from here on
+    int h = ov_handheld();
+    int32_t w = mode_wanted;
+    if (w >= 0 && w != h) {
+        plat_xchg32(&mode_told, h = w);
+        rt_log("oe: the game asked for the console mode after the change: %s", h ? "handheld" : "docked");
+    }
+    return h;
+}
+static void ov_operation_mode(Cpu *c) { ret_x(c, mode_tell() ? 0 : 1); }
+static void ov_performance_mode(Cpu *c) { ret_x(c, mode_tell() ? 0 : 1); }
 
 // void SetFocusHandlingMode(FocusHandlingMode mode): the nnMain checkpoint of --boot
 static volatile int32_t focus_mode;
@@ -193,6 +209,18 @@ void oe_push_message(uint32_t message) {
         plat_cond_broadcast(&message_cv);
     }
     plat_mutex_unlock(&lock);
+}
+
+// The menu changed the settings (frame_rate.c frame_limit_live, once per change): another console mode goes to the game
+// as the console sends it, to a game that listens for either message.
+void oe_mode_live(void) {
+    if (mode_told < 0) return;   // nobody asked yet: the first question reads the setting
+    int32_t h = mode_setting();
+    if (plat_xchg32(&mode_wanted, h) == h) return;
+    rt_log("oe: console mode changed to %s: the game is told (operation messages %s, performance messages %s)",
+           h ? "handheld" : "docked", notify_operation ? "on" : "off", notify_performance ? "on" : "off");
+    if (notify_operation) oe_push_message(OE_MSG_OPERATION_MODE_CHANGED);
+    if (notify_performance) oe_push_message(OE_MSG_PERFORMANCE_MODE_CHANGED);
 }
 
 // void GetExpectedVolumeBalance(float *left, float *right)
@@ -487,6 +515,83 @@ static void make_dirs(const char *dir) {
     if (!plat_dir_exists(dir)) rt_fatal("account: cannot create %s", dir);
 }
 
+// ---- the save folder a profile already holds (load_uid)
+// The save is <profile>/save/<uid>, named after account.uid (fs_host.c storage_init). Without that file a new random
+// account was made and the game showed an empty save while the player's save sat beside it under the old name; the same
+// when a save folder was copied in from another game folder after the game had made its own account (a player after
+// an update, RecompLauncher 2026-12-16). A save folder that holds files is taken instead: with no account.uid, the one
+// written last; with one whose folder is missing or empty, the one other folder that holds files, while nothing of a
+// commit waits in save-tx and the launcher's playthroughs (installer/saves.py, playthrough.json) are not in use.
+typedef struct { const char *dir; Uid best; int64_t best_t; int n_full; } SaveScan;
+
+static int hex_uid(const char *s, Uid *u) {   // "<hi 16 hex><lo 16 hex>" -> u
+    if (strlen(s) != 32) return 0;
+    uint64_t v[2] = {0, 0};
+    for (int i = 0; i < 32; i++) {
+        int c = tolower((unsigned char)s[i]), d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+        if (d < 0) return 0;
+        v[i / 16] = v[i / 16] << 4 | (uint64_t)d;
+    }
+    u->hi = v[0], u->lo = v[1];
+    return u->lo || u->hi;
+}
+
+static int any_entry(const char *name, int kind, uint64_t size, void *ctx) {
+    (void)name, (void)kind, (void)size;
+    *(int *)ctx = 1;
+    return 0;
+}
+
+static int not_work(const char *name, int kind, uint64_t size, void *ctx) {   // an entry of save-tx besides work
+    (void)kind, (void)size;
+    if (strcmp(name, "work")) {
+        *(int *)ctx = 1;
+        return 0;
+    }
+    return 1;
+}
+
+static int dir_has_entries(const char *dir) {
+    int any = 0;
+    plat_fs_list(dir, any_entry, &any);
+    return any;
+}
+
+static int save_scan_one(const char *name, int kind, uint64_t size, void *ctx) {
+    (void)size;
+    SaveScan *s = ctx;
+    Uid u;
+    char p[1200];
+    if (kind != PLAT_FS_DIR || !hex_uid(name, &u)) return 1;
+    snprintf(p, sizeof p, "%s/%s", s->dir, name);
+    if (!dir_has_entries(p)) return 1;
+    int64_t created = 0, written = 0;
+    plat_file_times(p, &created, &written);
+    if (!s->n_full++ || written > s->best_t) s->best = u, s->best_t = written;
+    return 1;
+}
+
+static int save_folder_to_adopt(const char *profile, const Uid *own, Uid *out) {
+    char save[1100], p[1200];
+    snprintf(save, sizeof save, "%s/save", profile);
+    if (own) {
+        snprintf(p, sizeof p, "%s/%016llx%016llx", save, (unsigned long long)own->hi, (unsigned long long)own->lo);
+        if (dir_has_entries(p)) return 0;   // the account's own save is there
+        snprintf(p, sizeof p, "%s/playthrough.json", profile);
+        if (plat_file_exists(p)) return 0;
+        snprintf(p, sizeof p, "%s/save-tx", profile);   // only the last run's working copy may be there
+        int other = 0;
+        plat_fs_list(p, not_work, &other);
+        if (other) return 0;   // a commit waits there: fs_host.c save_recover brings it in
+    }
+    SaveScan s = {save, {0, 0}, 0, 0};
+    plat_fs_list(save, save_scan_one, &s);
+    if (!s.n_full || (own && s.n_full != 1)) return 0;
+    if (own && s.best.lo == own->lo && s.best.hi == own->hi) return 0;
+    *out = s.best;
+    return 1;
+}
+
 // Holding account_lock.
 static void load_uid(void) {
     if (local.lo || local.hi) return;
@@ -495,11 +600,18 @@ static void load_uid(void) {
     make_dirs(dir);
     need(snprintf(path, sizeof path, "%s/account.uid", dir) < (int)sizeof path, "account: path too long");
     int64_t size = plat_file_size(path);
+    Uid found;
     if (size <= 0) {
-        do need(plat_random(&local, sizeof local), "account: random uid");
-        while (!local.lo && !local.hi);
+        if (save_folder_to_adopt(dir, NULL, &found)) {
+            local = found;
+            rt_log("account: no account.uid; the save folder %016llx%016llx already there is this profile's",
+                   (unsigned long long)local.hi, (unsigned long long)local.lo);
+        } else {
+            do need(plat_random(&local, sizeof local), "account: random uid");
+            while (!local.lo && !local.hi);
+            rt_log("account: new local account in %s", path);
+        }
         need(plat_file_write_atomic(path, &local, sizeof local), "account: persist the local account identity");
-        rt_log("account: new local account in %s", path);
     } else {
         uint64_t got = 0;
         uint8_t *b = plat_file_read(path, &got);
@@ -507,6 +619,17 @@ static void load_uid(void) {
         free(b);
         if (got != sizeof local || (!local.lo && !local.hi))
             rt_fatal("account: %s is not a local account identity (16 bytes)", path);
+        if (save_folder_to_adopt(dir, &local, &found)) {
+            char old[1120];
+            snprintf(old, sizeof old, "%s.before", path);
+            plat_file_write_atomic(old, &local, sizeof local);   // the account it had, beside it
+            rt_log("account: the save folder of account %016llx%016llx is empty and %016llx%016llx holds a save: that "
+                   "one is played (the old account is kept in account.uid.before)",
+                   (unsigned long long)local.hi, (unsigned long long)local.lo, (unsigned long long)found.hi,
+                   (unsigned long long)found.lo);
+            local = found;
+            need(plat_file_write_atomic(path, &local, sizeof local), "account: persist the local account identity");
+        }
     }
 }
 

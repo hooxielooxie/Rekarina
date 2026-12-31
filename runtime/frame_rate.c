@@ -26,6 +26,10 @@
 // present late by less than a period keeps the pacer's phase (nvn_api_obj.c, pace), so the next display interval is
 // shorter than the period. No limit makes the game run slower than the clock.
 //
+// OoT is another program with another physics build and takes far shorter steps: forced steps of 1/480 and 1/1000 s
+// (REKARINA_STEP_TEST_HZ) play all places of the benchmark. Its floor and its highest limit are 1/1000 s, which is
+// what "no limit" means there: a frame of the game takes longer than that on any PC.
+//
 // The sample is the display time the pacer gives each present (nvnQueuePresentTexture), so the step follows the
 // frames as shown, pacing waits included. With the step on, the pacer ignores the game's interval and holds a frame
 // only to the frame limit (nvn_api_obj.c present_period): the controller's 2 or 3 vsyncs would only add latency. The
@@ -68,10 +72,16 @@
 static double STEP_MAX_S = STEP_MAX_DEFAULT;   // longest step; a longer frame slows the game down
 #define STEP_RESET_S 0.25          // a gap this long (loading, a debugger) restarts the average
 #define STEP_FIRST_S (1.0 / 60.0)
-#define STEP_MIN_S (1.0 / 240.0)   // shortest step; a shorter one makes the game's physics run out of memory
+#ifdef GAME_OOT
+#define LIMIT_MAX_HZ 1000          // the most frames a second any limit gives: 1 / the shortest step the game takes
+#else
+#define LIMIT_MAX_HZ 240           // a shorter step makes the game's physics run out of memory
+#endif
+#define STEP_MIN_S (1.0 / LIMIT_MAX_HZ)   // shortest step
 
 static _Atomic uint64_t *step_word;   // patch page +0: ratio (low float), seconds (high float)
 static double step_now = STEP_FIRST_S;   // the step the patch page holds: what the game steps each frame
+static double step_test;   // REKARINA_STEP_TEST_HZ=<rate>: in play the steps are around 1/rate s, for what a rate this PC cannot reach does
 static _Atomic uint32_t *step_interval;   // patch page +8: seconds * 60 (patches-v143.txt realtime)
 static uint64_t last_ns;
 static double samples[STEP_SAMPLES];
@@ -104,6 +114,10 @@ void frame_step_init(void) {
         const char *e = cfg_get("REKARINA_STEP_MAX_FPS");
         if (e && atoi(e) > 0) STEP_MAX_S = 1.0 / atoi(e), rt_log("frame rate: longest step 1/%d s (REKARINA_STEP_MAX_FPS)", atoi(e));
     }
+    {
+        const char *e = cfg_get("REKARINA_STEP_TEST_HZ");
+        if (e && atoi(e) > 0) step_test = 1.0 / atoi(e), rt_log("frame rate: in play the steps are around 1/%d s, whatever the frames take (REKARINA_STEP_TEST_HZ)", atoi(e));
+    }
     if (rt_patch_enabled(realtime)) {
         step_word = (_Atomic uint64_t *)rt_patch_page();
         step_interval = (_Atomic uint32_t *)((uint8_t *)rt_patch_page() + 8);
@@ -120,15 +134,14 @@ void frame_step_init(void) {
 int frame_step_realtime(void) { return step_word != NULL; }
 double frame_step_now(void) { return step_now; }   // DEBUG-PACELOG: the step the patch page holds
 
-// The frame limit (menu, REKARINA_FPS_LIMIT, live): 30, 60, 90, 120, 144, any whole rate from 30 to 240, or display (the
-// refresh rate of the window's monitor, at most 240). A higher number gives 240, the rate of the shortest step the
-// game survives (STEP_MIN_S). Unset, the older REKARINA_FPS60=0 still means 30. A limit of 30 switches the set
+// The frame limit (menu, REKARINA_FPS_LIMIT, live): any whole rate from 30 up, none (no limit), display (the refresh rate
+// of the window's monitor) or half (half of that). No limit goes over LIMIT_MAX_HZ, the rate of the shortest step the
+// game takes (STEP_MIN_S); a higher number gives it. Unset, the older REKARINA_FPS60=0 still means 30. A limit of 30 switches the set
 // fps60 off (the shipping minimum interval 2), every other limit switches it on; the controller reads its minimum
 // interval from the patched sites each frame. With the real-time step the pacer holds frames to the limit; above 60
 // only the pacer changes, as the step's floor is the limit's ceiling. Without it the game steps whole 60 Hz vsyncs and the pacer
 // follows the game's interval, so the limit stops at 60.
 #define LIMIT_MIN_HZ 30
-#define LIMIT_MAX_HZ 240   // 1 / STEP_MIN_S
 static int fps60_set = -2;
 static unsigned limit_seen;
 static int limit_read;
@@ -138,20 +151,21 @@ static int limit_div = 1;   // with limit_hz 0: the monitor's rate divided by th
 static int limit_parse(void) {
     const char *e = cfg_get("REKARINA_FPS_LIMIT"), *old = cfg_get("REKARINA_FPS60");
 #ifdef GAME_OOT
-    if (!e || !*e) return 0;   // OoT: unset is the monitor's rate (at most 240), cfg.c's default
+    if (!e || !*e) return 0;   // OoT: unset is the monitor's rate, cfg.c's default
 #endif
     if (!e || !*e) return old && !strcmp(old, "0") ? 30 : 60;
     if (!strcmp(e, "display")) return 0;
     if (!strcmp(e, "half")) return -2;   // half the monitor's rate (frame_limit_live)
+    if (!strcmp(e, "none")) return LIMIT_MAX_HZ;
     char *end;
     long n = strtol(e, &end, 10);
     if (!*end && n > LIMIT_MAX_HZ) {
-        rt_log("frame rate: REKARINA_FPS_LIMIT=%s is above %d, where the game's physics runs out of memory; %d", e,
+        rt_log("frame rate: REKARINA_FPS_LIMIT=%s is above %d, the shortest step the game takes; %d", e,
                LIMIT_MAX_HZ, LIMIT_MAX_HZ);
         return LIMIT_MAX_HZ;
     }
     if (!*end && n >= LIMIT_MIN_HZ) return (int)n;
-    rt_log("frame rate: REKARINA_FPS_LIMIT=%s is not %d..%d or display; 60", e, LIMIT_MIN_HZ, LIMIT_MAX_HZ);
+    rt_log("frame rate: REKARINA_FPS_LIMIT=%s is not %d..%d, none, display or half; 60", e, LIMIT_MIN_HZ, LIMIT_MAX_HZ);
     return 60;
 }
 
@@ -160,6 +174,7 @@ static void frame_limit_live(void) {
     if (limit_read && v == limit_seen) return;
     limit_read = 1;
     limit_seen = v;
+    oe_mode_live();   // the console mode changes with the settings too (ov_system.c)
     int hz = limit_parse(), div = 1;
     if (hz == -2) hz = 0, div = 2;
     if (hz == limit_hz && div == limit_div) return;
@@ -169,13 +184,12 @@ static void frame_limit_live(void) {
     if (fps60_set >= 0) rt_patch_switch(fps60_set, hz != 30);
     if ((hz > 60 || hz == 0) && !step_word)
         rt_log("frame rate: limits above 60 need the real-time step (REKARINA_REALTIME=1); 60 fps");
+    else if (hz == LIMIT_MAX_HZ) rt_log("frame rate: no limit");
     else if (hz) rt_log("frame rate: limit %d fps", hz);
     else if (gfx_window_refresh_hz() > 0) rt_log("frame rate: limit at the monitor's refresh rate (%.3f Hz now)", gfx_window_refresh_hz());
     else rt_log("frame rate: limit at the monitor's refresh rate (60 until the window measures it)");
 }
 
-int vk_fg_generating(void);   // vk_fg.cpp
-int vk_dlssg_generating(void), vk_dlssg_divisor(void);   // vk_dlssg.c
 
 // REKARINA_MOVIE_FPS (default 60, 0 off): the frame rate while a movie plays. A movie's event script counts the game's updates
 // as 60 Hz frames whatever the step: above 60 fps its narration lines start early, over one another, and the closing
@@ -234,12 +248,19 @@ static int page_cap_hz(void) {
     return hz;
 }
 
-// The benchmark measures what the PC does, not the frame limit: while it runs the limit is the step's own (240 fps), and
+// The benchmark measures what the PC does, not the frame limit: while it runs there is none (LIMIT_MAX_HZ), and
 // the player's limit holds again when the game starts again for play after it (a tester's 60 fps cap on a Deck read
 // as 60 in every place). The display's own wait (vk_present = fifo) still counts: that one is the player's choice of
 // picture. oot_warp.c says whether it runs; other games have no benchmark.
 __attribute__((weak)) int oot_bench_running(void) { return 0; }
 
+// Frame generation shows two or more frames for each the game draws: AMD's two, DLSS's multiplier (vk_dlssg.c
+// REKARINA_FRAMEGEN_MULT). Every limit counts the game's own frames, the monitor's rate included, and the screen gets
+// that many times as many: a limit of 60 draws 60 and shows 120 at 2x, on a 60 Hz monitor too, where the game's own
+// 60 frames keep the input as quick as without generation (the project's owner, 2026-12-17: a limit of 60 drew 30
+// with generation on, which doubled the delay of every input). What the display cannot show of the generated frames
+// its presentation drops or waits for (V-Sync then holds the game to what fits). From 2.0 to 2.0.12-rc.3 every limit
+// counted the screen's frames; before 2.0 only AMD's generation was counted.
 uint64_t frame_step_cap_ns(void) {
     frame_limit_live();
     double hz = limit_hz ? limit_hz : gfx_window_refresh_hz() / limit_div;
@@ -254,20 +275,12 @@ uint64_t frame_step_cap_ns(void) {
     if (mhz) hz = mhz;   // above or below: the movie's script keeps its own 60 Hz count (movie_cap_hz)
     int phz = page_cap_hz();
     if (phz && phz < hz) hz = phz;   // only lowers: a page at a 30 or 45 fps limit stays at it
-    // Frame generation shows two or more frames for each the game draws, so the limit counts the frames on the screen:
-    // AMD's two; DLSS's multiplier (vk_dlssg.c REKARINA_FRAMEGEN_MULT: 2, 3 or 4). Before 2.0 only AMD's was counted:
-    // with DLSS a limit of 165 had the game draw 165. Not while a movie plays: its 60 are the game's own frames, and
-    // generation pauses then (vk_dlssg.c vk_dlssg_frame, vk_fg.cpp); the frame or two before the pause shows would
-    // otherwise run at half.
-    if (!mhz) {
-        if (vk_fg_generating()) hz /= 2;
-        else if (vk_dlssg_generating()) hz /= vk_dlssg_divisor();
-    }
     return (uint64_t)(1e9 / hz + 0.5);
 }
 
-// The frame rate the limit gives, for the performance overlay: the setting, the monitor's rate for "display", 60 at
-// most without the real-time step; 0 before the first frame read the setting.
+// The frame rate the limit gives the game, for the performance overlay: the setting, the monitor's rate for "display", 60
+// at most without the real-time step (the game's own frames, frame generation or not); 0 before the first frame read
+// the setting.
 double frame_step_limit_hz(void) {
     int hz = limit_hz;
     if (hz < 0) return 0;
@@ -278,13 +291,17 @@ double frame_step_limit_hz(void) {
 
 // The scene's scale of the game's 1440-line picture while the fixed path runs (recomp/patches-oot-v111.txt, set res_fixed): the
 // DLSS mode's share when DLSS or FSR 3.1 runs, else the whole picture (render_scale and REKARINA_SCENE_SCALE lower it).
-int vk_dlaa_available(void);
-static double scene_share(void) {
+int vk_dlaa_available(void), vk_dlaa_fsr1(void);
+__attribute__((weak)) int vk_power_bound(int want) { return (void)want, 0; }   // vk_gpu_clock.c (Linux)
+static int dyn_pct;   // REKARINA_DYNAMIC_SCALE's scene size now, percent of the picture; 0: the setting's own
+// The settings' share; *follow: whether the dynamic scale may go below it (dyn_present).
+static double settings_share(int *follow) {
     // The mode's share only where an upscaler runs (vk_dlaa_available: DLSS or FSR loaded at start). On a card
     // without DLSS and taa = dlss, or with taa = fsr3 and no AMD library, the scene stayed at 67 % or less with only
     // the game's own scaler to bring it back: a soft picture the menu gave no reason for.
     if (vk_dlaa_available() && cfg_bool("REKARINA_DLAA")) {
         const char *m = cfg_value("REKARINA_DLSS");
+        *follow = vk_dlaa_fsr1();
         return !strcmp(m, "quality") ? 2.0 / 3 : !strcmp(m, "balanced") ? 0.58 : !strcmp(m, "performance") ? 0.5
              : !strcmp(m, "ultra_performance") ? 1.0 / 3 : 1.0;
     }
@@ -293,7 +310,13 @@ static double scene_share(void) {
     // REKARINA_SCENE_SCALE (a share, 0.25..1) is the test override.
     const char *e = cfg_get("REKARINA_SCENE_SCALE"), *r = cfg_value("REKARINA_RENDER_SCALE");
     double s = e && *e ? atof(e) : r && *r >= '0' && *r <= '9' ? atof(r) / 100.0 : 1.0;
+    *follow = 1;
     return s < 0.25 ? 0.25 : s > 1.0 ? 1.0 : s;
+}
+static double scene_share(void) {
+    int follow, dyn = __atomic_load_n(&dyn_pct, __ATOMIC_RELAXED);
+    double s = settings_share(&follow);
+    return follow && dyn && dyn / 100.0 < s ? dyn / 100.0 : s;
 }
 
 // The scene's share of the game's picture where the fixed path sets it (OoT), else 0: the overlay's "3D
@@ -304,18 +327,182 @@ double res_fixed_scene_share(void) {
     return set < 0 ? 0.0 : scene_share();
 }
 
+// REKARINA_DYNAMIC_SCALE=<percent>: the scene gets smaller while the graphics card is what misses the frame limit, down
+// to that share of the picture, and grows back to render_scale when there is time again (off, the default: it keeps its
+// size). For cards at the edge of their limit: a player's GTX 1050 Ti takes 36 ms for one place of the field and under
+// 33 everywhere else, so a fixed smaller scene costs sharpness in all the others. Without an upscaler, or with FSR 1 (a
+// Steam Deck's default), which scales each frame by itself from its mode's size or a smaller one; DLSS and the temporal
+// FSR keep the size of their mode: their history starts again at every new one.
+//
+// A change makes the game create its scene targets anew: one frame of 8 to 12 ms more on an RTX 5070 at 1440p, no
+// flash and no block of the picture that jumps (17 changes watched frame by frame, 2026-12-23), and a visible hitch on a
+// GTX 1050 Ti (a tester, 2026-12-24, whose scene went 100, 95, 90, 85 half a second apart each time the field came into
+// view). So one change goes all the way to the size the card's time asks for, in steps of 5 %: down after a quarter of a
+// second of clearly late frames (half a second of slightly late ones), by 10 % or more and to the floor when it is 10 %
+// further or less, up only after DYN_UP_NS and with room for the whole picture, or for 20 % more when it stays smaller
+// than nine tenths of it (the same tester, a build later: 80, 95, 100 a few seconds apart is seen as a picture that keeps
+// changing); when a step up had to be taken back soon, the next one waits twice as long.
+//
+// The card is what holds the frame when its busy time fills the interval. A processor-bound frame has room on the
+// card, and a smaller scene would cost sharpness for nothing. A handheld at its power limit is the exception
+// (vk_power_bound): there the processor and the graphics share 15 W, a Steam Deck's processor ran at 2.5 of its 3.5 GHz with
+// the card busy for 15 of 19 ms, and what a smaller scene saves goes to the processor. Such a step is watched, and taken
+// back when the frames did not get shorter.
+#define DYN_WINDOW_NS 250000000ull
+#define DYN_UP_NS 3000000000ull
+int res_dynamic_floor(void) {
+    static unsigned seen = ~0u;
+    static int pct;
+    unsigned v = cfg_version();
+    if (__atomic_load_n(&seen, __ATOMIC_ACQUIRE) != v) {
+        const char *e = cfg_value("REKARINA_DYNAMIC_SCALE");
+        int p = e && *e >= '0' && *e <= '9' ? atoi(e) : 0;
+        __atomic_store_n(&pct, p < 25 ? 0 : p > 95 ? 95 : p, __ATOMIC_RELAXED);
+        __atomic_store_n(&seen, v, __ATOMIC_RELEASE);
+    }
+    return __atomic_load_n(&pct, __ATOMIC_RELAXED);
+}
+// The scene's next size for a window's averages; the current one to stay. lim: the limit's frame time, ms.
+static int dyn_next(int cur, int top, int low, double ms, double gpu, double lim, uint64_t now, int shared) {
+    static int late, watched, from;     // watched: windows since a step for the shared power, from the size before it
+    static double before, after;        // the frame times around it
+    static uint64_t moved, raised, down, hold = DYN_UP_NS;
+    static uint64_t no_shared_until, rest = 20000000000ull;   // after a step that brought nothing, twice as long each time
+    if (watched && ++watched > 3) {     // the first two hold the new targets' frame
+        after += ms;
+        if (watched < 7) return cur;
+        int gained = after / 4 < before;
+        watched = 0;
+        if (!gained) {
+            no_shared_until = now + rest;
+            if (rest < 600000000000ull) rest *= 2;
+            moved = now;
+            return from;
+        }
+        rest = 20000000000ull;
+    } else if (watched) return cur;
+    if (now < no_shared_until) shared = 0;
+    int card = gpu > ms * 0.88;
+    if (ms > lim * 1.04 && (card || (shared && gpu > ms * 0.6))) {
+        late += gpu > lim * 1.06 ? 2 : 1;
+        if (late < 2 || cur <= low) return cur;
+        late = 0;
+        if (raised && now - raised < 3 * DYN_UP_NS) hold = hold < 32 * DYN_UP_NS ? 2 * hold : hold;   // that step up was too early
+        else if (hold > DYN_UP_NS) hold /= 2;
+        moved = now, raised = 0;
+        if (!card) watched = 1, from = cur, before = ms, after = 0;
+        int next = cur - 5;
+        if (card) {   // about two thirds of the card's time go with the pixels; 6 % of the limit is left free
+            double k = 1.0 - (1.0 - 0.94 * lim / gpu) / 0.65;
+            int fit = (int)(cur * sqrt(k > 0.25 ? k : 0.25) / 5) * 5;
+            // a view that is still turning costs more in the next window: not 5 and 5 again, and twice as far when the
+            // last step down was not enough for two seconds
+            const int least = down && now - down < 2000000000ull ? 20 : 10;
+            down = now;
+            if (next > cur - least) next = cur - least;
+            if (fit < next) next = fit;
+            if (next <= low + 10) next = low;
+        }
+        return next < low ? low : next;
+    }
+    late = 0;
+    if (shared && ms > lim * 1.04) return cur;
+    if (cur >= top || now - moved < hold || (ms > lim * 1.5 && gpu < lim * 0.25)) return cur;   // (the last: a loading screen)
+    // the largest size that fits, by the same measure as a step down
+    double room = (0.88 * (ms > lim ? ms : lim) / (gpu > 1 ? gpu : 1) - 0.35) / 0.65;
+    int next = (int)(cur * sqrt(room > 0 ? room : 0) / 5) * 5;
+    if (next < top && (next < cur + 10 || (top - next <= 10 && next < cur + 20))) return cur;   // one change, not two or three
+    moved = raised = now;
+    return next > top ? top : next;
+}
+static uint64_t dyn_sum, dyn_n;
+double res_dynamic_mean(void) {   // the presents' mean size since the last call, percent of the picture; 0: not dynamic
+    uint64_t n = __atomic_exchange_n(&dyn_n, 0, __ATOMIC_RELAXED), s = __atomic_exchange_n(&dyn_sum, 0, __ATOMIC_RELAXED);
+    return n ? (double)s / (double)n : 0;
+}
+// Each present: 1 when the scene's size has to be written again.
+static int dyn_present(void) {
+    static uint64_t t0, gpu0, changes;
+    static uint64_t mid_t, mid_gpu;   // the window's second half on its own
+    static unsigned n, mid_n;
+    int low = res_dynamic_floor(), cur = __atomic_load_n(&dyn_pct, __ATOMIC_RELAXED);
+    int follow, top = (int)(settings_share(&follow) * 100 + 0.99);
+    // The benchmark draws every place at the same size, as it runs without the frame limit: a GTX 1050 Ti's five places came
+    // at 100, 80, 80, 100 and 80 % of the picture, and no build could be told from another by them (sunrihui, 2026-12-30).
+    if (low && follow && oot_bench_running()) {
+        static int said;
+        if (!said++) rt_log("resolution: the benchmark runs without the dynamic resolution (down to %d %% set)", low);
+        low = 0;
+    }
+    if (!low || !follow) {
+        t0 = 0;
+        vk_power_bound(0);
+        if (cur) __atomic_store_n(&dyn_pct, 0, __ATOMIC_RELAXED);
+        return cur != 0;
+    }
+    uint64_t now = plat_now_ns(), busy = perf_gpu_busy_total();
+    n++;
+    {   // DEBUG-DYNTEST: REKARINA_DYNAMIC_TEST=<frame>:<percent>,...: the scene's size at those frames, and only then
+        static const char *at;
+        static int on = -1;
+        if (on < 0) at = cfg_get("REKARINA_DYNAMIC_TEST"), on = at && *at;
+        if (on) {
+            extern GfxStats gfx_counters;
+            uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+            char *q;
+            while (*at) {
+                uint64_t w = strtoull(at, &q, 10);
+                if (*q != ':' || w > f) break;
+                int pct = (int)strtol(q + 1, &q, 10);
+                at = *q == ',' ? q + 1 : q;
+                __atomic_store_n(&dyn_pct, pct, __ATOMIC_RELAXED);
+                rt_log("resolution: test: the scene goes from %d to %d %% at frame %llu", cur ? cur : top, pct, (unsigned long long)f);
+                return 1;
+            }
+            return 0;
+        }
+    }
+    if (cur) __atomic_fetch_add(&dyn_sum, (uint64_t)cur, __ATOMIC_RELAXED), __atomic_fetch_add(&dyn_n, 1, __ATOMIC_RELAXED);
+    if (t0 && !mid_n && now - t0 >= DYN_WINDOW_NS / 2) mid_t = now, mid_gpu = busy, mid_n = n;
+    if (t0 && now - t0 < DYN_WINDOW_NS) return 0;
+    double ms = (now - t0) / 1e6 / n, gpu = (busy - gpu0) / 1e6 / n, hz = frame_step_limit_hz();
+    int whole = t0 && now - t0 < 4 * DYN_WINDOW_NS && n >= 4;   // not over a loading screen
+    if (mid_n && n >= mid_n + 3) {   // while the camera turns towards more the first half is of a cheaper view
+        double ms2 = (now - mid_t) / 1e6 / (n - mid_n), gpu2 = (busy - mid_gpu) / 1e6 / (n - mid_n);
+        if (gpu2 > gpu) ms = ms2 > ms ? ms2 : ms, gpu = gpu2;
+    }
+    t0 = now, gpu0 = busy, n = mid_n = 0;
+    if (!whole || gpu <= 0 || hz <= 0) return 0;   // no time measured on this card: the size stays
+    if (low > top) low = top;
+    if (!cur || cur > top) cur = top;
+    int next = dyn_next(cur, top, low, ms, gpu, 1000.0 / hz, now, vk_power_bound(1));
+    if (next == cur && __atomic_load_n(&dyn_pct, __ATOMIC_RELAXED)) return 0;
+    __atomic_store_n(&dyn_pct, next, __ATOMIC_RELAXED);
+    if (next != cur && (++changes <= 20 || changes % 50 == 0))
+        rt_log("resolution: the scene goes from %d to %d %% of the picture: %.1f ms a frame, the card %.1f of them, the limit's %.1f "
+               "(change %llu; REKARINA_DYNAMIC_SCALE)", cur, next, ms, gpu, 1000.0 / hz, (unsigned long long)changes);
+    return next != cur;
+}
+
 // Each present. The set goes on once the controller has filled the fields the fixed path keeps.
 #define RES_FIXED_AFTER 120
 void res_fixed_present(void) {
     static int set = -2;
     static uint64_t presents;
     static unsigned seen = ~0u;
+    static int ran = -1;   // an upscaler that came up on its thread after the setting changed (vk_dlaa.c up_live)
     if (set == -2) set = rt_patch_set("res_fixed");
     if (set < 0) return;
     unsigned v = cfg_version();
-    if (v != seen) {
-        seen = v;
-        float s = (float)(scene_share() * wide_scale_k());
+    int runs = vk_dlaa_available();
+    if (dyn_present() || v != seen || runs != ran) {
+        seen = v, ran = runs;
+        static double was;
+        const double share = scene_share();
+        void vk_exec_scene_resized(double share, double was);
+        if (was && share != was && presents > RES_FIXED_AFTER) vk_exec_scene_resized(share, was);   // its first frame is not shown
+        was = share;
+        float s = (float)(share * wide_scale_k());
         memcpy((uint8_t *)rt_patch_page() + 240, &s, 4);
     }
     if (++presents == RES_FIXED_AFTER && rt_knob("FIXED_SCENE", "1")) {
@@ -537,6 +724,43 @@ static double ff_scale(double step, uint64_t now_ns) {
 static int step_hold;
 void frame_step_hold(int on) { step_hold = on; }
 
+// The step for a display interval of dt: the average of the last STEP_SAMPLES intervals, except around a hitch.
+// One interval several times the average went into it like any other, so a 100 ms hitch at 100 fps froze the picture and
+// then ran the game at nearly three times its speed for five frames: the hitch was seen twice. Now the frame after it
+// takes the whole time at once (up to the longest step), as a game that steps by its last frame's time does, and the
+// next ones go on at the speed before. Two such intervals in a row are a new pace, not a hitch: the average starts again
+// from them, and in the same way when the frames get several times shorter (a closed menu, a scene's cut), which ran the
+// game fast for four frames too. An average too full of its old pace was found by the Longshot project (video.rs
+// StepFilter; GPL-3.0, read for behaviour). REKARINA_HITCH_STEP=0: every interval into the average, as before.
+#define STEP_JUMP 2.5              // an interval this many times the average, or its part, is out of the pace
+#define STEP_HITCH_S 0.025         // ... and a hitch only from this length on
+static double step_filter(double dt) {
+    static int on = -1, slow, fast;   // the last interval was a hitch; was far under the average
+    static double was;
+    if (on < 0) on = rt_knob("HITCH_STEP", "1") != 0;
+    double avg = 0;
+    for (unsigned i = 0; i < sample_count; i++) avg += samples[i] / sample_count;
+    int known = sample_count >= 3;   // fewer say little about the pace: uneven frames would step one by one
+    int late = on && dt > (known ? STEP_JUMP * avg : STEP_MAX_S) && dt > STEP_HITCH_S, quick = on && known && dt * STEP_JUMP < avg;
+    if (late && !slow) {
+        slow = 1, fast = 0;
+        return dt < STEP_MAX_S ? dt : STEP_MAX_S;
+    }
+    if (late || (quick && fast)) sample_count = sample_next = 0;
+    if (quick && fast) samples[sample_next++] = was, sample_count++;
+    slow = 0, fast = quick && !fast, was = dt;
+    // The longest step bounds the average, not each display interval. A present late by less than a period is
+    // followed by a shorter interval that keeps the pacer's phase; with each interval cut at STEP_MAX_S first,
+    // the late one lost its excess and the short one still counted, so at a frame limit equal to the longest
+    // step (30 fps in OoT before 1.2.10) every late frame took game time away for good: a player's laptop ran the game in
+    // slow motion at a 30 limit and at normal speed at 40 or 60. One interval still counts at most twice the longest step.
+    samples[sample_next++ % STEP_SAMPLES] = dt > 2 * STEP_MAX_S ? 2 * STEP_MAX_S : dt;
+    if (sample_count < STEP_SAMPLES) sample_count++;
+    double sum = 0;
+    for (unsigned i = 0; i < sample_count; i++) sum += samples[i];
+    return sum / sample_count;
+}
+
 void frame_step_present(uint64_t display_ns, int interval) {
     frame_limit_live();
     double step = 0, dt = last_ns ? (double)(display_ns - last_ns) * 1e-9 : 0;
@@ -545,24 +769,18 @@ void frame_step_present(uint64_t display_ns, int interval) {
         step = STEP_MIN_S;
         step_store((float)step);
     } else if (step_word && last_ns) {
-        if (dt > STEP_RESET_S || dt < 0.001) {
+        if (dt > STEP_RESET_S || dt < STEP_MIN_S * 0.25) {   // a pause; two presents at once
             sample_count = sample_next = 0;
         } else {
-            // The longest step bounds the average, not each display interval. A present late by less than a period is
-            // followed by a shorter interval that keeps the pacer's phase; with each interval cut at STEP_MAX_S first,
-            // the late one lost its excess and the short one still counted, so at a frame limit equal to the longest
-            // step (30 fps in OoT before 1.2.10) every late frame took game time away for good: a player's laptop ran the game in
-            // slow motion at a 30 limit and at normal speed at 40 or 60. One interval still counts at most twice the
-            // longest step, so a hitch is made up over the next frames only in part, as before.
-            double cut = dt > 2 * STEP_MAX_S ? 2 * STEP_MAX_S : dt;
-            samples[sample_next++ % STEP_SAMPLES] = cut;
-            if (sample_count < STEP_SAMPLES) sample_count++;
-            double sum = 0;
-            for (unsigned i = 0; i < sample_count; i++) sum += samples[i];
-            step = sum / sample_count;
+            step = step_filter(dt);
             if (step > STEP_MAX_S) step = STEP_MAX_S;
             if (step < STEP_MIN_S) step = STEP_MIN_S;
             step = ff_scale(step, display_ns);
+            if (step_test > 0 && frame_step_world_us() >= 0) {   // 0.7 to 1.4 of it, another one each frame, as real frames differ
+                static uint32_t x = 2463534242u;
+                x ^= x << 13, x ^= x >> 17, x ^= x << 5;
+                step = step_test * (0.7 + 0.7 * (x % 1024) / 1023.0);
+            }
             step_store((float)step);
             if (dt > STEP_MAX_S) dt = STEP_MAX_S;   // world_clock's frame time, as before
         }

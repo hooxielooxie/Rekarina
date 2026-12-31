@@ -27,6 +27,7 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/un.h>
@@ -38,6 +39,7 @@
 #include <SDL3/SDL_clipboard.h>
 
 #include "platform.h"
+#include "threads.h"
 
 // The write-watch ABI of Linux 6.7 (uapi linux/fs.h and linux/userfaultfd.h), for headers older than it: the release
 // builds against the Steam Runtime's 5.10 headers and runs on newer kernels. The kernel refuses what it lacks at run time.
@@ -183,6 +185,23 @@ int plat_cpu_cores(uint64_t *all, uint64_t *first) {
     return cores;
 }
 
+uint64_t plat_cpu_last_cores(int n) {
+    uint64_t all, first, core[64] = {0}, want, m = 0;
+    if (plat_cpu_cores(&all, &first) < n + 2) return 0;
+    char path[96];
+    for (int i = 0; i < 64; i++) {
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/core_id", i);
+        if (all >> i & 1 && !read_u64_file(path, &core[i])) return 0;
+    }
+    for (; n > 0 && first; n--) {
+        const int top = 63 - __builtin_clzll(first);
+        first &= ~(1ull << top), want = core[top];
+        for (int i = 0; i < 64; i++)
+            if (all >> i & 1 && core[i] == want) m |= 1ull << i;
+    }
+    return m;
+}
+
 // Linux has no process-wide affinity: each thread of /proc/self/task gets the mask, and threads started later inherit
 // it from the thread that starts them.
 int plat_thread_own_core(void) { return -1; }
@@ -203,11 +222,31 @@ int plat_process_affinity(uint64_t mask) {
     return ok;
 }
 
-// DEBUG-STALLWATCH: not on Linux (win32.c plat_cpu_cycles)
+// The processors' idle time so far, this process's processor time and the clock (win32.c plat_cpu_cycles counts the same
+// three in cycles; here all of them are ns, and the callers only compare them with each other). The idle time comes in
+// ticks of 10 ms (/proc/stat's first line: idle and waiting for a disk), so the span between two calls has to be long.
 int plat_cpu_cycles(uint64_t *idle, uint64_t *proc, uint64_t *tsc, int *ncpu) {
     *idle = *proc = *tsc = 0;
     *ncpu = 0;
-    return 0;
+    FILE *f = fopen("/proc/stat", "r");
+    if (!f) return 0;
+    unsigned long long user, nice, sys, idl, io;
+    int got = fscanf(f, "cpu %llu %llu %llu %llu %llu", &user, &nice, &sys, &idl, &io);
+    fclose(f);
+    struct timespec t;
+    long hz = sysconf(_SC_CLK_TCK);
+    if (got != 5 || hz <= 0 || clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t)) return 0;
+    *idle = (idl + io) * (1000000000ull / (uint64_t)hz);
+    *proc = (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+    *tsc = plat_now_ns();
+    *ncpu = (int)plat_cpu_count();
+    return 1;
+}
+
+// Windows' Game Mode (win32.c)
+int plat_game_mode(uint32_t *cpus) {
+    *cpus = 0;
+    return -1;
 }
 
 // DEBUG-CPUWATCH: not on Linux (win32.c plat_cpu_dpc)
@@ -227,6 +266,28 @@ uint64_t plat_thread_cpu_ns(uint32_t tid) {
         fclose(f);
     }
     return ns;
+}
+
+int plat_thread_list(PlatThreadName *v, int max) {
+    DIR *d = opendir("/proc/self/task");
+    if (!d) return 0;
+    int n = 0;
+    for (struct dirent *e; n < max && (e = readdir(d));) {
+        if (e->d_name[0] == '.') continue;
+        v[n].tid = (uint32_t)atoi(e->d_name);
+        v[n].name[0] = 0;
+        char path[64];
+        snprintf(path, sizeof path, "/proc/self/task/%u/comm", v[n].tid);
+        FILE *f = fopen(path, "r");
+        if (f) {
+            if (!fgets(v[n].name, sizeof v[n].name, f)) v[n].name[0] = 0;
+            v[n].name[strcspn(v[n].name, "\n")] = 0;
+            fclose(f);
+        }
+        n++;
+    }
+    closedir(d);
+    return n;
 }
 
 // ---- thread interruption: a signal handshake in place of Windows' SuspendThread / Get/SetThreadContext.
@@ -525,6 +586,81 @@ int plat_thread_cache_cores(void) {
     return m && plat_thread_affinity(NULL, m) ? 1 : 0;
 }
 
+int plat_disk_seek_penalty(const char *path) {
+    struct stat st;
+    if (stat(path, &st)) return -1;
+    static const char *const forms[] = {"/sys/dev/block/%u:%u/queue/rotational", "/sys/dev/block/%u:%u/../queue/rotational"};
+    for (int i = 0; i < 2; i++) {   // the device itself, else the disk a partition belongs to
+        char p[96], v[8];
+        snprintf(p, sizeof p, forms[i], major(st.st_dev), minor(st.st_dev));
+        FILE *f = fopen(p, "r");
+        if (!f) continue;
+        int ok = fgets(v, sizeof v, f) != NULL;
+        fclose(f);
+        if (ok) return v[0] == '1';
+    }
+    return -1;
+}
+
+int plat_disk_name(const char *path, char *out, size_t cap) {
+    struct stat st;
+    if (cap) *out = 0;
+    if (stat(path, &st)) return 0;
+    static const char *const forms[] = {"/sys/dev/block/%u:%u/device/model", "/sys/dev/block/%u:%u/../device/model"};
+    for (int i = 0; i < 2; i++) {
+        char p[96], v[80];
+        snprintf(p, sizeof p, forms[i], major(st.st_dev), minor(st.st_dev));
+        FILE *f = fopen(p, "r");
+        if (!f) continue;
+        int ok = fgets(v, sizeof v, f) != NULL;
+        fclose(f);
+        if (!ok) continue;
+        size_t n = strlen(v);
+        while (n && (v[n - 1] == '\n' || v[n - 1] == ' ')) v[--n] = 0;
+        snprintf(out, cap, "%s", v);
+        return n != 0;
+    }
+    return 0;
+}
+
+int plat_paging(uint32_t *in, uint32_t *reads, uint32_t *out) {
+    struct rusage u;
+    *in = *reads = *out = 0;
+    if (getrusage(RUSAGE_SELF, &u)) return 0;
+    *in = *reads = (uint32_t)u.ru_majflt;
+    return 1;
+}
+
+int plat_disk_load(const char *path, PlatDiskLoad *d) {
+    (void)path;
+    memset(d, 0, sizeof *d);
+    return 0;
+}
+
+int plat_programs(void (*add)(const PlatProgram *, void *), void *ctx) {
+    (void)add, (void)ctx;
+    return 0;
+}
+
+int plat_page_files(void (*add)(const char *name, uint64_t mib, uint64_t used, void *ctx), void *ctx) {
+    FILE *f = fopen("/proc/swaps", "r");
+    if (!f) return 0;
+    char line[512], name[384];
+    unsigned long long kib, used;
+    if (fgets(line, sizeof line, f))   // the heading
+        while (fgets(line, sizeof line, f))
+            if (sscanf(line, "%383s %*s %llu %llu", name, &kib, &used) == 3) add(name, kib >> 10, used >> 10, ctx);
+    fclose(f);
+    return 1;
+}
+
+int plat_thread_stalls(uint64_t *read_in, uint64_t *taken_off) {
+    struct rusage u;
+    if (getrusage(RUSAGE_THREAD, &u)) return 0;
+    *read_in = (uint64_t)u.ru_majflt, *taken_off = (uint64_t)u.ru_nivcsw;
+    return 1;
+}
+
 // The calling thread's CPU time in ticks of the section clock (host.h sec_clock: the TSC on x86-64), from the kernel's
 // clock of the thread (a system call, a few tenths of a microsecond). Before, 0: the chunk joins' report (vk_exec.c
 // DEBUG-PARSLOW) said every slow chunk ran 0.0 ms on the processor and the rest off it, and the long frames had no
@@ -666,6 +802,140 @@ int plat_power_full(void) { return 0; }
 int plat_ws_floor(uint64_t mb, int hard, unsigned long *err) { (void)mb, (void)hard, *err = 0; return 0; }   // Linux has no such control
 int plat_mem_resident(const uint64_t *pages, uint32_t n, uint8_t *out) { (void)pages, (void)n, (void)out; return 0; }
 int plat_mem_trim(uint64_t addr, uint64_t n) { (void)addr, (void)n; return 0; }
+int plat_mem_renew(uint64_t addr, uint64_t n) { (void)addr, (void)n; return 0; }
+
+// The game's code is about 300 MB, and what runs of it lies in some thousand pages of 4 KiB, scattered over the first
+// 30 MB or so (the linker orders the functions by the profile's calls): sampled at the busiest square, 90 % of the
+// samples of the executable lay in 383 such pages and 99 % in 1,220, where a Zen 2 core (the Steam Deck's) keeps the
+// addresses of 1,024 for two threads. In pages of 2 MiB the same code is 16 entries. The page cache's file pages cannot
+// be large ones on the usual kernels, so the code is copied: into anonymous memory advised for large pages, made
+// executable there, then moved over the original in one mremap. The bytes and addresses stay the same, so other code
+// running meanwhile sees no difference; a step that fails before the move leaves everything as it was. The copy starts at
+// the 2 MiB boundary below the first code page, so the constants in front of it (mapped read-only) come along. It costs
+// its size in memory the kernel cannot drop, unlike the file's pages.
+int plat_code_large_pages(uint32_t want_mib, uint32_t *large, char *why, size_t n) {
+    const uint64_t B = 2u << 20;
+    *large = 0;
+    if (n) *why = 0;
+#define NO_LARGE(...) do { if (n) snprintf(why, n, __VA_ARGS__); return 0; } while (0)
+    char t[256] = "";
+    int fd = open("/sys/kernel/mm/transparent_hugepage/enabled", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t got = read(fd, t, sizeof t - 1);
+        t[got > 0 ? got : 0] = 0;
+        close(fd);
+    }
+    if (!*t || strstr(t, "[never]")) NO_LARGE("the system has large pages turned off");
+    struct stat st;
+    if (stat("/proc/self/exe", &st)) NO_LARGE("/proc/self/exe: %s", strerror(errno));
+    enum { MAXR = 64 };
+    struct { uint64_t lo, hi; int ours; char x; } r[MAXR];
+    int nr = 0;
+    uint64_t code_lo = 0, code_hi = 0;
+    FILE *f = fopen("/proc/self/maps", "re");
+    if (!f) NO_LARGE("/proc/self/maps: %s", strerror(errno));
+    char line[PATH_MAX + 256];
+    while (nr < MAXR && fgets(line, sizeof line, f)) {
+        unsigned long long lo, hi, off, ino;
+        unsigned maj, mnr;
+        char perm[8];
+        if (sscanf(line, "%llx-%llx %7s %llx %x:%x %llu", &lo, &hi, perm, &off, &maj, &mnr, &ino) != 7) continue;
+        int ours = ino && ino == (unsigned long long)st.st_ino && perm[0] == 'r' && perm[1] != 'w' && perm[3] == 'p';
+        r[nr].lo = lo, r[nr].hi = hi, r[nr].ours = ours, r[nr].x = perm[2], nr++;
+        if (ours && perm[2] == 'x' && hi - lo > code_hi - code_lo) code_lo = lo, code_hi = hi;   // the largest one
+    }
+    fclose(f);
+    if (!code_lo) NO_LARGE("the executable's code was not found in /proc/self/maps");
+    uint64_t lo = code_lo & ~(B - 1), hi = (code_lo + ((uint64_t)want_mib << 20) + B - 1) & ~(B - 1);
+    if (hi > (code_hi & ~(B - 1))) hi = code_hi & ~(B - 1);
+    for (int i = 0; i < nr; i++)   // something else in the first block: from the next one
+        if (!r[i].ours && r[i].lo < lo + B && r[i].hi > lo) { lo += B; break; }
+    if (hi <= lo) NO_LARGE("the executable's code is too short");
+    for (int i = 0; i < nr; i++)
+        if (!r[i].ours && r[i].lo < hi && r[i].hi > lo) NO_LARGE("another mapping lies in the executable's code");
+    uint64_t len = hi - lo;
+    char *m = mmap(NULL, len + B, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) NO_LARGE("%s", strerror(errno));
+    char *c = (char *)(((uintptr_t)m + B - 1) & ~(uintptr_t)(B - 1));
+    if (madvise(c, len, MADV_HUGEPAGE)) {
+        int e = errno;
+        munmap(m, len + B);
+        NO_LARGE("large pages: %s", strerror(e));
+    }
+    for (int i = 0; i < nr; i++) {
+        uint64_t a = r[i].lo > lo ? r[i].lo : lo, z = r[i].hi < hi ? r[i].hi : hi;
+        if (a < z) memcpy(c + (a - lo), (const void *)(uintptr_t)a, z - a);
+    }
+    if (mprotect(c, len, PROT_READ | PROT_EXEC) ||   // refused under some security modules: the code stays the file's
+        mremap(c, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, (void *)(uintptr_t)lo) == MAP_FAILED) {
+        int e = errno;
+        munmap(m, len + B);
+        NO_LARGE("moving the code: %s", strerror(e));
+    }
+    if (c > m) munmap(m, (size_t)(c - m));
+    if (m + B > c) munmap(c + len, (size_t)(m + B - c));
+#undef NO_LARGE
+    f = fopen("/proc/self/smaps", "re");
+    int in = 0;
+    while (f && fgets(line, sizeof line, f)) {
+        unsigned long long a, z;
+        char perm[8];
+        if (sscanf(line, "%llx-%llx %7s", &a, &z, perm) == 3) {
+            if (a >= hi) break;
+            in = z > lo;
+        } else if (in && sscanf(line, "AnonHugePages: %llu kB", &a) == 1) *large += (uint32_t)(a >> 10);
+    }
+    if (f) fclose(f);
+    return (int)(len >> 20);
+}
+
+// The static tables (about 50 MB: the threads that record the frame look things up all over them) come from 4 KiB pages
+// where the system gives large ones only to memory that asks (madvise, SteamOS's setting). Nothing here imports or
+// protects parts of them, so what keeps the game's own memory in small pages (MADV_NOHUGEPAGE below) does not apply.
+int plat_data_large_pages(void) {
+    extern char __bss_start[], _end[];
+    const uintptr_t B = 2u << 20;
+    uintptr_t lo = ((uintptr_t)__bss_start + B - 1) & ~(B - 1), hi = (uintptr_t)_end & ~(B - 1);
+    return hi > lo && !madvise((void *)lo, hi - lo, MADV_HUGEPAGE) ? (int)((hi - lo) >> 20) : 0;
+}
+
+// [addr, addr+n) of the reserved guest memory from 2 MiB pages from now on, its pages touched already as they are (the
+// kernel joins them later): memory.c mem_large_pages. The write watch lets go of the range: a watched one is neither
+// joined nor given a large page, and with the stores' own marks (memory.c, the soft write watch) nothing asks it. Pages
+// that go to the GPU driver later (plat_mem_back) are the driver's until it gives them back (plat_mem_unback), and
+// all of them count as written there. 1 when the kernel took the wish.
+static int ww_fd, large_guest;
+int plat_mem_large_pages(uint64_t addr, uint64_t n) {
+    const uint64_t B = 2u << 20;
+    uint64_t lo = (addr + B - 1) & ~(B - 1), hi = (addr + n) & ~(B - 1);
+    if (hi <= lo) return 0;
+    struct uffdio_range r = {lo, hi - lo};
+    if (ww_fd >= 0) ioctl(ww_fd, UFFDIO_UNREGISTER, &r);   // refused where it was never registered
+    large_guest = 1;
+    return !madvise((void *)(uintptr_t)lo, hi - lo, MADV_HUGEPAGE);
+}
+// malloc's memory (ours, and most of the GPU driver's) asks for large pages when glibc is told so before the process
+// starts (glibc 2.35 and later), so the process starts itself again once with the setting. Nothing else is changed.
+void plat_malloc_large_pages(void) {
+    const char *t = getenv("GLIBC_TUNABLES");
+    if (t && strstr(t, "glibc.malloc.hugetlb")) return;
+    char v[512];
+    snprintf(v, sizeof v, "%s%sglibc.malloc.hugetlb=1", t ? t : "", t && *t ? ":" : "");
+    setenv("GLIBC_TUNABLES", v, 1);
+    plat_reexec();
+}
+// How much of the process's memory the kernel gave in large pages, in MiB; -1: unknown. Walks the page tables (some tens
+// of milliseconds), so a background thread asks.
+int plat_mem_large_now(void) {
+    FILE *f = fopen("/proc/self/smaps_rollup", "re");
+    char line[128];
+    unsigned long long kb;
+    int mib = -1;
+    while (f && fgets(line, sizeof line, f))
+        if (sscanf(line, "AnonHugePages: %llu kB", &kb) == 1) mib = (int)(kb >> 10);
+    if (f) fclose(f);
+    return mib;
+}
 
 // The executable's mappings that are not writable (its code and constants), found once in /proc/self/maps by the file's
 // inode and path; then each pass asks mincore which of their pages the page cache holds, 2 MiB at a time, and reads a
@@ -715,18 +985,15 @@ int plat_code_touch(uint64_t *kept, uint64_t *mapped) {
     return 1;
 }
 
-// clock_nanosleep wakes within the timer slack (50 us by default) of its deadline; the last PLAT_SPIN_NS are spent
-// yielding so the deadline is met closely, as on Windows.
-#define PLAT_SPIN_NS 100000u
-
+// clock_nanosleep wakes within the timer slack (1 us, plat_timer_1ms) and a wake-up of its deadline: some 10 to 60 us
+// late, which every caller allows. Up to 2.0.12-rc.43 the last 100 us went with sched_yield calls to meet the deadline
+// closely, and so did the whole of a shorter sleep. The replay thread waits for the game's word in sleeps of 50 us
+// (vk_exec_xfer.c ev_wait): it stood in the kernel for 8 ms of each frame on a Steam Deck and 3.6 ms, over hours of play
+// with a frame limit, on a Legion Go S, a whole core at full clock out of the 15 W the graphics share.
 void plat_sleep_ns(uint64_t ns) {
     uint64_t end = plat_now_ns() + ns;
-    if (ns > PLAT_SPIN_NS) {
-        uint64_t at = end - PLAT_SPIN_NS;
-        struct timespec ts = {(time_t)(at / 1000000000u), (long)(at % 1000000000u)};
-        while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) {}
-    }
-    while (plat_now_ns() < end) sched_yield();
+    struct timespec ts = {(time_t)(end / 1000000000u), (long)(end % 1000000000u)};
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) {}
 }
 
 void plat_wait_ns(uint64_t ns) {
@@ -740,31 +1007,39 @@ void plat_sleep_ms(uint32_t ms) {
 }
 
 // ---- locks: a reader-writer lock in one 32-bit word, zero when free.
-// bit 31: a writer holds it; bit 30: some thread sleeps on the word; bits 0-29: readers holding it.
-// A thread that cannot take the lock sets the sleeper bit and waits on the futex; every release that finds the bit
-// clears it and wakes all sleepers, which retry (and set it again if they still cannot get in). Readers do not enter
-// while the sleeper bit is set, so a waiting writer is not starved by a stream of readers.
+// bit 31: a writer holds it; bit 30: writers may sleep on the word; bit 29: readers may; bits 0-28: readers holding it.
+// A thread that cannot take the lock spins a moment, sets its bit and sleeps. A release that leaves the lock free and
+// finds one of the bits wakes one writer, or every reader: after a writer the readers first, after the readers a writer,
+// so that neither waits for ever. A writer that slept takes the lock with the writers' bit set, as others may sleep still:
+// its own release looks after them. Readers do not enter past sleeping writers unless a release woke them. Until 2026-12-28 every
+// release woke all sleepers, and all but one went back to sleep.
 
 #define LK_W 0x80000000u
-#define LK_S 0x40000000u
-#define LK_R 0x3fffffffu
+#define LK_SW 0x40000000u
+#define LK_SR 0x20000000u
+#define LK_R 0x1fffffffu
 #define LK_SPINS 64
+enum { LK_WRITERS = 1, LK_READERS = 2 };   // the sleepers a wake is for (futex bit sets)
 
 static long futex(volatile uint32_t *w, int op, uint32_t val, const struct timespec *ts) {
     return syscall(SYS_futex, w, op | FUTEX_PRIVATE_FLAG, val, ts, NULL, 0);
 }
+static long futex_set(volatile uint32_t *w, int op, uint32_t val, uint32_t set) {
+    return syscall(SYS_futex, w, op | FUTEX_PRIVATE_FLAG, val, NULL, NULL, set);
+}
 
 static inline volatile uint32_t *lk(PlatMutex *m) { return (volatile uint32_t *)&m->p; }
 
-// Sets the sleeper bit on s and sleeps while the word still equals the result.
-static void lk_sleep(volatile uint32_t *w, uint32_t s) {
-    if (!(s & LK_S) && !__atomic_compare_exchange_n(w, &s, s | LK_S, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
-    futex(w, FUTEX_WAIT, s | LK_S, NULL);
-}
-
-static void lk_wake(volatile uint32_t *w) {
-    __atomic_fetch_and(w, ~LK_S, __ATOMIC_RELAXED);
-    futex(w, FUTEX_WAKE, INT_MAX, NULL);
+// The lock was just let go, by readers or a writer, with a sleepers' bit set.
+static void lk_wake(volatile uint32_t *w, int readers) {
+    for (;;) {
+        uint32_t s = __atomic_load_n(w, __ATOMIC_RELAXED);
+        if ((s & (LK_W | LK_R)) || !(s & (LK_SW | LK_SR))) return;   // taken again: that holder's release finds the bits
+        const int r = (s & LK_SR) && !(readers && (s & LK_SW));
+        if (!__atomic_compare_exchange_n(w, &s, s & ~(r ? LK_SR : LK_SW), 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) continue;
+        if (futex_set(w, FUTEX_WAKE_BITSET, r ? INT_MAX : 1, r ? LK_READERS : LK_WRITERS) > 0) return;
+        // no one slept any more: the other kind may
+    }
 }
 
 void plat_mutex_init(PlatMutex *m) { m->p = 0; }
@@ -779,91 +1054,141 @@ int plat_mutex_trylock(PlatMutex *m) {
 
 void plat_mutex_lock(PlatMutex *m) {
     volatile uint32_t *w = lk(m);
-    for (int spin = 0;; spin++) {
+    uint32_t slept = 0;
+    for (int spin = 0;;) {
         uint32_t s = __atomic_load_n(w, __ATOMIC_RELAXED);
         if (!(s & (LK_W | LK_R))) {
-            if (__atomic_compare_exchange_n(w, &s, s | LK_W, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+            if (__atomic_compare_exchange_n(w, &s, s | LK_W | slept, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
             continue;
         }
-        if (spin < LK_SPINS) plat_pause();
-        else lk_sleep(w, s);
+        if (spin < LK_SPINS) {
+            spin++;
+            plat_pause();
+            continue;
+        }
+        if (!(s & LK_SW) && !__atomic_compare_exchange_n(w, &s, s | LK_SW, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) continue;
+        futex_set(w, FUTEX_WAIT_BITSET, s | LK_SW, LK_WRITERS);
+        slept = LK_SW, spin = 0;
     }
 }
 
 void plat_mutex_unlock(PlatMutex *m) {
     volatile uint32_t *w = lk(m);
     uint32_t s = __atomic_fetch_and(w, ~LK_W, __ATOMIC_RELEASE);
-    if (s & LK_S) lk_wake(w);
+    if (s & (LK_SW | LK_SR)) lk_wake(w, 0);
 }
 
 int plat_mutex_trylock_shared(PlatMutex *m) {
     volatile uint32_t *w = lk(m);
     uint32_t s = __atomic_load_n(w, __ATOMIC_RELAXED);
-    while (!(s & (LK_W | LK_S)))
+    while (!(s & (LK_W | LK_SW)))
         if (__atomic_compare_exchange_n(w, &s, s + 1, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 1;
     return 0;
 }
 
 void plat_mutex_lock_shared(PlatMutex *m) {
     volatile uint32_t *w = lk(m);
-    for (int spin = 0;; spin++) {
+    uint32_t bar = LK_W | LK_SW;
+    for (int spin = 0;;) {
         uint32_t s = __atomic_load_n(w, __ATOMIC_RELAXED);
-        if (!(s & (LK_W | LK_S))) {
+        if (!(s & bar)) {
             if (__atomic_compare_exchange_n(w, &s, s + 1, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
             continue;
         }
-        if (spin < LK_SPINS) plat_pause();
-        else lk_sleep(w, s);
+        if (spin < LK_SPINS) {
+            spin++;
+            plat_pause();
+            continue;
+        }
+        if (!(s & LK_SR) && !__atomic_compare_exchange_n(w, &s, s | LK_SR, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) continue;
+        futex_set(w, FUTEX_WAIT_BITSET, s | LK_SR, LK_READERS);
+        bar = LK_W, spin = 0;   // woken: this turn is the readers'
     }
 }
 
 void plat_mutex_unlock_shared(PlatMutex *m) {
     volatile uint32_t *w = lk(m);
     uint32_t s = __atomic_sub_fetch(w, 1, __ATOMIC_RELEASE);
-    if (!(s & LK_R) && (s & LK_S)) lk_wake(w);
+    if (!(s & (LK_R | LK_W)) && (s & (LK_SW | LK_SR))) lk_wake(w, 1);
 }
 
-// ---- condition variables: a sequence number in the first 32 bits. A waiter reads it before releasing the lock and
-// sleeps only while it is unchanged, so a signal between the release and the sleep is not lost.
+// ---- condition variables: a sequence number in the first 32 bits, the number of waiters in the others. A waiter counts
+// itself and reads the sequence before releasing the lock, and sleeps only while the sequence is unchanged, so a signal between the
+// release and the sleep is not lost. Without a waiter a signal makes no system call: of 460 signals a frame at the Market
+// 390 had none (the stand-in for a Steam Deck, 2026-12-28), a microsecond each.
 
 static inline volatile uint32_t *cv(PlatCond *c) { return (volatile uint32_t *)&c->p; }
+static inline volatile uint32_t *cv_waiters(PlatCond *c) { return (volatile uint32_t *)&c->p + 1; }
+_Static_assert(sizeof(PlatCond) == 8, "a sequence number and a count");
 
 void plat_cond_init(PlatCond *c) { c->p = 0; }
 
 void plat_cond_wait(PlatCond *c, PlatMutex *m) {
-    uint32_t seq = __atomic_load_n(cv(c), __ATOMIC_RELAXED);
+    __atomic_add_fetch(cv_waiters(c), 1, __ATOMIC_SEQ_CST);
+    uint32_t seq = __atomic_load_n(cv(c), __ATOMIC_SEQ_CST);
     plat_mutex_unlock(m);
     futex(cv(c), FUTEX_WAIT, seq, NULL);
+    __atomic_sub_fetch(cv_waiters(c), 1, __ATOMIC_RELAXED);
     plat_mutex_lock(m);
 }
 
 int plat_cond_wait_ns(PlatCond *c, PlatMutex *m, uint64_t ns) {
-    uint32_t seq = __atomic_load_n(cv(c), __ATOMIC_RELAXED);
+    __atomic_add_fetch(cv_waiters(c), 1, __ATOMIC_SEQ_CST);
+    uint32_t seq = __atomic_load_n(cv(c), __ATOMIC_SEQ_CST);
     struct timespec ts = {(time_t)(ns / 1000000000u), (long)(ns % 1000000000u)};
     plat_mutex_unlock(m);
     long r = futex(cv(c), FUTEX_WAIT, seq, &ts);
     int timed_out = r == -1 && errno == ETIMEDOUT;
+    __atomic_sub_fetch(cv_waiters(c), 1, __ATOMIC_RELAXED);
     plat_mutex_lock(m);
     return !timed_out;
 }
 
 void plat_cond_signal(PlatCond *c) {
-    __atomic_add_fetch(cv(c), 1, __ATOMIC_RELEASE);
-    futex(cv(c), FUTEX_WAKE, 1, NULL);
+    __atomic_add_fetch(cv(c), 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(cv_waiters(c), __ATOMIC_SEQ_CST)) futex(cv(c), FUTEX_WAKE, 1, NULL);
 }
 
 void plat_cond_broadcast(PlatCond *c) {
-    __atomic_add_fetch(cv(c), 1, __ATOMIC_RELEASE);
-    futex(cv(c), FUTEX_WAKE, INT_MAX, NULL);
+    __atomic_add_fetch(cv(c), 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(cv_waiters(c), __ATOMIC_SEQ_CST)) futex(cv(c), FUTEX_WAKE, INT_MAX, NULL);
 }
 
-int plat_addr_wait(uint32_t *w, uint32_t expect, uint64_t timeout_ns) {
-    struct timespec ts = {(time_t)(timeout_ns / 1000000000u), (long)(timeout_ns % 1000000000u)};
-    futex(w, FUTEX_WAIT, expect, &ts);
+// The word: 0; 1 while an unpark waits to be taken; 2 while the thread sleeps.
+int plat_park_init(PlatPark *p) {
+    p->h = NULL;
     return 1;
 }
 
-void plat_addr_wake_all(uint32_t *w) { futex(w, FUTEX_WAKE, INT_MAX, NULL); }
+void plat_park(PlatPark *p, uint64_t timeout_ns) {
+    volatile uint32_t *w = (volatile uint32_t *)&p->h;
+    struct timespec ts = {(time_t)(timeout_ns / 1000000000u), (long)(timeout_ns % 1000000000u)};
+    uint32_t s = 0;
+    if (__atomic_compare_exchange_n(w, &s, 2, 0, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE))
+        futex(w, FUTEX_WAIT, 2, timeout_ns ? &ts : NULL);   // a spurious end returns too: the caller looks at its flags
+    __atomic_exchange_n(w, 0, __ATOMIC_ACQUIRE);
+}
+
+void plat_unpark(PlatPark *p) {
+    volatile uint32_t *w = (volatile uint32_t *)&p->h;
+    if (__atomic_exchange_n(w, 1, __ATOMIC_RELEASE) == 2) futex(w, FUTEX_WAKE, 1, NULL);
+}
+
+// Waits on a word, by a hash of its address the number of threads in one: a wake without any makes no system call.
+static uint32_t addr_waiters[256];
+static uint32_t *addr_count(const uint32_t *w) { return &addr_waiters[((uintptr_t)w >> 2) * 0x9E3779B97F4A7C15ull >> 56]; }
+int plat_addr_wait(uint32_t *w, uint32_t expect, uint64_t timeout_ns) {
+    struct timespec ts = {(time_t)(timeout_ns / 1000000000u), (long)(timeout_ns % 1000000000u)};
+    __atomic_add_fetch(addr_count(w), 1, __ATOMIC_SEQ_CST);
+    futex(w, FUTEX_WAIT, expect, &ts);
+    __atomic_sub_fetch(addr_count(w), 1, __ATOMIC_RELAXED);
+    return 1;
+}
+
+void plat_addr_wake_all(uint32_t *w) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);   // the caller's store to the word before the look at the count
+    if (__atomic_load_n(addr_count(w), __ATOMIC_SEQ_CST)) futex(w, FUTEX_WAKE, INT_MAX, NULL);
+}
 
 int plat_hook_import(const char *module, const char *dll, const char *fn, void *hook, void **orig) {
     (void)module, (void)dll, (void)fn, (void)hook, (void)orig;
@@ -1379,7 +1704,8 @@ int plat_mem_decommit(uint64_t addr, uint64_t n) {
 }
 
 int plat_mem_protect(uint64_t addr, uint64_t n, int prot) {
-    if (nbacked || bk_hold) {   // some of it may be driver memory: the composed protection (bk_apply)
+    // Memory of our own (the dispatch table, above the guest's addresses) has no page states to compose from.
+    if ((nbacked || bk_hold) && addr < PS_LIMIT) {   // some of it may be driver memory: the composed protection (bk_apply)
         bk_spin();
         ps_set(addr, n, (uint8_t)(PS_NONE + prot));
         int ok = bk_apply(addr, n);
@@ -1727,9 +2053,10 @@ int plat_mem_unback(uint64_t addr, uint64_t n, int (*release)(void *ctx), void *
             memcpy(m, tmp, n);
             munmap(tmp, n);
         }
-        madvise((void *)(uintptr_t)addr, n, MADV_NOHUGEPAGE);
+        madvise((void *)(uintptr_t)addr, n, large_guest ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
         struct uffdio_register reg = {.range = {addr, n}, .mode = UFFDIO_REGISTER_MODE_WP};
-        if (!ioctl(ww_fd, UFFDIO_REGISTER, &reg)) {
+        if (large_guest) {   // the stores' own marks say what is written (plat_mem_large_pages): no watch
+        } else if (!ioctl(ww_fd, UFFDIO_REGISTER, &reg)) {
             // The copy populated every page, so all of them read as written; the clean ones are protected again.
             for (uint64_t i = 0; i < npg;) {
                 if (pback[addr / PG + i] & PB_DIRTY) { i++; continue; }
@@ -1797,6 +2124,7 @@ static void fault_handler(int sig, siginfo_t *si, void *uc) {
         }
         if (sig == SIGSEGV || sig == SIGBUS)
             c.access = (err & 16) ? 8 : (err & 2) ? 1 : 0, c.addr = (uint64_t)(uintptr_t)si->si_addr;
+        c.sp = (uint64_t)u->uc_mcontext.gregs[REG_RSP];   // the game's functions on it (main.c rt_log_guest_stack)
         crash_fn(&c);
     }
     signal(sig, SIG_DFL);   // returns into the faulting instruction, which faults again with the default action
@@ -2129,7 +2457,7 @@ int plat_temp_dir(char *out, size_t cap) {
     return snprintf(out, cap, "%.*s", (int)n, t) < (int)cap;
 }
 
-uintptr_t plat_code_func_start(uintptr_t addr) { (void)addr; return 0; }
+uintptr_t plat_code_func_start(uintptr_t addr) { return plat_code_table_start(addr); }   // 0 before plat_code_table_init
 
 // The executable's .eh_frame_hdr (PT_GNU_EH_FRAME): a table of (function start, FDE) pairs sorted by start, both as
 // 32-bit offsets from the header, as lld and ld write it (version 1, the count udata4, the table datarel|sdata4). The
@@ -2211,6 +2539,40 @@ static int ct_fde_enc(const uint8_t *fde) {
     return 0;
 }
 
+// A split part and its function are told apart by name only, f.cold and f in the program's symbols: no table to look up in
+// while the game runs. For a crash report the symbols are read from the program's file.
+size_t plat_code_split_init(void) { return 0; }
+uintptr_t plat_code_split_of(uintptr_t start) { (void)start; return 0; }
+uintptr_t plat_code_split_part(size_t i) { (void)i; return 0; }
+uintptr_t plat_code_split_find(uintptr_t start) {
+    uintptr_t of = 0;
+    int f = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+    struct stat st;
+    if (f < 0) return 0;
+    const uint8_t *b = fstat(f, &st) ? MAP_FAILED : mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, f, 0);
+    close(f);
+    if (b == MAP_FAILED) return 0;
+    const Elf64_Ehdr *e = (const void *)b;
+    const Elf64_Shdr *s = (const void *)(b + e->e_shoff);
+    for (int i = 0; e->e_shoff && i < e->e_shnum && !of; i++) {
+        if (s[i].sh_type != SHT_SYMTAB) continue;
+        const Elf64_Sym *y = (const void *)(b + s[i].sh_offset);
+        const char *str = (const char *)(b + s[s[i].sh_link].sh_offset), *part = NULL;
+        const size_t n = s[i].sh_size / sizeof *y;
+        size_t len = 0;
+        for (size_t k = 0; k < n && !part; k++) {
+            if (y[k].st_value != start) continue;
+            const char *name = str + y[k].st_name;
+            len = strlen(name);
+            if (len > 5 && !strcmp(name + len - 5, ".cold")) part = name, len -= 5;
+        }
+        for (size_t k = 0; part && k < n && !of; k++)
+            if (y[k].st_value && !strncmp(str + y[k].st_name, part, len) && !str[y[k].st_name + len]) of = y[k].st_value;
+    }
+    munmap((void *)b, (size_t)st.st_size);
+    return of;
+}
+
 uintptr_t plat_code_table_start(uintptr_t pc) {
     if (!ct_n) return 0;
     intptr_t r = (intptr_t)(pc - (uintptr_t)ct_hdr);
@@ -2242,6 +2604,32 @@ int plat_module_of(uintptr_t addr, char *name, size_t cap, uintptr_t *base) {
     const char *n = strrchr(d.dli_fname, '/');
     *base = (uintptr_t)d.dli_fbase;
     return snprintf(name, cap, "%s", n ? n + 1 : d.dli_fname) < (int)cap;
+}
+
+typedef struct { char (*out)[64], own[PLAT_PATH_MAX], app[PLAT_PATH_MAX]; size_t no, na; int cap, n; } ForeignLibs;
+static int foreign_lib(struct dl_phdr_info *i, size_t size, void *arg) {
+    (void)size;
+    ForeignLibs *f = arg;
+    const char *p = i->dlpi_name;
+    if (!p || *p != '/' || f->n == f->cap) return 0;
+    // overlays and layers are named wherever they lie: a distribution keeps its own in the system's folders
+    if (!strstr(p, "VkLayer") && !strstr(p, "MangoHud") && !strstr(p, "overlay") && !strstr(p, "vkbasalt") &&
+        (!strncmp(p, "/usr/", 5) || !strncmp(p, "/lib", 4) || !strncmp(p, "/nix/store/", 11) ||
+         (f->no && !strncmp(p, f->own, f->no)) || (f->na && !strncmp(p, f->app, f->na))))
+        return 0;
+    snprintf(f->out[f->n++], 64, "%s", strrchr(p, '/') + 1);
+    return 0;
+}
+
+int plat_foreign_modules(char (*out)[64], int cap) {
+    ForeignLibs f = {.out = out, .cap = cap};
+    if (plat_exe_path(f.own, sizeof f.own)) {
+        char *cut = strrchr(f.own, '/');
+        f.no = cut ? (size_t)(cut + 1 - f.own) : 0;
+    }
+    f.na = plat_getenv("APPDIR", f.app, sizeof f.app);   // the AppImage's mount
+    dl_iterate_phdr(foreign_lib, &f);
+    return f.n;
 }
 
 int plat_exe_path(char *out, size_t cap) {
@@ -2380,8 +2768,12 @@ void plat_terminate(int code) {
     _exit(code);
 }
 
+void (*volatile plat_env_hook)(void);
 int plat_setenv(const char *name, const char *value) {
-    return (value ? setenv(name, value, 1) : unsetenv(name)) == 0;
+    int ok = (value ? setenv(name, value, 1) : unsetenv(name)) == 0;
+    void (*hook)(void) = plat_env_hook;
+    if (hook) hook();
+    return ok;
 }
 
 uint32_t plat_process_id(void) { return (uint32_t)getpid(); }
@@ -2448,29 +2840,16 @@ long plat_tz_west(void) {
     return timezone;
 }
 
-int plat_run_self(const char *env_name, const char *env_value, char *out, size_t cap, uint32_t timeout_ms) {
-    // the arguments, NUL-separated, from /proc/self/cmdline
-    static char args[16384];
-    char *argv[256];
-    int argc = 0;
-    FILE *f = fopen("/proc/self/cmdline", "rb");
-    size_t n = f ? fread(args, 1, sizeof args - 1, f) : 0;
-    if (f) fclose(f);
-    args[n] = 0;
-    for (size_t i = 0; i < n && argc < 255; i += strlen(args + i) + 1) argv[argc++] = args + i;
-    argv[argc] = NULL;
-    char exe[PATH_MAX];
-    if (!argc || !plat_exe_path(exe, sizeof exe)) return -1;
+// A child process with this environment: what it writes (both streams, cut at cap), then its exit code; -1 not started.
+static int run_child(const char *exe, char *const *argv, char *const *env, char *out, size_t cap, uint32_t timeout_ms) {
     int p[2];
     if (pipe2(p, O_CLOEXEC)) return -1;
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_adddup2(&fa, p[1], 1);
     posix_spawn_file_actions_adddup2(&fa, p[1], 2);
-    setenv(env_name, env_value, 1);
     pid_t pid;
-    int e = posix_spawn(&pid, exe, &fa, NULL, argv, environ);
-    unsetenv(env_name);
+    int e = posix_spawnp(&pid, exe, &fa, NULL, argv, env);
     posix_spawn_file_actions_destroy(&fa);
     close(p[1]);
     if (e) {
@@ -2497,6 +2876,37 @@ int plat_run_self(const char *env_name, const char *env_value, char *out, size_t
         plat_sleep_ms(10);
     }
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+}
+
+int plat_run_self(const char *env_name, const char *env_value, char *out, size_t cap, uint32_t timeout_ms) {
+    // the arguments, NUL-separated, from /proc/self/cmdline
+    static char args[16384];
+    char *argv[256];
+    int argc = 0;
+    FILE *f = fopen("/proc/self/cmdline", "rb");
+    size_t n = f ? fread(args, 1, sizeof args - 1, f) : 0;
+    if (f) fclose(f);
+    args[n] = 0;
+    for (size_t i = 0; i < n && argc < 255; i += strlen(args + i) + 1) argv[argc++] = args + i;
+    argv[argc] = NULL;
+    char exe[PATH_MAX];
+    if (!argc || !plat_exe_path(exe, sizeof exe)) return -1;
+    setenv(env_name, env_value, 1);
+    int r = run_child(exe, argv, environ, out, cap, timeout_ms);
+    unsetenv(env_name);
+    return r;
+}
+
+// A program of the system, found by PATH, with the environment it would have had without the AppImage's libraries: its
+// output and its exit code, -1 when it did not start.
+int plat_run(const char *const *argv, char *out, size_t cap, uint32_t timeout_ms) {
+    char *env[512];
+    int n = 0;
+    for (char **e = environ; *e && n < 511; e++)
+        if (strncmp(*e, "LD_LIBRARY_PATH=", 16) && strncmp(*e, "LD_PRELOAD=", 11)) env[n++] = *e;
+    env[n] = NULL;
+    if (cap) out[0] = 0;
+    return run_child(argv[0], (char *const *)argv, env, out, cap, timeout_ms);
 }
 
 int plat_random(void *out, size_t n) {
@@ -2669,6 +3079,19 @@ void plat_cpu_load(PlatLoad *l, float *total_pct, float *proc_pct, float *temp_c
     if (l->temp[0] && read_u64_file(l->temp, &mc)) *temp_c = (float)mc / 1000.0f;
 }
 
+int plat_cpu_split(uint64_t *total, uint64_t *busy, uint64_t *own) {
+    FILE *f = fopen("/proc/stat", "r");
+    unsigned long long v[8] = {0};
+    int n = f ? fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu %llu", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]) : 0;
+    if (f) fclose(f);
+    if (n < 8) return 0;
+    *total = 0;
+    for (int i = 0; i < 8; i++) *total += v[i];   // jiffies over every processor
+    *busy = *total - v[3] - v[4];
+    *own = (uint64_t)((double)plat_process_cpu_ns() * (double)sysconf(_SC_CLK_TCK) / 1e9);
+    return 1;
+}
+
 void plat_gpu_load(PlatLoad *l, float *load_pct, float *vram_used_mb) {
     *load_pct = *vram_used_mb = -1;
     if (!l || !l->gpu[0]) return;
@@ -2726,18 +3149,77 @@ void plat_heap_trim(uint64_t *gave) {
     *gave = p0 > p1 ? p0 - p1 : 0;
 }
 
-// Unknown here: mallinfo2 needs glibc 2.33 and the game is built against 2.31 (the sniper sysroot); mallinfo's int
-// fields wrap past 2 GiB.
+// The C library's heap in use: mallinfo2, looked up at run time (glibc 2.33 and later; the game is built against 2.31,
+// the sniper sysroot, whose mallinfo has int fields that wrap past 2 GiB). It is one heap for the game and the driver
+// alike (both allocate through glibc), so all of it is "own" and nothing "other". Unknown (0) on an older glibc.
+struct rk_mallinfo2 { size_t arena, ordblks, smblks, hblks, hblkhd, usmblks, fsmblks, uordblks, fordblks, keepcost; };
 void plat_heaps_committed(uint64_t *own, uint64_t *other, int *n_other) {
     *own = *other = 0;
     *n_other = 0;
+    static struct rk_mallinfo2 (*mi2)(void);
+    static int looked;
+    if (!looked) mi2 = (struct rk_mallinfo2 (*)(void))dlsym(RTLD_DEFAULT, "mallinfo2"), looked = 1;
+    if (mi2) {
+        struct rk_mallinfo2 m = mi2();
+        *own = (uint64_t)m.uordblks + (uint64_t)m.hblkhd;   // in use in the arenas, and the chunks mmap'd whole
+    }
 }
 
+static void top_put(uint64_t *base, uint64_t *bytes, uint32_t *regions, int cap, int *n, uint64_t b, uint64_t s,
+                    uint32_t r) {
+    int i = *n < cap ? (*n)++ : cap;   // the free slot at the end, or none
+    if (i == cap) {
+        if (!cap || s <= bytes[cap - 1]) return;
+        i = cap - 1;   // over the smallest
+    }
+    for (; i > 0 && bytes[i - 1] < s; i--) base[i] = base[i - 1], bytes[i] = bytes[i - 1], regions[i] = regions[i - 1];
+    base[i] = b, bytes[i] = s, regions[i] = r;
+}
+
+// The process's resident anonymous memory (RssAnon, what plat_process_memory calls private) by mapping, from
+// /proc/self/smaps: each mapping's Anonymous line, neighbours with the same name (the same file, or none) joined into
+// one entry as Windows joins the regions of one allocation. What `pmap -x` showed players, without a terminal: a
+// RADV player's process grew from 12 to 21 GB in a minute of play with the driver's own count at 5 to 8 GB (2.0.11).
 int plat_private_allocations(uint64_t *base, uint64_t *bytes, uint32_t *regions, int cap, uint64_t split,
                              uint64_t *total, uint64_t *below, int *n_all) {
-    (void)base, (void)bytes, (void)regions, (void)cap, (void)split;
+    int n = 0;
     *total = *below = 0, *n_all = 0;
-    return 0;
+    FILE *f = fopen("/proc/self/smaps", "re");
+    if (!f) return 0;
+    char line[512], name[256] = "", cname[256] = "";
+    unsigned long long lo = 0, hi = 0, cend = 0, k;
+    uint64_t cb = 0, cs = 0;
+    uint32_t cr = 0;
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, "%llx-%llx ", &lo, &hi) == 2 && strchr(line, ':')) {   // a mapping's first line
+            const char *p = line;
+            for (int field = 0; field < 5 && *p; field++) {   // past address, perms, offset, device, inode
+                while (*p && *p != ' ') p++;
+                while (*p == ' ') p++;
+            }
+            snprintf(name, sizeof name, "%s", p);
+            name[strcspn(name, "\n")] = 0;
+            if (cr && (lo != cend || strcmp(name, cname))) {   // a new entry: the last one goes to the list
+                if (cs) {
+                    top_put(base, bytes, regions, cap, &n, cb, cs, cr);
+                    *total += cs, ++*n_all;
+                    if (cb < split) *below += cs;
+                }
+                cs = 0, cr = 0;
+            }
+            if (!cr) cb = lo, snprintf(cname, sizeof cname, "%s", name);
+            cr++, cend = hi;
+        } else if (sscanf(line, "Anonymous: %llu kB", &k) == 1) {
+            cs += (uint64_t)k << 10;
+        }
+    }
+    fclose(f);
+    if (cs) {
+        top_put(base, bytes, regions, cap, &n, cb, cs, cr);
+        *total += cs, ++*n_all;
+        if (cb < split) *below += cs;
+    }
+    return n;
 }
 
 // Linux overcommits by default, so CommitLimit binds only with vm.overcommit_memory = 2; Committed_AS is what the

@@ -4,9 +4,16 @@
 //!   module <name> <lo> <hi>                 the text section's bounds
 //!   image <path>                            the text section's words, little-endian (lo onwards)
 //!   opts <reg_locals> <callee_saved 0|1> <kept_uses> <temps_unsaved 0|1> <inline_leaves>
+//!   slim 0|1|2                              registers across function boundaries (slim.rs), 2 with its checks
 //!   hooks all | hooks <addr> ...            functions whose entry calls FN_ENTER
 //!   starts <addr> ...                       every function start (several lines)
 //!   setjmp <addr> ...
+//!   native <addr> <macro> <helper|0>          a function whose short way is a macro of runtime/os_fast.h (gen.py NATIVE)
+//!   noreturn <addr> ...
+//!   import <stub> <index>                   an import the loader decides: its place in rt_imports (runtime/cpu.h)
+//!   likely <blr> <function>                 where an indirect call nearly always goes (gen.py --call-list)
+//!   old <addr> ...                          functions that stay out of slim (registers kept in the Cpu across calls)
+//!   ext <addr> ...                          functions of other modules that this one's bound imports call (gen.py bind_imports)
 //!   spin <back-edge> <head>
 //!   resolved <br> <target> ...              jumptables.resolve
 //!   computed <br>                           unresolved, jumptables.is_computed
@@ -49,6 +56,14 @@ pub fn read(path: &str) -> Result<(Module, Vec<Chunk>), String> {
         kept_uses: 0,
         temps_unsaved: false,
         fn_hooks: None,
+        noreturn_plts: HashSet::new(),
+        ext: HashSet::new(),
+        whole: false,
+        old: HashSet::new(),
+        native: HashMap::new(),
+        imports: HashMap::new(),
+        likely: HashMap::new(),
+        slim: 0,
     };
     let mut chunks = Vec::new();
     let mut outdir = String::new();
@@ -77,6 +92,31 @@ pub fn read(path: &str) -> Result<(Module, Vec<Chunk>), String> {
                     return Err("inline leaves are not supported here (gen.py --inline-leaves)".into());
                 }
             }
+            "noreturn" => {
+                for a in &f[1..] {
+                    m.noreturn_plts.insert(hexs(a)?);
+                }
+            }
+            "import" => {
+                m.imports.insert(hexs(f[1])?, f[2].parse().map_err(|_| "import")?);
+            }
+            "likely" => {
+                m.likely.insert(hexs(f[1])?, hexs(f[2])?);
+            }
+            "native" => {
+                m.native.insert(hexs(f[1])?, (f[2].to_string(), hexs(f[3])?));
+            }
+            "old" => {
+                for a in &f[1..] {
+                    m.old.insert(hexs(a)?);
+                }
+            }
+            "ext" => {
+                for a in &f[1..] {
+                    m.ext.insert(hexs(a)?);
+                }
+            }
+            "slim" => m.slim = f[1].parse().map_err(|_| "slim")?,
             "hooks" => {
                 if f.len() == 2 && f[1] == "all" {
                     m.fn_hooks = None;
@@ -189,20 +229,97 @@ fn json_str(s: &str) -> String {
     o
 }
 
+/// slim.rs over all the modules at once: the facts of every function on `jobs` threads, then the fixed points.
+fn solve(all: &[(Module, Vec<Chunk>)], jobs: usize) -> Result<crate::slim::Module, String> {
+    let mut fns: Vec<(u64, u64, usize)> = Vec::new();
+    let mut dead = HashSet::new();
+    for (k, (m, chunks)) in all.iter().enumerate() {
+        let mut own: Vec<(u64, u64)> = chunks.iter().flat_map(|c| c.fns.iter().copied()).collect();
+        own.sort_unstable();
+        let table = |a: u64| if m.computed.contains(&a) { None } else { m.resolved.get(&a).cloned() };
+        dead.extend(crate::slim::no_return(&own, &|a| m.word(a), &table, &|a| m.patched.contains_key(&a), &m.noreturn_plts));
+        fns.extend(own.into_iter().map(|(a, b)| (a, b, k)));
+    }
+    fns.sort_unstable();
+    eprintln!("slim: {} functions never return", dead.len());
+    let next = AtomicUsize::new(0);
+    let got: Mutex<Vec<(usize, crate::slim::Facts)>> = Mutex::new(Vec::with_capacity(fns.len()));
+    let failed: Mutex<Option<String>> = Mutex::new(None);
+    let t0 = std::time::Instant::now();
+    std::thread::scope(|s| {
+        for _ in 0..jobs.max(1) {
+            s.spawn(|| {
+                let mut es: Vec<Emitter> = all.iter().map(|(m, _)| Emitter::new(m)).collect();
+                for e in es.iter_mut() {
+                    e.collect = true;
+                    e.no_return = Some(&dead);
+                }
+                let mut mine = Vec::new();
+                loop {
+                    let k = next.fetch_add(64, Ordering::Relaxed);
+                    if k >= fns.len() || failed.lock().unwrap().is_some() {
+                        break;
+                    }
+                    for i in k..(k + 64).min(fns.len()) {
+                        let e = &mut es[fns[i].2];
+                        match e.function(fns[i].0, fns[i].1) {
+                            Ok(_) => mine.push((i, e.facts.take().unwrap())),
+                            Err(err) => {
+                                *failed.lock().unwrap() = Some(err);
+                                return;
+                            }
+                        }
+                    }
+                }
+                got.lock().unwrap().extend(mine);
+            });
+        }
+    });
+    if let Some(e) = failed.into_inner().unwrap() {
+        return Err(e);
+    }
+    let mut got = got.into_inner().unwrap();
+    got.sort_by_key(|(i, _)| *i);
+    let entries: Vec<u64> = fns.iter().map(|f| f.0).collect();
+    let t1 = std::time::Instant::now();
+    let r = crate::slim::Module::solve(&entries, got.into_iter().map(|(_, f)| f).collect(), all.iter().any(|(m, _)| m.slim > 1));
+    eprintln!("slim: facts {:.1} s, solved in {:.1} s", (t1 - t0).as_secs_f64(), t1.elapsed().as_secs_f64());
+    r.report(&entries);
+    Ok(r)
+}
+
 /// Emits every chunk on `jobs` threads, each with an Emitter of its own (as gen.py's workers have), largest first;
 /// writes one JSON line a chunk to `results`: module, number, file, functions, bytes, written, error, seconds,
-/// stats, unsupported.
-pub fn run(path: &str, results: &str, jobs: usize) -> Result<(), String> {
-    let (m, mut chunks) = read(path)?;
-    let size = |c: &Chunk| c.fns.iter().map(|(e, n)| n - e).sum::<u64>();
-    chunks.sort_by(|a, b| size(b).cmp(&size(a)).then(a.number.cmp(&b.number)));
+/// stats, unsupported. Several jobs, each with its results file: slim.rs sees all their modules as one program.
+pub fn run(files: &[(String, String)], jobs: usize) -> Result<(), String> {
+    let mut all: Vec<(Module, Vec<Chunk>)> = Vec::new();
+    for (path, _) in files {
+        let (m, mut chunks) = read(path)?;
+        let size = |c: &Chunk| c.fns.iter().map(|(e, n)| n - e).sum::<u64>();
+        chunks.sort_by(|a, b| size(b).cmp(&size(a)).then(a.number.cmp(&b.number)));
+        all.push((m, chunks));
+    }
+    let whole = all.len() > 1 && all.iter().all(|(m, _)| m.slim > 0);
+    for (m, _) in all.iter_mut() {
+        m.whole = whole;
+    }
+    let together = if whole { Some(solve(&all, jobs)?) } else { None };
+    for (k, (_, results)) in files.iter().enumerate() {
+        let alone = if !whole && all[k].0.slim > 0 { Some(solve(&all[k..k + 1], jobs)?) } else { None };
+        emit(&all[k].0, &all[k].1, together.as_ref().or(alone.as_ref()), results, jobs)?;
+    }
+    Ok(())
+}
+
+fn emit(m: &Module, chunks: &[Chunk], slim: Option<&crate::slim::Module>, results: &str, jobs: usize) -> Result<(), String> {
     let next = AtomicUsize::new(0);
     let out: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let failed: Mutex<Option<String>> = Mutex::new(None);
     std::thread::scope(|s| {
         for _ in 0..jobs.max(1) {
             s.spawn(|| {
-                let mut e = Emitter::new(&m);
+                let mut e = Emitter::new(m);
+                e.slim = slim;
                 loop {
                     let k = next.fetch_add(1, Ordering::Relaxed);
                     if k >= chunks.len() || failed.lock().unwrap().is_some() {

@@ -1,6 +1,558 @@
 {
  "releases": [
   {
+   "version": "2.0.12-rc.54",
+   "date": "2026-12-30",
+   "notes": "## Rekarina 2.0.12-rc.54 (test build)\n\n**DLSS Frame Generation on RTX 50 cards: the generated frames reach your screen now**\n- With Presentation on Mailbox, which is the default, every generated frame was dropped just before the screen. On my RTX 5070 the counter said 225 fps and the screen got 113, fewer than the 153 without frame generation. Now all of them arrive, about 4 ms apart.\n- Mailbox now works like Immediate while DLSS generates frames on such a card. That can tear on a screen without G-Sync or FreeSync. If it bothers you, pick VSync in Settings > Presentation: every frame arrives there too.\n- If you were on Immediate or VSync already, nothing changes.\n\n**Radeon on Windows**\n- The effect in the last fight that crashed AMD's driver is built in another way. If you put `gpl = 0` into rekarina.ini for it, you can take it out. Thanks Sascha3dArt!\n\n**Benchmark**\n- Dynamic resolution waits while it runs, so results can be compared. Thanks sunrihui!\n\n**Updating**\n- From rc.48 or newer: a few minutes. The game's code isn't compiled again.\n\nSomething broken? Esc, Menu, Make a problem report, and post the zip in #testing.\n",
+   "files": [
+    {
+     "name": "Rekarina.exe",
+     "size": 172260267,
+     "sha256": "6f6089d5b48974276c037afe5812635b2a492d402250ac0b33672f136a06ef16"
+    },
+    {
+     "name": "Rekarina-Setup-2.0.12-rc.54-windows.zip",
+     "size": 171712883,
+     "sha256": "4bb42f51ad487092498a46ecca46d72e57eef5faa281326e53683967d8b28de7"
+    },
+    {
+     "name": "SHA256SUMS",
+     "size": 185,
+     "sha256": "631cced3b0a2541b2abff16a18d714c9cc991a78c8ada3c73c42d48877592e7d"
+    }
+   ],
+   "xlate_id": "b9d1309569a87e96595514e3e1eccb56e907a0b67a1bac3577ae00acd9c8e726"
+  },
+  {
+   "version": "2.0.12-rc.53",
+   "date": "2026-12-30",
+   "notes": "## Rekarina 2.0.12-rc.53 (test build)\n\n**DLSS Frame Generation: smooth again**\n- rc.52 made more frames, but they didn't reach the screen evenly. This build goes back to the way of rc.51. Thanks Thefailsafe, who compared the two and told me within minutes!\n- If you liked the extra fps of rc.52 better: `dlssg_parallel = 1` in rekarina.ini brings them back.\n\n**Crashes**\n- A graphics driver can crash on a single effect, always at the same moment of the game, so you can't get past it. The game now remembers such an effect and leaves it out the next time. If the driver also crashes on its other form, that takes one more try. Thanks Sascha3dArt!\n- SteamOS and Linux: no more crash message from the launcher's background work after an update. It helps from the next update on. Thanks HOppEr!\n\n**Updating**\n- From rc.48 or newer: a few minutes. The game's code isn't compiled again.\n\nSomething broken? Esc, Menu, Make a problem report, and post the zip in #testing.\n",
+   "files": [
+    {
+     "name": "Rekarina.exe",
+     "size": 172258785,
+     "sha256": "12a725f55352ac51ef614f44b0b428de9c7d0bd24225feb39bc306d6d6d2940e"
+    },
+    {
+     "name": "Rekarina-Setup-2.0.12-rc.53-windows.zip",
+     "size": 171711401,
+     "sha256": "cdbc234ffc08bc52092bde2d356ff6faa772c3a55132b2e95f45e6b4149e12d3"
+    },
+    {
+     "name": "SHA256SUMS",
+     "size": 185,
+     "sha256": "5c66cba4b66d5ea9c18f9ff13daba7ff37a98747c718b56a1202e58c19decaf6"
+    }
+   ],
+   "xlate_id": "b9d1309569a87e96595514e3e1eccb56e907a0b67a1bac3577ae00acd9c8e726"
+  },
+  {
+   "version": "2.0.12-rc.52",
+   "date": "2026-12-29",
+   "notes": "## Rekarina 2.0.12-rc.52 (test build)\n\n**DLSS Frame Generation: more frames**\n- Two things slowed each other's cure down. While the card made its extra frame, it wasn't allowed to start on the next real one. And NVIDIA Reflex sent the game to sleep in every frame, longer the more time the card had won. Taking away one of them did next to nothing, taking away both does.\n- On my PC (RTX 5070, 1440p, DLAA) at 2x: 116 fps of its own instead of 102, so 232 on the screen instead of 205. At 3x it's 315 on the screen.\n- Reflex still sleeps if you turn it on yourself in the menu, or with VSync. If you see something odd in the generated frames, `dlssg_parallel = 0` in rekarina.ini brings the old way back. Please tell me then!\n\n**For everyone**\n- A little less work for the thread that draws: it asked for the time before every single draw.\n\n**Updating**\n- From rc.48 or newer: a few minutes. The game's code isn't compiled again.\n\nSomething broken? Esc, Menu, Make a problem report, and post the zip in #testing.\n",
+   "files": [
+    {
+     "name": "Rekarina.exe",
+     "size": 172255234,
+     "sha256": "dbab89496204a64082a2f60801283263206bdc6bb1df083e8ae3a1f64003ed30"
+    },
+    {
+     "name": "Rekarina-Setup-2.0.12-rc.52-windows.zip",
+     "size": 171707850,
+     "sha256": "7a2a3026de9b4da7d76f7b12b84db1bfa2c2534afb3fbee59b91b96498ee2c61"
+    },
+    {
+     "name": "SHA256SUMS",
+     "size": 185,
+     "sha256": "55d4b6d916af78bb1a6046a540de1e06dc81a3c66f4caa1b3c29fe8a15b56ff0"
+    }
+   ],
+   "xlate_id": "b9d1309569a87e96595514e3e1eccb56e907a0b67a1bac3577ae00acd9c8e726"
+  },
+  {
+   "version": "2.0.12-rc.51",
+   "date": "2026-12-29",
+   "notes": "## Rekarina 2.0.12-rc.51 (test build)\n\n**A freeze, if \"Virtual core preemption\" was switched off**\n- With that switch off (`async_preempt = 0`), rc.48, rc.49 and rc.50 could stand still for good, at the title screen or after half an hour. One background thread of the game kept a core to itself. The switch is gone from the menu and the line in rekarina.ini is ignored. Thanks to Tohn, whose logs showed it straight away!\n\n**Radeon RX 5000 and newer, and every AMD handheld: part two**\n- rc.50 gave AMD cards back their quick way of skipping hidden things. This one does the same for the colours. Three to five draws in every frame read the picture they're drawing into, and because of them the driver couldn't keep my game's pictures compressed in the card's memory. Those few draws get a small copy now, and everything else stays compressed. That's less traffic between the chip and its memory, which matters most on a handheld.\n- Steam Deck, RX 5000 and RX 6000: these chips only compress a picture when the game says beforehand how it will be read. It does now.\n- I can't measure this on a real card either. The benchmark (Esc, Menu) on rc.50 and on this one would help me a lot!\n\n**Steam Deck**\n- 62.0 fps on average in the benchmark on rc.50, measured by unclenuggets at 1280x800. On rc.48 it was 55.7.\n- What holds it back now is the processor side of the drawing, so that got cheaper: finding the prepared state for a draw takes one look instead of a search, which was the most expensive spot in unclenuggets' profile, and about 100 questions to the driver per frame are gone.\n\n**Handhelds with SteamOS that search for their best graphics clock**\n- If SteamOS itself limits the frame rate, the game couldn't see that, compared clocks for nothing and gave up. It notices now and waits until the limit is gone.\n- It starts the search around the clock your chip is really using, up and down. Before it only tried much higher ones, which is the wrong direction at 15 W.\n- It reads the power limit on a Legion Go and a ROG Ally too. Thanks to HOppEr, whose log showed all three!\n\n**Slow disks**\n- If your disk is busy, the log now says for how long, and which programs read and wrote the most. pato's game stood still for a second at a time because the disk didn't answer, and nobody could tell why.\n- The log also names every single wait for the disk in a long frame, before it only counted them from 16 on.\n\n**Updating**\n- From rc.48, rc.49 or rc.50: a few minutes. The game's code isn't compiled again.\n- With an AMD card the first start prepares part of the shaders again, once.\n\nSomething broken? Esc, Menu, Make a problem report, and post the zip in #testing. If you see dark blocks or wrong colours with an AMD card, `target_formats = 0` in rekarina.ini turns the new compression off, and `feedback = layout` brings the old way back completely. Please tell me then!\n",
+   "files": [
+    {
+     "name": "Rekarina.exe",
+     "size": 172253206,
+     "sha256": "ba2b159d34e0a07672cb4960bf311fd9aebd7e282c9273a6b8ae4297a4ae845e"
+    },
+    {
+     "name": "Rekarina-Setup-2.0.12-rc.51-windows.zip",
+     "size": 171705822,
+     "sha256": "7b85950d819751eea0e38f7afdf8b84480cb37339bd64f4fce7d97e510771195"
+    },
+    {
+     "name": "SHA256SUMS",
+     "size": 185,
+     "sha256": "c0e4c77d755d1440e895006b67dc935c4d658701c89c460f8c96a2e263ea20f1"
+    }
+   ],
+   "xlate_id": "b9d1309569a87e96595514e3e1eccb56e907a0b67a1bac3577ae00acd9c8e726"
+  },
+  {
+   "version": "2.0.12-rc.50",
+   "date": "2026-12-29",
+   "notes": "## Rekarina 2.0.12-rc.50 (test build)\n\n**Every Radeon, on Windows and Linux, and every AMD handheld: this one is for you.**\n\n**Things hidden behind other things**\n- Before the game shades the picture, it notes for every pixel how far away the nearest thing is. The graphics card can then skip everything behind it. On AMD cards that didn't work. Because of one or two special draws in some frames, my game had switched the depth picture to a slow mode for good. A Steam Deck unpacked it up to 48 times in every frame and shaded everything nobody can see. AMD's Windows driver even turned its quick depth test off completely.\n- That's over. AMD cards skip hidden things now, as NVIDIA cards always did.\n\n**Grass and plants, on cards that can't draw them the console's way** (Deck, handhelds, Radeon on Linux, RX 5000 and older, GTX 10, Intel Arc on Windows)\n- The programs that make the plants waited until everything drawn before them was finished, some 30 times in every frame. They run beside it now.\n\n**Over the lake, on every card**\n- Some objects there ended the picture's pass and began it again, 40 times a frame. Now it's 5 times.\n\nI can't measure the AMD part on a real card, but it should be a big step. So if you have one: the benchmark (Esc, Menu) on rc.49 and on this one would help me a lot!\n\n**What rc.49 did for a Steam Deck**\n- 60.7 fps on average in the benchmark, up from 55.7, measured by unclenuggets at 1280x800. The field went from 51.9 to 59.7. Thank you!\n\n**Updating**\n- From rc.49 or rc.48: a few minutes, on Windows and Linux. The game's code isn't compiled again.\n- With an AMD card the first start prepares part of the shaders again, once.\n\nSomething broken? Esc, Menu, Make a problem report, and post the zip in #testing. If you see dark blocks or flickering with an AMD card, `feedback_depth = 1` in rekarina.ini brings the old way back, and `par_emu_batch_narrow = 0` does it for the plants. Please tell me then!\n",
+   "files": [
+    {
+     "name": "Rekarina.exe",
+     "size": 172231152,
+     "sha256": "4767418004cb05cd4fead0d12b7669cad9d48d7ee266c36480242cf7ef83d31b"
+    },
+    {
+     "name": "Rekarina-Setup-2.0.12-rc.50-windows.zip",
+     "size": 171683768,
+     "sha256": "f9c9cd4ff0dc105ba852880ec14fa40c966c7e0b0cf02b2f010bb718cdbf4058"
+    },
+    {
+     "name": "SHA256SUMS",
+     "size": 185,
+     "sha256": "49dd26e46af01b6ff5ece1f3fb6f8e6bc38a8d0137ef305dea00ac4e9b9ea7ce"
+    }
+   ],
+   "xlate_id": "b9d1309569a87e96595514e3e1eccb56e907a0b67a1bac3577ae00acd9c8e726"
+  },
+  {
+   "version": "2.0.12-rc.49",
+   "date": "2026-12-29",
+   "notes": "## Rekarina 2.0.12-rc.49 (test build)\n\nThis one is for the graphics card: the Steam Deck and other handhelds, every Radeon, the GTX 10 and 16, and Intel Arc on Windows.\n\n**Steam Deck, other handhelds and Radeon cards on Linux: the cache**\n- Whenever one step of a frame has to wait for another, the driver there also throws away everything in the graphics chip's big cache, and my game made it do that hundreds of times in every frame. It doesn't any more: on my stand-in for a Deck, about 6 of 7 of those are gone.\n\n**Grass and plants**\n- Cards that can't draw the game's plants the way the console does get them from helper programs of mine. Those kept every plant in a small, crowded corner of the card's memory, so only a few could be worked on at once. Now they write straight to where the result is needed. On a Steam Deck in the field these programs took more than a quarter of the graphics time. Together with the next point, the most expensive ones now need between a fifth and an eighth of that, by its driver's own estimate.\n\n**AMD: looking things up in the game's memory**\n- Many of the game's shaders follow an address into the game's memory, and my look-up made them wait for one answer after the other. Now they ask for many at once. By the same estimate the characters and buildings that do this need less than half the time. This is for Radeon cards and AMD handhelds, on Windows and Linux.\n\nI can't measure any of the three on a real AMD card. So if you have one: the benchmark (Esc, Menu) on rc.48 and on this one would help me a lot!\n\n**White leaves on the RX 400 to 6000**\n- Gone in rc.48, pato :3 confirmed it. Thank you for all the testing!\n\n**Updating**\n- A few minutes, on Windows and Linux. The game's code isn't compiled again.\n- With an AMD card the first start prepares many shaders again, which can take 5 to 20 minutes, once.\n\nSomething broken? Esc, Menu, Make a problem report, and post the zip in #testing. If something looks wrong with an AMD card, these lines in rekarina.ini turn the three changes off: `keep_l2 = 0`, `mesh_emu_direct = 0`, `gmem_flat = 0`.\n",
+   "files": [
+    {
+     "name": "Rekarina.exe",
+     "size": 172221626,
+     "sha256": "11fae24e97b685c403806f009c16577b955e95325ab7c29d3afe7a72d631316e"
+    },
+    {
+     "name": "Rekarina-Setup-2.0.12-rc.49-windows.zip",
+     "size": 171674242,
+     "sha256": "7335427746b52cfe18fbe396a52026f1f2194ea7e0c2ba11a1400d8103d932ff"
+    },
+    {
+     "name": "SHA256SUMS",
+     "size": 185,
+     "sha256": "34b28beea3c756c9bc33e285ad75fb143bb2fad0e7ca0caf6c9f72f4afeb08d3"
+    }
+   ],
+   "xlate_id": "b9d1309569a87e96595514e3e1eccb56e907a0b67a1bac3577ae00acd9c8e726"
+  },
+  {
+   "version": "2.0.12-rc.48",
+   "date": "2026-12-29",
+   "notes": "## Rekarina 2.0.12-rc.48 (test build)\n\nThis one is about speed, mostly for the Steam Deck, other handhelds and slower processors.\n\n**The game's own code runs faster**\n- The game takes and gives back about 17,500 locks in every frame, and each one took a long detour. So did most of its calls into the system. Both go straight now, and a lot of small bookkeeping around them is gone. On my stand-in for a Steam Deck the game's threads do 10 to 13 % less work for the same frame.\n- Mixing the sound costs less too.\n- For that the whole game is compiled once more, on Windows and Linux. Please give it the time.\n\n**Steam Deck**\n- The settings a Deck starts with were still from the days of 25 fps. Now it draws the full 1280x800 instead of a small picture scaled up, at up to 60 fps. What you've set yourself stays. Thanks to unclenuggets, these are your settings!\n\n**Other handhelds with SteamOS**\n- On a Ryzen Z2 Go at 15 W the automatic graphics clock wastes most of the power: 24 fps, against 34 with a fixed 1000 MHz. The game now looks for the best clock by itself. In the first minutes of play the frame rate goes up and down a few times while it compares, after that it stays. It remembers the clock for each power limit, follows when you change the limit in play, and gives the clock back when you close the game. A clock you've fixed yourself is left alone, and `gpu_clock = 0` in rekarina.ini turns all of it off. Many thanks to HOppEr for measuring this!\n\n**Radeon RX 400 to 6000 on Windows**\n- Single leaves and blades of grass still flashed white for a moment in rc.47. I now keep AMD's compiler from rearranging anything in there. I still can't check it here, so please have another look!\n\n**Field of view per area**\n- The zoom can have two lengths now: `fov_zoom_in` and `fov_zoom_out` in rekarina.ini, in milliseconds. An idea of auditionsanz.\n\n**Updating**\n- The whole game is compiled once more: about 10 to 15 minutes on a fast PC, up to an hour on a slow one.\n- Your shaders stay.\n\nSomething broken? Esc, Menu, Make a problem report, and post the zip in #testing.\n",
+   "files": [
+    {
+     "name": "Rekarina.exe",
+     "size": 172203484,
+     "sha256": "3ccf6c6866c20fe06b3dd4b2110b93cdb205416b2b296b65909082ca10e2c711"
+    },
+    {
+     "name": "Rekarina-Setup-2.0.12-rc.48-windows.zip",
+     "size": 171656100,
+     "sha256": "4df55c81df14009f44ef722a6931c89a3e739e792141e937a1c46758ac80f8fa"
+    },
+    {
+     "name": "SHA256SUMS",
+     "size": 185,
+     "sha256": "6054f3723041df1974bb4b6ea42146266c396b531b692fd8f14bd315ba30ccb1"
+    }
+   ],
+   "xlate_id": "b9d1309569a87e96595514e3e1eccb56e907a0b67a1bac3577ae00acd9c8e726"
+  },
+  {
+   "version": "2.0.12-rc.47",
+   "date": "2026-12-29",
+   "notes": "## Rekarina 2.0.12-rc.47 (test build)\n\nThis one is about long freezes: PCs whose memory runs full, slow disks, and older Radeon cards.\n\n**When your memory runs full**\n- The game used to hand back up to 4 GB within seconds, and a slow disk was then busy for minutes while the game stood still again and again. Now it only gives back what your disk has time to write. With 8 GB of video memory or more it also starts early, before anything runs short.\n- When it loads new textures over old ones, Windows no longer has to read the old ones back from the disk first.\n- Radeon cards on Windows with less than 24 GB of memory: some PCs need about six times as much memory for every prepared shader as others with nearly the same card. I don't know why yet, but the game measures it now. On such a PC it prepares what you've really seen in an area and lets go of the rest.\n- Thanks to pato, whose logs led to all three!\n\n**Slow disks**\n- The whole game, sound included, could stand still for seconds because it waited for one line of its own log. The log is written on the side now. Thanks to Crisward for not letting go!\n- Movies and longer sounds are read a few seconds ahead. A disk that needs a break no longer stops the picture or leaves holes in the sound.\n\n**Older cards**\n- RX 400 to 6000, GTX 10: single leaves and blades of grass flashed white for a moment. I found a likely cause and changed it, but I can't check those cards here. Please tell me if it's gone!\n\n**Field of view per area**\n- In some areas the view jumped to its value instead of zooming, because the game shows your hero walking in first. The zoom waits for that now. Thanks to auditionsanz for the clips!\n\n**Linux and Steam Deck**\n- Updates only compile what changed. On my PC a small one takes 40 seconds now, not 13 minutes. This update still compiles the whole game once more, most of the next ones will be short.\n\n**Do you run a RAM cleaner?**\n- Mem Reduct, Razer Cortex or Process Lasso's SmartTrim, for example. If one empties the game's memory, everything has to come back from the disk, and that means minutes of stutter. Please leave Rekarina out of it. The log now shows when that happens.\n\n**Updating**\n- Windows: a few minutes from rc.45 or rc.46. From rc.44 or older the whole game is compiled once.\n- Your shaders stay.\n\nSomething broken? Esc, Menu, Make a problem report, and post the zip in #testing.\n",
+   "files": [
+    {
+     "name": "Rekarina.exe",
+     "size": 171622388,
+     "sha256": "4a65202be7db6d4b91f6df0288a44a515c0ca160eb48becd74b544c5f59e07bb"
+    },
+    {
+     "name": "Rekarina-Setup-2.0.12-rc.47-windows.zip",
+     "size": 171075004,
+     "sha256": "93cd1ac28f99027e9a965ceea1deb85373702d16bcb289967e4c1a44b90ae157"
+    },
+    {
+     "name": "SHA256SUMS",
+     "size": 185,
+     "sha256": "36fbeac9449e2be8c679b6b442b183a0684b7a921a78112b4db407fe3fadd101"
+    }
+   ],
+   "xlate_id": "b9d1309569a87e96595514e3e1eccb56e907a0b67a1bac3577ae00acd9c8e726"
+  },
+  {
+   "version": "2.0.12-rc.46",
+   "date": "2026-12-28",
+   "notes": "## Rekarina 2.0.12-rc.46 (test build)\n\n**Fixed**\n- Linux and Steam Deck: rc.45 could crash right at the start, before the first picture, in about one start out of fifteen. That was a mistake in one of its new speed-ups. If you had put `host_direct = 0` into rekarina.ini, you can take it out again.\n\nEverything else is what rc.45 brought earlier today:\n\n**Faster**, where the processor holds the game back: handhelds, small PCs, and towns on any PC.\n- The game calls into my code about 38,000 times in every frame. Each of those calls took a detour, now they go straight there.\n- About 2 MB of recorded graphics commands were copied around in every frame. They stay where they are now.\n- Six of the game's threads kept waiting for each other at one lock. Each has its own now.\n- On Linux, almost 400 wake-up calls per frame went to nobody. They're gone.\n- Windows keeps code that hardly ever runs apart from the code that runs all the time, as Linux does since rc.44. More of it fits into the processor's cache.\n\n**Changed**\n- \"Field of view here\" has a switch of its own, \"Field of view per area\", a button that resets all areas, and a short zoom when you arrive. Thanks to auditionsanz!\n\n**Updating**\n- Windows: a few minutes from rc.45. From rc.44 or older the whole game is compiled once, about 12 minutes on a 16-thread processor, around an hour on a 4-core laptop.\n- Linux and Steam Deck: the whole game is compiled again, 15 to 20 minutes on a handheld. Every update does that there at the moment. I'll change it, so that small updates are short on Linux too.\n- Your shaders stay.\n\nSomething broken? Esc, Menu, Make a problem report, and post the zip in #testing.\n",
+   "files": [
+    {
+     "name": "Rekarina.exe",
+     "size": 171598054,
+     "sha256": "667d3f576927f68dac76dc0451f35690946823eca472008a7e7839604e710976"
+    },
+    {
+     "name": "Rekarina-Setup-2.0.12-rc.46-windows.zip",
+     "size": 171050670,
+     "sha256": "1d04683a6c7e5d9cf88b4c9175000b24baf3d410fb284e15bc83bb5bae86123b"
+    },
+    {
+     "name": "SHA256SUMS",
+     "size": 185,
+     "sha256": "dd91754a854e698d4d862ddcae1abaafe5ae9d072313352b5bcf35c599e2aad5"
+    }
+   ],
+   "xlate_id": "b9d1309569a87e96595514e3e1eccb56e907a0b67a1bac3577ae00acd9c8e726"
+  },
+  {
+   "version": "2.0.12-rc.45",
+   "date": "2026-12-28",
+   "notes": "## Rekarina 2.0.12-rc.45 (test build)\n\nrc.44 came out this morning, so this one is short. It's about speed where the processor holds the game back: handhelds, small PCs, and towns on any PC.\n\n**Faster**\n- The game calls into my code about 38,000 times in every frame. Each of those calls took a detour, now they go straight there.\n- In every frame, about 2 MB of recorded graphics commands were copied from one place to another. They stay where they are now.\n- Six of the game's threads kept waiting for each other at one lock. Each has its own now.\n- On Linux, almost 400 wake-up calls per frame went to nobody. They're gone.\n- Windows gets what Linux got this morning: code that hardly ever runs is kept apart from the code that runs all the time. The busy part of the game's code shrinks from 24 to 10 MB, so more of it fits into the processor's cache.\n- On my PC all of this saves more than a millisecond of processor time per frame, summed over the game's threads. On a handheld it should be more. If the graphics card is your limit, you won't notice much.\n\n**Changed**\n- \"Field of view here\" has a switch of its own now, \"Field of view per area\", so nobody changes it by accident. There's a button that resets all areas, and when you arrive somewhere the view zooms to its value in half a second instead of jumping. Thanks to auditionsanz!\n\n**Updating**\n- Windows: the whole game is compiled again, once: about 12 minutes on a 16-thread processor, around an hour on a 4-core laptop. Your shaders stay.\n- Linux and Steam Deck: a few minutes.\n\nSomething broken? Esc, Menu, Make a problem report, and post the zip in #testing.\n",
+   "files": [
+    {
+     "name": "Rekarina.exe",
+     "size": 171596923,
+     "sha256": "39dd72a60ce9051d69307524af827afb5a33c0c6c144811e3ad7b5a977ec2860"
+    },
+    {
+     "name": "Rekarina-Setup-2.0.12-rc.45-windows.zip",
+     "size": 171049539,
+     "sha256": "e0606bd254ac749d43113c4cd384a5261b5bf3ec7d0b9d3e136621802a89288b"
+    },
+    {
+     "name": "SHA256SUMS",
+     "size": 185,
+     "sha256": "46d90202bebcff928f0e137a2b60bf8f8da4aff25b7819e3dc975cc31dfd53b6"
+    }
+   ],
+   "xlate_id": "b9d1309569a87e96595514e3e1eccb56e907a0b67a1bac3577ae00acd9c8e726"
+  },
+  {
+   "version": "2.0.12-rc.44",
+   "date": "2026-12-28",
+   "notes": "## Rekarina 2.0.12-rc.44 (test build)\n\nThis one is for handhelds, for PCs with 16 GB of RAM or less, and for slow disks and cards.\n\n**PCs with little memory**\n- On AMD cards the game kept every shader it had ever prepared in memory. After a week of play that's several GB, Windows starts swapping to the disk, and the game freezes for up to a second again and again. With less than 24 GB of RAM it only holds the shaders of the places you're in now. The start gets faster too. Thanks to pato :3!\n- On a slow disk the start could take minutes, because thousands of prepared shaders were read in random order. They're read in one go now. Thanks to ZERO!\n\n**Handhelds**\n- On Linux, one of my threads was meant to sleep while it waited for the game, but it kept a whole processor core busy instead, in every frame. That took power away from the graphics. It really sleeps now. unclenuggets found this by running a profile on their Steam Deck, thank you!\n- The game's own main thread no longer stands still during that same wait.\n- The Linux version now keeps code that hardly ever runs apart from the code that runs all the time, so more of the busy part fits into the processor's small cache. By my PC's own counters the game's code gets about 5 % more done per clock. A handheld has a much smaller cache, so it should gain at least as much. Windows gets this in one of the next builds.\n- Decoding the game's sound takes about a fifth of the processor time it did, and sounds exactly the same.\n- I haven't been able to measure this build on a real handheld yet. If you have one, please run the benchmark and post it.\n\n**Walking into a new place**\n- A table was too small for the number of shaders the game has by now. By my estimate about 200 of them were prepared in a form the game never asks for, and built again while you played, each time somewhere you hadn't been. My own PC never showed it, your logs did. Those shaders go to your graphics driver once more on the first start, which takes some seconds.\n- Three other things that used to stop a frame there are gone or much shorter.\n- On handhelds and on cards with 8 GB or less, tidying up video memory no longer stops the game while it waits for the driver.\n\n**Movies**\n- On slow cards like the GTX 1050 the story movies ran in slow motion. The last step, which enlarges the picture, is swapped for a simple one where the card can't keep up. Thanks to FranncoHZ, who measured exactly which step it was!\n\n**Fixed**\n- The keyboard prompt for the four item keys is a cross now, with each key on its own side.\n- The pictures on the achievements page were sometimes missing, mostly with Xbox prompts. Thanks to HOppEr for the logs.\n- Frame generation in the console's handheld mode, which handheld PCs use by default: hearts, map and button prompts no longer tear when the camera turns. The step that keeps the interface out of the generated frames never worked there. Thanks to rias.02 for the clip!\n- When the sword hits a bush, the bush should no longer vanish for a few frames before it bends or falls. My PC showed it for a single frame, auditionsanz' PC for five to seven. Thanks for testing two builds for this, please tell me if you still see it!\n- Dynamic resolution goes back to full size in one change, not in two or three small steps. Thanks to sunrihui.\n- A mod whose code patch I can't use yet could crash the game at every start. The message names the mod now, and it stays off from the next start on. Thanks to onigoetz!\n- If the driver drops the game while it prepares shaders at the start, the game starts again by itself.\n- The default keys now sit in the same place on every keyboard, whatever letters it has there.\n\n**Updating**\n- Windows: the program part of the game is compiled again, which takes a few minutes. Your shaders stay.\n- Linux and Steam Deck: the whole game is compiled again, once, because its code is laid out in a new way. Plan about an hour on a Deck, with the charger plugged in.\n\n**For testers**\n- `REKARINA_PROFILE = 1` on Linux now also shows what the game waits for in the system.\n\nSomething broken? Esc, Menu, Make a problem report, and post the zip in #testing.\n",
+   "files": [
+    {
+     "name": "Rekarina.exe",
+     "size": 171576782,
+     "sha256": "3cd340fe2d8e0430be703490e97933cb43c97d48f387a9917fd68f1136ee1300"
+    },
+    {
+     "name": "Rekarina-Setup-2.0.12-rc.44-windows.zip",
+     "size": 171029398,
+     "sha256": "492838e0ac90c5b5950f22e3538f88bd98afaed5c71ef474d9db6565d4fd0e5c"
+    },
+    {
+     "name": "SHA256SUMS",
+     "size": 185,
+     "sha256": "185e5455d90758ddee430bdbbece23f22dc2b333d8ff28ae270c0fafd6fb7ea2"
+    }
+   ],
+   "xlate_id": "b9d1309569a87e96595514e3e1eccb56e907a0b67a1bac3577ae00acd9c8e726"
+  },
+  {
+   "version": "2.0.12-rc.43",
+   "date": "2026-12-24",
+   "notes": "## Rekarina 2.0.12-rc.43 (test build)\n\nThis one is mostly for GTX 10 and GTX 16 cards, and for everyone who waits a long time at \"preparing shaders\".\n\n**Shorter waits**\n- On cards without the RTX hardware, the preparation after an update built a handful of huge shaders that those cards never use. Each took up to a minute, and on a GTX 1650 they made up most of a 55 minute wait. They are skipped now. Thanks to Crisward, whose logs showed it.\n- The \"time left\" line only appears once it can measure your real pace, so it no longer starts with a silly number.\n- The game starts drawing its first screen a second or two sooner, because some packing work now happens beside the start and not before it.\n\n**Smoother**\n- A small change in how the picture is cleared is on by default for NVIDIA cards. On a GTX 1650 it gave about 1 fps and a third fewer slow frames. Crisward tested it on three builds, thank you!\n- Every draw now finds its shaders in one look, not three. It saves processor time, mostly on handhelds and older CPUs.\n- Dynamic resolution makes one bigger change where it used to make two or three small ones, and the first frame after a change is no longer shown. That should end the white flash sunrihui saw. Please tell me if you still see one.\n\n**For testers**\n- The Settings page's \"End the test\" now also removes the lines of three older tests.\n\nThis update compiles the program part again, which takes a few minutes. Your shaders stay.\n\nSomething broken? Esc, Menu, Make a problem report, and post the zip in #testing.\n",
+   "files": [
+    {
+     "name": "Rekarina.exe",
+     "size": 161575765,
+     "sha256": "48355deaa8d74e3b8f46a0960474bea22cb610ce63928d0796cb797ff5da48b1"
+    },
+    {
+     "name": "Rekarina-Setup-2.0.12-rc.43-windows.zip",
+     "size": 161028381,
+     "sha256": "c69fcb447ac548f349550a03f98c4858c05527db4d736e599e94a04c9d078f4b"
+    },
+    {
+     "name": "SHA256SUMS",
+     "size": 185,
+     "sha256": "d4957a7015753c281be0bbc81c077898eec65c6a34c75abf607bfed17f945400"
+    }
+   ],
+   "xlate_id": "b9d1309569a87e96595514e3e1eccb56e907a0b67a1bac3577ae00acd9c8e726"
+  },
+  {
+   "version": "2.0.12-rc.42",
+   "date": "2026-12-24",
+   "notes": "## Rekarina 2.0.12-rc.42 (test build)\n\nA small one, mostly for weak cards and the Steam Deck.\n\n**Smoother**\n- Dynamic resolution now goes straight to the size your card needs, in one change. Before, it took half a second for every 5% step, and each step made its own small hitch. Thanks to sunrihui, whose two reports showed it step by step.\n- On a Steam Deck the processor and the graphics share 15 watts. If you turn dynamic resolution on there, it now knows about that limit and gives the processor some of that power back when it needs it. It's off by default, as before.\n- The threads that prepare a frame's drawing wake up less often for nothing. That saves a little processor time, mostly on handhelds and 4-core PCs. Don't expect a big jump in fps from it.\n\n**Fixed**\n- A rare crash around autosaves was possible when the card was short of memory: an old picture could be copied over data the game had just written. Now the game's own data stays.\n\n**For testers**\n- Both lines go in through More > Paste test settings in the launcher.\n- On Linux and the Steam Deck, `REKARINA_PROFILE = 1` together with the benchmark now writes `rekarina-profile.txt` next to the log. It shows where the processor's time goes on your machine, which I can't see from here.\n- `sun_hold = 1` draws the far shadows less often. On my PC it saves some work but no time, so it's off. I'd like to know what it does on a Deck.\n\nThis update compiles the program part and two pieces of the game's own code again, which takes a few minutes. Your shaders stay.\n\nSomething broken? Esc, Menu, Make a problem report, and post the zip in #testing.\n",
+   "files": [
+    {
+     "name": "Rekarina.exe",
+     "size": 161566605,
+     "sha256": "0cfb1ff4931b1d1253bc2360e2c296b0bb4484c6ca0a5583a8db6892d2f1cad4"
+    },
+    {
+     "name": "Rekarina-Setup-2.0.12-rc.42-windows.zip",
+     "size": 161019221,
+     "sha256": "02d8711bb508c564578959ccd7df9ff510b9c59a447bba853448044996db4703"
+    },
+    {
+     "name": "SHA256SUMS",
+     "size": 185,
+     "sha256": "7c285b4cf8d6e778380af6baa3a83217671e30d8cd7645c783f5ea07a38c1bbc"
+    }
+   ],
+   "xlate_id": "b9d1309569a87e96595514e3e1eccb56e907a0b67a1bac3577ae00acd9c8e726"
+  },
+  {
+   "version": "2.0.12-rc.41",
+   "date": "2026-12-24",
+   "notes": "## Rekarina 2.0.12-rc.41 (test build)\n\nThis one is about the first hours after an install or a driver update.\n\n**Smoother**\n- When the graphics driver's own cache is empty, the game used to finish thousands of shader pipelines while you were playing, and that took processor time from the game. The launcher now prepares them for every place before the start. I tested it with an empty cache on my PC, held down to 8 threads: 119 fps became 139, and the 1% low went from 73 to 97. Once the cache is full you won't see a difference, so this isn't extra speed for everybody.\n- It has a price: preparing the shaders takes longer, once. On my PC it was about two and a half minutes more, and the driver's cache grows by about 400 MB.\n- After a driver update the launcher notices by itself that this has to be done again.\n- If you moved your shader caches to another drive, the game didn't find the lists that come with a release and prepared far less than it should have. Fixed. Thanks to Crisward, whose log showed it.\n\n**For testers**\n- \"Paste test settings\" in the launcher (under More) now also takes the line `ab = 1`. Copy the message with the lines, press it, and there's no need to edit a file by hand.\n\nThis update compiles the program part of the game again, which takes a few minutes. The game's own code and the shaders you have stay.\n\nSomething broken? Esc, Menu, Make a problem report, and post the zip in #testing.\n",
+   "files": [
+    {
+     "name": "Rekarina.exe",
+     "size": 161555409,
+     "sha256": "551eba3be1b60aaa25e26b71c10e2dcefcb6b25f00a5bf6ae4c08455c80f396c"
+    },
+    {
+     "name": "Rekarina-Setup-2.0.12-rc.41-windows.zip",
+     "size": 161008025,
+     "sha256": "2410816d475b2adc9581bf9e1e9e4f5d78d35e14159cfccfcd63ae8b4bc5c999"
+    },
+    {
+     "name": "SHA256SUMS",
+     "size": 185,
+     "sha256": "f1afd6673d388a050325ec71a9bc9ed9f1cf36258cf474c70fbd108b249ffc8f"
+    }
+   ],
+   "xlate_id": "b9d1309569a87e96595514e3e1eccb56e907a0b67a1bac3577ae00acd9c8e726"
+  },
+  {
+   "version": "2.0.12-rc.40",
+   "date": "2026-12-24",
+   "notes": "## Rekarina 2.0.12-rc.40 (test build)\n\nThis one is mostly for the Steam Deck, other handhelds and laptops.\n\n**Faster**\n- The game does the same frame with less processor work: about 4 to 5 % less on my PC. It wakes fewer helper threads for small jobs, and threads that wait give up the processor sooner. On a handheld the processor and the graphics share one power limit, so work saved on one side should turn into speed on the other. I don't have a Deck, so I can't say yet how many frames that is.\n- Sound mixing and a few other small jobs that ran all the time got cheaper.\n- On Linux the game window asked every connected gamepad for news about a thousand times a second. It doesn't any more, the gamepad has its own thread for that.\n\n**For testers**\n- The benchmark can now compare a setting with itself switched off, by turns, in one run. If you have a Deck and ten minutes, I'll explain how in #performance.\n\nThis update compiles about ten parts of the game code again, so it takes a few minutes. The shaders you have stay.\n\nSomething broken? Esc, Menu, Make a problem report, and post the zip in #testing.\n",
+   "files": [
+    {
+     "name": "Rekarina.exe",
+     "size": 161187219,
+     "sha256": "0336341be359df7e05986b6e389890d1a7f43356613e4b0e0e5af22ca7c5528c"
+    },
+    {
+     "name": "Rekarina-Setup-2.0.12-rc.40-windows.zip",
+     "size": 160639835,
+     "sha256": "dd67096d0660c6594dd86659ba5eec18ab8d2a7d04a370b5366ba3ca46d3dc8b"
+    },
+    {
+     "name": "SHA256SUMS",
+     "size": 185,
+     "sha256": "62ba5d09a65135ca232952dcc7f3c1ff49585fb143fb7142c054e6ba620c4394"
+    }
+   ],
+   "xlate_id": "b9d1309569a87e96595514e3e1eccb56e907a0b67a1bac3577ae00acd9c8e726"
+  },
+  {
+   "version": "2.0.12-rc.39",
+   "date": "2026-12-24",
+   "notes": "## Rekarina 2.0.12-rc.39 (test build)\n\nA small one.\n\n**Fixed**\n- When the graphics card was close to its limit, the whole picture could get a little brighter or darker for a moment and then drift back. The game measures how bright each frame is to set its exposure, and now and then it got two frames' numbers at once, or none. Now it gets one frame's number every time. It was rare in my tests, so I can't promise this is the pulsing you saw. If your picture still does it, please send me a problem report.\n- On my PC the graphics driver sometimes gave up right at the start, in about one start in a hundred, and the game closed with an error. I haven't found the cause yet. Until I do, the game starts itself again, once. If it happens to you twice in a row, you still get the message, and then a problem report would help me a lot.\n\nNothing is compiled again and the shaders you have stay, so this update takes a minute.\n\nSomething broken? Esc, Menu, Make a problem report, and post the zip in #testing.\n",
+   "files": [
+    {
+     "name": "Rekarina.exe",
+     "size": 161181956,
+     "sha256": "b703f649ad7f9572fca96a0a4214b2926a1c112ce74781cc654551eea03ef3d9"
+    },
+    {
+     "name": "Rekarina-Setup-2.0.12-rc.39-windows.zip",
+     "size": 160634572,
+     "sha256": "0d2d20e619a3a2ed4d5e6d2a0916ac3cfd5686d3743860ebf6ea76e89a232d2c"
+    },
+    {
+     "name": "SHA256SUMS",
+     "size": 185,
+     "sha256": "b9334b1ec7d91d63c81723dcef540e0471401c4a1c5114317d611b7304dd3ad4"
+    }
+   ],
+   "xlate_id": "b9d1309569a87e96595514e3e1eccb56e907a0b67a1bac3577ae00acd9c8e726"
+  },
+  {
+   "version": "2.0.12-rc.38",
+   "date": "2026-12-24",
+   "notes": "## Rekarina 2.0.12-rc.38 (test build)\n\n**Fixed**\n- Steam Deck and Radeon: a mistake of mine from rc.35. In places with many plants the depth buffer could be in the wrong state while the scene was drawn. Nvidia cards don't mind, AMD's do. I found it with Vulkan's own checks, not from a report, so I can't say for sure what it looked like for you. If you saw flicker or broken shapes in the field, the city or the forest since rc.35, please tell me whether they are gone.\n\n**Faster**\n- Steam Deck, other SteamOS handhelds, the RX 5000 and 6000 series, and the RX 7000 series on Linux: most plants are now prepared together instead of one at a time. In the logs you sent me, a Deck did this for about 2,000 of 20,000 plants. In my test it is about 16,000. My own card on the same path got 5.8 % faster in the field and 1.7 % in the city. I have no number from a Deck yet, so a benchmark from one would help me a lot.\n\n**New**\n- Dynamic resolution, in the menu under Screen, below the render scale. When the graphics card can't hold your frame limit, the 3D scene gets smaller, down to the share you choose, and grows back when there is time again. The menus and text stay sharp. It works with AMD FSR 1 (the Deck's default) or without an upscaler, applies at once and is off by default. Thanks to sunrihui for the idea.\n\nNothing is compiled again and the shaders you have stay, so this update takes a minute.\n\nSomething broken? Esc, Menu, Make a problem report, and post the zip in #testing.\n",
+   "files": [
+    {
+     "name": "Rekarina.exe",
+     "size": 161179562,
+     "sha256": "4587e5dce92c1ab93e0eee049917b2b4e52f5e49dfa327f0c48747122063a3dd"
+    },
+    {
+     "name": "Rekarina-Setup-2.0.12-rc.38-windows.zip",
+     "size": 160632178,
+     "sha256": "6ed445ab02ea30444f248977197f055986f2f33b5ad76326b0ee5c55891e865f"
+    },
+    {
+     "name": "SHA256SUMS",
+     "size": 185,
+     "sha256": "b0ec285a5cf4e08b21c89c50fd75a3723bf3dc1201750ed0b9c5e7d1dc253d5e"
+    }
+   ],
+   "xlate_id": "b9d1309569a87e96595514e3e1eccb56e907a0b67a1bac3577ae00acd9c8e726"
+  },
+  {
+   "version": "2.0.12-rc.37",
+   "date": "2026-12-24",
+   "notes": "## Rekarina 2.0.12-rc.37 (test build)\n\nA fix for plants. If you play on a Steam Deck, another SteamOS handheld or a Radeon card, please update from rc.35 or rc.36.\n\n**Fixed**\n- White grass and flowers that flash in every second frame. This one is mine: rc.35 changed how plants are recorded on cards that draw them without mesh shaders. A plant that is drawn in several parts was then counted as hidden, so its shape was there but its colour wasn't. On Nvidia it could start after the graphics memory ran short, and stay for the rest of the session. My checks ran on a card that takes another path, so I missed it. They run on this path too from now on.\n- On the same cards many plants were drawn in four parts when one was enough. In my test in the field that went from about 7,800 plants to 8. It means less work for the graphics chip, most of all on a Deck.\n\nNothing is compiled again and the shaders you have stay, so this update takes a minute.\n\nSomething broken? Esc, Menu, Make a problem report, and post the zip in #testing.\n",
+   "files": [
+    {
+     "name": "Rekarina.exe",
+     "size": 161173293,
+     "sha256": "81b1b4e229617c921d16d8e4fa3985b2c25b7911f2f14c5f46eca12fe9937b18"
+    },
+    {
+     "name": "Rekarina-Setup-2.0.12-rc.37-windows.zip",
+     "size": 160625909,
+     "sha256": "601891566e71c6cfefbbfa12a9e0ea0164c4255eca5b9cc8c30a23f7392a91cd"
+    },
+    {
+     "name": "SHA256SUMS",
+     "size": 185,
+     "sha256": "b378b63a8f079ce2ab610ea94ced282fdc60635f7e935b9c60b53b56b5bf4356"
+    }
+   ],
+   "xlate_id": "b9d1309569a87e96595514e3e1eccb56e907a0b67a1bac3577ae00acd9c8e726"
+  },
+  {
+   "version": "2.0.12-rc.36",
+   "date": "2026-12-24",
+   "notes": "## Rekarina 2.0.12-rc.36 (test build)\n\nA fix for Steam Decks, other SteamOS handhelds and PCs that run `replay_async = 1`. If you play on one of these, please update. On other PCs almost nothing changes.\n\n**Fixed**\n- Flickering light on those devices. A change from rc.34 let the game run ahead of the graphics chip. When the chip was as busy as it is on a Deck, some frames were drawn from half-written data, and the brightness jumped for a quarter of a second at a time. I had only tested it on a card that is always done early, so I didn't see it. Thanks to unclenuggets for telling me how bad it was, and sorry!\n- That change is off again. It had brought about 3 % more fps on a real Deck, and I'll look for them somewhere else.\n- Preparing the textures no longer loads DLSS and frame generation. When one of them crashed during that step, the next start left frame generation off.\n\nIf you put `async_capture = 0` into rekarina.ini because of the flickering, you can take it out again.\n\nNothing is compiled again and the shaders you have stay, so this update takes a minute.\n\nSomething broken? Esc, Menu, Make a problem report, and post the zip in #testing.\n",
+   "files": [
+    {
+     "name": "Rekarina.exe",
+     "size": 161172253,
+     "sha256": "62996c658d0efa97d95d9f78a1fc7d480f3b153ff7d99dd995a28bfb8838219a"
+    },
+    {
+     "name": "Rekarina-Setup-2.0.12-rc.36-windows.zip",
+     "size": 160624869,
+     "sha256": "86656fd21f4c7660d11d98a405bccb66b44b158e318a2f60d78762525740e7b4"
+    },
+    {
+     "name": "SHA256SUMS",
+     "size": 185,
+     "sha256": "e09b920a7cecc07cefa92b692ba68a634dc08ee8af7d3595f7d98cc693541a5d"
+    }
+   ],
+   "xlate_id": "b9d1309569a87e96595514e3e1eccb56e907a0b67a1bac3577ae00acd9c8e726"
+  },
+  {
+   "version": "2.0.12-rc.35",
+   "date": "2026-12-23",
+   "notes": "## Rekarina 2.0.12-rc.35 (test build)\n\n**Faster**\n- Steam Deck, other SteamOS handhelds and PCs with up to 6 cores that run `replay_async = 1`: a recording from unclenuggets' Deck (thank you!) showed that the frame there waits for the game's own threads, and that my code took a share of their time. It takes less now, and the biggest copy of a frame moved to a thread of its own. On my PC, held to 4 cores with a Deck's settings, the frame got about 2 % shorter in the open field, and at the Market I couldn't measure a difference. (These notes first said 5 % at the Market. I had taken that from a recording that was much too short, sorry.) I don't have a Deck, so please run the benchmark once and post the report. If the picture ever flashes, `capture_thread = 0` in rekarina.ini turns the new thread off, and I'd like to know.\n- Everyone: plants no longer hold back the drawing around them. In the open field the drawing thread has a third of a millisecond less to do per frame.\n\n**Fixed**\n- A thin red line on the paving at the Market, visible from some angles.\n- The game asks for a fixed graphics clock on the Steam Deck only. On handhelds with a Z1 Extreme such a request can switch the device off under load. If you want it anyway, set `gpu_clock = force` in rekarina.ini.\n- The menu explained \"3D render scale\" wrongly, and so did I in one answer. It is a share of the picture and applies at once: 80 % draws a third fewer pixels, which is the quickest help for a card that runs out of time.\n\n**For testers**\n- On Linux the benchmark's report also says how fast the processor and the graphics chip ran in each place and how much power they drew. On a Deck they share one limit, so this shows which of them holds the frame.\n\nNothing is compiled again and the shaders you have stay, so this update takes a minute.\n\nSomething broken? Esc, Menu, Make a problem report, and post the zip in #testing.\n",
+   "files": [
+    {
+     "name": "Rekarina.exe",
+     "size": 161171042,
+     "sha256": "db1565141e7c95130c78646891e1404dc19c7773e649e0d562dab77a85bbadcb"
+    },
+    {
+     "name": "Rekarina-Setup-2.0.12-rc.35-windows.zip",
+     "size": 160623658,
+     "sha256": "9457cb5e5fcfdead4e7b9661c5b499c2c7283d29a63e02e229622f64b4887eb1"
+    },
+    {
+     "name": "SHA256SUMS",
+     "size": 185,
+     "sha256": "b131f6d0289267af0ebd3a32d20d56996bfbc01b68fc5eccdda26f8b92f7ec84"
+    }
+   ],
+   "xlate_id": "b9d1309569a87e96595514e3e1eccb56e907a0b67a1bac3577ae00acd9c8e726"
+  },
+  {
+   "version": "2.0.12-rc.34",
+   "date": "2026-12-23",
+   "notes": "## Rekarina 2.0.12-rc.34 (test build)\n\n**Faster**\n- Steam Deck, other SteamOS handhelds and PCs with up to 6 cores that run `replay_async = 1`: the game no longer stops several times a frame until the drawing thread has copied its data. My PC, held to 4 cores with a Deck's settings, averaged 104 fps in the benchmark with it and 94 without (two runs each, and they vary a lot), and its slow moments went from 58 to 67. I don't have a Deck, so please run the benchmark once and post the report. If the picture ever flashes, `async_capture = 0` in rekarina.ini brings the old way back, and I'd like to know.\n\n**Quicker to answer**\n- If you play without the fps overlay, a finished frame waited too long before it was shown. The game holds a frame a little so that the picture moves evenly, but with the overlay off it measured its own waiting and kept adding to it: 7.5 of the 8.4 ms between frames on my PC, where 4 are enough. You should feel it most with a mouse. On RTX 40 and 50 cards the even pacing didn't run at all, and now it does.\n- The slow moments that problem reports from play without the overlay show were too low for the same reason, most of all on handhelds. Thanks to HOppEr, whose reports led me to it!\n\n**Fixed**\n- Older cards (GTX 16 and 10 series, RX 5000 and older): when the card's memory ran short, the buffer for grass and leaves could land in the PC's memory, and the open field dropped from 39 to 32 fps. It stays on the card now. Thanks to Crisward, whose benchmarks showed it! You can take `mesh_emu_batch = 0` out of rekarina.ini again.\n- The launcher's Settings page tells you when an old test line is still in your rekarina.ini and takes it out with one click. Some of these lines came from me weeks ago and cost you frames today.\n- Problem reports name the card when the card held a long frame up, and count the processor's share correctly.\n\nNothing is compiled again and the shaders you have stay, so this update takes a minute.\n\nSomething broken? Esc, Menu, Make a problem report, and post the zip in #testing.\n",
+   "files": [
+    {
+     "name": "Rekarina.exe",
+     "size": 161156645,
+     "sha256": "6b6c44a4f3e11c9e34725426cba675c04e8254ffb8878d6db2c418371411dba9"
+    },
+    {
+     "name": "Rekarina-Setup-2.0.12-rc.34-windows.zip",
+     "size": 160609261,
+     "sha256": "0aedccb363da6ebb0290816ff74538d1f48d006783211c3ddeee117dfd6d78e5"
+    },
+    {
+     "name": "SHA256SUMS",
+     "size": 185,
+     "sha256": "e126637153e21109559bb38551249f8002d9411323ca00993d44b1a3feab2511"
+    }
+   ],
+   "xlate_id": "b9d1309569a87e96595514e3e1eccb56e907a0b67a1bac3577ae00acd9c8e726"
+  },
+  {
+   "version": "2.0.12-rc.33",
+   "date": "2026-12-23",
+   "notes": "## Rekarina 2.0.12-rc.33 (test build)\n\n**Faster**\n- The game's own code got lighter for the processor: about 7 % more fps in the benchmark on my PC (101 to 108 at 1440p, Ryzen 7 9700X and RTX 5070). You notice it most where the processor holds the frame back, in towns and in the woods, and on handhelds and older laptops.\n- Steam Deck and other Linux PCs: the game's memory comes in bigger pieces now (2 MiB instead of 4 KB), so the processor looks up less and waits less. In a small test that made memory a third quicker to reach, but I don't have a Deck, so I need your numbers: please run the benchmark on rc.32 and on this one. If anything acts up, `heap_large_pages = 0` in rekarina.ini turns it off.\n\n**New**\n- Legion Go S and other makers' handhelds with SteamOS: the picture fits your own screen now, 1080 lines in its shape. Until now they were taken for a Steam Deck and got its 1280x800 picture and its 40 fps limit. The limit is 60 now, and your own choices in the menu stay as they are.\n- Field of view for one area: when you play, the menu has a second slider that counts only where you are now, and it's remembered for every visit. Both sliders go down to 50 now. Thanks to auditionsanz for the idea!\n- The FPS limit has more steps: 35, 50, 75 and 165. Any other whole number from 30 up works in rekarina.ini (`fps_limit = 72`). Thanks to Koe!\n\n**Fixed**\n- The picture could stand still for one or two seconds when you left a place, and now and then in the middle of play. Two parts of the game waited for each other until a time limit ran out. Thanks to sunrihui and Skadi, whose reports showed it!\n- The hitch when you switched DLSS Frame Generation on in the menu and closed it. The first frames with it are prepared while the menu is still open.\n- Mouse: holding the item button without an item to choose turned the camera in jerks. And the item row steps with the wheel under the R key too.\n- On a busy PC a closed game could stay in memory with several GB for minutes, and the next start waited for it. Now it's gone within a few seconds, and so is a shader build the launcher stops.\n- Travel from the Tools menu: the old place no longer flashes before the screen goes dark, and the new one shows up when you already stand there. Before, you saw another spot and the camera swinging round first.\n- When other programs keep the graphics card full, NVIDIA's driver can refuse the game for a moment at its start. The game asks again now, for two seconds, instead of closing.\n- Far trees are flat pictures that change with your angle to them. Every change was a jump in one frame, this build fades them. I couldn't get the jumps on my own PC, so tell me if you still see them. Thanks to oké for the clip!\n- The temple in the woods: its shaders are ready before you walk in.\n- Bushes that vanish for a moment when you swing the sword: not fixed yet, but this build has a switch that turns the graphics card's own culling off, to find out whether it's the cause. Thanks to auditionsanz, who has tested two builds for it already.\n- The overlay says what the FPS limit counts when frame generation is on.\n- A problem report now says which parts of the game take the processor's time. On handhelds that tells me what to make lighter next. It also says when frames come unevenly, and what the game waited for if the picture stopped.\n\nThis update compiles the whole game again, because its code changed everywhere: about 12 minutes on a 16-thread processor, around an hour on a 4-core laptop or the Steam Deck. The shaders you have stay.\n\nSomething broken? Esc, Menu, Make a problem report, and post the zip in #testing.\n",
+   "files": [
+    {
+     "name": "Rekarina.exe",
+     "size": 161153962,
+     "sha256": "b2bd803a91557f78e8554a3fe536d59662aee102bf8d675644c5c296be9cc9a7"
+    },
+    {
+     "name": "Rekarina-Setup-2.0.12-rc.33-windows.zip",
+     "size": 160606578,
+     "sha256": "d1dabdeadeacb9849de1dbb8a481c50ca7a7eea18fb137cd06a048b249c0b1da"
+    },
+    {
+     "name": "SHA256SUMS",
+     "size": 185,
+     "sha256": "62adaecd45aa1b58e2f6935c1112ffc6b25413382666c4ba448e1034277e2147"
+    }
+   ],
+   "xlate_id": "b9d1309569a87e96595514e3e1eccb56e907a0b67a1bac3577ae00acd9c8e726"
+  },
+  {
+   "version": "2.0.12-rc.32",
+   "date": "2026-12-22",
+   "notes": "## Rekarina 2.0.12-rc.32 (test build)\n\nOne urgent fix for rc.31 on Linux. Nothing else changed, so on Windows you can skip this one.\n\n**Fixed**\n- Steam Deck, Legion Go S and other AMD handhelds with Linux, and Radeon cards before the RX 7000 on Linux: rc.31 could fill the whole memory from the title screen on, until the game or the system stopped. One shader of the network the intro movies go through is so big that the Linux driver needs many GB to build it. The setup already left it out on such devices, but the list of shaders per place that came with rc.31 asked for it again. It's never built there now, not by the setup either. Thanks to HOppEr for the report and the log!\n\nFrom rc.31 only the changed part compiles, which takes a few minutes at most. From an older build it takes as long as the notes of rc.31 say.\n\nSomething broken? Esc, Menu, Make a problem report, and post the zip in #testing.\n",
+   "files": [
+    {
+     "name": "Rekarina.exe",
+     "size": 160901680,
+     "sha256": "a4e3c7a98c1cdd21743da3a31681d9c86af048acf7064324a64ed318ef6b6d03"
+    },
+    {
+     "name": "Rekarina-Setup-2.0.12-rc.32-windows.zip",
+     "size": 160354296,
+     "sha256": "b4b2d7ea8517ab77288e3bd4206898f11b6acce507c8ade201624f1e33c80a60"
+    },
+    {
+     "name": "SHA256SUMS",
+     "size": 185,
+     "sha256": "4c61951d74c302968040f0916968fe70e274a19a2fc783ef8700e95d99d21310"
+    }
+   ],
+   "xlate_id": "b9d1309569a87e96595514e3e1eccb56e907a0b67a1bac3577ae00acd9c8e726"
+  },
+  {
+   "version": "2.0.12-rc.31",
+   "date": "2026-12-22",
+   "notes": "## Rekarina 2.0.12-rc.31 (test build)\n\n**New**\n- No frame rate limit. The menu's FPS limit goes past 240 to \"No limit\" now. If you had 240 set because it was the highest, pick \"No limit\" once: your old choice stays as it is.\n- DLSS Frame Generation goes up to 6x where your card runs it (RTX 50). The menu has 5x and 6x beside 2x, 3x and 4x. Thanks to hakisak for asking for both, the limit and the multipliers. I have only one RTX 50 card here, so tell me how 5x and 6x feel on yours.\n- One save for several devices. In the launcher, Saves > Import a save > Shared folder: pick a folder that Syncthing, OneDrive, Dropbox or a USB stick carries between your devices, and do the same on the other one. The newer save wins at the start, and the one it replaces is kept beside it. Close the game on one device before you start it on the other. Thanks to Sapra for asking.\n- Depth of field can be turned off (Esc > Screen). The far scenery stays sharp while you play, and so does the background of conversations and cutscenes.\n- Tree and bush distance (Esc > Screen): 0.6 to 1.5 times the game's own. Farther keeps the full trees longer, closer gives a slower processor less to draw.\n- A free camera (Esc > Tools). The game stands still, or runs on if you like, and you fly around with the sticks or the mouse to look at things or take a picture. B ends it. Thanks to n_u_l_l___ for the idea.\n- The menu is translated all the way through. About a hundred rows were still English in German, Spanish, French, Italian, Dutch, Portuguese, Japanese, Korean and Chinese. If something reads oddly in your language, please tell me.\n- Picture height tells you when the picture is larger than your window. It's drawn in full and then shrunk, which costs a lot of speed on a small card.\n- The launcher's Mods page has two new buttons that put a mod at the top or the bottom of the list (Ctrl+Home and Ctrl+End do the same). A list longer than the page can show only the mods that are on, or only the ones that are off. Thanks to Knightmarish.\n- Linux: the mouse works in the game's own menus now, as it does on Windows. The item under the pointer takes the focus, left click is A, right click is B, and the wheel turns the pages and steps the item row. I tried the pointer code on its own but not on a Linux desktop with a real mouse, so tell me if something is off.\n- For testers: when I ask you to try a line for rekarina.ini, copy my message and pick Paste test settings in the launcher's \"...\" menu. It finds the lines, puts them in and shows what's on, and End the test on the Settings page puts your own settings back. Thanks to Crisward for the idea.\n\n**Fixed**\n- White trees and bushes on the cards that draw the scenery without mesh shaders: GTX 10 and older, RX 6000 and older, Intel Arc, on Linux and the Steam Deck every Radeon before the RX 9000, and newer NVIDIA cards that switch to that way by themselves at a high picture height. When a hillside was full of trees, or the camera turned quickly in the woods, some plants had no room left in a buffer and showed up white for a few frames. In my test in the woods that was about one frame in six before and none of 1,680 now. Thanks to sunrihui, the_artspear, Sean and mozkomor for the clips and logs.\n- A crash on 4 GB cards like the GTX 1650 (\"the graphics device was lost\" in the log). A shader keeps a note of the memory it reads, and now and then it could write that note to a wrong address. Thanks to Crisward and Yoloboy for their reports.\n\nThe idea and the places in the game's code for the two new picture settings are the Longshot project's, thank you!\n\n**For problem reports**\n- rekarina-benchmark.txt no longer names folders of your PC, so you can post it as it is.\n- With a 30 fps limit the log names the real hitches again. Until now it filled up with ordinary frames.\n\nThis update goes over the game's code once more, compiles what changed in it, and translates about 4,600 shaders more: ones two players' games still built while they played, so they're ready beforehand now. Plan about 10 minutes on a 16-thread processor and 20 to 30 on a 4-core laptop or the Steam Deck. From builds older than rc.22 the whole game compiles again: about 12 minutes on a 16-thread processor, around an hour on a 4-core laptop or the Steam Deck. The shaders you have stay.\n\nSomething broken? Esc, Menu, Make a problem report, and post the zip in #testing.\n",
+   "files": [
+    {
+     "name": "Rekarina.exe",
+     "size": 160900718,
+     "sha256": "4f53d6999cea22538ad77001a31962e6d7f050c08ef14a530361af0a7e15ee36"
+    },
+    {
+     "name": "Rekarina-Setup-2.0.12-rc.31-windows.zip",
+     "size": 160353334,
+     "sha256": "aa03fca3924f8c043bbf8d9fcfa15ede8f51978505fb696bb9f3b06e45fd4f33"
+    },
+    {
+     "name": "SHA256SUMS",
+     "size": 185,
+     "sha256": "3dba8ed56feb792df449131971dd7559c3f0b069e5437c9b671615a9e940ccef"
+    }
+   ],
+   "xlate_id": "b9d1309569a87e96595514e3e1eccb56e907a0b67a1bac3577ae00acd9c8e726"
+  },
+  {
    "version": "2.0.12-rc.30",
    "date": "2026-12-22",
    "notes": "## Rekarina 2.0.12-rc.30 (test build)\n\n**Stutter**\n- Fewer hitches in the seconds after you walk into a new place. The old place's memory is now given back behind the next loading screen and not while you play, and the game no longer waits in line while the graphics driver takes in new memory. In my benchmark run the frames over 22 ms during play went from 16 to 2.\n\n**Settings that change while you play**\n- Picture height: every height up to the one you started the game with applies at once, larger ones after a restart. DLSS and FSR follow it.\n- Texture quality: the change is spread over a few frames, so the game no longer freezes for a moment.\n- New: hide the whole interface, or only the minimap (menu, or a key of your choice: F5, F6 or F7). Good for screenshots.\n- FSR 4 picked while you play: the first time froze the picture for about two seconds. It gets ready in the background now.\n- FSR kept the video memory of every size and mode you had tried until you closed the game, and after a dozen of them it switched itself off. Old ones are freed now.\n\n**Fixes**\n- The whole picture could turn too bright or too dark for a while with nothing in the scene to explain it. The game works out its brightness from the last 15 frames, and now and then Rekarina handed it a wrong number for one of them. If you've seen that, please tell me whether it's gone.\n- The purple flowers and other plants of the field no longer sink into the ground above 60 fps when you walk up to them. The Longshot project found this one, thank you!\n- AMD's frame generation didn't start on RTX 40 and 50 cards if you had ever picked NVIDIA's before: the game closed at launch, and the next start ran without it. Both work now, in either order.\n- On 16:10 and ultrawide screens the dark background behind the item list, the conversation log and the credits reaches the edges of the picture. Thanks to Koe.\n- HORI's Battle Pad for the Switch: A and B, X and Y were swapped, and the game showed the wrong button icons. Also found by the Longshot project. I don't have this pad, so please tell me if yours still mixes them up.\n- rekarina.ini.example describes every setting the menu has.\n\n**Steam Deck and Linux**\n- The game's code and its own tables now sit in large memory pages, which should save the processor some work. I can't measure it on a Deck myself: fps before and after is very welcome.\n- Steam Deck: three threads record the picture instead of two. In unclenuggets' benchmark the average barely moved (49.3 to 49.8 fps), but the slowest frames went from 33 to 36 fps. Thank you for all those runs!\n- On graphics chips that share the system's memory, the Deck's too, a 200 MB copy of the map's data is no longer made. It caused a hitch at the lake, and on the largest maps textures had to go to make room for it.\n- The benchmark's result also says how long the replay takes and how long the game waits for it, so one screenshot tells me where a slow system loses its time.\n\nFrom rc.29 this update only compiles the game's own runtime again: about 1 to 5 minutes. From rc.22 to rc.28 it also goes over the game's code once more (2 to 4 minutes) and compiles the one part of it that changed. From older builds the whole game compiles again: about 12 minutes on a 16-thread processor, around an hour on a 4-core laptop or the Steam Deck. Your translated shaders stay. From builds older than rc.27, a Steam Deck or an RX 5000/6000 card makes up to about 1,300 of them again once, on the first start.\n\nSomething broken? Esc, Menu, Make a problem report, and post the zip in #testing.\n",

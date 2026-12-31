@@ -473,6 +473,64 @@ static void test_cores(Cpu *c) {
     CHECK(ok || !gate, "virtual cores");
 }
 
+// ---- REKARINA_PROBE_KBENCH=<ms>: what a hand-off between guest threads costs. KB_THREADS threads wait each for a word of
+// its own (WaitForAddress); KB_TOKENS tokens go round: the thread that gets one works KB_WORK_NS, sets another thread's
+// word, signals it (SignalToAddress) and yields a few times, as the game's job threads do. Prints the hand-offs a second
+// and the process's processor time a hand-off beyond the work itself.
+#define KB_THREADS 12
+#define KB_TOKENS 5
+#define KB_WORK_NS 15000
+static uint64_t a_kb_worker;
+static volatile uint32_t g_kb_word[KB_THREADS * 16], g_kb_stop;
+static volatile int64_t g_kb_n;
+static void kb_worker(Cpu *c) {
+    int me = (int)c->x[0];
+    volatile uint32_t *w = &g_kb_word[me * 16];
+    for (;;) {
+        while (!__atomic_exchange_n(w, 0, __ATOMIC_ACQ_REL)) {
+            if (g_kb_stop) exit_thread(c);
+            sv(c, 0x34, (uint64_t)(uintptr_t)w, 2, 0, 20000000);
+        }
+        uint64_t end = kern_now_ns() + KB_WORK_NS;
+        while (kern_now_ns() < end) {}
+        plat_inc64(&g_kb_n);
+        volatile uint32_t *o = &g_kb_word[(me + 5) % KB_THREADS * 16];
+        while (__atomic_exchange_n(o, 1, __ATOMIC_ACQ_REL)) {   // it has one already: the next
+            o += 16;
+            if (o >= g_kb_word + KB_THREADS * 16) o = g_kb_word;
+        }
+        sv(c, 0x35, (uint64_t)(uintptr_t)o, 0, 0, 1);
+        for (int i = 0; i < 4; i++) sv(c, 0x0B, 0, 0, 0, 0);
+    }
+}
+
+static void bench_handoff(Cpu *c) {
+    const char *e = cfg_get("REKARINA_PROBE_KBENCH");
+    int ms = e ? atoi(e) : 0;
+    if (ms <= 0) return;
+    uint32_t h[KB_THREADS];
+    for (int i = 0; i < KB_THREADS; i++) {
+        h[i] = create(c, a_kb_worker, (void *)(intptr_t)i, 44, -2);
+        start(c, h[i]);
+    }
+    sleep_ms(c, 50);
+    for (int i = 0; i < KB_TOKENS; i++) {
+        __atomic_store_n(&g_kb_word[i * 16], 1, __ATOMIC_RELEASE);
+        sv(c, 0x35, (uint64_t)(uintptr_t)&g_kb_word[i * 16], 0, 0, 1);
+    }
+    sleep_ms(c, 100);
+    uint64_t t0 = kern_now_ns(), c0 = plat_process_cpu_ns();
+    int64_t n0 = g_kb_n;
+    sleep_ms(c, ms);
+    double s = (double)(kern_now_ns() - t0) / 1e9, cpu = (double)(plat_process_cpu_ns() - c0) / 1e3, n = (double)(g_kb_n - n0);
+    g_kb_stop = 1;
+    for (int i = 0; i < KB_THREADS; i++) sv(c, 0x35, (uint64_t)(uintptr_t)&g_kb_word[i * 16], 0, 0, 0);
+    for (int i = 0; i < KB_THREADS; i++) join(c, h[i]);
+    printf("hand-offs: %d threads, %d tokens, %d us of work each, %u host CPUs: %.0f a second, %.2f us of processor time "
+           "each beyond the work, %.2f processors busy\n", KB_THREADS, KB_TOKENS, KB_WORK_NS / 1000, plat_cpu_usable(), n / s,
+           cpu / n - KB_WORK_NS / 1000.0, cpu / 1e6 / s);
+}
+
 // ---- fibers: two fibers switch to each other; each checks its callee-saved registers, sp and tpidr survive
 typedef struct { uint64_t self, other; int id; } FiberJob;
 static volatile int32_t g_switches, g_runs[3];
@@ -669,6 +727,7 @@ static void probe_main(Cpu *c) {
     test_arbiter(c);
     test_events(c);
     test_cores(c);
+    bench_handoff(c);
     test_fibers(c);
     test_exit(c);
     test_lifted_ticks(c);
@@ -739,6 +798,7 @@ int probe_kernel(void) {
     a_arb_waiter = hostfn_register("probe-kernel arbiter waiter", arb_waiter);
     a_event_waiter = hostfn_register("probe-kernel event waiter", event_waiter);
     a_core_worker = hostfn_register("probe-kernel core worker", core_worker);
+    a_kb_worker = hostfn_register("probe-kernel bench worker", kb_worker);
     a_exit_entry = hostfn_register("probe-kernel exit entry", exit_entry);
     a_exit_nested = hostfn_register("probe-kernel exit nested", exit_nested);
     a_fiber_fn = hostfn_register("probe-kernel fiber", fiber_fn);

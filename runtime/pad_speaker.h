@@ -24,11 +24,20 @@ int pad_speaker_live(void);
 int pad_speaker_route_of(uint64_t data, int near);
 // A route's mode now (PAD_SPK_*). Render thread.
 int pad_speaker_mode(int route);
+// Kinds of sound the player turned off for the whole game (REKARINA_LOW_HEALTH_ALARM, REKARINA_COMPANION_VOICE = 0): 1
+// while there are any and the routes are read, whatever the pad. Render thread, once a frame.
+int pad_speaker_muting(void);
+int pad_speaker_muted(int route);   // the route is one of them
 // The frame's sounds for the pad, mono at the mixer's rate, gain applied on top (the player's volume). Render thread.
 void pad_speaker_write(const float *mono, int frames, int rate, float gain);
 // The pad's stream (rumble_rh.c usb_pull, after its own four channels): the ring added to the speaker's two channels
 // (the first two of four). frames x 4 floats.
 void pad_speaker_fill(float *out4, int frames);
+// The PC output's period in frames at its rate: the bursts the mixer writes the speaker's ring in (audio_mixer.c, once the
+// device is open). Any thread.
+void pad_speaker_writer_block(int frames, int rate);
+// The controller speaker's counters since the start: times its stream ran dry, stalls cut back. Any thread.
+void pad_speaker_health(unsigned *underruns, unsigned *trims);
 // Gamepad thread: whether the speaker is wanted (the setting on, some route not Off), and the preamp gain to open it with.
 int pad_speaker_wanted(int *gain);
 // Gamepad thread: the pad's stream carries the speaker's channels now (1) or no longer (0); pad: its name, for the log.

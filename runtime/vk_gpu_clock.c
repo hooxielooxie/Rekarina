@@ -16,7 +16,7 @@
 // and battery). REKARINA_GPU_CLOCK / gpu_clock: unset or 0, the driver's own clocks; 1 the peak on any amdgpu device
 // under Linux (the Deck's line says so); adaptive the standard stable state (1100 MHz on the Deck) and the peak only
 // while the game waits for the GPU (vk_gpu_clock_waited, below). The ioctl's structures are written out as the kernel's
-// include/uapi/drm/amdgpu_drm.h has them, so no libdrm is needed.
+// include/uapi/drm/amdgpu_drm.h has them, so no libdrm is needed. tune, or a clock in MHz: vk_gpu_tune.c.
 //
 // The adaptive mode follows the Longshot project's (its gpu_clock.h Adapt, the default on the Deck there since it
 // measured 1 % lows +5.1 % and frames over 50 ms 11 -> 4 against the peak held throughout; the idea of following the
@@ -27,6 +27,7 @@
 // path. Not yet measured on a Deck here: an opt-in for testers beside the driver's own clocks (2026-12-08).
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "cfg.h"
 #include "host.h"
@@ -45,6 +46,7 @@ void vk_gpu_clock_waited(uint64_t t0) {
 }
 
 #ifdef __linux__
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -71,6 +73,108 @@ static int read_line(const char *path, char *out, size_t n) {
     fclose(f);
     out[ok ? strcspn(out, "\r\n") : 0] = 0;
     return ok;
+}
+
+// What the clocks were while a place of the benchmark counted (oot_warp.c bench_tick): on a handheld the processor and the
+// graphics share one power limit, and a tester's report said how long each took a frame but not at which clock. A thread
+// reads the kernel's own files twice a second: every logical processor's clock, and for amdgpu the graphics clock, the
+// power drawn and its limit (the whole chip's on an APU, the card's else). Files a system does not have are left out.
+static struct {
+    PlatMutex lk;
+    int on, up, n, ng, nw;
+    int hold, bound;   // vk_power_bound
+    double cpu, top, gpu, watt, cap;   // sums over the looks: MHz, MHz, MHz, W; the limit as last read
+} cw = {.lk = PLAT_MUTEX_INIT};
+static char cw_dev[64], cw_mon[160];   // the device's folder in sysfs (vk_gpu_clock_hold), its hwmon folder
+
+static int read_num(const char *dir, const char *name, double *v) {
+    char path[224], t[48];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    if (!read_line(path, t, sizeof t)) return 0;
+    char *end;
+    *v = strtod(t, &end);
+    return end != t;
+}
+
+static void cw_find(char *out, size_t n) {   // the device's hwmon folder
+    char path[96];
+    snprintf(path, sizeof path, "%s/hwmon", cw_dev);
+    DIR *d = cw_dev[0] ? opendir(path) : NULL;
+    for (struct dirent *e; d && !out[0] && (e = readdir(d));)
+        if (!strncmp(e->d_name, "hwmon", 5) && strlen(e->d_name) < 24) snprintf(out, n, "%s/%.23s", path, e->d_name);
+    if (d) closedir(d);
+}
+
+int vk_gpu_mhz(double *mhz) {   // the graphics clock now (vk_gpu_tune.c, its one thread)
+    static char mon[160];
+    double hz;
+    if (!mon[0]) cw_find(mon, sizeof mon);
+    if (!mon[0] || !read_num(mon, "freq1_input", &hz)) return 0;
+    *mhz = hz / 1e6;
+    return 1;
+}
+
+static void cw_main(void *arg) {
+    (void)arg;
+    cw_find(cw_mon, sizeof cw_mon);
+    int cpus = (int)plat_cpu_count();
+    for (;; plat_sleep_ms(500)) {
+        int on = __atomic_load_n(&cw.on, __ATOMIC_ACQUIRE);
+        if (!on && !__atomic_load_n(&cw.hold, __ATOMIC_RELAXED)) continue;
+        double sum = 0, top = 0, v, g = 0, w = 0, cap = 0;
+        int k = 0;
+        for (int i = 0; on && i < cpus; i++) {
+            char dir[64];
+            snprintf(dir, sizeof dir, "/sys/devices/system/cpu/cpu%d/cpufreq", i);
+            if (!read_num(dir, "scaling_cur_freq", &v)) continue;   // kHz
+            k++, sum += v / 1e3, top = v / 1e3 > top ? v / 1e3 : top;
+        }
+        int hg = cw_mon[0] && read_num(cw_mon, "freq1_input", &g);   // Hz
+        int hw = cw_mon[0] && (read_num(cw_mon, "power1_average", &w) || read_num(cw_mon, "power1_input", &w));   // uW
+        if (hw && !read_num(cw_mon, "power1_cap", &cap)) cap = 0;
+        __atomic_store_n(&cw.bound, hw && cap > 0 && w >= 0.93 * cap, __ATOMIC_RELAXED);
+        plat_mutex_lock(&cw.lk);
+        if (cw.on) {
+            if (k) cw.n++, cw.cpu += sum / k, cw.top += top;
+            if (hg) cw.ng++, cw.gpu += g / 1e6;
+            if (hw) cw.nw++, cw.watt += w / 1e6, cw.cap = cap / 1e6;
+        }
+        plat_mutex_unlock(&cw.lk);
+    }
+}
+
+// 1 while the chip draws all the power it may (a Steam Deck in the field: 14.9 W of 15): what the graphics part does not
+// take then goes to the processor's clocks, and the other way round. Asked by frame_rate.c dyn_present, for an integrated
+// graphics part only; the first call starts the looks, one that wants none (want 0) ends them.
+int vk_power_bound(int want) {
+    if (want != __atomic_load_n(&cw.hold, __ATOMIC_RELAXED)) {
+        plat_mutex_lock(&cw.lk);
+        cw.hold = want, cw.bound = 0;
+        if (want && !cw.up) cw.up = plat_thread_spawn(cw_main, NULL, "clock watch", 0) ? 1 : -1;
+        plat_mutex_unlock(&cw.lk);
+    }
+    return want && __atomic_load_n(&cw.bound, __ATOMIC_RELAXED);
+}
+
+// on: the count begins. Else it ends, and out gets ", processor 2.90 GHz (its fastest core 3.40), graphics 1.10 GHz,
+// 14.8 W of 15", or nothing where the system says none of it.
+void vk_clock_watch(int on, char *out, size_t n) {
+    if (out && n) *out = 0;
+    plat_mutex_lock(&cw.lk);
+    if (on) {
+        cw.n = cw.ng = cw.nw = 0, cw.cpu = cw.top = cw.gpu = cw.watt = cw.cap = 0;
+        if (!cw.up) cw.up = plat_thread_spawn(cw_main, NULL, "clock watch", 0) ? 1 : -1;
+    } else if (out && n) {
+        size_t l = 0;
+#define CW_ADD(...) do { int k_ = l < n ? snprintf(out + l, n - l, __VA_ARGS__) : 0; if (k_ > 0) l += (size_t)k_; } while (0)
+        if (cw.n) CW_ADD(", processor %.2f GHz (its fastest core %.2f)", cw.cpu / cw.n / 1e3, cw.top / cw.n / 1e3);
+        if (cw.ng) CW_ADD(", graphics %.2f GHz", cw.gpu / cw.ng / 1e3);
+        if (cw.nw) CW_ADD(", %.1f W", cw.watt / cw.nw);
+        if (cw.nw && cw.cap > 0) CW_ADD(" of %.0f", cw.cap);
+#undef CW_ADD
+    }
+    __atomic_store_n(&cw.on, on, __ATOMIC_RELEASE);
+    plat_mutex_unlock(&cw.lk);
 }
 
 enum { GC_LOOK_MS = 2000, GC_SHARE_PCT = 10, GC_HOLD_S = 30, GC_HOLD_MAX_S = 240 };
@@ -142,7 +246,19 @@ static void gc_main(void *arg) {
 void vk_gpu_clock_hold(VkPhysicalDevice pd, int drm_ext) {
     VkPhysicalDeviceProperties p;
     vkGetPhysicalDeviceProperties(pd, &p);
+    VkPhysicalDeviceDrmPropertiesEXT node = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT};
+    if (drm_ext) {
+        VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &node};
+        vkGetPhysicalDeviceProperties2(pd, &p2);
+        if (node.hasRender)   // vk_clock_watch
+            snprintf(cw_dev, sizeof cw_dev, "/sys/dev/char/%lld:%lld/device", (long long)node.renderMajor, (long long)node.renderMinor);
+    }
     const char *want = cfg_get("REKARINA_GPU_CLOCK");
+    if (want && (!strcmp(want, "tune") || atoi(want) >= 100)) {   // vk_gpu_tune.c: SteamOS's service, any handheld it knows
+        void vk_gpu_tune_start(unsigned mhz);
+        if (p.vendorID == 0x1002 && p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) vk_gpu_tune_start((unsigned)atoi(want));
+        return;
+    }
     int set = want && *want, on = set && strcmp(want, "0") && strcmp(want, "off");
     int adapt = on && !strcmp(want, "adaptive");
     int deck_apu = strstr(p.deviceName, "Custom GPU 0405") || strstr(p.deviceName, "Custom GPU 0932");
@@ -153,10 +269,11 @@ void vk_gpu_clock_hold(VkPhysicalDevice pd, int drm_ext) {
         return;
     }
     if (p.vendorID != 0x1002 || !on) return;   // no line: another vendor, or off
-    VkPhysicalDeviceDrmPropertiesEXT node = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT};
-    if (drm_ext) {
-        VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &node};
-        vkGetPhysicalDeviceProperties2(pd, &p2);
+    // Only the Deck's own chips are asked for a fixed state: other handhelds (a Ryzen Z1 Extreme's) have switched
+    // themselves off when a program asked amdgpu for the peak one (another port's report, 2026-12-21). =force asks all.
+    if (!deck_apu && strcmp(want, "force")) {
+        rt_log("vk: GPU clock: the driver's own (REKARINA_GPU_CLOCK is for the Steam Deck's chip; this one is %s)", p.deviceName);
+        return;
     }
     if (!node.hasRender) {
         rt_log("vk: GPU clock: the driver's own (the device's render node is not known: no VK_EXT_physical_device_drm)");
@@ -214,5 +331,9 @@ void vk_gpu_clock_hold(VkPhysicalDevice pd, int drm_ext) {
 #else
 void vk_gpu_clock_hold(VkPhysicalDevice pd, int drm_ext) {
     (void)pd, (void)drm_ext;
+}
+void vk_clock_watch(int on, char *out, size_t n) {   // Linux's files alone
+    (void)on;
+    if (out && n) *out = 0;
 }
 #endif

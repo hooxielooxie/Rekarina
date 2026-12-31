@@ -67,8 +67,9 @@ static double wanted_ratio(void) {
 // frame's cost follows the picture, not the scene (post-processing, the UI, the scaler): a Steam Deck shows a 16:9
 // picture in 1280x720 of its screen, so the game's 2560x1440 drew four times the pixels it can show.
 #define PICTURE_MIN_H 720
-static unsigned picture_height(void) {
-    const char *s = cfg_value("REKARINA_GAME_RES");
+static unsigned height_of(const char *s);
+static unsigned picture_height(void) { return height_of(cfg_value("REKARINA_GAME_RES")); }
+static unsigned height_of(const char *s) {
     int w = 0, h = GAME_H, min = PICTURE_MIN_H;
     if (!strcmp(s, "window")) {
         if (!screen_size(&w, &h)) h = GAME_H;
@@ -96,6 +97,13 @@ double wide_scale_k(void) { return scale_k; }
 // 1.098 at 45 degrees). 1 for every other shape.
 static double fov_factor = 1.0;
 double wide_fov_factor(void) { return fov_factor; }
+
+// How the interface's full-screen projection is squeezed into the picture's middle 16:9: across on a wider picture, from
+// top and bottom on a narrower one; 1 and 1 with the widescreen sets off (set by wide_init, as the page's lanes are).
+// The game's menus' buttons keep their places in the layout, so a pointer's place in the picture goes through these
+// (oot_menu_mouse.c).
+static float ui_squeeze[2] = {1.0f, 1.0f};
+void wide_ui_squeeze(float *sx, float *sy) { *sx = ui_squeeze[0], *sy = ui_squeeze[1]; }
 
 // The picture the settings ask for, *ow x *oh; 0 when it is the game's own 2560x1440 (every set stays off). Read at the
 // start, before the window exists: the monitor's size is known then.
@@ -174,6 +182,14 @@ void wide_init(void) {
              keep2[2] = {MOD_MAIN_BASE + 0x4be61c8, MOD_MAIN_BASE + 0x4be7b30};
     // DEBUG: REKARINA_WIDE_KEEP_TEST=<main offset, hex>: that screen class (its vtable) in the first entry's place, to
     // find which screen draws a picture that should cover the whole width
+    // A fifth screen class (page +200, read by the wide_hud site since 2.0.12-rc.20; 0 keeps none) for a test:
+    // REKARINA_WIDE_KEEP_EXTRA=<main offset, hex> names it. A screen with text or icons is stretched when it is kept, so
+    // the item list, whose dark band stopped above the bottom edge at 16:10, gets the band in its layout (romfs.c covers).
+    const char *kx = cfg_env("REKARINA_WIDE_KEEP_EXTRA");
+    uint64_t keep5 = kx && *kx && strtoull(kx, NULL, 16) ? MOD_MAIN_BASE + strtoull(kx, NULL, 16) : 0;
+    if (keep5)
+        rt_log("widescreen: the screen class main+0x%llx keeps the whole picture too (the fifth place)",
+               (unsigned long long)(keep5 - MOD_MAIN_BASE));
     const char *kt = cfg_env("REKARINA_WIDE_KEEP_TEST");
     if (kt && *kt) {
         keep[0] = MOD_MAIN_BASE + strtoull(kt, NULL, 16);
@@ -191,9 +207,11 @@ void wide_init(void) {
     memcpy(page + 176, squeeze4, 16);
     memcpy(page + 192, &margin, 4);
     memcpy(page + 196, &margin_y, 4);
+    memcpy(page + 200, &keep5, 8);
     memcpy(page + 208, keep2, 16);
     memcpy(page + 224, squeeze4_y, 16);
     fov_factor = ratio < match ? (double)match / ratio : 1.0;
+    ui_squeeze[0] = squeeze, ui_squeeze[1] = squeeze_y;
     rt_patch_switch(so, 1);
     rt_patch_switch(ss, 1);
     rt_patch_switch(sa, 1);
@@ -221,12 +239,113 @@ void wide_init(void) {
 
 // The picture the game draws: the widescreen one wide_init set up, else the game's own 2560x1440. DLSS's largest mode
 // (dlaa) renders the scene at this size.
-void wide_picture(unsigned *w, unsigned *h) {
+void wide_picture_start(unsigned *w, unsigned *h) {
     static unsigned pw, ph;
     if (!pw) {
-        if (!wide_available() || !picture_size(&pw, &ph, 1)) pw = GAME_W, ph = GAME_H;
+        unsigned a, b;
+        if (!wide_available() || !picture_size(&a, &b, 1)) a = GAME_W, b = GAME_H;
+        ph = b, pw = a;
     }
     *w = pw, *h = ph;
+}
+
+// ---- The picture's height without a restart
+// The window's textures, the texture heap and the sets of wide_init are made for the picture the game started with. A
+// smaller one fits in them: the game draws it into the top left of the window's texture and sets the window's crop to
+// it, as when the console is taken out of its dock (oot_picture.c has the game's half), and the present shows the crop.
+// So REKARINA_GAME_RES applies at once for every height up to the one the game started with; a larger one waits for the
+// next start, and until then the picture has the start's height. The shape stays the start's.
+// The scene's scale (scale_k) stays the start's too: the game takes the share of the new height off the scene by itself.
+// Measured from a start at 2160 lines with DLSS performance: with the factor of the new height the scene had a third of
+// a 1080-line picture, 640x360, where the mode says half.
+// The wanted height is taken once it stood for LIVE_SETTLE presents: the row in the menu steps through its values, and
+// each new size makes the game's targets anew.
+#define LIVE_SETTLE 20
+#define LIVE_GRACE 64   // presents after a change in which a frame of the size before may still be replayed
+__attribute__((weak)) int oot_picture_size(unsigned w, unsigned h, unsigned sw, unsigned sh) {
+    (void)w, (void)h, (void)sw, (void)sh;
+    return 0;
+}
+static uint64_t live_wh, before_wh;       // height << 32 | width of the picture now (0: the start's) and before the last change
+static uint64_t live_at, live_presents;   // the present of the last change; presents so far
+
+// Each present, before res_fixed_present (the presenting thread).
+void wide_live_present(void) {
+    static unsigned seen = ~0u, target, asked;
+    static uint64_t asked_at;
+    static int refused;
+    uint64_t n = __atomic_add_fetch(&live_presents, 1, __ATOMIC_RELAXED);
+    unsigned sw, sh;
+    if (!wide_available()) return;
+    wide_picture_start(&sw, &sh);
+    // DEBUG-PICTEST: REKARINA_GAME_RES_TEST=<present>:<height>[,...] asks for heights at those presents, over the setting
+    static const char *test;
+    static unsigned test_h;
+    if (!test) {
+        const char *e = cfg_env("REKARINA_GAME_RES_TEST");
+        test = e ? e : "";
+    }
+    int tested = 0;
+    if (*test && n >= strtoull(test, NULL, 10) && strchr(test, ':')) {
+        test_h = (unsigned)atoi(strchr(test, ':') + 1), tested = 1;
+        const char *next = strchr(test, ',');
+        test = next ? next + 1 : "";
+    }
+    unsigned v = cfg_version();
+    if (v != seen || tested) {
+        seen = v;
+        unsigned h = test_h ? test_h : picture_height();
+        if (h > sh) h = sh;
+        if (h != asked) asked = h, asked_at = n;
+        if (!target) target = sh, asked_at = 0;
+    }
+    if (asked != target && n - asked_at >= LIVE_SETTLE) target = asked, refused = 0;
+    uint64_t wh = __atomic_load_n(&live_wh, __ATOMIC_RELAXED), old = wh ? wh : (uint64_t)sh << 32 | sw;
+    unsigned h = target & ~1u, w = h >= sh ? sw : (unsigned)lround((double)h * sw / sh / 8) * 8;
+    if (h >= sh || w >= sw) w = sw, h = sh;
+    uint64_t want = (uint64_t)h << 32 | w;
+    if (want == old) {
+        // a record the game filled again (a new picture object) gets the size again
+        if (wh && want != ((uint64_t)sh << 32 | sw) && n % 32 == 0) oot_picture_size(w, h, sw, sh);
+        return;
+    }
+    if (refused || !oot_picture_size(w, h, sw, sh)) {
+        if (!refused++) rt_log("widescreen: the game has no picture object to change: %u lines from the next start on", h);
+        return;
+    }
+    __atomic_store_n(&before_wh, old, __ATOMIC_RELAXED);
+    __atomic_store_n(&live_at, n, __ATOMIC_RELAXED);
+    __atomic_store_n(&live_wh, want, __ATOMIC_RELEASE);
+    rt_log("widescreen: the picture is %ux%u from here on (%ux%u before; the game started with %ux%u)", w, h, (unsigned)old,
+           (unsigned)(old >> 32), sw, sh);
+}
+
+// REKARINA_GAME_RES=value needs no restart: at most the height the game started with (the menu's note at the row).
+int wide_height_live(const char *value) {
+    unsigned sw, sh;
+    if (!wide_available()) return 0;
+    wide_picture_start(&sw, &sh);
+    return height_of(value) <= sh;
+}
+
+void wide_picture(unsigned *w, unsigned *h) {
+    uint64_t wh = __atomic_load_n(&live_wh, __ATOMIC_ACQUIRE);
+    if (wh) *w = (unsigned)wh, *h = (unsigned)(wh >> 32);
+    else wide_picture_start(w, h);
+}
+
+// w x h is the picture, or the one before a change of the last moments (frames made with it are still replayed); of a
+// handheld's picture (three quarters of both) with handheld set.
+int wide_picture_is(unsigned w, unsigned h, int handheld) {
+    unsigned pw, ph;
+    wide_picture(&pw, &ph);
+    if (handheld) pw = pw * 3 / 4, ph = ph * 3 / 4;
+    if (w == pw && h == ph) return 1;
+    uint64_t b = __atomic_load_n(&before_wh, __ATOMIC_RELAXED);
+    if (!b || __atomic_load_n(&live_presents, __ATOMIC_RELAXED) - __atomic_load_n(&live_at, __ATOMIC_RELAXED) > LIVE_GRACE) return 0;
+    pw = (unsigned)b, ph = (unsigned)(b >> 32);
+    if (handheld) pw = pw * 3 / 4, ph = ph * 3 / 4;
+    return w == pw && h == ph;
 }
 
 // The generated C has the widescreen patch sets (the menu shows the row only then).

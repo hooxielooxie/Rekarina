@@ -21,6 +21,10 @@ extern "C" {
 #include "ui_text.h"
 // host.h pulls in cpu.h, which is C only: the one function needed from it, as declared there.
 void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+int vk_fg_live_change(const char *from, const char *to);   // vk_fg.cpp (vk_fg.h pulls in Vulkan's headers)
+int wide_height_live(const char *value);                  // widescreen.c
+int vk_dlaa_applies_live(void);   // vk_dlaa.h: the upscaler's switch and its kind apply in the running game
+int vk_dlssg_live_change(const char *from, const char *to);   // vk_dlssg.h
 }
 
 // The 2.0 look, the launcher's (installer/gui_oot.py; its test compares these colours): rows are dark glass strips
@@ -55,9 +59,12 @@ static ImGuiID g_cursor_prev, g_cursor_now;
 struct Desc { char text[UI_DESC_BYTES]; char label[160]; char key[64]; char def[96]; };
 static Desc g_hover, g_focus, g_first, g_shown;
 static const char *g_row_default;   // the default's name for the row being drawn (row_text), NULL none
+static bool g_note_hint;            // opt_step_text: the note is a key hint ("Enter: go"), not repeated in the pane
 
 // disabled: the note of a row opt_disable_next greyed out, else NULL. note: the row's own note (a longer one is
 // left out of the row's strip, so the pane is where it is read), else NULL.
+static bool live_now(const char *key);
+
 static void desc_set(Desc &d, const char *desc, const char *key, const CfgMeta *m, const char *disabled,
                      const char *label = "", const char *note = NULL) {
     snprintf(d.label, sizeof d.label, "%s", label);
@@ -69,9 +76,9 @@ static void desc_set(Desc &d, const char *desc, const char *key, const CfgMeta *
         snprintf(d.text + n, sizeof d.text - n, "\n\n%s", disabled);
     else if (cfg_from_env(key))
         snprintf(d.text + n, sizeof d.text - n, "\n\n%s %s", menu_text(UI_MENU_SET_BY_ENV), key);
-    else if (note && *note)
+    else if (note && *note && !g_note_hint)
         snprintf(d.text + n, sizeof d.text - n, "\n\n%s", note);
-    else if (m && !m->live)
+    else if (m && !m->live && !live_now(key))
         snprintf(d.text + n, sizeof d.text - n, "\n\n%s", menu_text(UI_MENU_AFTER_RESTART));
 }
 
@@ -379,7 +386,7 @@ static int row_text(const char *key, const char *label, const char *desc, const 
     const char *note = disabled        ? disabled
                      : off             ? menu_text(UI_MENU_SET_BY_ENV)
                      : v.note && *v.note ? v.note
-                     : m && !m->live ? menu_text(UI_MENU_AFTER_RESTART)
+                     : m && !m->live && !live_now(key) ? menu_text(UI_MENU_AFTER_RESTART)
                                      : NULL;
     // The label comes first: a note that would cut it short is left out of the strip (the description pane says the
     // same, and a fixed row is dimmed anyway).
@@ -413,11 +420,19 @@ int opt_text_row(const char *id, const char *label, const char *value, const cha
     return row_text(id, label, desc, v, movable);
 }
 
+int opt_step_text(const char *id, const char *label, const char *value, const char *note, const char *desc) {
+    RowView v = {value ? value : "", true, true, note, ROW_STEP};
+    g_note_hint = true;
+    int r = row_text(id, label, desc, v, false);
+    g_note_hint = false;
+    return r;
+}
+
+
 // ---- writing a setting: at once in memory (live settings follow), to rekarina.ini a moment later (opt_save_tick)
 // The deadline is read and taken with atomics: the window thread's close path (menu_settings_flush) takes a pending write
 // while the frame thread may be ticking it.
 static uint64_t g_save_at;   // plat_now_ns deadline of the pending write; 0 none
-static bool g_save_logged;
 
 // Settings read at start that this menu changed, with the value this run started with (taken at the first change), so
 // "Restart now" shows while one differs and goes away when it is put back (opt_restart_pending, ui/menu.cpp).
@@ -433,9 +448,27 @@ void opt_restart_track(const char *key) {
     snprintf(g_restart[g_nrestart].start, sizeof g_restart[0].start, "%s", cfg_value(key));
     g_nrestart++;
 }
+// A start-time setting whose change this run applies in the running game after all asks for no restart: frame
+// generation between Off and AMD FSR (vk_fg.cpp vk_fg_live_change), the upscaler's switch and its kind (vk_dlaa.c
+// up_live; not DLSS on a device made without NGX's extensions).
+static bool applies_live(const char *key, const char *from, const char *to) {
+    if (!strcmp(key, "REKARINA_DLAA") || !strcmp(key, "REKARINA_TAA")) return vk_dlaa_applies_live() != 0;
+    if (!strcmp(key, "REKARINA_GAME_RES")) return wide_height_live(to) != 0;   // up to the start's height
+    if (!strcmp(key, "REKARINA_SKIP_TITLE")) return true;   // about the next start by itself: nothing here to restart for
+    return !strcmp(key, "REKARINA_FRAMEGEN") && (vk_fg_live_change(from, to) || vk_dlssg_live_change(from, to));
+}
+// A restart setting that this run switches without one (applies_live), whose row then shows no "after restart"
+static bool live_now(const char *key) {
+    if (!key) return false;
+    if (!strcmp(key, "REKARINA_DLAA") || !strcmp(key, "REKARINA_TAA")) return vk_dlaa_applies_live() != 0;
+    if (!strcmp(key, "REKARINA_GAME_RES")) return wide_height_live(cfg_value(key)) != 0;
+    return !strcmp(key, "REKARINA_FRAMEGEN") && (vk_fg_live_change("off", "fsr3") || vk_dlssg_live_change("off", "dlss"));
+}
 bool opt_restart_pending(void) {
-    for (int i = 0; i < g_nrestart; i++)
-        if (strcmp(cfg_value(g_restart[i].key), g_restart[i].start)) return true;
+    for (int i = 0; i < g_nrestart; i++) {
+        const char *now = cfg_value(g_restart[i].key);
+        if (strcmp(now, g_restart[i].start) && !applies_live(g_restart[i].key, g_restart[i].start, now)) return true;
+    }
     return false;
 }
 
@@ -443,6 +476,11 @@ static void apply(const char *key, const char *value) {
     opt_restart_track(key);
     if (*value) {
         cfg_set(key, value);
+        // DLSS frame generation picked: Streamline is loaded at every later start (vk_dlssg.c REKARINA_DLSSG_PRELOAD),
+        // so from the next one on the row turns it on and off at once. Only for players who use it: loaded with
+        // generation off it costs about 1 % of the frame rate.
+        const char *pl = cfg_get("REKARINA_DLSSG_PRELOAD");
+        if (!strcmp(key, "REKARINA_FRAMEGEN") && !strcmp(value, "dlss") && !(pl && *pl)) cfg_set("REKARINA_DLSSG_PRELOAD", "1");
     } else {   // the automatic choice: the key unset, its line removed from rekarina.ini
         const char *k = key;
         cfg_reset(&k, 1);
@@ -459,10 +497,8 @@ int opt_save_tick(int force) {
     if (!at || (!force && plat_now_ns() < at)) return at != 0;
     if (!__atomic_compare_exchange_n(&g_save_at, &at, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return __atomic_load_n(&g_save_at, __ATOMIC_ACQUIRE) != 0;   // changed meanwhile: the next tick has it
-    if (!cfg_save() && !g_save_logged) {
-        g_save_logged = true;
-        rt_log("menu: could not write the settings file; the changed settings hold for this session");
-    }
+    if (force == 2) cfg_save();   // the window closes: on this thread, or the process would end before the write
+    else cfg_save_soon();         // else a frame would stand still for the drive; a failure is logged there (cfg.c)
     return 0;
 }
 
@@ -479,7 +515,7 @@ static char g_pick_key[64];      // the row whose list is open or asked for; "" 
 static bool g_pick_ask;          // asked this frame: opened at the row's own ID level when it is drawn
 static int g_pick_frame = -10;   // ImGui frame the list was last drawn in
 
-static bool is_restart(const CfgMeta *m) { return m && !m->live; }
+static bool is_restart(const CfgMeta *m, const char *key) { return m && !m->live && !live_now(key); }
 
 static void pick_ask(const char *key) {
     snprintf(g_pick_key, sizeof g_pick_key, "%s", key);
@@ -502,8 +538,10 @@ void opt_center_text(const char *s, float width, ImVec4 col) {
     if (col.w > 0) ImGui::PopStyleColor();
 }
 
-// key's list while it is open: the index picked this frame, else -1. cur: the value in effect, -1 none.
-static int pick_list(const char *key, const char *label, const char *const *names, int n, int cur) {
+// key's list while it is open: the index picked this frame, else -1. cur: the value in effect, -1 none. note: the line
+// under the title (a restart setting's "after restart"), NULL none.
+static int pick_list(const char *key, const char *label, const char *const *names, int n, int cur,
+                     const char *note = menu_text(UI_MENU_AFTER_RESTART)) {
     if (!g_pick_key[0] || strcmp(g_pick_key, key)) return -1;
     ImGui::PushID(key);
     if (g_pick_ask) {
@@ -516,7 +554,7 @@ static int pick_list(const char *key, const char *label, const char *const *name
     if (ImGui::BeginPopupModal("##pick", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize)) {
         g_pick_frame = ImGui::GetFrameCount();
         const ImGuiStyle &st = ImGui::GetStyle();
-        const char *no = menu_text(UI_MENU_RESET_NO), *note = menu_text(UI_MENU_AFTER_RESTART);
+        const char *no = menu_text(UI_MENU_RESET_NO);
         float bw = ImGui::CalcTextSize(no).x;
         for (int i = 0; i < n; i++) bw = fmaxf(bw, ImGui::CalcTextSize(names[i]).x);
         bw += st.FramePadding.x * 4;
@@ -528,9 +566,9 @@ static int pick_list(const char *key, const char *label, const char *const *name
         rows = (n + cols - 1) / cols;
         // the title, the note, the columns and Cancel, each in the middle of the widest
         float grid = cols * bw + (cols - 1) * st.ItemSpacing.x;
-        float width = fmaxf(grid, fmaxf(ImGui::CalcTextSize(label).x, ImGui::CalcTextSize(note).x));
+        float width = fmaxf(grid, fmaxf(ImGui::CalcTextSize(label).x, note ? ImGui::CalcTextSize(note).x : 0.0f));
         opt_center_text(label, width);
-        opt_center_text(note, width, st.Colors[ImGuiCol_TextDisabled]);
+        if (note) opt_center_text(note, width, st.Colors[ImGuiCol_TextDisabled]);
         ImGui::Spacing();
         const ImVec4 amber(0.85f, 0.58f, 0.12f, 1), amber_hot(0.93f, 0.66f, 0.18f, 1);
         for (int r = 0; r < rows; r++)
@@ -573,6 +611,14 @@ static int pick_list(const char *key, const char *label, const char *const *name
     return picked;
 }
 
+int opt_step_list(const char *id, const char *label, const char *value, const char *note, const char *desc,
+                  const char *const *names, int n, int cur, int *step) {
+    int r = opt_step_text(id, label, value, note, desc);
+    if (r == 2 && n > 0) pick_ask(id), r = 0;
+    if (step) *step = r;
+    return n > 0 ? pick_list(id, label, names, n, cur, NULL) : -1;
+}
+
 // ---- rows
 
 bool opt_toggle(const char *key, UiTextId label, UiTextId desc, bool inverted) {
@@ -583,7 +629,7 @@ bool opt_toggle(const char *key, UiTextId label, UiTextId desc, bool inverted) {
     g_row_default = m ? menu_text(def != inverted ? UI_MENU_ON : UI_MENU_OFF) : NULL;
     int s = row(key, label, desc, v);   // any step flips it
     g_row_default = NULL;
-    if (is_restart(m)) {
+    if (is_restart(m, key)) {
         if (s == 2) pick_ask(key), s = 0;
         const char *names[2] = {menu_text(UI_MENU_ON), menu_text(UI_MENU_OFF)};
         int p = pick_list(key, menu_text(label), names, 2, on ? 0 : 1);
@@ -652,7 +698,7 @@ bool opt_choice_list(const char *key, UiTextId label, const char *const *values,
     g_row_default = def >= 0 ? names[def] : NULL;
     int step = row(key, label, desc, v);
     g_row_default = NULL;
-    if (is_restart(m) && n > 0) {   // a click or A shows the values to pick from (opt_pick above)
+    if (is_restart(m, key) && n > 0) {   // a click or A shows the values to pick from (opt_pick above)
         if (step == 2) pick_ask(key), step = 0;
         int p = pick_list(key, menu_text(label), names, n, cur);
         if (p >= 0) {
@@ -744,7 +790,7 @@ bool opt_slider(const char *key, UiTextId label, float lo, float hi, UiTextId de
     g_row_default = m ? def_shown : NULL;
     int s = row(key, label, desc, rv);
     g_row_default = NULL;
-    if (s == 2 && is_restart(cfg_meta(key))) s = 0;   // read at start: A does not step it (opt_pick above)
+    if (s == 2 && is_restart(cfg_meta(key), key)) s = 0;   // read at start: A does not step it (opt_pick above)
     double n;
     if (g_drag >= 0) {   // the mouse on the bar: the value under it, on the step grid
         n = round(slider_value(g_drag, lo, hi, log_lo, log_scale) / step) * step;

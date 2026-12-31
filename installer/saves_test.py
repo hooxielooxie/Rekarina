@@ -519,5 +519,83 @@ class SwitchCrash(PlayBase):
         self.assertEqual(self.files(), {**self.before, saves.JOURNAL + '.bad': (self.profile / (saves.JOURNAL + '.bad')).read_bytes()})
 
 
+class SharedFolder(Sandbox):
+    """rekarina.ini save_folder; what the game does with it: tests/save_folder_check.py."""
+
+    def test_share_and_stop(self):
+        ini = self.dest / 'rekarina.ini'
+        put(ini, b'[display]\r\nfps_limit = 60\r\n')
+        put(self.profile / saves.SHARED, b'both 1 going 0')
+        cloud = self.top / 'cloud one'
+        cloud.mkdir()
+        self.assertEqual(saves.shared_folder(self.dest), '')
+        self.assertEqual(saves.share(self.dest, cloud), cloud)
+        self.assertEqual(saves.shared_folder(self.dest), str(cloud))
+        self.assertIn(b'fps_limit = 60\r\n', ini.read_bytes())
+        self.assertIn(b'[files]', ini.read_bytes())
+        self.assertFalse((self.profile / saves.SHARED).exists())
+        saves.share(self.dest, None)
+        self.assertEqual(saves.shared_folder(self.dest), '')
+        self.assertNotIn(b'save_folder', ini.read_bytes())
+
+    def test_a_full_folder_gets_one_inside(self):
+        cloud = self.top / 'cloud'
+        put(cloud / 'photos' / 'a.jpg')
+        own = saves.share(self.dest, cloud)
+        self.assertEqual(own, cloud / saves.SHARED_NAME)
+        self.assertEqual(saves.shared_folder(self.dest), str(own))
+        make_save(own)
+        self.assertEqual(saves.find_root(cloud), own)   # the other device's launcher, given the same folder
+        self.assertEqual(saves.share(self.dest, own), own)
+
+
+class KeepTheSave(Sandbox):
+    """A save is never left behind for an empty one: a lost account.uid, a save folder copied in, a new game folder
+    (runtime/ov_system.c save_folder_to_adopt follows the same rule as saves.adoptable)."""
+    OTHER = 'aa' * 16
+
+    def test_lost_account_takes_the_save_there(self):
+        make_save(self.own, mark=b'o')
+        (self.profile / 'account.uid').unlink()
+        self.assertEqual(saves.account(self.dest), UID_NAME)
+        self.assertEqual(saves.current(self.dest).path, self.own)
+        self.assertEqual(saves.account(self.dest, create=True), UID_NAME)
+        self.assertEqual((self.profile / 'account.uid').read_bytes(), UID)   # the game's own bytes, as it writes them
+
+    def test_copied_in_folder_is_played_when_its_own_is_empty(self):
+        self.own.mkdir(parents=True)
+        make_save(self.profile / 'save' / self.OTHER, mark=b'c')
+        self.assertEqual(saves.account(self.dest), self.OTHER)
+        self.assertEqual(saves.account(self.dest, create=True), self.OTHER)
+        self.assertEqual((self.profile / 'account.uid.before').read_bytes(), UID)
+        self.assertEqual(saves._uid_bytes(self.OTHER), (self.profile / 'account.uid').read_bytes())
+
+    def test_own_save_or_playthroughs_win(self):
+        make_save(self.own, mark=b'o')
+        make_save(self.profile / 'save' / self.OTHER, mark=b'c')
+        self.assertEqual(saves.account(self.dest), UID_NAME)   # its own save is there
+        shutil.rmtree(self.own)
+        put(self.profile / saves.META, b'{}')
+        self.assertEqual(saves.account(self.dest), UID_NAME)   # a new playthrough left it empty on purpose
+        (self.profile / saves.META).unlink()
+        put(self.profile / 'save-tx' / 'new' / 'x')
+        self.assertEqual(saves.account(self.dest), UID_NAME)   # a commit waits: the game brings it in
+
+    def test_new_game_folder_gets_the_earlier_save(self):
+        old = self.top / 'old game'
+        put(old / 'profile' / 'account.uid', UID)
+        make_save(old / 'profile' / 'save' / UID_NAME, mark=b'e')
+        data = self.top / 'recompdata'
+        put(data / 'launcher.json', json.dumps({'dest': str(old)}).encode())
+        env = {'RECOMPLAUNCHER_DATA': str(data)}
+        new = data / 'game'
+        new.mkdir(parents=True)
+        self.assertEqual([p for p in saves.own_folders(env, self.top)], [new, old])
+        self.assertEqual(saves.adopt_earlier_save(new, env, self.top), old / 'profile' / 'save' / UID_NAME)
+        self.assertEqual(self.mark(saves.save_dir(new)), b'e')
+        self.assertTrue(saves.is_save(old / 'profile' / 'save' / UID_NAME))   # the old one stays
+        self.assertIsNone(saves.adopt_earlier_save(new, env, self.top))       # it has a save now
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -132,6 +132,11 @@ static void make_dirs(const char *p) {
 // The first path remove_tree could not delete and the OS error code, for the message of a fatal.
 static char remove_failed[1100];
 static int remove_error;
+#ifdef _WIN32
+#define IS_WIN_ACCESS_DENIED(e) ((e) == 5)   // ERROR_ACCESS_DENIED
+#else
+#define IS_WIN_ACCESS_DENIED(e) 0
+#endif
 static void remove_note(const char *path) {
     if (*remove_failed) return;
     snprintf(remove_failed, sizeof remove_failed, "%s", path);
@@ -493,11 +498,32 @@ static void save_recover(void) {
                         : "completed a finished commit";
     if (exists(work_root)) {
         if (remove_tree_retry(work_root))
-            rt_fatal("fs: cannot delete the old save working copy: %s (OS error %d)", remove_failed, remove_error);
+            rt_fatal("fs: cannot delete the old save working copy: %s (OS error %d)%s", remove_failed, remove_error,
+                     IS_WIN_ACCESS_DENIED(remove_error) ? ". Windows refuses changes in the game folder: under Documents, Desktop or "
+                                         "OneDrive its Controlled folder access may block them. Move the game folder "
+                                         "elsewhere, or allow Rekarina.exe there" : "");
         if (!strcmp(did, "nothing to recover"))
             did = "deleted the last run's working copy (changes after its last Commit)";
     }
     rt_log("host save recovery: %s", did);
+}
+
+// Startup, with nothing left to recover: the save folder shared with other devices (save_folder.c). When its save is the
+// one to play, it is swapped in as a Commit's is, so the save here goes to save-backup.
+static void shared_folder_start(void) {
+    save_folder_open(cfg_get("REKARINA_SAVE_FOLDER"), profile);
+    if (*ready_root) return;   // a commit that cannot be swapped in now: the next start
+    if (save_folder_start(save_root, new_root)) {
+        char ready[1100];
+        snprintf(ready, sizeof ready, "%s/ready-%010u", tx_root, ready_seq + 1);
+        if (!move_dir(new_root, ready, MOVE_TRIES)) {
+            ready_seq++;
+            snprintf(ready_root, sizeof ready_root, "%s", ready);
+            swap_in();
+            save_folder_taken();
+        }
+    }
+    remove_tree(new_root);
 }
 
 // The first save mount: a fresh working copy of the newest save.
@@ -505,7 +531,10 @@ static void work_create(void) {
     int n = 0, linked = 0;
     uint64_t bytes = 0;
     if (remove_tree(work_root) || copy_tree(newest_save(), work_root, NULL, 0, &n, &linked, &bytes))
-        rt_fatal("fs: cannot make the save working copy");
+        rt_fatal("fs: cannot make the save working copy in %s%s", work_root,
+                 fs_save_write_refused() ? ". The folder refuses new files: under Documents, Desktop or OneDrive "
+                                           "Windows' Controlled folder access may block them. Move the game folder "
+                                           "elsewhere, or allow Rekarina.exe there" : "");
     rt_log("host save working copy: %d files, %.1f MiB", n, bytes / 1048576.0);
 }
 
@@ -569,17 +598,32 @@ static void save_wait_commit(void) {
     plat_mutex_unlock(&pend_lock);
 }
 
-void fs_save_flush(void) { save_wait_commit(); }
+void fs_save_flush(void) {
+    save_wait_commit();
+    save_folder_flush();
+}
+
+// The refusals since the saves were last kept (fs_save_write_refused): the save folder refused a test file at start
+// (storage_init), or a Commit failed, each counting one; the next Commit that lands sets it back to 0. The menu shows a notice meanwhile
+// (ui/menu.cpp save_notice_draw). Windows' Controlled folder access blocks writes under Documents, Desktop and OneDrive
+// for programs it does not know without telling anyone: a player's progress was gone after every exit that way, the
+// game folder being in Documents, and moving it to a folder on C: fixed it (2026-12-15).
+static volatile int32_t save_refused;
+int fs_save_write_refused(void) { return __atomic_load_n(&save_refused, __ATOMIC_RELAXED); }
 
 static uint32_t commit_run(void) {
     plat_mutex_lock(&tx_lock);
     uint32_t r = save_commit_locked();
+    if (!r) plat_xchg32(&save_refused, 0);
+    else if (!tx_dead) plat_inc32(&save_refused);
+    if (!r) save_folder_put(newest_save());
     plat_dec32(&save_writers);
     plat_mutex_unlock(&tx_lock);
     plat_mutex_lock(&pend_lock);
     commit_pending = 0;
     plat_mutex_unlock(&pend_lock);
     plat_cond_broadcast(&pend_cv);
+    save_folder_run();   // the game goes on meanwhile
     return r;
 }
 
@@ -631,9 +675,27 @@ static void storage_init(void *param) {
     snprintf(backup_root, sizeof backup_root, "%s/save-backup", profile);
     make_dirs(tx_root);
     make_dirs(backup_root);
+    {   // a test file where the commits are staged: a folder that refuses new files shows the notice from the start
+        char t[1100];
+        snprintf(t, sizeof t, "%s/write-test.tmp", tx_root);
+        plat_fs_unlink(t);
+        int err = 0;
+        PlatFile *f = plat_fs_create(t, &err);
+        int ok = f && plat_file_pwrite(f, "1", 1, 0) == 1;
+        int os = ok ? 0 : f ? plat_last_os_error() : plat_fs_os_error();
+        if (f) plat_file_close(f);
+        plat_fs_unlink(t);
+        if (!ok) {
+            plat_inc32(&save_refused);
+            rt_log("fs: the save folder %s refuses new files (OS error %d): the game's saves cannot be kept. In a "
+                   "folder under Documents, Desktop or OneDrive, Windows' Controlled folder access may block it: move "
+                   "the game folder elsewhere, or allow Rekarina.exe there", tx_root, os);
+        }
+    }
     snprintf(new_root, sizeof new_root, "%s/new", tx_root);
     snprintf(old_root, sizeof old_root, "%s/old", tx_root);
     save_recover();   // before save_root is created: an absent save_root means a commit to complete
+    shared_folder_start();
     make_dirs(save_root);
     snprintf(p, sizeof p, "%s/temp", profile);
     remove_tree(p);

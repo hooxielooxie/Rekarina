@@ -47,7 +47,7 @@ static void tap(const std::string &dir, const std::string &name) {
     std::string full_path = (fs::path(dir) / name).string();
     bool ok = amiibo_scan_and_tap(full_path.c_str());
     set_status(ok ? UI_MENU_AMIIBO_TAPPED : UI_MENU_AMIIBO_LOAD_FAILED, name);
-    if (ok) cfg_set("REKARINA_AMIIBO_LAST", full_path.c_str()), cfg_save();   // the amiibo key's dump (amiibo_tap_last)
+    if (ok) cfg_set("REKARINA_AMIIBO_LAST", full_path.c_str()), cfg_save_soon();   // the amiibo key's dump (amiibo_tap_last)
 }
 
 static bool iequals(std::string_view a, std::string_view b) {

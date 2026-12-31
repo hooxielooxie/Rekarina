@@ -87,7 +87,7 @@ site res_fixed main 806420 52a7f009 @page:x9 b940f129   # mov w9, #0x3f800000 ->
 # Widescreen (runtime/widescreen.c writes the page and switches the sets): +96 the game image size and +104 the scene size as
 # {w, h} in one 64-bit word, +112 the 16:9 ratio a camera is matched against, +116 the ratio that replaces it, +120 the
 # tolerance, as floats; +144 the UI's full-screen orthographic projection, +160..+175 and +208..+223 the screens that keep
-# it, +176 the UI's horizontal squeeze in four lanes, +192 the movie's margin. The matrix-update, UI and movie sites:
+# it, +200 a fifth such screen (ldr d20, [x17, #0xc8]; cmeq d20, d16, d20; orr v18.8b, v18.8b, v20.8b: 0 matches none), +176 the UI's horizontal squeeze in four lanes, +192 the movie's margin. The matrix-update, UI and movie sites:
 # Copyright (c) 2026 Ivan0xFF (MIT; see THIRD_PARTY_NOTICES.md).
 # A picture narrower than 16:9 (16:10, 4:3; 2.0) keeps the HUD and the movies 16:9 across its whole width and squeezes
 # them vertically instead: +224 the UI's vertical squeeze in four lanes, which the wide_hud site multiplies the
@@ -111,7 +111,7 @@ site wide_aspect main 3485cc0 2d558400 2d558400 @page:x9 2d4e0d22 bd407924 7ea2d
 site wide_aspect main 4f1e8 2d558ea0 2d558ea0 @page:x9 2d4e1524 bd407922 7ea4d464 7e24e444 2ea41ca3 bd00b2a3   # inlined matrix update: ldp s0, s3, [x21, #0xac]
 site wide_aspect main 23b9a8 2d558c00 2d558c00 @page:x9 2d4e1524 bd407922 7ea4d464 7e24e444 2ea41ca3 bd00b003   # inlined matrix update: ldp s0, s3, [x0, #0xac]
 site wide_aspect main 33b82c 2d558440 2d558440 @page:x9 2d4e1123 bd407922 7ea3d423 7e23e443 2ea31c81 bd00b041   # inlined matrix update: ldp s0, s1, [x2, #0xac]
-site wide_hud main 774368 ad401041 ad401041 @page:x16 fd404a10 6e040431 6e0c2491 0ea0fa31 2eb08e31 2eb1ae31 0e040631 9e660231 d106e010 8a110210 8a310011 aa110210 fd400210 @page:x17 3dc02a32 3dc03633 4e080610 6ef28e12 6ef38e13 4eb31e52 6e124253 0eb31e52 0e721e31 4e040631 3dc02e33 6e33dc33 6eb11e61 3dc03a34 6e34dc94 6eb11e84   # 2D canvas: ldp q1, q4, [x2]
+site wide_hud main 774368 ad401041 ad401041 @page:x16 fd404a10 6e040431 6e0c2491 0ea0fa31 2eb08e31 2eb1ae31 0e040631 9e660231 d106e010 8a110210 8a310011 aa110210 fd400210 @page:x17 3dc02a32 3dc03633 fd406634 4e080610 6ef28e12 6ef38e13 7ef48e14 4eb31e52 6e124253 0eb31e52 0eb41e52 0e721e31 4e040631 3dc02e33 6e33dc33 6eb11e61 3dc03a34 6e34dc94 6eb11e84   # 2D canvas: ldp q1, q4, [x2]
 site wide_movie main 3b5c758 a941a269 d100a3b0 bd400a10 bd401211 1e303a32 @page:x17 bd40c233 1e330a52 1e322a10 1e323a31 bd000a10 bd001211 bd400e10 bd401611 1e303a32 bd40c633 1e330a52 1e322a10 1e323a31 bd000e10 bd001611 a941a269   # movie layer viewport: ldp x9, x8, [x19, #0x18]
 
 # The game's zstd decoder (BSD zstd, statically linked into main) through the host's libzstd (runtime/ov_zstd.c), as
@@ -648,6 +648,14 @@ site sunfit main 713efc 2d401aa7 2d401aa7 951e33a9   # ldp s7, s6, [x21] -> the 
 # prologue. That the fit is the one reader of the array, and the splits' effect, are from the Longshot project
 # (game/mods/shadows, splits.rs, GPL-3.0, read for behaviour), whose main is this one.
 site sunfit main 712f68 aa0003f3 aa0003f3 951e375e   # mov x19, x0 -> the same; bl page+0xce0
+# The far cascade held between frames (runtime/oot_sunfit.c, REKARINA_SUN_HOLD). After the culling main+0x712900 fits
+# each cascade of a view once more (main+0x7129e0) and with that its matrices are final: at main+0x7129a8 (the view in
+# x19, the count in w20, the cascades done less one in x22) the host decides whether the last cascade is drawn this
+# frame, and gives it back the matrices it was drawn with if not. The loop at main+0x26f770 then binds, clears and draws
+# each cascade's layer (w22 the count, x21 the one at hand, the view in x20): at its head, main+0x26f7c4, the host may
+# lower the count by the last one when the first is at hand. Both functions saved x30 in their prologues, and no flags live across the two places.
+site sunfit main 7129a8 910006d6 910006d6 951e386a   # add x22, x22, #1 -> the same; bl page+0xb50
+site sunfit main 26f7c4 f941ca89 f941ca89 9530c4e7   # ldr x9, [x20, #0x390] -> the same; bl page+0xb60
 
 set farshadow REKARINA_FAR_SHADOW_PATCH 1
 
@@ -786,8 +794,8 @@ set notekeys REKARINA_NOTE_KEYS_PATCH 1
 # The instrument's notes on keys of their own (runtime/oot_options.c note_wait, input.c note_layer, REKARINA_NOTE_KEYS).
 # The game's note-wait action ticks once a frame while it lasts (main+0x2889280, x0 the action) and first loads its
 # flags byte (+0x18, bit 1 while it runs) into w8; its input kind sits at +0x20, set at its start (main+0x2889190): 1 and
-# 3 the instrument played freely, 2 a song being taught, 7 a song game, 10 and 11 a melody recorded and played back, 13
-# a dialogue's, whose buttons stay the game's. The host stamps the time of each running tick of a note kind, and the
+# 3 the instrument played freely, 2 a song being taught, 7 and 9 song games (9 the one at the river, whose singers call
+# single notes), 10 and 11 a melody recorded and played back, 13 a dialogue's, whose buttons stay the game's. The host stamps the time of each running tick of a note kind, and the
 # note keys play notes while the last stamp is under 250 ms old. The action, its fields and the kinds are from the
 # Longshot project (game/sites/sites.toml, the note-wait sites; GPL-3.0, read for behaviour), whose main is this one.
 # The function saved x30 in its prologue.
@@ -847,3 +855,82 @@ set shadowside REKARINA_SHADOW_SIDE 1
 # side crosses them. w8 is loaded again two instructions on. The site and the rounding are the Longshot project's
 # (4c1a3ac0, the site shadow.characterSide; GPL-3.0, read for behaviour), whose main is this one.
 site shadowside main 47f1f0 b905eb68 1100fd08 121a6508 b905eb68   # str w8, [x27, #0x5e8] -> add w8, w8, #63; and w8, w8, #~63; str
+
+set grassreach REKARINA_GRASS_SITE 1
+
+# How far the short grass blades reach (REKARINA_GRASS_DISTANCE). The foliage view (main+0x567c80, once a frame for each
+# view) makes the blades' radius (sp+0x204) and the reciprocals of their two fades (sp+0x190, sp+0x194) in a 0x430-byte
+# block at sp+0x168 and copies it to the view's constants (main+0x569d10 on), where all the programs of the blades read
+# them. With the set the host scales the three (oot_grass.c). The site is the first instruction after the call that
+# releases a mutex (main+0x569cb0), on the one way to the copy: no x0-x17 or v0-v7 is alive, and the function saved x30 in
+# its prologue. The three words and the place are the Longshot project's (game/mods/grass, the site foliage.grassReach;
+# GPL-3.0, read for behaviour), whose main is this one.
+site grassreach main 569cb4 b9040bfb b9040bfb 9524dbbf   # str w27, [sp, #0x408] -> the same; bl page+0xbb0
+
+set freecam REKARINA_FREECAM_SITE 0
+
+# The free camera (runtime/oot_freecam.c switches the set on for a flight only). The head of the loop over a camera's views
+# after the camera's own update: x20 is the view, its matrix at +8 and its eye and target at +96 and +120 just written. The
+# site is a load of x8 from x19, both kept over the call; the function saved x30 in its prologue, and no x0-x17 or v0-v7 is
+# alive at the head but x8, which the load sets. The place is the Longshot project's (game/sites, the site camera.view;
+# GPL-3.0, read for behaviour), whose main is this one.
+site freecam main 4c5068 f9401268 f9401268 95276ece   # ldr x8, [x19, #0x20] -> the same; bl page+0xba0 (x8 kept)
+
+set dofoff REKARINA_DOF_OFF 0
+
+# The depth of field left out (runtime/oot_options.c oot_options_live switches the set with REKARINA_DEPTH_OF_FIELD, the
+# Screen tab's Depth of field row). main+0x25f550 is the one entry of the effect's drawing, for the soft far scenery in
+# play (mode 0 at +0x7c0) and for the lens of conversations and cutscenes (mode 1, main+0x34f5de0): it reads the effect
+# object's enable byte (+0x10e0) into w8 and returns when that is not 1. With the set w8 is 0 before the compare, so the
+# function takes its own way out and no memory of the game changes. w8 is loaded again before any other use. The place
+# is the Longshot project's (game/mods/detail, the site dof.enable; GPL-3.0, read for behaviour), whose main is this one.
+site dofoff main 25f57c 7100051f 52800008 7100051f   # cmp w8, #1 -> mov w8, #0; cmp w8, #1
+
+set treereach REKARINA_TREE_SITE 0
+
+# How far the trees and bushes reach (REKARINA_TREE_DISTANCE; oot_options.c oot_options_live writes the factor to +512 of
+# the patch page and switches the set on while it is not 1). Once a frame for each view the foliage view (main+0x567c80)
+# has the area's distances in registers: at main+0x5692fc, where its normal, handheld, timeline and debug ways meet, those
+# of the small ornaments (s8), the shoots (s9), the low trees (s11) and their shadows (s12) and the two ranges between the
+# trees' models (s13, s0), before it clamps them against each other and stores them; at main+0x568c04 those of the
+# undergrowth (s8 near, s0 far), before their store. One factor for all keeps the order the clamps expect. x17 and s16 are
+# free at both. The two places are the Longshot project's (game/mods/detail, the sites foliage.lodDistances and
+# foliage.undergrowthDistances; GPL-3.0, read for behaviour), whose main is this one.
+site treereach main 5692fc 529ae148 @page:x17 bd420230 1e300908 1e300929 1e30096b 1e30098c 1e3009ad 1e300800 529ae148   # ldr s16, [x17, #512]; fmul of the six; mov w8, #0xd70a
+site treereach main 568c04 bd404e60 bd404e60 @page:x17 bd420230 1e300908 1e300800   # ldr s0, [x19, #0x4c]; ldr s16, [x17, #512]; fmul s8; fmul s0
+
+set impostorfade REKARINA_IMPOSTOR_FADE 1
+
+# The far trees change their flat picture with a fade. A tree far away is a picture of itself from the nearest of a few
+# directions, and as the camera moves the game swaps it for the next one, blending the two over some frames. In the mode the
+# game plays in here (a bit of the foliage object's byte +0x139) the foliage view (main+0x567c80) sets bit 16 of its flags
+# for the frame, which ends every such change at once: the trees jumped a little all over the background while the camera
+# moved, more so away from the usual field of view (a tester's clip, 2026-11-30). The site leaves the flags as the area has
+# them (w9 is a copy of w8 here, so without the instruction it keeps the area's own bit), an area that asks for no fade
+# included. What the bit does was found by the Longshot project (its site foliage.impostorFlags; GPL-3.0, read for
+# behaviour), whose main is this one.
+site impostorfade main 568010 32100129 d503201f   # orr w9, w9, #0x10000 -> nop
+
+set wakecount REKARINA_WAKE_COUNT 1
+
+# The job workers wake one helper at a time. The game's two job pools (the worker loops main+0x2ab40 and main+0x5fe40) have
+# a sleeping state per worker, and a worker that takes an item then wakes one sleeper for every item still waiting. It
+# does not count the sleepers woken a moment ago that have not reached the queue yet, so short items wake a second and a
+# third helper for the same item: in the field 142 of 348 waits a frame came right after a wake-up that had found nothing
+# to do. With the set (runtime/oot_fps.c, "set wakecount") the workers' waits note who waits, and a worker wakes a helper
+# only when none is on its way; the helper wakes the next. x30 is dead after every site.
+site wakecount main 2b11c b9803288 9539d69d   # ldrsw x8, [x20, #0x30] (the first pool's workers) -> bl page+0xb90
+site wakecount main 60204 b9803a88 9539025f   # ldrsw x8, [x20, #0x38] (the second pool's) -> bl page+0xb80
+site wakecount main 2af48 94f05f5a 9539d70a   # bl the event wait's stub (x0 the worker's event) -> bl page+0xb70
+site wakecount main 2e8f8 94f050ee 9539c89e   # the same
+site wakecount main 60184 94ef8acb 9539027b   # the same
+
+set emptyslots REKARINA_EMPTY_SLOTS 1
+
+# A scan of 5,000 slots, once a frame (main+0x344080, wherever the hero is): each slot has a mutex of its own, and the loop takes it,
+# reads the slot's count (+0x2c), finds it below 1 and gives it back, 5,000 pairs of the 17,500 a frame has in a town. With the
+# set the count is read first and an empty slot is passed over without its mutex; a slot in use is locked and read
+# again as before. A slot that another thread is filling at that very moment counts as empty for this frame, as it does when
+# the scan is a moment earlier. The count is below 1 where count - 1 is negative, which leaves the flags alone.
+# mov x0, x23; ldr w8, [x23, #0x2c]; sub w8, w8, #1; tbnz w8, #31, main+0x344208 (the loop's next pass)
+site emptyslots main 34423c aa1703e0 aa1703e0 b9402ee8 51000508 37fffe68

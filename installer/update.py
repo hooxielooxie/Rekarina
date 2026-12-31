@@ -892,6 +892,32 @@ def list_releases(root=None):
     return out
 
 
+def newer_test_build(root=None):
+    """The newest test build when it is newer than this setup's own version, shaped as list_releases() shapes an entry
+    for install_version(), or None. The first-run form offers it (gui_oot.py, the Version row), so a player who wants
+    the test build gets it before the first build and builds the game once, instead of building the release first and
+    the test build after it (a player's request, Discord 2026-12-17). None when there is none, when its list cannot be
+    read, or where this folder cannot install a version (a checkout, RecompLauncher, Linux outside the AppImage)."""
+    linux = os.name != 'nt'
+    if not can_apply(root) or (linux and appimage() is None):
+        return None
+    try:
+        tests = ask_test_releases()
+    except urllib.error.HTTPError as e:
+        e.close()
+        return None
+    except (*net.NET_ERRORS, ValueError, TypeError, UnicodeDecodeError):
+        return None
+    if not tests or not newer(tests[0]['latest'], net.local_version(root)):
+        return None
+    e = tests[0]
+    files = linux_files(e['latest'], True) if linux else {'asset': e['asset'], 'sums_url': e['sums_url'],
+                                                          'sig_url': e['sig_url']}
+    if not files.get('asset'):
+        return None
+    return {'version': e['latest'], 'date': e['date'], **files, 'test': True, 'newest': True, 'can_apply': True}
+
+
 def launcher_state_path():
     """launcher.json in the user's application data: the launcher window's remembered state (gui_oot.py)."""
     return state_dir() / 'launcher.json'

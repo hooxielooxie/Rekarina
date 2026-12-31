@@ -274,11 +274,13 @@ def set_enabled(dest, name, on):
 
 
 def move(dest, name, delta):
+    """The mod delta places down the list (up below 0), or to its end where that is nearer; the others keep their order."""
     mods = _plain(dest)
     i = next((k for k, m in enumerate(mods) if m.name == name), None)
-    if i is None or not 0 <= i + delta < len(mods):
+    to = None if i is None else max(0, min(len(mods) - 1, i + delta))
+    if to is None or to == i:
         return mods
-    mods[i], mods[i + delta] = mods[i + delta], mods[i]
+    mods.insert(to, mods.pop(i))
     _save(dest, mods)
     return mods
 

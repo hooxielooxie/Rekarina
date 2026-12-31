@@ -52,7 +52,10 @@ static void put(Out *o, const char *fmt, ...) {
     if (k > 0) o->at = o->at + (size_t)k < o->n ? o->at + (size_t)k : o->n - 1;
 }
 
+// A path stays out: this text goes into the benchmark's file, which players post as it is, and a folder can carry a
+// person's name. The problem report has the paths, with the name taken out.
 static void put_setting(const char *key, const char *value, int from_env, void *ctx) {
+    if (value[0] == '/' || strchr(value, '\\') || (value[0] && value[1] == ':' && value[2] == '/')) value = "(a path)";
     put(ctx, from_env ? "  REKARINA_%s=%s (environment)\n" : "  %s = %s\n", key, value);
 }
 

@@ -32,6 +32,13 @@ packs, gameplay and text changes from GameBanana and similar sites, TKMM's merge
 4. Open the Mods tab to check the mod. Each row says how many game files the mod replaces and adds, how many cheats it
    brings, and why a part of it is not used.
 
+### From RecompLauncher
+
+When the game was installed by RecompLauncher, its page there has a Mods tab: it lists the mods GameBanana has for the
+game and installs one with a click. The mod lands in the same `mods` folder, switched on, and the game's own Mods tab
+switches and orders it like any other. A download that holds several versions of a mod is refused there: unpack the
+version you want into the folder by hand (**Open Mods Folder** on the game's page).
+
 ## Order and switches
 
 The Mods tab lists every folder in `mods`. Select a mod and press A or Enter to switch it on or off. The top face button

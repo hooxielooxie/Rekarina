@@ -47,6 +47,7 @@
 #include "host_sound.h"
 #include "oot_achievements.h"
 #include "oot_game_art.h"
+#include "oot_tools.h"
 #include "ov.h"
 #include "ui_text.h"
 #include "platform/platform.h"
@@ -176,30 +177,31 @@ static Foe *foes;            // FOES_CAP, sorted by label
 static int nfoes, foes_known;   // foes_known: the foe list was made (its keys checked in the game data)
 static unsigned hall_got;
 static int64_t hall_at[ACH_STEPS];
-static PlatMutex lock = PLAT_MUTEX_INIT;   // stats, foes, the hall, the events
+static PlatMutex lock = PLAT_MUTEX_INIT;   // stats, foes, the hall
 
 // ---- the events for the toast
 enum { EVENTS_CAP = 64 };
+static PlatMutex ev_lock = PLAT_MUTEX_INIT;   // the queue alone, held for a copy: never while a file is read or written
 static AchEvent events[EVENTS_CAP];
-static int ev_head, ev_count;
+static int ev_head;
+static _Atomic int ev_count;
 
 static void event_push(int kind, int index, int step, int64_t value) {
+    plat_mutex_lock(&ev_lock);
     if (ev_count == EVENTS_CAP) ev_head = (ev_head + 1) % EVENTS_CAP, ev_count--;   // the oldest goes
-    events[(ev_head + ev_count++) % EVENTS_CAP] = (AchEvent){kind, index, step, value};
+    events[(ev_head + ev_count) % EVENTS_CAP] = (AchEvent){kind, index, step, value};
+    ev_count++;
+    plat_mutex_unlock(&ev_lock);
 }
 
-int ach_event_count(void) {
-    plat_mutex_lock(&lock);
-    int n = ev_count;
-    plat_mutex_unlock(&lock);
-    return n;
-}
+// Asked by every frame of the game, so without a lock.
+int ach_event_count(void) { return ev_count; }
 
 int ach_event_pop(AchEvent *out) {
-    plat_mutex_lock(&lock);
+    plat_mutex_lock(&ev_lock);
     int ok = ev_count > 0;
     if (ok) *out = events[ev_head], ev_head = (ev_head + 1) % EVENTS_CAP, ev_count--;
-    plat_mutex_unlock(&lock);
+    plat_mutex_unlock(&ev_lock);
     return ok;
 }
 
@@ -209,12 +211,30 @@ static PlatAppend *store;
 
 static int64_t now_s(void) { return (int64_t)time(NULL); }
 
+// The lines of the unlocks found, kept until store_flush: a file opened and written under the lock made the frame that
+// draws the toast wait for the drive and the virus scanner (a player saw the game stutter as the toast appeared). The
+// achievements' thread only.
+static char *store_text;
+static size_t store_len, store_cap;
+
 static void store_line(const char *id, int64_t at) {
     if (!store_path[0]) return;   // (the probe)
+    if (store_len + 96 > store_cap) {
+        size_t cap = store_cap ? store_cap * 2 : 4096;
+        char *p = realloc(store_text, cap);
+        if (!p) { rt_log("achievements: out of memory: %s is not written", id); return; }
+        store_text = p, store_cap = cap;
+    }
+    store_len += (size_t)snprintf(store_text + store_len, 96, "%s %lld\n", id, (long long)at);
+}
+
+// Writes the kept lines; the caller does not hold the lock.
+static void store_flush(void) {
+    if (!store_len) return;
     if (!store) store = plat_append_shared(store_path);
-    char line[96];
-    int n = snprintf(line, sizeof line, "%s %lld\n", id, (long long)at);
-    if (!store || !plat_append_write(store, line, (size_t)n)) rt_log("achievements: cannot write %s to %s", id, store_path);
+    if (!store || !plat_append_write(store, store_text, store_len))
+        rt_log("achievements: cannot write %zu bytes to %s", store_len, store_path);
+    store_len = 0;
 }
 
 // One line of the store into the state; ids it does not know stay in the file.
@@ -498,6 +518,7 @@ static void save_look(void) {
     int got = evaluate(vals, NULL, 1);
     got += evaluate(vals, NULL, 1);
     plat_mutex_unlock(&lock);
+    store_flush();
     rt_log("achievements: the latest save holds %d of %d stats; %d unlocked from it", found, NSTATS, got);
 }
 
@@ -603,8 +624,12 @@ static void words_load(void) {
     if (!lang || (strcmp(lang, "ja") && strcmp(lang, "ko") && strncmp(lang, "zh", 2))) return;
     Words w = {0};
     oot_messages("ActorMsg/Enemy.msbt", 1, words_add, &w, "the menu font keeps the menu's own letters");
+    // the place names of the menu's Tools, in the game's text too
+    int places = oot_tools_dests_wait();
+    for (int i = 0; i < places; i++) words_add("Enemy_Name", oot_tools_dest(i, NULL), &w);
     if (w.b) atomic_store(&foe_words, w.b);
-    rt_log("achievements: the letters of %d foe names and captions go into the menu font (%zu bytes)", w.k, w.n);
+    rt_log("achievements: the letters of %d foe names and captions and %d place names go into the menu font (%zu bytes)",
+           w.k - (places > 0 ? places : 0), places > 0 ? places : 0, w.n);
 }
 
 const char *ach_foe_words(void) { return atomic_load(&foe_words); }
@@ -617,12 +642,12 @@ static void ach_main(void *arg) {
     int32_t counts[FOES_CAP];
     int art_done = 0;
     for (;; plat_sleep_ms(1000)) {
-        if (!art_done) {   // the sounds and the art as soon as the RomFS is up: before the first map, the menu's first
-                           // font atlas can then take the game's faces at the first loading screen (menu.cpp)
-            uint64_t n = 0;
-            if (romfs_read_part("Pack/ZsDic.pack.zs", 0, NULL, 0, &n) && n)
-                art_done = 1, sounds_load(), art_load(), words_load();
-        }
+        // The sounds and the art as soon as the RomFS is up: before the first map, the menu's first font atlas can then
+        // take the game's faces at the first loading screen (menu.cpp). Not before every overlay is in its place: the
+        // art's archive is 65 MB read a megabyte at a time, and with the Xbox prompts, which bring one of their own,
+        // the first part came from the game's file and the next from theirs, so the screen had none of the game's art
+        // (5 of a player's 21 starts).
+        if (!art_done && romfs_up()) art_done = 1, sounds_load(), art_load(), words_load();
         if (!ach_on()) {
             if (!said_off) rt_log("achievements: off (achievements = 0); nothing is read");
             said_off = 1;
@@ -682,6 +707,7 @@ static void ach_main(void *arg) {
             loaded_got = 0;
         }
         plat_mutex_unlock(&lock);
+        store_flush();
     }
 }
 

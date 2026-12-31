@@ -21,7 +21,7 @@ import unittest
 import urllib.error
 import urllib.request
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from unittest import mock
 
@@ -1082,6 +1082,25 @@ class ChannelTest(SiteSandbox):
         self.assertEqual([r['version'] for r in listed['releases']], ['1.0.2', '1.0.1', '1.0.0'])
         self.assertNotIn('/releases/test.json', self.server.hits)                  # not even asked
 
+    def test_first_setup_offers_a_newer_test_build(self):
+        """The first-run form's Version row (gui_oot.py): the newest test build when it is newer than this setup, in the
+        shape install_version takes; nothing in the test build's own window or when the list cannot be read."""
+        self.site()
+        self.serve_tests()
+        root = self.root('1.0.2')
+        found = update.newer_test_build(root)
+        if os.name != 'nt':   # a folder that cannot install a version (Linux outside the AppImage) is offered none
+            self.assertIsNone(found)
+            return
+        self.assertEqual((found['version'], found['date'], found['newest'], found['test']),
+                         ('2.0.0-rc.2', '2026-11-24', True, True))
+        update.install_version(found, root)
+        self.assertEqual(update.staged_version(root), '2.0.0-rc.2')
+        self.assertEqual(update.kept_version(), '')
+        self.assertIsNone(update.newer_test_build(self.root('2.0.0-rc.2')))
+        self.server.routes['/releases/test.json'] = (200, {}, b'<html>')
+        self.assertIsNone(update.newer_test_build(self.root('1.0.2')))
+
     def test_a_test_build_follows_the_test_channel_until_turned_off(self):
         """A launcher that is a test build itself (installed by the first one's link, the switch never touched) is
         offered the next test build; once the player turns test builds off it follows the releases."""
@@ -1807,7 +1826,7 @@ class EtaTest(Sandbox):
         english = load_texts('en')
         ids = [i for i in english if i.startswith(('ui.oot_', 'eta.', 'step.oot_', 'step.update_', 'phase.oot_',
                                                     'phase.update_', 'preset.', 'comp.', 'update.', 'oot.',
-                                                    'ui.saves_', 'saves.'))]
+                                                    'ui.saves_', 'saves.', 'ui.settings_', 'set.'))]
         self.assertIn('ui.oot_fact_gpu', ids)
         self.assertIn('ui.saves_play_switch', ids)
         for lang in UI_LANGUAGES:
@@ -1835,6 +1854,30 @@ class WindowPartsTest(unittest.TestCase):
                                 'Plain words stay. 2 * 3 - 1')
         self.assertEqual(self.gui.notes_text(''), '')
         self.assertEqual(self.gui.notes_text('\n\n  \n'), '')
+
+    def test_window_place(self):
+        """The window opens where it was left: on its monitor, whole; nothing of another shape is taken for a place."""
+        from unittest import mock
+        place, w, h = self.gui.window_place, self.gui.STAGE_W, self.gui.STAGE_H
+        main = lambda rect: (0, 0, 2560, 1392) if rect[0] < 2560 else None   # noqa: E731
+        with mock.patch.object(self.gui.os, 'name', 'nt'):
+            self.assertEqual(place([300, 200, w, h], (2560, 1440), main), '+300+200')
+            self.assertEqual(place([2000, 1200, w, h], (2560, 1440), main), f'+{2560 - w}+{1392 - h}')
+            self.assertEqual(place([-50, -20, w, h], (2560, 1440), main), '+0+0')
+            self.assertEqual(place([4000, 100, w, h], (2560, 1440), main), '')   # its monitor is gone
+        with mock.patch.object(self.gui.os, 'name', 'posix'):   # the desktop places windows there; the size is kept
+            self.assertEqual(place([300, 200, 1600, 900], (2560, 1440)), '1600x900')
+            self.assertEqual(place([300, 200, 480, 300], (2560, 1440)), f'{w}x{h}')
+            self.assertEqual(place([0, 0, 2560, 1440], (1280, 800)), '')
+        for odd in (None, '', [1, 2], [1, 2, 3, '4'], [1.5, 2, 3, 4], {'x': 1}):
+            self.assertEqual(place(odd, (2560, 1440), main), '', odd)
+
+    def test_kept_language(self):
+        """The launcher opens in the language the player chose for it, else in the system's."""
+        from unittest import mock
+        for kept, want in (({}, None), ({'ui_language': 'uk'}, 'uk'), ({'ui_language': 'xx'}, None), ({'ui_language': 3}, None)):
+            with mock.patch.object(self.gui, 'load_settings', return_value=kept):
+                self.assertEqual(self.gui.kept_language(), want)
 
     def test_step_share(self):
         share = self.gui.step_share
@@ -1906,6 +1949,18 @@ class WindowPartsTest(unittest.TestCase):
             for code in ini.LANGUAGES_OOT:
                 self.assertIn('lang.' + code, texts, lang)
 
+    def test_restart_for_an_update_ends_the_background_work_first(self):
+        """The background work runs on the launcher's own files, on Linux on the AppImage's mount: it has ended before the
+        next launcher starts and this one goes."""
+        order = []
+        app = SimpleNamespace(vars={'dest': SimpleNamespace(get=lambda: 'D')}, extra={'game': SimpleNamespace(get=lambda: 'G')},
+                                    layout=SimpleNamespace(root='R'), shader_stop=lambda: order.append('stopped'),
+                                    root=SimpleNamespace(destroy=lambda: order.append('gone')))
+        with mock.patch.object(self.gui, 'save_settings'), \
+                mock.patch.object(self.gui.update, 'restart', side_effect=lambda *a: order.append('started') or True):
+            self.assertTrue(self.gui.RekarinaApp.restart_for_update(app))
+        self.assertEqual(order, ['stopped', 'started', 'gone'])
+
     def test_background_job_follows_the_game_folder(self):
         """Since 1.2.8 the window runs the work the setup left (installer/oot.py background_main) while it is open and
         no game runs: wanted while the folder's background.json has work pending, with the command that runs it."""
@@ -1924,6 +1979,15 @@ class WindowPartsTest(unittest.TestCase):
             oot.save_background(dest, {'format': 1, 'warm': {'key': 'k', 'state': 'failed', 'fails': 2},
                                        'textures': {'key': 't', 'state': 'done', 'fails': 0}})
             self.assertFalse(want())                                   # failed twice under this key: left alone
+            oot.save_background(dest, {'format': 1, 'warm': {'key': 'k', 'state': 'done', 'fails': 0},
+                                       'textures': {'key': 't', 'state': 'done', 'fails': 0}})
+            self.assertFalse(want())
+            (dest / oot.WARM_AGAIN).write_bytes(b'')                    # the game met a new graphics driver
+            self.assertEqual(oot.background_pending(dest), ['warm'])
+            self.assertTrue(want())
+            (dest / oot.WARM_AGAIN).unlink()
+            oot.save_background(dest, {'format': 1, 'warm': {'key': 'k', 'state': 'failed', 'fails': 2},
+                                       'textures': {'key': 't', 'state': 'done', 'fails': 0}})
             self.assertEqual(self.gui.RekarinaApp.shader_command(app),
                              ['py.exe', '-m', 'installer.oot', '--dest', str(dest), '--background'])
         cmd = self.gui.OotForm(game='game.nup', dest='game').command('python')
@@ -1949,6 +2013,137 @@ class WindowPartsTest(unittest.TestCase):
         self.assertEqual(amount(cat, None, 561_000_000, 'bytes'), '0 of 561 MB')
         self.assertEqual(amount(cat, 6e9, 16e9, 'bytes'), '6.0 / 16.0 GB')
         self.assertEqual(amount(cat, 412, 681, 'objects'), '412 / 681 files')
+
+
+    def test_file_in_its_folder(self):
+        """A file is shown chosen in its folder; where the file manager does not take that, its folder opens."""
+        from unittest import mock
+        from . import gui
+        with tempfile.TemporaryDirectory() as tmp:
+            zip_path = Path(tmp) / 'a, report.zip'
+            zip_path.write_bytes(b'')
+            with mock.patch.object(gui.os, 'name', 'nt'), mock.patch.object(gui.subprocess, 'Popen') as popen:
+                gui.show_file_window(zip_path)
+            self.assertTrue(popen.call_args[0][0].endswith(f'explorer.exe" /select,"{zip_path}"'))
+            for code, folders in ((0, []), (1, [mock.call(zip_path.parent)])):
+                now = mock.Mock(side_effect=lambda target, daemon: mock.Mock(start=target))
+                with mock.patch.object(gui.os, 'name', 'posix'), mock.patch.object(gui.threading, 'Thread', now), \
+                        mock.patch.object(gui.subprocess, 'run', return_value=mock.Mock(returncode=code)) as run, \
+                        mock.patch.object(gui, 'open_folder_window') as folder, \
+                        mock.patch.object(gui, 'Path', type(zip_path)):
+                    gui.show_file_window(zip_path)
+                uri = run.call_args[0][0][-2]
+                self.assertTrue(uri.startswith('array:string:file:///') and uri.endswith('a%2C%20report.zip'), uri)
+                self.assertEqual(folder.call_args_list, folders)
+
+
+class HomePageTest(unittest.TestCase):
+    """The home screen's problem report and its line on a full disk (gui_oot.py make_report, low_disk). Needs a display
+    (an unseen window on Windows)."""
+
+    def setUp(self):
+        try:
+            import tkinter as tk
+            from . import gui_oot, shots
+            from .gui import fix_tcl_paths
+            fix_tcl_paths()
+            self.root = shots.unseen_root() if shots.AVAILABLE else tk.Tk()
+        except Exception as e:   # no Tk, or no display
+            self.skipTest(str(e))
+        self.addCleanup(self.root.destroy)
+        self.gui, self.app = gui_oot, gui_oot.RekarinaApp(self.root, 'en', oot.find_layout(None, None))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        (Path(tmp.name) / oot.GAME_EXE).write_bytes(b'')
+        self.app.vars['dest'].set(tmp.name)
+        self.app.forced_ready, self.app.forced_plays, self.app.forced_problem = True, [], ()
+        self.app.refresh_home()
+        self.app.show('home')
+
+    def text(self):
+        return self.app.home_text.cget('text')
+
+    def test_low_disk(self):
+        app = self.app
+        for room, said in ((None, False), (self.gui.LOW_DISK, False), (1_400_000_000, True), (0, True)):
+            app.forced_room = room
+            app.refresh_home()
+            self.assertEqual('GB free' in self.text(), said, room)
+        self.assertIn('has only 0.0 GB free', self.text())
+        app.forced_problem = ('ui.oot_dump_missing', {'path': 'x'})   # what keeps the game from starting comes first
+        app.refresh_home()
+        self.assertNotIn('GB free', self.text())
+
+    def test_pages_after_the_setup(self):
+        """A setup that worked ends with the pages in the top bar, so the settings can be chosen before the game's first
+        start, and Back goes home; one that failed goes back to its form."""
+        app = self.app
+        for result, pages, back in (('ok', True, 'home'), ('failed', False, 'form'), ('cancelled', False, 'form')):
+            app.model.result = result
+            app.refresh_finish()
+            app.show('finish')
+            self.assertEqual([p.shown for p in app.nav], [pages] * 5, result)
+            app.leave_finish()
+            self.assertEqual(app.screen, back, result)
+
+    def test_keys_between_and_in_pages(self):
+        """Ctrl+Tab goes round the top bar's pages; Page Up, Page Down, Home and End walk a page's list."""
+        app, g = self.app, self.gui
+        app.forced_mods = [g.mods.Mod(name=f'Mod {i:02}', path=Path(f'm{i}'), kinds=(g.mods.FILES,), files=1) for i in range(20)]
+        app.forced_versions = {'releases': [
+            {'version': f'1.0.{i}', 'date': '', 'notes': '', 'page': '', 'asset': None, 'sums_url': None, 'sig_url': None,
+             'installed': not i, 'newest': not i, 'shaders': 'same', 'can_apply': False} for i in range(9, -1, -1)]}
+        seen = []
+        for _ in range(5):
+            app.step_page(1)
+            seen.append(app.screen)
+        self.assertEqual(seen, ['settings', 'mods', 'saves', 'versions', 'home'])
+        app.step_page(-1)
+        self.assertEqual(app.screen, 'versions')
+        for key, at in (('End', 9), ('Home', 0), ('Next', g.SAVES_ROWS - 1), ('Next', 9), ('Prior', 9 - g.SAVES_ROWS + 1)):
+            app.page_key(key)
+            self.assertEqual(app.version_at, at, key)
+        app.open_mods()
+        for key, at in (('Next', g.MODS_ROWS - 1), ('End', 19), ('Prior', 20 - g.MODS_ROWS), ('Home', 0)):
+            app.page_key(key)
+            self.assertEqual(app.mod_at, at, key)
+        app.open_settings()
+        pages = [page for page, _rows in g.settings.PAGES]
+        app.page_key('Next')
+        app.page_key('End')
+        self.assertEqual((app.settings_page, app.settings_at), (pages[1], len(dict(g.settings.PAGES)[pages[1]]) - 1))
+        app.page_key('Prior')
+        app.page_key('Prior')   # the first section: nothing before it
+        self.assertEqual((app.settings_page, app.settings_at), (pages[0], 0))
+        app.show('form')
+        self.assertIsNone(app.step_page(1))   # no pages on the setup's form
+        self.assertEqual(app.screen, 'form')
+        for key in ('<Key-Prior>', '<Key-Next>', '<Key-Home>', '<Key-End>', '<Control-Key-Tab>', '<Control-Shift-Key-Tab>'):
+            self.assertIn(key, app.stage.bind())
+
+    def test_problem_report(self):
+        from unittest import mock
+        app, cat = self.app, self.app.cat
+        made = Path(tempfile.gettempdir()) / 'reports' / 'rekarina-setup-report-1.zip'
+        waiting = []
+        plates = (app.home_report, app.run_report_plate, app.report_button)
+        with mock.patch.object(app, 'background', side_effect=lambda work, then: waiting.append((work, then))), \
+                mock.patch.object(self.gui.setup_report, 'make', return_value=made) as make, \
+                mock.patch.object(self.gui, 'show_file_window') as show:
+            app.home_report.invoke()
+            self.assertEqual((app.home_report.cget('text'), app.home_report.enabled), (cat('ui.oot_report_making'), False))
+            self.assertTrue(all(p.instate(['disabled']) for p in plates))
+            app.make_report()   # a second press while it is made does nothing
+            self.assertEqual(len(waiting), 1)
+            work, then = waiting.pop()
+            then(work())
+        self.assertEqual((make.call_count, show.call_args_list), (1, [mock.call(made)]))
+        self.assertEqual((app.home_report.cget('text'), app.home_report.enabled), (cat('ui.oot_home_report'), True))
+        self.assertIn(str(Path('reports') / made.name), self.text())
+        with mock.patch.object(app, 'background', side_effect=lambda work, then: then(OSError('full'))), \
+                mock.patch.object(self.gui.messagebox, 'showerror') as error:
+            app.make_report()
+        self.assertEqual((error.call_count, app.home_report.enabled, app.reporting), (1, True, False))
 
 
 class FormRowHoverTest(unittest.TestCase):
@@ -2198,6 +2393,38 @@ class AppImageTest(Sandbox):
         os.environ.pop('APPIMAGE')
         self.assertEqual(update.can_apply(self.dir / 'anywhere'), False)
 
+    def test_linux_shortcuts(self):
+        home, desk = self.dir / 'home', self.dir / 'home' / 'Desktop'
+        desk.mkdir(parents=True)
+        runtime = self.dir / 'runtime'
+        runtime.mkdir()
+        (runtime / 'rekarina.png').write_bytes(b'png')
+        layout = SimpleNamespace(runtime=runtime, root=self.dir)
+        with mock.patch.object(oot, 'WIN', False), mock.patch.object(oot, 'linux_desktop_folder', lambda: desk), \
+                mock.patch.dict(os.environ, {'XDG_DATA_HOME': str(home / 'share')}):
+            menu, on_desk = home / 'share' / 'applications' / oot.LINUX_ENTRY, desk / oot.LINUX_ENTRY
+            log = []
+            self.assertEqual(oot.linux_shortcuts(layout, None, log.append), [menu])   # a start makes none on the desktop
+            self.assertFalse(on_desk.exists())
+            self.assertEqual(oot.linux_shortcuts(layout, True, log.append), [on_desk])
+            self.assertEqual(oot.linux_shortcuts(layout, None, log.append), [])        # nothing changed: nothing written
+            text = on_desk.read_text(encoding='utf-8')
+            self.assertIn('Name=Rekarina Launcher', text)
+            self.assertIn('Icon=' + str(home / 'share' / 'icons' / 'rekarina.png').replace('\\', '\\\\'), text)
+            moved = self.apps / 'Rekarina-2.0.5-rc.4-x86_64.AppImage'                  # a newer download is another file
+            moved.write_bytes(self.appimage_bytes(b'new'))
+            os.environ['APPIMAGE'] = str(moved)
+            self.assertEqual(oot.linux_shortcuts(layout, None, log.append), [menu, on_desk])
+            on_desk.unlink()                                                           # the player removed it: it stays away
+            self.assertEqual(oot.linux_shortcuts(layout, None, log.append), [])
+            os.environ.pop('APPIMAGE')
+            self.assertEqual(oot.linux_shortcuts(layout, True, log.append), [])
+
+    def test_desktop_entry_quotes_the_path(self):
+        text = oot.desktop_entry(PurePosixPath('/home/a b/100% "$x"/R.AppImage'), None)
+        self.assertIn('Exec="/home/a b/100%% \\\\"\\\\$x\\\\"/R.AppImage"\n', text)
+        self.assertNotIn('Icon=', text)
+
     def test_install_then_restart_swaps_the_file(self):
         new = self.appimage_bytes(b'new')
         info = self.serve('2.0.5-rc.4', new)
@@ -2253,6 +2480,52 @@ class AppImageTest(Sandbox):
         info = update.check(self.root('2.0.4'), force=True, now=1)
         self.assertTrue(info['available'])
         self.assertEqual((info['asset']['name'], info['can_apply']), ('Rekarina-2.0.5-x86_64.AppImage', True))
+
+
+class SteamShortcutTest(unittest.TestCase):
+    """Add to Steam (steam_shortcut.py): the binary list written back whole, the game added once per account."""
+
+    def setUp(self):
+        from . import steam_shortcut
+        self.s = steam_shortcut
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def other(self):
+        """A list holding another non-Steam game with a tag, as Steam writes it."""
+        game = [(0x02, 'appid', -12345), (0x01, 'AppName', 'Other'), (0x01, 'Exe', '"C:\\Games\\other.exe"'),
+                (0x01, 'StartDir', '"C:\\Games"'), (0x07, 'BigNumber', 1 << 40), (0x00, 'tags', [(0x01, '0', 'fav')])]
+        return self.s.dump([(0x00, 'shortcuts', [(0x00, '0', game)])])
+
+    def test_round_trip_and_add_once(self):
+        data = self.other()
+        self.assertEqual(self.s.dump(self.s.parse(data)), data)
+        exe, start = self.tmp / 'Rekarina.exe', self.tmp
+        out, added = self.s.merged(data, exe, start, exe)
+        self.assertTrue(added)
+        games = self.s.parse(out)[0][2]
+        self.assertEqual([n for _t, n, _v in games], ['0', '1'])
+        self.assertEqual(games[0][2], self.s.parse(data)[0][2][0][2])   # the other game as it was
+        mine = {n: v for _t, n, v in games[1][2]}
+        self.assertEqual((mine['AppName'], mine['Exe'], mine['StartDir']), ('Rekarina', f'"{exe}"', f'"{start}"'))
+        self.assertLess(mine['appid'], 0)   # the id's top bit is set
+        again, added = self.s.merged(out, exe, start, exe)
+        self.assertFalse(added)
+        self.assertEqual(len(self.s.parse(again)[0][2]), 2)
+        with self.assertRaises(ValueError):
+            self.s.parse(data[:-3])
+
+    def test_add_to_every_account(self):
+        root = self.tmp / 'Steam'
+        for account in ('0', '111', '222'):
+            (root / 'userdata' / account / 'config').mkdir(parents=True)
+        (root / 'userdata' / '222' / 'config' / 'shortcuts.vdf').write_bytes(self.other())
+        exe = self.tmp / 'game' / 'Rekarina.exe'
+        self.assertEqual(self.s.add(exe, exe.parent, None, roots=[root])[:3], (2, 0, 2))   # not the anonymous 0
+        self.assertEqual(self.s.add(exe, exe.parent, None, roots=[root])[:3], (0, 2, 2))
+        self.assertFalse((root / 'userdata' / '0' / 'config' / 'shortcuts.vdf').exists())
+        self.assertEqual((root / 'userdata' / '222' / 'config' / 'shortcuts.vdf.before-rekarina').read_bytes(), self.other())
+        self.assertEqual(self.s.add(exe, exe.parent, None, roots=[self.tmp / 'none'])[:3], (0, 0, 0))
 
 
 if __name__ == '__main__':

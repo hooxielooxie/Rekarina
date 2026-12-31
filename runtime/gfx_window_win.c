@@ -329,6 +329,14 @@ static WPARAM pause_key_vk(void) {
     const char *k = cfg_value("REKARINA_PAUSE_KEY");
     return !strcmp(k, "pause") ? VK_PAUSE : !strcmp(k, "f5") ? VK_F5 : !strcmp(k, "f6") ? VK_F6 : !strcmp(k, "f7") ? VK_F7 : 0;
 }
+#ifdef GAME_OOT
+// The key that hides and shows the game's interface in play (REKARINA_HUD_KEY, oot_hud_hide.c); 0 when off.
+void oot_hud_key(void);
+static WPARAM hud_key_vk(void) {
+    const char *k = cfg_value("REKARINA_HUD_KEY");
+    return !strcmp(k, "f5") ? VK_F5 : !strcmp(k, "f6") ? VK_F6 : !strcmp(k, "f7") ? VK_F7 : 0;
+}
+#endif
 // The game paused or going on (kernel.c kern_pause_set, the window thread): the title says it, as the picture stands
 // still with the game's threads.
 void gfx_window_paused(int on) {
@@ -342,12 +350,15 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_KEYDOWN:
         if (!(l & (1 << 30)) && w == pause_key_vk()) kern_pause_toggle(KERN_PAUSE_KEY);   // the game stops or goes on
+#ifdef GAME_OOT
+        if (!(l & (1 << 30)) && w == hud_key_vk()) oot_hud_key();
+#endif
         if (w == VK_F11 && !(l & (1 << 30))) {   // bit 30: auto-repeat
             input_cursor_suspend(1);
             toggle_fullscreen(h);
             input_cursor_suspend(0);
             cfg_set("REKARINA_FULLSCREEN", is_fullscreen(h) ? "1" : "0");   // the menu shows it; the next start keeps it
-            cfg_save();
+            cfg_save_soon();
             note_applied();   // what cfg_get reads now (the environment may still override it)
         }
         break;
@@ -550,6 +561,12 @@ void wsys_client_size(int *w, int *h) {
 }
 
 int wsys_minimized(void) { return IsIconic(g_hwnd) != 0; }
+const char *wsys_place(void) {
+    if (!g_hwnd) return "none";
+    if (IsIconic(g_hwnd)) return "minimised";
+    HWND f = GetForegroundWindow();
+    return !f ? "the desktop has no window in front (locked?)" : f == g_hwnd ? "in front" : "behind another one";
+}
 
 void wsys_resize(int cw, int ch) {
     int ow, oh;

@@ -85,7 +85,16 @@ _Static_assert(sizeof(samp_par) == 44, "TOTK sampler parameters");
 // serial: table key for the back end's resolved result. snap: a copy made when the shaders were set, never changed or
 // freed, which a bind records in place of the game's object (nvn_api_cmd.c nvnCommandBufferBindProgram): the replay reads
 // the program as it was bound, as the console's command memory holds it, and the game may set or end the object at once.
-typedef struct prog_s { uint32_t magic, nstage; NVNshaderData sd[6]; uint64_t serial; const struct prog_s *snap; } prog_t;
+// ext: what the back end keeps with these shaders (vk_exec_draw.c "draw kits"), new at every SetShaders; the copy names
+// the same one.
+typedef struct prog_ext { struct DrawKit *kits; uint64_t retired; struct prog_ext *next; struct DrawKit *at[4]; uint64_t pad; } prog_ext;
+typedef struct prog_s {
+    uint32_t magic, nstage;
+    NVNshaderData sd[6];
+    uint64_t serial;
+    const struct prog_s *snap;
+    prog_ext *ext;
+} prog_t;
 FITS(prog_t, NVNprogram);
 
 typedef struct { uint32_t magic, fenced; uint64_t fence; } sync_t;                            FITS(sync_t, NVNsync);

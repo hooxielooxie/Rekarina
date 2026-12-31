@@ -64,13 +64,18 @@ void message(uint32_t type, const wchar_t *msg) {
     if (told++ < 40) rt_log("ffx: %s %s", type == FFX_API_MESSAGE_TYPE_ERROR ? "error:" : "warning:", s);
 }
 
-// One upscaling context per render and output size (the menu switches the mode live, so a few may exist); never
-// destroyed before shutdown, so none is released while the GPU may still run its work.
+// One upscaling context per render and output size. The menu switches the mode, the picture height and the version live, so
+// a run makes many: the UP_KEEP used last stay (the scene's, the pause screens' and the ones just switched from), an older
+// one goes when a new one is made and its last frame is UP_IDLE frames back, long past the GPU. Until 2026-12-22 every one
+// stayed to the end: their video memory added up, and the thirteenth found no place, which turned FSR off.
+#define UP_KEEP 4
+#define UP_IDLE 120
 struct Up {
     ffxContext ctx = nullptr;
     uint32_t w = 0, h = 0, ow = 0, oh = 0;
     uint64_t ver = 0;   // the version it was asked for (0: the library's choice)
     int fsr4 = 0;       // its provider is an FSR 4 one
+    uint64_t used = 0;  // the frame it was asked for last
 } U[12];
 
 // The upscaler versions the library offers on this device, in the order it lists them (SDK 2 only).
@@ -242,8 +247,20 @@ FfxApiResource image(const VkFfxImage *i, uint32_t state, uint32_t usage) {
 
 Up *context_for(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh) {
     uint64_t ver = fsr_version();
+    const uint64_t now = gfx_stats().frames;
     for (Up &u : U)
-        if (u.ctx && u.w == w && u.h == h && u.ow == ow && u.oh == oh && u.ver == ver) return &u;
+        if (u.ctx && u.w == w && u.h == h && u.ow == ow && u.oh == oh && u.ver == ver) return u.used = now, &u;
+    for (;;) {
+        Up *old = nullptr;
+        int n = 0;
+        for (Up &u : U)
+            if (u.ctx && (n++, !old || u.used < old->used)) old = &u;
+        if (n < UP_KEEP || old->used + UP_IDLE > now) break;
+        A.destroy(&old->ctx, nullptr);
+        rt_log("ffx: the FSR context at %ux%u -> %ux%u goes back, unused for %llu frames", old->w, old->h, old->ow, old->oh,
+               (unsigned long long)(now - old->used));
+        *old = Up();
+    }
     Up *slot = nullptr;
     for (Up &u : U)
         if (!u.ctx) { slot = &u; break; }
@@ -295,7 +312,7 @@ Up *context_for(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh) {
         }
         return nullptr;
     }
-    slot->w = w, slot->h = h, slot->ow = ow, slot->oh = oh, slot->ver = ver;
+    slot->w = w, slot->h = h, slot->ow = ow, slot->oh = oh, slot->ver = ver, slot->used = now;
     ffxQueryGetProviderVersion v = {};
     v.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
     A.query(&slot->ctx, &v.header);
@@ -550,6 +567,20 @@ extern "C" uint64_t vk_ffx_version_pick(uint64_t create_type, const char *want, 
         if (!pick && len && !strncmp(nm, want, len) && (nm[len] == 0 || nm[len] == '.')) pick = id[i];
     }
     return pick;
+}
+
+// The contexts made ahead of their first frame (vk_dlaa.c make_ahead, up_main): the creation loads the library's
+// pipelines, 0.85 s the first time on an RTX 5070.
+extern "C" int vk_ffx_have(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh) {
+    if (!vk_ffx_load()) return 0;
+    uint64_t ver = fsr_version();
+    for (Up &u : U)
+        if (u.ctx && u.w == w && u.h == h && u.ow == ow && u.oh == oh && u.ver == ver) return 1;
+    return 0;
+}
+extern "C" int vk_ffx_prepare(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh) {
+    create_refused = 0, create_oom = 0;
+    return vk_ffx_load() && context_for(w, h, ow, oh) != nullptr;
 }
 
 extern "C" void vk_ffx_release(void) {

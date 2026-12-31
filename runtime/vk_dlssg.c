@@ -31,6 +31,8 @@
 #include "vk_dlaa.h"
 #include "vk_dlssg.h"
 #include "vk_fg.h"
+#include "vk_fgq.h"
+#include "vk_ngxsc.h"
 #include "platform/platform.h"
 #include "report.h"
 #include "dlssg/nx2_sl.h"
@@ -41,6 +43,8 @@ int codec_movie_live(void);   // ns2_codec.c (frame_rate.c's weak one answers 0 
 static struct {
     int wanted, loaded, active;
     int asked;          // REKARINA_FRAMEGEN was dlss at start (vk_dlssg_wanted)
+    int preload;        // loaded at start though not asked (REKARINA_DLSSG_PRELOAD): the menu turns generation on
+    int reflex_set;     // the Reflex mode last handed to the library (reflex_now); -1 none
     int retains;        // the library keeps generation's resources while it is off (interface version 4 and later)
     int avail;          // Streamline's DLSS-G plugin runs on this card (vk_dlssg_device_ready; 0 before)
     const char *why;    // why it is not running although asked, for the menu's row (vk_dlssg_off_why)
@@ -60,6 +64,8 @@ static struct {
     uint64_t hosted_ns;    // kern_now_ns after the last host present
     PFN_nx2sl_shutdown shutdown;
     PFN_nx2sl_multiplier multiplier;   // version 5 (NULL before: one generated frame)
+    PFN_nx2sl_parallel parallel;       // asked by name, NULL in a library from before them (vk_fgq.c)
+    PFN_nx2sl_inputs_done inputs_done;
     PFN_nx2sl_caps caps;
     int max_frames, dynamic_ok;        // the card's (vk_dlssg_device_ready); 1 and 0 without a version 5 library
     volatile int generating;           // the last frame went out with generation on (vk_dlssg_frame)
@@ -87,14 +93,23 @@ int vk_dlssg_ngx_path(void) {
 
 static void sl_line(const char *line) { rt_log("%s", line); }
 
+// Generation as the settings ask for it now: frame generation set to DLSS with the upscaler on. With a library that
+// keeps generation's resources while it is off (S.retains) the menu's row turns it on and off in the running game; an
+// older one keeps the start's answer, as before.
+static int gen_wanted(void) {
+    if (!S.retains) return 1;
+    return !strcmp(cfg_value("REKARINA_FRAMEGEN"), "dlss") && cfg_bool("REKARINA_DLAA");
+}
+
+// Reflex's mode for the library, read as the settings are now: while generation runs at least on (generation needs
+// Reflex: the Reflex row's Off is the native path's, vk_reflex.c), else the row's own value, so a library loaded with
+// generation off costs no low-latency mode the player did not ask for (REKARINA_DLSSG_PRELOAD).
 static int reflex_mode(void) {
-    static int m = -1;
-    if (m < 0) {
-        const char *s = cfg_get("REKARINA_REFLEX");
-        m = s && *s ? atoi(s) : 1;
-        if (m < 1 || m > 2) m = 1;   // the Reflex row's Off is the native path's (vk_reflex.c): generation needs Reflex
-    }
-    return m;
+    const char *s = cfg_get("REKARINA_REFLEX");
+    int m = s && *s ? atoi(s) : 0;
+    if (m < 0 || m > 2) m = 0;
+    if (vk_fgq_test_boost()) m = 2;   // DEBUG-FGTEST
+    return gen_wanted() && m < 1 ? 1 : m;
 }
 
 // A card of 4 GB is tight for DLSS Frame Generation beside the game: an RTX 3050 Ti Laptop (4 GB, the mod
@@ -106,6 +121,37 @@ static int reflex_mode(void) {
 // (report.c fg_guard_blocked). Streamline is loaded before any Vulkan call (vk_dlssg_early), so the card's size comes
 // from DXGI: the largest dedicated memory of an NVIDIA adapter (0: unknown).
 #define FG_TIGHT_VRAM_MIB 4608   // a "4 GB" card reports a little under or over 4 GiB (installer/components.py preset)
+// An NVIDIA adapter that is an RTX 40 or 50 series, Ada or RTX PRO card, from DXGI (Streamline is loaded before any
+// Vulkan call): the cards hw_policy.c rtx_40plus names, where REKARINA_DLSSG_PRELOAD loads it
+static int nvidia_rtx40plus(void) {
+#ifdef _WIN32
+    static int yes = -1;
+    if (yes >= 0) return yes;
+    yes = 0;
+    HMODULE d = LoadLibraryW(L"dxgi.dll");
+    typedef HRESULT(WINAPI * PFN_create)(REFIID, void **);
+    PFN_create create = d ? (PFN_create)(void *)GetProcAddress(d, "CreateDXGIFactory1") : NULL;
+    static const GUID iid_factory1 = {0x770aae78, 0xf26f, 0x4dba, {0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87}};
+    IDXGIFactory1 *f = NULL;
+    if (create && SUCCEEDED(create(&iid_factory1, (void **)&f)) && f) {
+        IDXGIAdapter1 *a = NULL;
+        for (UINT i = 0; i < 16 && IDXGIFactory1_EnumAdapters1(f, i, &a) == S_OK && a; i++) {
+            DXGI_ADAPTER_DESC1 desc;
+            if (SUCCEEDED(IDXGIAdapter1_GetDesc1(a, &desc)) && desc.VendorId == 0x10de && !wcsstr(desc.Description, L"Quadro") &&
+                (wcsstr(desc.Description, L"RTX 40") || wcsstr(desc.Description, L"RTX 50") ||
+                 wcsstr(desc.Description, L"Ada") || wcsstr(desc.Description, L"RTX PRO")))
+                yes = 1;
+            IDXGIAdapter1_Release(a);
+            a = NULL;
+        }
+        IDXGIFactory1_Release(f);
+    }
+    return yes;
+#else
+    return 0;
+#endif
+}
+
 static uint64_t nvidia_vram_mib(void) {
 #ifdef _WIN32
     static int64_t mib = -1;
@@ -144,6 +190,20 @@ int vk_dlssg_wanted(void) {
             rt_log("dlssg: frame generation needs DLSS or FSR 3.1 upscaling (any mode): off");
             S.why = "needs DLSS / DLAA on";
             S.wanted = 0;
+        }
+        // REKARINA_DLSSG_PRELOAD (dlssg_preload in rekarina.ini, 0 by default; the menu sets 1 when a player picks DLSS
+        // frame generation, ui/option_rows.cpp apply): Streamline is loaded at start on an RTX 40 or 50 card with the
+        // upscaler made ready though frame generation is off, so the menu turns DLSS Frame Generation on and off in the
+        // running game (gen_wanted). Generation, its copy of the picture before the HUD and its Reflex stay off until
+        // then; the swapchain is Streamline's. Measured on an RTX 5070 at 1440p (an ABBA quartet of the five-place
+        // benchmark, 2026-12-17): 127.9 against 129.6 fps and about 130 MiB more video memory, so not for every player.
+        // Not with AMD's frame generation asked for: its swapchain is the window's then, and with Streamline's calls
+        // taken for that one the first image asked for ended the process (a player who picked DLSS once, then AMD's).
+        if (!S.wanted && !S.asked && rt_knob("DLSSG_PRELOAD", "0") && !vk_dlssg_ngx_path() && vk_dlaa_wanted() &&
+            strcmp(cfg_value("REKARINA_FRAMEGEN"), "fsr3") && !fg_guard_blocked() && nvidia_rtx40plus()) {
+            S.wanted = S.preload = 1;
+            rt_log("dlssg: Streamline loaded though frame generation is off (REKARINA_DLSSG_PRELOAD): the menu turns DLSS "
+                   "Frame Generation on in the running game");
         }
         uint64_t m = S.wanted ? nvidia_vram_mib() : 0;
         if (m && m < FG_TIGHT_VRAM_MIB)
@@ -204,6 +264,8 @@ int vk_dlssg_early(void) {
     S.sleep = (PFN_nx2sl_sleep)(void *)GetProcAddress(m, "nx2sl_sleep");
     S.submit_end = (PFN_nx2sl_submit_end)(void *)GetProcAddress(m, "nx2sl_submit_end");
     S.shown = (PFN_nx2sl_shown)(void *)GetProcAddress(m, "nx2sl_shown");
+    S.parallel = (PFN_nx2sl_parallel)(void *)GetProcAddress(m, "nx2sl_parallel");
+    S.inputs_done = (PFN_nx2sl_inputs_done)(void *)GetProcAddress(m, "nx2sl_inputs_done");
     S.shutdown = (PFN_nx2sl_shutdown)(void *)GetProcAddress(m, "nx2sl_shutdown");
     S.reflex = (PFN_nx2sl_reflex)(void *)GetProcAddress(m, "nx2sl_reflex");
     int v = ver ? ver() : 0;
@@ -250,9 +312,28 @@ VkResult vk_dlssg_enumerate(VkInstance inst, uint32_t *n, VkPhysicalDevice *pd) 
     return f ? f(inst, n, pd) : vkEnumeratePhysicalDevices(inst, n, pd);
 }
 
+// The device, asked for again while the driver answers that it has none to give just now. A driver does that for moments
+// on a PC whose card other programs work on: on 2026-12-22 an RTX 5070 refused every program a device, the system's own
+// vulkaninfo too, and gave one a minute later. The game used to end there. Four more tries over two seconds; an answer
+// that will not change (a missing extension or feature) is taken at once.
+static int driver_busy(VkResult r) {
+    return r == VK_ERROR_INITIALIZATION_FAILED || r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY ||
+           r == VK_ERROR_TOO_MANY_OBJECTS || r == VK_ERROR_DEVICE_LOST || r == VK_ERROR_UNKNOWN;
+}
+
+static VkResult create_device_tries(PFN_vkCreateDevice f, VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, VkDevice *out) {
+    VkResult r = f(pd, ci, NULL, out);
+    for (int i = 1; i <= 4 && driver_busy(r); i++) {
+        rt_log("vk: the graphics driver gave no device (%d), try %d of 4 in half a second", (int)r, i);
+        plat_wait_ns(500000000ull);
+        r = f(pd, ci, NULL, out);
+    }
+    return r;
+}
+
 VkResult vk_dlssg_create_device(VkInstance inst, VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, VkDevice *out) {
     PFN_vkCreateDevice f = S.loaded > 0 ? (PFN_vkCreateDevice)S.gipa()(inst, "vkCreateDevice") : NULL;
-    VkResult r = f ? f(pd, ci, NULL, out) : vkCreateDevice(pd, ci, NULL, out);
+    VkResult r = create_device_tries(f ? f : vkCreateDevice, pd, ci, out);
     if (r != VK_SUCCESS && f) {
         // Streamline refused the device: it asks for NVIDIA's optical flow extension, which a Radeon or Intel GPU lacks
         // ("Required device extension VK_NV_optical_flow unsupported", -7), and rekarina.ini still says framegen =
@@ -266,7 +347,8 @@ VkResult vk_dlssg_create_device(VkInstance inst, VkPhysicalDevice pd, const VkDe
         rt_log("dlssg: NVIDIA Streamline refused a device on %s (%d): DLSS Frame Generation off, the device is made "
                "without Streamline", p.deviceName, (int)r);
         S.loaded = -1;
-        S.why = "NVIDIA Streamline refused this GPU: DLSS Frame Generation needs an RTX 40 or 50 card";
+        S.why = driver_busy(r) ? "the graphics driver refused a device at this start: start the game again"
+                               : "NVIDIA Streamline refused this GPU: DLSS Frame Generation needs an RTX 40 or 50 card";
         r = vkCreateDevice(pd, ci, NULL, out);
     }
     return r;
@@ -292,7 +374,7 @@ void vk_dlssg_device_ready(VkDevice dev) {
                "Windows' hardware-accelerated GPU scheduling on (Settings > Display > Graphics)%s",
                test_unavailable() ? " (REKARINA_DLSSG_UNAVAILABLE)" : "");
         S.why = "not available: it needs an RTX 40 / 50 card, a current driver and hardware-accelerated GPU scheduling";
-        vk_fg_take_over("no RTX 40 / 50 card, an older driver or GPU scheduling off");
+        if (S.asked) vk_fg_take_over("no RTX 40 / 50 card, an older driver or GPU scheduling off");   // not for a preload
         return;
     }
     PFN_vkGetDeviceProcAddr g = S.gdpa();
@@ -304,31 +386,33 @@ void vk_dlssg_device_ready(VkDevice dev) {
     S.active = S.create_sc && S.destroy_sc && S.images && S.acquire && S.present;
     rt_log("dlssg: %s", S.active ? "DLSS Frame Generation on the swapchain" : "the swapchain hooks are missing: off");
     if (!S.active) S.why = "Streamline's swapchain hooks are missing";
-    if (S.active) S.reflex(reflex_mode());
+    if (S.active) S.reflex(S.reflex_set = reflex_mode());
     S.max_frames = 1, S.dynamic_ok = 0;
     if (S.active && (!S.caps || !S.caps(&S.max_frames, &S.dynamic_ok))) S.max_frames = 1, S.dynamic_ok = 0;
 }
 
-// REKARINA_FRAMEGEN_MULT (live; the menu's multiplier row): 2, 3 or 4 frames shown for each the game draws. 3 and 4
-// where the card runs them (RTX 50: nx2sl_caps); a setting the card lacks takes the nearest it has. The game's own
-// frames are then held to the limit divided by the multiplier (frame_rate.c frame_step_cap_ns), so the limit counts the
-// frames on the screen. There is no automatic choice (the owner, 2026-11-24: players set the count themselves): an
-// "auto" left in a settings file is 2x. Streamline's dynamic mode stays reachable in the library (nx2_sl.cpp
-// nx2sl_multiplier) and is not asked for.
+// REKARINA_FRAMEGEN_MULT (live; the menu's multiplier row): 2 to 6 frames shown for each the game draws. 3 and more where
+// the card runs them (nx2sl_caps: an RTX 50 up to 6x with the library's current model; NGX's own path goes to 4x, the
+// pictures vk_ngxsc.c keeps); a setting the card lacks takes the nearest it has. The game's own frames are then held to
+// the limit divided by the multiplier (frame_rate.c frame_step_cap_ns), so the limit counts the frames on the screen.
+// There is no automatic choice (the owner, 2026-11-24: players set the count themselves): an "auto" left in a settings
+// file is 2x. Streamline's dynamic mode stays reachable in the library (nx2_sl.cpp nx2sl_multiplier) and is not asked
+// for.
+#define MULT_MOST 6
 static int mult_wanted(void) {
     static unsigned seen;
-    static int set = -1, said = -1;   // the setting as read: 2..4
+    static int set = -1, said = -1;   // the setting as read: 2..6
     unsigned v = cfg_version();
     if (set < 0 || v != seen) {
         seen = v;
         const char *s = cfg_value("REKARINA_FRAMEGEN_MULT");
         set = s && *s ? atoi(s) : 2;
-        if (set < 2 || set > 4) set = 2;
+        if (set < 2 || set > MULT_MOST) set = 2;
     }
     int frames = vk_dlssg_ngx_path() ? vk_ngxfg_max() : S.max_frames;
-    int most = frames + 1 < 4 ? frames + 1 : 4, w = set > most ? most : set;
+    int most = frames + 1 < MULT_MOST ? frames + 1 : MULT_MOST, w = set > most ? most : set;
     if (w != said)
-        rt_log("dlssg: multiplier %s%s", w == 2 ? "2x" : w == 3 ? "3x" : "4x", w != set ? " (the nearest this card runs)" : "");
+        rt_log("dlssg: multiplier %dx%s", w, w != set ? " (the nearest this card runs)" : "");
     said = w;
     return w;
 }
@@ -360,14 +444,50 @@ int vk_dlssg_divisor(void) {
     return m >= 2 ? m : 2;
 }
 
-// For the menu's row: the most frames the card shows per drawn one (2 to 4; 0 while DLSS-G is not running).
+// For the menu's row: the most frames the card shows per drawn one (2 to 6; 0 while DLSS-G is not running).
 int vk_dlssg_mult_caps(void) {
-    if (vk_dlssg_ngx_path()) return vk_ngxfg_wanted() && vk_ngxfg_max() ? (vk_ngxfg_max() + 1 > 4 ? 4 : vk_ngxfg_max() + 1) : 0;
+    if (vk_dlssg_ngx_path()) return vk_ngxfg_wanted() && vk_ngxfg_max() ? vk_ngxfg_max() + 1 : 0;
     if (!S.active) return 0;
-    return S.max_frames + 1 > 4 ? 4 : S.max_frames + 1;
+    return S.max_frames + 1 > MULT_MOST ? MULT_MOST : S.max_frames + 1;
 }
 
 int vk_dlssg_active(void) { return S.active; }
+
+// Present metering (VK_NV_present_metering, RTX 50): Streamline presents the generated frame and the game's 0.3 ms apart and
+// the display spaces them. A mailbox swapchain shows the newest present of each refresh, so the game's frame took the
+// generated one's place every time: of 225 presents a second 113 reached the screen, fewer than the 153 without generation;
+// an immediate one showed all 223, 4.3 ms apart to 0.5 ms (RTX 5070, 1440p, 320 Hz, FrameView's MsBetweenDisplayChange,
+// 2026-12-30). So while generation is asked on such a card "mailbox" makes an immediate swapchain (gfx_present.c
+// pick_present_mode). Without metering Streamline spaces the presents themselves.
+int vk_dlssg_no_mailbox(void) {
+    static int meters = -1;
+    if (!S.active || !gen_wanted()) return 0;
+    if (meters < 0) {
+        VkPhysicalDevice pd = vk_ctx()->phys;
+        uint32_t n = 0;
+        meters = 0;
+        vkEnumerateDeviceExtensionProperties(pd, NULL, &n, NULL);
+        VkExtensionProperties *e = n ? malloc(n * sizeof *e) : NULL;
+        if (e && vkEnumerateDeviceExtensionProperties(pd, NULL, &n, e) >= 0)
+            for (uint32_t i = 0; i < n && !meters; i++) meters = !strcmp(e[i].extensionName, VK_NV_PRESENT_METERING_EXTENSION_NAME);
+        free(e);
+        if (meters) {
+            VkPhysicalDevicePresentMeteringFeaturesNV mf = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_METERING_FEATURES_NV};
+            VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &mf};
+            vkGetPhysicalDeviceFeatures2(pd, &f2);
+            meters = mf.presentMetering != 0;
+        }
+        rt_log("dlssg: present metering %s", meters ? "yes: the display spaces the generated frames, mailbox would drop them" : "no");
+    }
+    return meters && rt_knob("DLSSG_NO_MAILBOX", "1");
+}
+
+// The menu's row going from `from` to `to` applies in the running game (ui/option_rows.cpp): Streamline's swapchain is
+// the window's and its library keeps generation's resources while it is off, between Off and DLSS
+int vk_dlssg_live_change(const char *from, const char *to) {
+    int a = !strcmp(from, "off") || !strcmp(from, "dlss"), b = !strcmp(to, "off") || !strcmp(to, "dlss");
+    return S.active && S.retains && a && b;
+}
 int vk_dlssg_loaded(void) { return S.loaded > 0; }   // Streamline is the Vulkan loader of this run
 
 // The menu's frame generation row: whether DLSS Frame Generation can run here. Streamline's own answer when it was
@@ -443,7 +563,7 @@ const char *vk_dlssg_off_why(void) {
 
 VkResult vk_dlssg_create_swapchain(VkDevice d, const VkSwapchainCreateInfoKHR *ci, VkSwapchainKHR *sc) {
     VkResult r = S.create_sc(d, ci, NULL, sc);
-    if (r == VK_SUCCESS) S.reflex(reflex_mode());
+    if (r == VK_SUCCESS) S.reflex(S.reflex_set = reflex_mode());
     return r;
 }
 void vk_dlssg_destroy_swapchain(VkDevice d, VkSwapchainKHR sc) { S.destroy_sc(d, sc, NULL); }
@@ -490,8 +610,17 @@ static void gs_check(uint32_t frame) {
 VkResult vk_dlssg_present(VkQueue q, const VkPresentInfoKHR *pi) {
     uint32_t f = S.cur;
     S.marker(0, f);
+    uint64_t t = plat_now_ns(), shown = S.shown();
     VkResult r = S.present(q, pi);
+    t = plat_now_ns() - t;
     S.marker(1, f);
+    vk_fgq_test_called(t, S.shown() - shown);
+    if (S.inputs_done) {   // when generation has read this frame's copies (vk_fgq.c)
+        VkSemaphore done = VK_NULL_HANDLE;
+        uint64_t value = 0;
+        if (!S.inputs_done(&done, &value)) done = VK_NULL_HANDLE;
+        vk_fgq_presented(done, value);
+    }
     __atomic_store_n(&S.hosted_ns, kern_now_ns(), __ATOMIC_RELAXED);
     gs_check(f);
     return r;
@@ -502,6 +631,22 @@ VkResult vk_dlssg_present(VkQueue q, const VkPresentInfoKHR *pi) {
 // acquire again before it presents. No hold while no host present went out for HOLD_IDLE_NS (the window minimized:
 // gfx_present.c skips the host presents while the game runs on): the driver then has no present to time the frame by,
 // and the sleep would wait out Streamline's half-second timeout each frame.
+// Always with generation (REKARINA_DLSSG_SLEEP=0: only where the player asked for Reflex or with VSync, which is what
+// generation beside the next frame takes as its default). Generation needs the mode and its markers, not the sleep. It and the queue that generation holds (vk_fgq.c) hide each other: by
+// turns in one run (RTX 5070, 1440p, DLAA, 2x, the lost woods once the arrival had settled, 2026-12-29) a frame took 9.8 ms with both,
+// 9.8 without the sleep alone, 9.5 with generation beside the next frame alone, where the sleep grew by what the card had won,
+// and 8.6 ms without either: 102 fps and 205 shown against 116 and 232, the 99th percentile 11.5 against 10.4 ms. The sleep
+// bought no shorter way to the screen where that was measured (vk_reflex.c mode): the acquire of a window image keeps
+// frames from queueing already. Both were the default of
+// 2.0.12-rc.52 alone (vk_fgq.c says why).
+static int sleep_wanted(void) {
+    const char *gfx_window_present_mode(void);   // gfx_present.c
+    static int always = -1;
+    if (always < 0) always = rt_knob("DLSSG_SLEEP", vk_fgq_asked() > 0 ? "0" : "1");
+    if (vk_fgq_test_nosleep()) return 0;
+    const char *s = cfg_get("REKARINA_REFLEX");
+    return RT_KNOB_ON(always) || vk_fgq_test_sleep() || (s && atoi(s) > 0) || !strcmp(gfx_window_present_mode(), "fifo");
+}
 #define HOLD_IDLE_NS 200000000ull
 #define FG_CAM_BRIDGE 8   // play frames in a row without a camera that generation stays on through (vk_dlssg_frame)
 void vk_dlssg_frame_start(void) {
@@ -509,8 +654,9 @@ void vk_dlssg_frame_start(void) {
     uint32_t f = __atomic_load_n(&S.game, __ATOMIC_RELAXED) + 1;
     if (f == S.started) return;
     S.started = f;
-    uint64_t hosted = __atomic_load_n(&S.hosted_ns, __ATOMIC_RELAXED);
-    S.sleep(f, hosted && kern_now_ns() - hosted < HOLD_IDLE_NS);
+    uint64_t hosted = __atomic_load_n(&S.hosted_ns, __ATOMIC_RELAXED), t = plat_now_ns();
+    S.sleep(f, hosted && kern_now_ns() - hosted < HOLD_IDLE_NS && sleep_wanted());
+    vk_fgq_test_slept(plat_now_ns() - t);
 }
 
 void vk_dlssg_game_present(void) { __atomic_add_fetch(&S.game, 1, __ATOMIC_RELAXED); }
@@ -525,8 +671,16 @@ uint64_t vk_dlssg_shown(void) { return S.active ? S.shown() : 0; }
 
 void vk_dlssg_frame(VkCommandBuffer cb, VkExtent2D ext, VkImage hudless, VkImageView hudless_view, VkFormat hudless_fmt) {
     if (!S.active) return;
-    static int asked;
-    if (!asked) asked = 1, vk_dlaa_hudless_wanted = 1;   // the upscaling pass keeps a copy of the picture before the HUD
+    // The menu's row, followed once a frame: the upscaling pass keeps a copy of the picture before the HUD while
+    // generation is asked, and Reflex's mode follows (reflex_mode)
+    int gw = gen_wanted();
+    if (gw) vk_dlaa_hudless_wanted = 1;
+    else if (!vk_fg_active() && !vk_ngxsc_on()) vk_dlaa_hudless_wanted = 0;
+    int rm = reflex_mode();
+    if (rm != S.reflex_set) {
+        S.reflex(S.reflex_set = rm);
+        rt_log("dlssg: DLSS Frame Generation %s in the running game; Reflex mode %d", gw ? "asked" : "not asked", rm);
+    }
     VkFfxImage d, m;
     VkImageView dv = VK_NULL_HANDLE, mvv = VK_NULL_HANDLE;
     VkDlaaCamera c;
@@ -560,21 +714,44 @@ void vk_dlssg_frame(VkCommandBuffer cb, VkExtent2D ext, VkImage hudless, VkImage
     // (frame_rate.c movie_cap_hz), and with generation on the limit halved them for the generated frames: the movie
     // ran at 30 fps and half its speed while its sound kept time, and the sound ended halfway through (a player's
     // report, 2.0.11-rc.31, DLSS frame generation). A movie of 60 fps gains nothing from frames between its own.
+    // The library makes what it needs at the first frame with generation on: 427 ms of the game's thread on an RTX 5070 with
+    // generation picked in the running game, in the first frame of play after the menu closed, and 50 ms more once, five to
+    // seven frames on (2026-12-22). So ten frames go out with it on while the menu is still open, over a scene that stands
+    // still, and what was made stays (S.retains): for the first time, for another multiplier and for another window size.
     static int went_on, was_on;
-    int on = (have || (went_on && !S.retains)) && !menu_is_open() && !codec_movie_live();
-    if (on) went_on = 1;
+    static uint32_t made[3], made_frames;
+    const uint32_t asks[3] = {S.multiplier ? (uint32_t)mult_wanted() : 2, ext.width, ext.height};
+    int menu = menu_is_open();
+    if (memcmp(made, asks, sizeof made)) made_frames = 0;
+    if (menu && S.retains && have && hudless && hudless_view && made_frames < 10) menu = 0;
+    int on = gw && (have || (went_on && !S.retains)) && !menu && !codec_movie_live();
+    vk_fgq_test_frame(on);
+    if (vk_fgq_test_off()) on = 0;
+    if (on) went_on = 1, made_frames++, memcpy(made, asks, sizeof made);
     if (on && have && S.retains && !was_on) reset = 1;
     was_on = on;
     static uint64_t generating;
     if (on) fg_guard_running(++generating);
     __atomic_store_n(&S.generating, on, __ATOMIC_RELAXED);
     if (S.multiplier) {   // the multiplier asked (version 5): the library hands it on when it changes
-        int m = mult_wanted();
+        int m = mult_wanted(), tm = vk_fgq_test_mult();
+        if (tm) m = tm > S.max_frames + 1 ? S.max_frames + 1 : tm;
         __atomic_store_n(&S.mult, m, __ATOMIC_RELAXED);
         S.multiplier(m - 1, 0, 0.0f);   // generated frames per drawn one; never the dynamic mode (mult_wanted)
     } else {
         __atomic_store_n(&S.mult, 2, __ATOMIC_RELAXED);
     }
+    // Beside the next frame generation reads its inputs while they are drawn anew: it gets copies (vk_fgq.c)
+    if (!hudless_view) hudless = VK_NULL_HANDLE;
+    if (on && have && S.parallel && S.inputs_done && vk_fgq_asked()) {
+        VkFgqImage in[3] = {{d.image, dv, d.format, d.width, d.height}, {m.image, mvv, m.format, m.width, m.height},
+                            {hudless, hudless_view, hudless_fmt, ext.width, ext.height}};
+        if (vk_fgq_inputs(cb, in)) {
+            d.image = in[0].image, dv = in[0].view, m.image = in[1].image, mvv = in[1].view;
+            hudless = in[2].image, hudless_view = in[2].view;
+        }
+    } else vk_fgq_skip();
+    if (S.parallel && S.inputs_done) S.parallel(vk_fgq_on());
     Nx2SlImage zd = {d.image, dv, d.format, d.width, d.height, VK_IMAGE_LAYOUT_GENERAL,
                      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT};
     Nx2SlImage zm = {m.image, mvv, m.format, m.width, m.height, VK_IMAGE_LAYOUT_GENERAL,

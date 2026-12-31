@@ -12,9 +12,12 @@
 // lo >> 12 and the entry's four words. A call on the same 4 KiB page as the last one skips the table walk and the entry's
 // loads and only does the range check and the final load. The table is ours and read only while a kernel runs (no guest
 // store reaches it), and the entry depends on hi and lo >> 12 alone, so every call returns the same word as before, bit
-// for bit. The helper is matched exactly, by its sequence of instructions and the constants they use; any other body,
-// a module of SPIR-V 1.4 or later (whose entry point would have to list the new variables) or a decoration this does not
-// know on the helper leaves the module as it is.
+// for bit. The helper is matched exactly, by its sequence of instructions and the constants they use; any other body
+// or a decoration this does not know on the helper leaves the module as it is. In a module of SPIR-V 1.4 or later (the
+// mesh and task shaders: EXT mesh needs 1.4) the new variables go into every entry point's interface, as 1.4 requires
+// of each global it uses. The field's foliage mesh shader d9c58b97 calls the 16-byte helper 61 times and compiled to
+// 255 registers on an RTX 5070 without the cache, and the same code run as a kernel (REKARINA_MESH_EMULATE) took 12 to
+// 28 % less of the GPU's time in the places of the benchmark tour at 4K (2026-12-18).
 //
 // REKARINA_GMEM_CACHE=2 keys the cache on the table entry's range instead of the page, and shares it between all the
 // helpers of the module, the 16-byte form (patch 0048) included: Private variables hold the last entry's start, end and
@@ -42,7 +45,7 @@
 #include <string.h>
 
 enum {
-    O_NAME = 5, O_TYPE_INT = 21, O_TYPE_POINTER = 32, O_CONSTANT = 43, O_FUNCTION = 54, O_FUNCTION_PARAMETER = 55,
+    O_NAME = 5, O_ENTRY_POINT = 15, O_TYPE_INT = 21, O_TYPE_POINTER = 32, O_CONSTANT = 43, O_FUNCTION = 54, O_FUNCTION_PARAMETER = 55,
     O_FUNCTION_END = 56, O_VARIABLE = 59, O_LOAD = 61, O_STORE = 62, O_ACCESS = 65, O_DECORATE = 71,
     O_COMPOSITE_CONSTRUCT = 80, O_CONVERT_U_TO_PTR = 120, O_BITCAST = 124, O_IADD = 128, O_ISUB = 130, O_IMUL = 132,
     O_LOGICAL_OR = 166, O_LOGICAL_AND = 167, O_LOGICAL_NOT = 168, O_SELECT = 169, O_IEQUAL = 170, O_INOTEQUAL = 171, O_ULESS = 176,
@@ -498,11 +501,114 @@ static void body2(Out *o, const Helper *h, const Ids *d, uint32_t *next, int kee
     *next = id;
 }
 
+// Mode 4: the walk without a branch (vk_pipeline.c gmem_flat_mode). The translator's walk has two or three, and a driver
+// waits for every load before it: a plant's kernel walks the table 137 times a vertex, four or five loads one behind the
+// other each time, and one walk behind the other. In one block the loads of walks that do not depend on each other go out
+// together. The second level is read always (the first level's word again where the piece is not split), the entry's
+// four words in one go, and an address in no range reads a word of zeros instead, whose address the table keeps in words 4
+// and 5 of its empty entry 0 (vk_exec_draw.c gmem_fill).
+// A kernel that mostly finds the range it found last is better off with the cache of mode 2, whose hits need one load where
+// this needs four in a row: the light-grid kernel took 0.14 to 0.20 ms a dispatch with it on an RTX 5070 and 0.52 this way
+// (4K, 2026-12-29), though the statistics of a driver, which count every branch as taken, say the opposite.
+static void body4(Out *o, const Helper *h, const Ids *d, uint32_t *next) {
+    uint32_t id = *next;
+#define N (id++)
+    const uint32_t S = h->s32, U = h->u32, B = h->bool_t;
+    const uint32_t L0 = N, lo = N, hi = N, lu = N, hu = N, ok = N, sa = N, sb = N, sc = N, sd = N, i1 = N, p1 = N, v1 = N, l1 = N,
+                   e1 = N, top = N, two = N, pg = N, m = N, mm = N, qq = N, r = N, i2 = N, at = N, p2 = N, v2 = N, e2 = N, e = N;
+    I(o, O_LABEL, L0);
+    I(o, O_LOAD, S, lo, h->p_lo);
+    I(o, O_LOAD, S, hi, h->p_hi);
+    I(o, O_BITCAST, U, lu, lo);
+    I(o, O_BITCAST, U, hu, hi);
+    I(o, O_ULESS, B, ok, hu, d->cu[U256]);
+    I(o, O_SHL, S, sa, hi, d->c[C11]);
+    I(o, O_SHR, S, sb, lo, d->c[C21]);
+    I(o, O_OR, S, sc, sa, sb);
+    I(o, O_AND, S, sd, sc, d->c[C7FFFF]);
+    I(o, O_IADD, S, i1, sd, d->c[C10000]);
+    I(o, O_ACCESS, h->uptr, p1, h->table, h->c0, i1);
+    I(o, O_LOAD, U, v1, p1);
+    I(o, O_BITCAST, S, l1, v1);
+    I(o, O_SELECT, S, e1, ok, l1, d->c[C0]);
+    I(o, O_SHR, S, top, e1, d->c[C31]);
+    I(o, O_INOTEQUAL, B, two, top, d->c[C0]);
+    I(o, O_SHR, S, pg, lo, d->c[C12]);
+    I(o, O_AND, S, m, e1, d->c[C7FFFFFFF]);
+    I(o, O_IMUL, S, mm, m, d->c[C512]);
+    I(o, O_AND, S, qq, pg, d->c[C511]);
+    I(o, O_IADD, S, r, mm, qq);
+    I(o, O_IADD, S, i2, r, d->c[C90000]);
+    I(o, O_SELECT, S, at, two, i2, i1);
+    I(o, O_ACCESS, h->uptr, p2, h->table, h->c0, at);
+    I(o, O_LOAD, U, v2, p2);
+    I(o, O_BITCAST, S, e2, v2);
+    I(o, O_SELECT, S, e, ok, e2, d->c[C0]);
+    const uint32_t base = N;
+    I(o, O_IMUL, S, base, e, d->c[C8]);
+    uint32_t wv[4];
+    for (int j = 0; j < 4; j++) {
+        const uint32_t jj = N, q = N;
+        wv[j] = N;
+        I(o, O_IADD, S, jj, base, d->c[C2 + j]);
+        I(o, O_ACCESS, h->uptr, q, h->table, h->c0, jj);
+        I(o, O_LOAD, U, wv[j], q);
+    }
+    const uint32_t c1 = N, c2 = N, c3 = N, c4 = N, in = N, alo0 = N, ah0 = N, cy = N, cyi = N, ahi0 = N;
+    I(o, O_ULESS, B, c1, hu, wv[1]);
+    I(o, O_IEQUAL, B, c2, hu, wv[1]);
+    I(o, O_ULESS, B, c3, lu, wv[0]);
+    I(o, O_LOGICAL_AND, B, c4, c2, c3);
+    I(o, O_LOGICAL_OR, B, in, c1, c4);
+    I(o, O_IADD, U, alo0, lu, wv[2]);
+    I(o, O_IADD, U, ah0, hu, wv[3]);
+    I(o, O_ULESS, B, cy, alo0, lu);
+    I(o, O_SELECT, U, cyi, cy, d->cu[U1], d->cu[U0]);
+    I(o, O_IADD, U, ahi0, ah0, cyi);
+    const uint32_t q4 = N, q5 = N, plo = N, phi = N, alo = N, ahi = N;
+    I(o, O_ACCESS, h->uptr, q4, h->table, h->c0, d->c[C4]);
+    I(o, O_LOAD, U, plo, q4);
+    I(o, O_ACCESS, h->uptr, q5, h->table, h->c0, d->c[C5]);
+    I(o, O_LOAD, U, phi, q5);
+    I(o, O_SELECT, U, alo, in, alo0, plo);
+    I(o, O_SELECT, U, ahi, in, ahi0, phi);
+    const int words = h->kind == 4 ? 4 : 1;
+    uint32_t res = 0;
+    for (int j = words - 1; j >= 0; j--) {   // the words at +12, +8 and +4 into the outputs, the one at +0 returned
+        uint32_t xl = alo, xh = ahi;
+        if (j) {
+            const uint32_t xc = N, xci = N;
+            xl = N, xh = N;
+            I(o, O_IADD, U, xl, alo, d->cu[U4 + j - 1]);
+            I(o, O_ULESS, B, xc, xl, alo);
+            I(o, O_SELECT, U, xci, xc, d->cu[U1], d->cu[U0]);
+            I(o, O_IADD, U, xh, ahi, xci);
+        }
+        const uint32_t vv = N, u64 = N, ptr = N, val = N, x = N;
+        I(o, O_COMPOSITE_CONSTRUCT, h->v2u, vv, xl, xh);
+        I(o, O_BITCAST, h->u64, u64, vv);
+        I(o, O_CONVERT_U_TO_PTR, h->psb, ptr, u64);
+        uint32_t lw[7] = {U, val, ptr};
+        memcpy(lw + 3, h->mem, h->n_mem * 4);
+        ins(o, O_LOAD, 3 + h->n_mem, lw);
+        I(o, O_BITCAST, S, x, val);
+        if (j) I(o, O_STORE, h->p_out[j - 1], x);
+        else res = x;
+    }
+    I(o, O_RETURN_VALUE, res);
+#undef N
+    *next = id;
+}
+
 // mode 1: the page cache of the one-word helper; mode 2: the range cache of both forms (body2), one for the module;
-// mode 3: both forms walking at every call (body2 without the cache). marks: the host-read marks (modes 2 and 3).
+// mode 3: both forms walking at every call (body2 without the cache); mode 4: that without a branch (body4). marks: the
+// host-read marks (modes 2 and 3).
 uint32_t *spv_gmem_cache(const uint32_t *w, uint64_t words, uint64_t *nw, int *helpers, int mode, int marks) {
     *helpers = 0;
-    if (mode < 1 || mode > 3 || words < 5 || w[0] != 0x07230203u || w[1] > 0x00010300u) return NULL;
+    if (mode < 1 || mode > 4 || words < 5 || w[0] != 0x07230203u || w[1] > 0x00010600u) return NULL;
+    const int v14 = w[1] >= 0x00010400u;   // entry points list every global they use
+    uint32_t newvars[6 * MAX_HELPERS];
+    int nnew = 0;
     const uint32_t bound = w[3];
     uint32_t *cval = calloc(bound, 4);
     uint8_t *is_const = calloc(bound, 1), *dead = calloc(bound, 1);
@@ -559,12 +665,14 @@ uint32_t *spv_gmem_cache(const uint32_t *w, uint64_t words, uint64_t *nw, int *h
                     if (mode == 1)   // never hit before the first walk: the page (lo >> 12, under 2^20) starts at -1
                         for (int v = 0; v < 6; v++)
                             ids[k].v[v] = next++, I(&o, O_VARIABLE, v < 2 ? ptr_priv_s : ptr_priv_u, ids[k].v[v], SC_PRIVATE,
-                                                   v < 2 ? ids[k].c[CM1] : ids[k].cu[U0]);
-                    else {   // one range for the module, empty at first: start 2^64 - 1, end 0
+                                                   v < 2 ? ids[k].c[CM1] : ids[k].cu[U0]),
+                            newvars[nnew++] = ids[k].v[v];
+                    else if (mode < 4) {   // one range for the module, empty at first: start 2^64 - 1, end 0
                         if (!k)
                             for (int v = 0; v < 6; v++)
                                 shared[v] = next++, I(&o, O_VARIABLE, ptr_priv_u, shared[v], SC_PRIVATE,
-                                                      v < 2 ? ids[0].cu[UMAX] : ids[0].cu[U0]);
+                                                      v < 2 ? ids[0].cu[UMAX] : ids[0].cu[U0]),
+                                newvars[nnew++] = shared[v];
                         memcpy(ids[k].v, shared, sizeof shared);
                     }
                 }
@@ -574,6 +682,7 @@ uint32_t *spv_gmem_cache(const uint32_t *w, uint64_t words, uint64_t *nw, int *h
                 if (i == h[j].body) k = j;
             if (k >= 0) {   // a helper's body: the new one in place of the old
                 if (mode == 1) body(&o, &h[k], &ids[k], &next);
+                else if (mode == 4) body4(&o, &h[k], &ids[k], &next);
                 else body2(&o, &h[k], &ids[k], &next, mode == 2, marks);
                 i = h[k].end;
                 continue;
@@ -588,6 +697,33 @@ uint32_t *spv_gmem_cache(const uint32_t *w, uint64_t words, uint64_t *nw, int *h
             goto done;
         }
         o.w[3] = next;
+        if (v14 && nnew) {   // the entry points (before the first function) with the new variables in their interfaces
+            uint32_t *x = malloc(((size_t)o.n + 16 * (size_t)nnew) * 4);
+            if (!x) {
+                free(o.w);
+                goto done;
+            }
+            uint64_t n = 5, j = 5;
+            memcpy(x, o.w, 20);
+            int in_fns = 0;
+            while (j < o.n) {
+                uint32_t op = o.w[j] & 0xffff, wc = o.w[j] >> 16;
+                if (!wc || j + wc > o.n) {
+                    free(x), free(o.w);
+                    goto done;
+                }
+                if (op == O_FUNCTION) in_fns = 1;
+                memcpy(x + n, o.w + j, (size_t)wc * 4);
+                if (op == O_ENTRY_POINT && !in_fns && wc + nnew < 0x10000) {
+                    memcpy(x + n + wc, newvars, (size_t)nnew * 4);
+                    x[n] = (wc + (uint32_t)nnew) << 16 | op;
+                    n += (uint64_t)nnew;
+                }
+                n += wc, j += wc;
+            }
+            free(o.w);
+            o.w = x, o.n = n;
+        }
         out_w = o.w, *nw = o.n, *helpers = nh;
     }
 done:

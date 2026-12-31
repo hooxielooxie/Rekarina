@@ -27,6 +27,8 @@ void vk_ffx_models_lite(int on);           // on: the Lite provider alone says y
 // radians (0: unknown). 0 on failure (the caller falls back as it does when DLSS fails).
 int vk_ffx_upscale(VkCommandBuffer cb, const VkFfxImage *color, const VkFfxImage *depth, const VkFfxImage *mv,
                    const VkFfxImage *out, float jx, float jy, int reset, float dt_ms, float fov_y);
+int vk_ffx_have(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh);      // 1 when the context for these sizes is made
+int vk_ffx_prepare(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh);   // makes it, on any thread while no other is in here
 void vk_ffx_release(void);   // before the device goes away
 // The library's answer when the last vk_ffx_upscale failed at making its context (0 when it failed elsewhere or did
 // not fail). FFX_API_RETURN_ERROR_RUNTIME_ERROR (3) or _MEMORY (5) is what an allocation the driver refused gives: a

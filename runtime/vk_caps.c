@@ -125,6 +125,7 @@ void vk_caps_init(VkCtx *c) {
     int pin = f13.subgroupSizeControl && cfg_bool("REKARINA_VK_SUBGROUP_PIN") && p13.minSubgroupSize <= want &&
               want <= p13.maxSubgroupSize;
     vk_caps.sg_size = want;
+    vk_caps.sg_min = f13.subgroupSizeControl ? p13.minSubgroupSize : 0;
     vk_caps.sg_quad = (sg.supportedOperations & VK_SUBGROUP_FEATURE_QUAD_BIT) && (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT);
     vk_caps.sg_pin_stages = pin ? p13.requiredSubgroupSizeStages : 0;
     static const VkShaderStageFlags stage[3] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_COMPUTE_BIT};
@@ -160,6 +161,21 @@ void vk_caps_init(VkCtx *c) {
     if (sg.subgroupSize != want)
         rt_log("vk caps: subgroups of %u lanes; task and mesh stages %s", sg.subgroupSize,
                vk_caps.sg_pin_mesh ? "pinned to the console's 32" : "cannot be pinned to 32 here (foliage shadows may be missing)");
+#ifdef GAME_NS2
+    {   // Without float atomics a float add every lane makes to one word is summed over the subgroup and added once (translator
+        // patch 0051) where the subgroups have the basic, ballot and arithmetic operations in the vertex, fragment and compute
+        // stages. REKARINA_SUBGROUP_FADD=0: every lane runs its compare-and-swap loop, as before.
+        const VkSubgroupFeatureFlags ops = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT |
+                                           VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+        const VkShaderStageFlags st = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+        gfx_shader_subgroup_arith = !gfx_shader_float_atomics && (sg.supportedOperations & ops) == ops &&
+                                    (sg.supportedStages & st) == st && rt_knob("SUBGROUP_FADD", "1");
+        if (!gfx_shader_float_atomics)
+            rt_log("vk: float add reductions without float atomics: %s", gfx_shader_subgroup_arith
+                       ? "summed over the subgroup where every lane adds to one word (REKARINA_SUBGROUP_FADD=0: a loop each)"
+                       : "a compare-and-swap loop for every lane");
+    }
+#endif
     gfx_shader_set_host(vk_caps.float64, vk_caps.sbuf_align, told, gather, zero_locals != 0);
     if (gather) rt_log("vk caps: gather coordinates biased for %u sub-texel bits (REKARINA_GATHER_BIAS)", gather);
 

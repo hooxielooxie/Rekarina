@@ -138,9 +138,18 @@ static size_t host_decode(uint64_t dst, uint64_t cap, uint64_t src, uint64_t siz
     }
     if (!dctx && !(dctx = ZSTD_createDCtx())) return 0;
     *ok = 1;
+    if (src_mode() == 3 || mem_renew_on()) {   // the output is written over whole: pages mem_source.c let go, or in the page file
+        const unsigned long long c = ZSTD_getFrameContentSize(gp(src), (size_t)size);
+        // (not where the packed bytes lie in the output themselves: they are read while it is written)
+        if (c != ZSTD_CONTENTSIZE_UNKNOWN && c != ZSTD_CONTENTSIZE_ERROR && c <= cap && (dst + c <= src || src + size <= dst)) {
+            if (src_mode() == 3) src_new(dst, c);
+            mem_renew(dst, c);
+        }
+    }
     size_t r = dd ? ZSTD_decompress_usingDDict(dctx, gp(dst), (size_t)cap, gp(src), (size_t)size, dd)
                   : ZSTD_decompressDCtx(dctx, gp(dst), (size_t)cap, gp(src), (size_t)size);
     mem_wrote(dst, ZSTD_isError(r) ? cap : r);   // the soft write watch (memory.c): what the decode wrote
+    if (!ZSTD_isError(r)) src_unpacked(dst, r, src, size, dd);   // mem_source.c: the game's file can give it again
     return r;
 }
 
@@ -452,6 +461,10 @@ static uint64_t job_step(Cpu *c, uint64_t w, uint64_t src, uint32_t size, uint64
         }
         st32(w + 0x14, zfh.frameType == ZSTD_skippableFrame ? 0 : (uint32_t)zfh.frameContentSize);
         *(uint8_t *)gp(w) = 2;
+        const int32_t space = (int32_t)ld32(w + 0x10);
+        const uint64_t at = ld64(w + 8), full = zfh.frameContentSize;
+        if (zfh.frameType != ZSTD_skippableFrame && space > 0 && full <= (uint32_t)space && (at + full <= src || src + size <= at))
+            mem_renew(at, full);   // the pieces fill all of it, from the cursor on
     }
     uint64_t dst = ld64(w + 8);
     int32_t room = (int32_t)ld32(w + 0x10);

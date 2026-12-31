@@ -50,6 +50,7 @@ extern "C" {
 #include "input.h"
 #include "input_map.h"
 #include "mods.h"
+#include "oot_tools.h"
 #include "perfmon.h"
 #include "report.h"
 #include "platform/platform.h"
@@ -74,11 +75,12 @@ extern const char rt_port_version[];
 void cheats_frame(uint64_t frame);   // cheats.c
 #ifdef GAME_OOT
 int oot_place_log_now(char *out, size_t n);   // oot_warp.c: the hero's latest place into the log
+int oot_place_name(const char *map, char *out, size_t n);   // oot_place_names.c: an area's name in the game's language
 int oot_map_loading(void);                    // oot_warp.c: 1 while the game loads a map
 int oot_bench_running(void);                  // oot_warp.c: 1 while a benchmark tour runs in this process
 void oot_bench_stop(void);                    // oot_warp.c: ends a running tour without results, back to play
 #endif
-bool tab_cheats(float scale);        // ui/cheats_tab.cpp; true: restart into the rebuild
+int tab_cheats(float scale);         // ui/cheats_tab.cpp; 1: restart into the rebuild, 2: close the menu
 const char *vk_dlssg_off_why(void);  // vk_dlssg.c: why DLSS Frame Generation asked at start is not running
 const char *vk_fg_off_why(void);     // vk_fg.cpp: the same for AMD FSR frame generation
 int vk_dlssg_offered(const char **why);   // vk_dlssg.c: DLSS Frame Generation can run here
@@ -401,11 +403,13 @@ static void vk_down(void) {
     g_font_scale = 0;
 }
 
+static VkDevice g_device;
 static int vk_up(const MenuTarget *t) {
+    g_device = t->device;
     if (g_vk_ok && g_vk_fmt == t->format) return 1;
     if (g_vk_ok) {   // the swapchain changed format: pipelines for the new one
         vk_queue_lock();
-        vkQueueWaitIdle(t->queue);
+        vkDeviceWaitIdle(t->device);   // the window's copy may be on another queue (vk_sync.c vk_sync_present_sems)
         vk_queue_unlock();
         vk_down();
     }
@@ -436,7 +440,7 @@ static int vk_up(const MenuTarget *t) {
 // The menu language's own font goes in first with every string of its catalog row: a merge keeps the glyphs the atlas
 // already has, and the four scripts share Han characters, so a Chinese menu behind the Japanese font would show a third
 // of its characters in the Japanese forms. The other three give only their names. Made again when the window height or
-// the menu language changes; the old texture goes after the queue is idle (CreateFontsTexture).
+// the menu language changes; the old texture goes once nothing on the GPU draws with it (fonts_up).
 static const ImWchar kRanges[] = {0x0020, 0x00FF, 0x0152, 0x0153, 0x0400, 0x052F, 0x2010, 0x2027, 0};
 static const struct { const char *lang; UiTextId name; } kCjk[] = {
     {"ja", UI_MENU_LANGNAME_JA}, {"ko", UI_MENU_LANGNAME_KO}, {"zh-Hans", UI_MENU_LANGNAME_ZH_HANS},
@@ -777,6 +781,7 @@ static int fonts_up(float scale) {
         }
     }
     vk_queue_lock();   // the upload submits on the queue and waits for it
+    vkDeviceWaitIdle(g_device);   // a frame shown from another queue may still draw with the old texture (vk_up)
     int ok = ImGui_ImplVulkan_CreateFontsTexture();
     vk_queue_unlock();
     fa->ClearInputData();   // the glyphs are in the texture: the font files and the pixels are not needed again
@@ -1082,7 +1087,14 @@ static void test_apply_sets(uint64_t frame) {
         rt_log("menu: test hook: frame %llu: %s=%s", (unsigned long long)frame, t.key, t.value);
         if (!strcmp(t.key, "REKARINA_SAVE")) rt_log("menu: test hook: cfg_save %s", cfg_save() ? "wrote" : "failed");
         else if (!strcmp(t.key, "REKARINA_FOCUS")) opt_focus_key(t.value);
-        else cfg_set(t.key, t.value);
+        else {   // the environment's value would hold over the setting's (cfg_get): a test run sets its start values there
+#ifdef _WIN32
+            _putenv_s(t.key, "");
+#else
+            unsetenv(t.key);
+#endif
+            cfg_set(t.key, t.value);
+        }
     }
 }
 
@@ -1184,6 +1196,20 @@ static void row_render_scale(void) {
     }
     opt_choice_list("REKARINA_RENDER_SCALE", UI_MENU_RENDER_SCALE, vals, names, N, UI_MENU_RENDER_SCALE_DESC);
 }
+
+#ifdef GAME_OOT   // the scene's size follows the card's time, down to this share (frame_rate.c dyn_present)
+static void row_dynamic_scale(void) {
+    static const char *const vals[] = {"off", "90", "80", "70", "60", "50"};
+    enum { N = sizeof vals / sizeof *vals };
+    char shown[N][64];
+    const char *names[N] = {menu_text(UI_MENU_OFF)};
+    for (int i = 1; i < N; i++) {
+        snprintf(shown[i], sizeof shown[i], menu_text(UI_MENU_DYNAMIC_SCALE_DOWN), vals[i]);
+        names[i] = shown[i];
+    }
+    opt_choice_list("REKARINA_DYNAMIC_SCALE", UI_MENU_DYNAMIC_SCALE, vals, names, N, UI_MENU_DYNAMIC_SCALE_DESC);
+}
+#endif
 
 [[maybe_unused]] static void row_shadow_res(void) {
     static const char *const vals[] = {"game", "256", "512", "768", "1024", "1536", "2048"};
@@ -1292,14 +1318,18 @@ static void row_game_lang(void) {
 // The frame limit (frame_rate.c): unset, the older fps60 = 0 still means 30. The monitor choice shows the rate it gives.
 static void row_fps_limit() {
     // 40 and 45: the Steam Deck's screen runs at 40 to 60 Hz (the OLED to 90); 40 divides 40 and 120 Hz evenly
-    // 240: the most the game's physics takes (frame_rate.c LIMIT_MAX_HZ), "no limit" for every monitor up to 240 Hz
+    // none: no limit (frame_rate.c LIMIT_MAX_HZ)
     // half: the monitor's rate halved, two refreshes a frame with V-Sync (frame_rate.c limit_div)
-    static const char *const vals[] = {"30", "40", "45", "60", "90", "120", "144", "240", "half", "display"};
-    static const UiTextId ids[] = {UI_MENU_FPS_30,  UI_MENU_FPS_40,  UI_MENU_FPS_45,       UI_MENU_FPS_60,   UI_MENU_FPS_90,
-                                   UI_MENU_FPS_120, UI_MENU_FPS_144, UI_MENU_FPS_UNLIMITED, UI_MENU_FPS_HALF, UI_MENU_FPS_DISPLAY};
+    // 35 and 50: what a handheld holds in a town or the open (a Deck player's wish, 2026-12-23). Any other whole number
+    // from 30 up can be written into rekarina.ini; the row shows it and steps on from it.
+    static const char *const vals[] = {"30", "35", "40", "45", "50", "60", "75", "90", "120", "144", "165", "240", "none", "half", "display"};
     enum { N = sizeof vals / sizeof *vals };
     const char *names[N];
-    for (int i = 0; i < N; i++) names[i] = menu_text(ids[i]);
+    static char rate[N][16];
+    for (int i = 0; i < N - 3; i++) snprintf(rate[i], sizeof rate[i], "%s FPS", vals[i]), names[i] = rate[i];   // as every language writes it
+    names[N - 3] = menu_text(UI_MENU_FPS_UNLIMITED);
+    names[N - 2] = menu_text(UI_MENU_FPS_HALF);
+    names[N - 1] = menu_text(UI_MENU_FPS_DISPLAY);
     static char display[64], half[96];
     double hz = gfx_window_refresh_hz();
     if (hz > 0) {
@@ -1348,7 +1378,7 @@ static void rows_color(void) {
             if (!strcmp(p, e.name)) {
                 cfg_set("REKARINA_COLOR_BRIGHTNESS", e.b), cfg_set("REKARINA_COLOR_CONTRAST", e.c);
                 cfg_set("REKARINA_COLOR_SATURATION", e.s), cfg_set("REKARINA_COLOR_GAMMA", e.g);
-                cfg_save();
+                cfg_save_soon();
             }
     }
     bool moved = opt_slider("REKARINA_COLOR_BRIGHTNESS", UI_MENU_COLOR_BRIGHTNESS, -30, 30, UI_MENU_COLOR_BRIGHTNESS_DESC, 1,
@@ -1359,7 +1389,7 @@ static void rows_color(void) {
     moved |= opt_slider("REKARINA_COLOR_GAMMA", UI_MENU_COLOR_GAMMA, 0.8f, 1.2f, UI_MENU_COLOR_GAMMA_DESC, 0.02f, "%.2f");
     if (moved && strcmp(cfg_value("REKARINA_COLOR_PRESET"), "custom")) {
         cfg_set("REKARINA_COLOR_PRESET", "custom");
-        cfg_save();
+        cfg_save_soon();
     }
     // the colour vision correction (vk_color.c vision_matrix): apart from the profile, which leaves it as it is
     static const UiTextId kinds[] = {UI_MENU_OFF, UI_MENU_COLOR_VISION_PROTAN, UI_MENU_COLOR_VISION_DEUTAN,
@@ -1379,6 +1409,7 @@ extern "C" int vk_dlaa_dlss_offered(void);      // vk_dlaa.c: NVIDIA DLSS can ru
 extern "C" int pad_speaker_playing(void);       // pad_speaker.c: the cabled DualSense plays its sounds
 extern "C" int vk_dlss5_offered(void);          // vk_dlss5.inc: DLSS 5 can run (its file, NGX, DLSS)
 extern "C" const char *vk_dlss5_note(void);     // ... why not, or what it does; NULL for none
+extern "C" int vk_dlss5_missing(void);          // ... an RTX 40 or 50 card without NVIDIA's file
 
 // The upscaler REKARINA_TAA gives on this device at the next start (vk_dlaa.c fsr3, fsr1, vk_dlaa_init): "dlss",
 // "fsr3" or "fsr1". dlss, unset (the device's own) and a value the runtime does not know take DLSS where it runs and AMD
@@ -1441,11 +1472,12 @@ static void rows_upscale(void) {
         opt_choice_list("REKARINA_TAA", UI_MENU_TAA, values, names, n, dlss_here ? UI_MENU_TAA_DESC : UI_MENU_TAA_DESC_FSR,
                         cur, note);
     }
-    {   // Edge smoothing without an upscaler (vk_dlaa.c plain_dispatch, vk_fsr.c vk_fsr_fxaa): FXAA over the game's own
-        // anti-aliased picture before its scaler. DLSS, DLAA and FSR replace that scaler, so there it does nothing.
-        static const UiTextId edge[] = {UI_MENU_DLSS_CHARS_OFF, UI_MENU_EDGE_AA_FXAA};
+    {   // Edge smoothing without an upscaler (vk_dlaa.c plain_dispatch, vk_fsr.c vk_fsr_fxaa and vk_fsr_smaa): FXAA or
+        // SMAA over the game's own anti-aliased picture before its scaler. DLSS, DLAA and FSR replace that scaler, so
+        // there it does nothing.
+        static const UiTextId edge[] = {UI_MENU_DLSS_CHARS_OFF, UI_MENU_EDGE_AA_FXAA, UI_MENU_EDGE_AA_SMAA};
         if (on) opt_disable_next(UI_MENU_EDGE_AA_BASE_ONLY);
-        opt_choice("REKARINA_EDGE_AA", UI_MENU_EDGE_AA, edge, 2, UI_MENU_EDGE_AA_DESC);
+        opt_choice("REKARINA_EDGE_AA", UI_MENU_EDGE_AA, edge, 3, UI_MENU_EDGE_AA_DESC);
     }
     // Frame generation: Off, NVIDIA DLSS (an RTX 40 or 50 card with its libraries, vk_dlssg_offered) and AMD FSR 3.1
     // (any card with AMD's libraries, vk_fg_offered); the row lists only what can run here and says why a kind is
@@ -1477,14 +1509,12 @@ static void rows_upscale(void) {
         }
     }
     {   // The multiplier (vk_dlssg.c REKARINA_FRAMEGEN_MULT, live): frames shown for each the game draws while DLSS
-        // generates. 3x and 4x only where the card runs them (RTX 50); AMD's generation shows two, and DLSS's that
+        // generates. 3x to 6x only where the card runs them (RTX 50); AMD's generation shows two, and DLSS's that
         // is not running yet (it starts with the game) lists 2x alone. No automatic choice: the player sets it.
         int most = vk_dlssg_mult_caps();
-        const char *values[3], *names[3];
-        int n = 0;
-        values[n] = "2", names[n++] = "2\xc3\x97";
-        if (most >= 3) values[n] = "3", names[n++] = "3\xc3\x97";
-        if (most >= 4) values[n] = "4", names[n++] = "4\xc3\x97";
+        static const char *const values[] = {"2", "3", "4", "5", "6"};
+        static const char *const names[] = {"2\xc3\x97", "3\xc3\x97", "4\xc3\x97", "5\xc3\x97", "6\xc3\x97"};
+        int n = most < 2 ? 1 : most > 6 ? 5 : most - 1;
         if (strcmp(fg_now, "dlss") || !vk_dlssg_running()) opt_disable_next(UI_MENU_FG_MULT_ONLY_DLSS);
         opt_choice_list("REKARINA_FRAMEGEN_MULT", UI_MENU_FG_MULT, values, names, n, UI_MENU_FG_MULT_DESC);
     }
@@ -1536,12 +1566,20 @@ static void rows_upscale(void) {
     if (!on) opt_disable_next(needs_on);
     else if (!dlss_runs) opt_disable_next(UI_MENU_ONLY_DLSS);
     opt_choice("REKARINA_DLSS_CHAR_MASK", UI_MENU_DLSS_CHARS, chars, 4, UI_MENU_DLSS_CHARS_DESC);
-    // DLSS 5 (vk_dlss5.inc): its rows only where NVIDIA's model file is beside the game and DLSS runs. A file NGX does not
-    // run here, or a model that stopped, greys the switch with the reason; without the file there is nothing to show.
+    // DLSS 5 (vk_dlss5.inc): its rows where NVIDIA's model file is beside the game and DLSS runs. A file NGX does not
+    // run here, or a model that stopped, greys the switch with the reason. An RTX 40 or 50 card without the file gets
+    // the switch greyed with where the file goes, and a button that opens that folder; other cards see nothing.
     const char *nr_note = vk_dlss5_note();
-    if (dlss_runs && (vk_dlss5_offered() || nr_note)) {
-        if (!vk_dlss5_offered()) opt_disable_next_text(nr_note);
+    const bool nr_missing = !vk_dlss5_offered() && !nr_note && vk_dlss5_missing();
+    if (dlss_runs && (vk_dlss5_offered() || nr_note || nr_missing)) {
+        if (!vk_dlss5_offered()) opt_disable_next_text(nr_missing ? menu_text(UI_MENU_DLSS5_NO_FILE) : nr_note);
         opt_toggle("REKARINA_DLSS5", UI_MENU_DLSS5, UI_MENU_DLSS5_DESC);
+        if (nr_missing && opt_button("##dlss5_folder", UI_MENU_DLSS5_FOLDER, UI_MENU_DLSS5_FOLDER_DESC)) {
+            char dir[PLAT_PATH_MAX];
+            int n = plat_exe_path(dir, sizeof dir);
+            char *cut = n ? plat_last_sep(dir) : nullptr;
+            if (cut) *cut = 0, plat_open_folder(dir);
+        }
         if (vk_dlss5_offered() && cfg_bool("REKARINA_DLSS5")) {
             opt_slider("REKARINA_DLSS5_SCALE", UI_MENU_DLSS5_SCALE, 25, 100, UI_MENU_DLSS5_SCALE_DESC, 5, "%.0f %%", nr_note);
             opt_slider("REKARINA_DLSS5_DETAIL", UI_MENU_DLSS5_DETAIL, 0, 300, UI_MENU_DLSS5_DETAIL_DESC, 2, "%.0f %%");
@@ -1594,7 +1632,15 @@ static void tab_screen(float scale) {
         static const char *const pic_res[] = {"720", "800", "900", "1080", "1440", "1800", "2160", "2880", "window"};
         const char *pic_res_names[] = {"720p", "800p", "900p", "1080p", "1440p", "1800p", "2160p (4K)", "2880p (5K)",
                                        menu_text(UI_MENU_GAME_RES_NATIVE)};
-        opt_choice_list("REKARINA_GAME_RES", UI_MENU_GAME_RES, pic_res, pic_res_names, 9, UI_MENU_GAME_RES_DESC);
+        // A picture taller than the window is drawn in full and shrunk to it, which costs a small card its frame rate, and
+        // nothing on the page said so. In handheld mode the game shows three quarters of the picture's height (widescreen.c
+        // wide_picture_is): 1440 there is a screen of 1080 lines exactly.
+        const float win_h = ImGui::GetIO().DisplaySize.y;
+        float pic_h = (float)atoi(cfg_value("REKARINA_GAME_RES"));
+        if (!strcmp(cfg_value("REKARINA_OPERATION_MODE"), "handheld")) pic_h *= 0.75f;
+        const bool larger = win_h > 0 && pic_h > win_h * 1.1f;
+        opt_choice_list("REKARINA_GAME_RES", UI_MENU_GAME_RES, pic_res, pic_res_names, 9, UI_MENU_GAME_RES_DESC, -1,
+                        larger ? menu_text(UI_MENU_GAME_RES_LARGER) : nullptr);
         static const char *const shape[] = {"16:9", "window", "16:10", "21:9", "32:9"};
         const char *shape_names[] = {"16:9", menu_text(UI_MENU_GAME_RES_NATIVE), "16:10", "21:9", "32:9"};
         opt_choice_list("REKARINA_GAME_ASPECT", UI_MENU_GAME_ASPECT, shape, shape_names, 5, UI_MENU_GAME_ASPECT_DESC);
@@ -1603,11 +1649,32 @@ static void tab_screen(float scale) {
 #endif
     }
     row_render_scale();   // OoT: the picture's size is the game resolution row above; the scene scale applies at once
+#ifdef GAME_OOT
+    row_dynamic_scale();
+#endif
     opt_slider("REKARINA_SHARPNESS", UI_MENU_SHARPNESS, 0, 100, UI_MENU_SHARPNESS_DESC, 5, "%.0f %%");
 #ifndef GAME_OOT   // the field of view and the shadow settings are patches of TotK
-    opt_slider("REKARINA_FOV", UI_MENU_FOV, 70, 140, UI_MENU_FOV_DESC, 5, "%.0f %%");
+    opt_slider("REKARINA_FOV", UI_MENU_FOV, 50, 140, UI_MENU_FOV_DESC, 5, "%.0f %%");
 #else   // OoT's field of view: the set fov of recomp/patches-oot-v111.txt, when the generated C has it
-    if (rt_patch_set("fov") >= 0) opt_slider("REKARINA_FOV", UI_MENU_FOV, 70, 140, UI_MENU_FOV_DESC_OOT, 5, "%.0f %%");
+    if (rt_patch_set("fov") >= 0) {
+        opt_slider("REKARINA_FOV", UI_MENU_FOV, 50, 140, UI_MENU_FOV_DESC_OOT, 5, "%.0f %%");
+        // the area the hero is in, by the name the game gives it (resolution.c fov_area_tick)
+        char map[64];
+        static char place[80];
+        int child = 0;
+        opt_toggle("REKARINA_FOV_PER_AREA", UI_MENU_FOV_PER_AREA, UI_MENU_FOV_PER_AREA_DESC);
+        const bool areas = atoi(cfg_value("REKARINA_FOV_PER_AREA")) != 0;
+        if (areas && oot_place_current(map, sizeof map, &child)) {
+            if (!oot_place_name(map, place, sizeof place)) place[0] = 0;
+            opt_slider("REKARINA_FOV_HERE", UI_MENU_FOV_HERE, 50, 140, UI_MENU_FOV_HERE_DESC, 5, "%.0f %%", *place ? place : nullptr,
+                       "REKARINA_FOV");
+        }
+        if (const int n = areas ? res_fov_areas_count() : 0) {
+            static char count[12];
+            snprintf(count, sizeof count, "%d", n);
+            if (opt_button("##fov_areas_reset", UI_MENU_FOV_RESET, UI_MENU_FOV_RESET_DESC, count)) res_fov_areas_reset();
+        }
+    }
 #endif
     opt_group(UI_MENU_GROUP_DETAIL);
 #ifdef GAME_OOT
@@ -1616,12 +1683,21 @@ static void tab_screen(float scale) {
                                         UI_MENU_TEX_QUALITY_QUARTER};
         opt_choice("REKARINA_TEX_QUALITY", UI_MENU_TEX_QUALITY, texq, 4, UI_MENU_TEX_QUALITY_DESC);
     }
-    if (rt_patch_set("sunfit") >= 0) row_sun_shadow();
-    {   // the short grass blades' reach, read at start (gfx_shader.c grass_reach)
-        static const char *const vals[] = {"1", "2", "3", "4"};
-        const char *names[] = {menu_text(UI_MENU_GRASS_DISTANCE_GAME), "2x", "3x", "4x"};
-        opt_choice_list("REKARINA_GRASS_DISTANCE", UI_MENU_GRASS_DISTANCE, vals, names, 4, UI_MENU_GRASS_DISTANCE_DESC);
+    if (rt_patch_set("sunfit") >= 0) {
+        row_sun_shadow();
+        opt_toggle("REKARINA_SUN_STEADY_FAR", UI_MENU_SUN_STEADY_FAR, UI_MENU_SUN_STEADY_FAR_DESC);
     }
+    if (rt_patch_set("grassreach") >= 0) {   // the short grass blades' reach (oot_grass.c)
+        static const char *const vals[] = {"0.5", "1", "2", "3", "4"};
+        const char *names[] = {"0.5x", menu_text(UI_MENU_GRASS_DISTANCE_GAME), "2x", "3x", "4x"};
+        opt_choice_list("REKARINA_GRASS_DISTANCE", UI_MENU_GRASS_DISTANCE, vals, names, 5, UI_MENU_GRASS_DISTANCE_DESC);
+    }
+    if (rt_patch_set("treereach") >= 0) {   // oot_options.c
+        static const char *const vals[] = {"0.6", "0.8", "1", "1.25", "1.5"};
+        const char *names[] = {"0.6x", "0.8x", menu_text(UI_MENU_GRASS_DISTANCE_GAME), "1.25x", "1.5x"};
+        opt_choice_list("REKARINA_TREE_DISTANCE", UI_MENU_TREES, vals, names, 5, UI_MENU_TREES_DESC);
+    }
+    if (rt_patch_set("dofoff") >= 0) opt_toggle("REKARINA_DEPTH_OF_FIELD", UI_MENU_DOF, UI_MENU_DOF_DESC);   // oot_options.c
 #else
     row_shadow_res();
 #endif
@@ -1724,6 +1800,16 @@ static void tab_game(float scale) {
     opt_group(UI_MENU_GROUP_ON_SCREEN);
     static const UiTextId perf[] = {UI_MENU_PERF_OFF, UI_MENU_PERF_FPS, UI_MENU_PERF_FULL};
     opt_choice("REKARINA_PERF_OVERLAY", UI_MENU_PERF_OVERLAY, perf, 3, UI_MENU_PERF_OVERLAY_DESC);
+#ifdef GAME_OOT
+    if (rt_patch_set("menumouse") >= 0) {   // the game's interface in play, live (oot_hud_hide.c), and its key
+        static const char *const vals[] = {"full", "no_map", "hidden"};
+        const char *names[] = {menu_text(UI_MENU_HUD_FULL), menu_text(UI_MENU_HUD_NO_MAP), menu_text(UI_MENU_HUD_HIDDEN)};
+        opt_choice_list("REKARINA_HUD", UI_MENU_HUD, vals, names, 3, UI_MENU_HUD_DESC);
+        static const char *const keys[] = {"none", "f7", "f6", "f5"};
+        const char *key_names[] = {menu_text(UI_MENU_OFF), "F7", "F6", "F5"};
+        opt_choice_list("REKARINA_HUD_KEY", UI_MENU_HUD_KEY, keys, key_names, 4, UI_MENU_HUD_KEY_DESC);
+    }
+#endif
     {   // our own screenshot key (input.c screenshot_key): a PNG into screenshots/ beside the game
         static const char *const keys[] = {"none", "f12", "f9", "f7", "f6", "f5"};
         const char *names[] = {menu_text(UI_MENU_OFF), "F12", "F9", "F7", "F6", "F5"};
@@ -1745,13 +1831,10 @@ static void tab_game(float scale) {
 
 // The Microphone row (REKARINA_MIC, mic.c): Off, the system's default and the PC's recording devices now; a device the
 // setting names that is not plugged in now stays listed, so the row shows the setting. The game takes a change the
-// next time it starts to listen. The list is asked of the system once a second while the tab is shown.
+// next time it starts to listen. The list follows the system while the tab is shown (mic.c asks it once a second).
 static void row_microphone(void) {
-    static const char *devs[14];
-    static int ndev;
-    static uint64_t asked;
-    uint64_t now_ns = plat_now_ns();
-    if (!asked || now_ns - asked > 1000000000ull) ndev = mic_device_names(devs, 14), asked = now_ns;
+    const char *devs[13];
+    int ndev = mic_device_names(devs, 13);
     const char *values[16], *names[16];
     int k = 0, cur = -1;
     values[k] = "off", names[k++] = menu_text(UI_MENU_OFF);
@@ -1775,6 +1858,8 @@ static void tab_sound(float scale) {
     opt_toggle("REKARINA_BG_PAUSE", UI_MENU_BG_PAUSE, UI_MENU_BG_PAUSE_DESC);
     row_microphone();
 #ifdef GAME_OOT
+    opt_toggle("REKARINA_LOW_HEALTH_ALARM", UI_MENU_PAD_HEALTH, UI_MENU_LOW_HEALTH_ALARM_DESC);
+    opt_toggle("REKARINA_COMPANION_VOICE", UI_MENU_PAD_VOICE, UI_MENU_COMPANION_VOICE_DESC);
     // the controller speaker (pad_speaker.c): a cabled DualSense plays the kinds of sound its rows send there
     opt_group(UI_MENU_GROUP_PAD_SPEAKER);
     opt_toggle("REKARINA_PAD_SPEAKER", UI_MENU_PAD_SPEAKER, UI_MENU_PAD_SPEAKER_DESC);
@@ -1861,6 +1946,10 @@ static void row_dash_key(void) {
     if (!cfg_bool("REKARINA_STICK_DASH")) opt_disable_next(UI_MENU_STICK_DASH);
     opt_choice_list("REKARINA_DASH_KEY", UI_MENU_DASH_KEY, keys, names, sizeof keys / sizeof *keys, UI_MENU_DASH_KEY_DESC,
                     -1, n);
+    // a press of the key turns the dash on and off (input.c dash_apply)
+    if (!cfg_bool("REKARINA_STICK_DASH")) opt_disable_next(UI_MENU_STICK_DASH);
+    else if (!strcasecmp(cur, "none")) opt_disable_next(UI_MENU_DASH_KEY);
+    opt_toggle("REKARINA_DASH_TOGGLE", UI_MENU_DASH_TOGGLE, UI_MENU_DASH_TOGGLE_DESC);
 }
 
 #ifdef GAME_OOT
@@ -1936,7 +2025,19 @@ static float confirm_text(const char *ask, const char *yes, const char *no, bool
 // the game as Quit does and starts it again (gfx_window_request_restart). It waits while the game writes a save, and
 // the game stays when rekarina.ini cannot be written, as the new prompts would not come back. From the Cheats tab
 // (restart_rebuild) Restart also lets the next start rebuild for cheats whose last rebuild failed (cheats_rebuild_allow).
+// In play the new process goes straight back into the newest save (REKARINA_RESUME, read and taken off by romfs.c
+// title_skip_overlay), whatever Skip title screen says: a restart for a setting is not a new session. From the title
+// screen it shows the title screen again.
 static bool restart_rebuild;
+static bool restart_resumes(void) {
+#ifdef GAME_OOT
+    char map[64];
+    int child;
+    return oot_place_current(map, sizeof map, &child) != 0;
+#else
+    return false;
+#endif
+}
 static void restart_confirm(void) {
     g_modal = false;
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
@@ -1946,7 +2047,9 @@ static void restart_confirm(void) {
     g_modal = true;
     bool saving = fs_save_busy() != 0;
     const char *yes = menu_text(UI_MENU_RESTART_YES), *no = menu_text(UI_MENU_RESET_NO);
-    float bw, width = confirm_text(menu_text(UI_MENU_RESTART_CONFIRM), yes, no, true, saving, &bw);
+    bool resumes = restart_resumes();
+    float bw, width = confirm_text(menu_text(resumes ? UI_MENU_RESTART_RESUME_CONFIRM : UI_MENU_RESTART_CONFIRM), yes, no,
+                                   true, saving, &bw);
     ImGui::Spacing();
     opt_center(bw * 2 + ImGui::GetStyle().ItemSpacing.x, width);
     bool close = ImGui::Button(no, ImVec2(bw, 0));
@@ -1955,6 +2058,7 @@ static void restart_confirm(void) {
     ImGui::BeginDisabled(saving);
     if (ImGui::Button(yes, ImVec2(bw, 0)) && cfg_save()) {
         if (restart_rebuild) cheats_rebuild_allow();
+        if (resumes) plat_setenv("REKARINA_RESUME", "1");   // the new process inherits it
         gfx_window_request_restart();
     }
     ImGui::EndDisabled();
@@ -2146,18 +2250,23 @@ static void row_set_or_not(const char *key, UiTextId label, UiTextId desc, const
     opt_choice_list(key, label, vals, names, 2, desc, *cfg_value(key) ? 1 : 0);
 }
 
+// Whether the Vulkan validation layer is installed; true until the answer is there. The loader reads every layer's file
+// for it, 10 ms and more, so a thread of its own asks, once.
+static std::atomic<int> g_validation_layer{-1};   // 1 there, 0 not, -1 not known yet
+static void validation_layer_main(void *) {
+    uint32_t n = 0;
+    int have = 0;
+    vkEnumerateInstanceLayerProperties(&n, nullptr);
+    VkLayerProperties *l = (VkLayerProperties *)calloc(n ? n : 1, sizeof *l);
+    if (l && vkEnumerateInstanceLayerProperties(&n, l) >= 0)
+        for (uint32_t i = 0; i < n && !have; i++) have = !strcmp(l[i].layerName, "VK_LAYER_KHRONOS_validation");
+    free(l);
+    g_validation_layer.store(have);
+}
 static bool validation_layer_present(void) {
-    static int have = -1;
-    if (have < 0) {
-        uint32_t n = 0;
-        vkEnumerateInstanceLayerProperties(&n, nullptr);
-        VkLayerProperties *l = (VkLayerProperties *)calloc(n ? n : 1, sizeof *l);
-        if (l && vkEnumerateInstanceLayerProperties(&n, l) >= 0)
-            for (uint32_t i = 0; i < n && have <= 0; i++) have = !strcmp(l[i].layerName, "VK_LAYER_KHRONOS_validation");
-        free(l);
-        if (have < 0) have = 0;
-    }
-    return have != 0;
+    static bool asked;
+    if (!asked) asked = true, plat_thread_spawn(validation_layer_main, nullptr, "vulkan layers", 256 * 1024);
+    return g_validation_layer.load() != 0;
 }
 
 // Every setting the menu shows back to its default (the environment's keys stay), written to rekarina.ini.
@@ -2295,8 +2404,7 @@ static void tab_advanced(float scale) {
     opt_text(UI_MENU_ADV_WARNING, true);
 
     opt_group(UI_MENU_GROUP_SCHED);
-    static const UiTextId preempt[] = {UI_MENU_PREEMPT_OFF, UI_MENU_PREEMPT_ON, UI_MENU_PREEMPT_INHERIT};   // 0|1|2
-    opt_choice("REKARINA_ASYNC_PREEMPT", UI_MENU_ASYNC_PREEMPT, preempt, 3, UI_MENU_ASYNC_PREEMPT_DESC);
+    // (no row for the virtual cores' preemption any more: the game stands still without it, kernel.c ap_init)
     opt_toggle("REKARINA_REPLAY_ASYNC", UI_MENU_REPLAY_ASYNC, UI_MENU_REPLAY_ASYNC_DESC);
     opt_toggle("REKARINA_TIMER_1MS", UI_MENU_TIMER_1MS, UI_MENU_TIMER_1MS_DESC);
 
@@ -2331,7 +2439,9 @@ static void tab_advanced(float scale) {
 #endif
 
     opt_group(UI_MENU_GROUP_FIXES);
+#ifndef GAME_OOT   // the wait stands at an address of TotK's code (nvn_api_core.c obs_release_read)
     opt_toggle("REKARINA_LOD_GUARD", UI_MENU_LOD_GUARD, UI_MENU_LOD_GUARD_DESC);
+#endif
     opt_toggle("REKARINA_FIX_C0", UI_MENU_FIX_C0, UI_MENU_FIX_C0_DESC);
     opt_toggle("REKARINA_FIX_ZERO", UI_MENU_FIX_ZERO, UI_MENU_FIX_ZERO_DESC);
     opt_toggle("REKARINA_BIND_SKIP", UI_MENU_BIND_SKIP, UI_MENU_BIND_SKIP_DESC);
@@ -2443,25 +2553,28 @@ static int tab_of_name(const char *name) {
     return -1;
 }
 
+#ifndef GAME_OOT
 // A row of another tab: that tab opens with the row under the cursor.
 static void go_to(int tab, const char *key) {
     g_tab_request = tab;
     opt_focus_key(key);
 }
+#endif
 
 // ---- Mods: the mods folder (mods.c) with switches and the load order, then the port's own patches. The folder was
 // read at start; the rows change the order and switches for the next start.
 static void mods_builtin_rows(void) {
     opt_group(UI_MENU_MODS_BUILTIN);
+#ifdef GAME_OOT   // OoT: the real-time step is its only built-in patch with a switch (no 60 fps patch: the limit is on the Game tab)
+    opt_toggle("REKARINA_REALTIME", UI_MENU_REALTIME, UI_MENU_REALTIME_DESC);
+#else
     char fps[64], res[64];
     const char *lim = cfg_value("REKARINA_FPS_LIMIT");
     if (!strcmp(lim, "display")) snprintf(fps, sizeof fps, "%s", menu_text(UI_MENU_FPS_DISPLAY));
+    else if (!strcmp(lim, "none")) snprintf(fps, sizeof fps, "%s", menu_text(UI_MENU_FPS_UNLIMITED));
+    else if (!strcmp(lim, "half")) snprintf(fps, sizeof fps, "%s", menu_text(UI_MENU_FPS_HALF));
     else snprintf(fps, sizeof fps, "%s FPS", lim);
     if (opt_button("##mods_fps60", UI_MENU_MODS_FPS60, UI_MENU_MODS_FPS60_DESC, fps)) go_to(TAB_GAME, "REKARINA_FPS_LIMIT");
-#ifdef GAME_OOT   // OoT: the real-time step is its only built-in patch with a switch
-    (void)res;
-    opt_toggle("REKARINA_REALTIME", UI_MENU_REALTIME, UI_MENU_REALTIME_DESC);
-#else
     int w = 0, h = 0;
     sscanf(cfg_value("REKARINA_OUTPUT_RES"), "%dx%d", &w, &h);
     snprintf(res, sizeof res, "%d × %d", w, h);   // U+00D7, as row_output_res shows it
@@ -2506,6 +2619,9 @@ static void tab_mods(float scale) {
         case MOD_EXEFS_LATER: snprintf(problem, sizeof problem, "%s", menu_text(UI_MENU_MODS_EXEFS_LATER)); break;
         case MOD_EXEFS_UNSUPPORTED:
             snprintf(problem, sizeof problem, menu_text(UI_MENU_MODS_EXEFS_UNSUPPORTED), m->note);
+            break;
+        case MOD_CODELESS_CRASHED:
+            snprintf(problem, sizeof problem, menu_text(UI_MENU_MODS_CODELESS), m->note);
             break;
         case MOD_EXEFS_OTHER: snprintf(problem, sizeof problem, "%s", menu_text(UI_MENU_MODS_EXEFS_OTHER)); break;
         case MOD_BAD_NAME: snprintf(problem, sizeof problem, "%s", menu_text(UI_MENU_MODS_BAD_NAME)); break;
@@ -2906,13 +3022,17 @@ static void layout_menu(const MenuTarget *t, float scale) {
         case TAB_CONTROLS: tab_controls(scale); break;
         case TAB_AMIIBO: tab_amiibo(scale); break;
         case TAB_MENU: tab_menu(scale); break;
-        case TAB_CHEATS:
-            if (tab_cheats(scale)) {
+        case TAB_CHEATS: {
+            int c = tab_cheats(scale);
+            if (c == 1) {
                 restart_rebuild = true;
                 ImGui::OpenPopup("##restart_confirm");
+            } else if (c == 2) {
+                set_open(0);   // a tool's trip (the Tools): the loading and the arrival show
             }
             restart_confirm();
             break;
+        }
         case TAB_ADVANCED: tab_advanced(scale); break;
         }
         const char *row = opt_focus_row();
@@ -3057,9 +3177,10 @@ extern "C" void menu_perf_cycle(void) {
 // is the frame thread's copy and is not touched; a frame that runs after this finds nothing left to write.
 extern "C" void menu_settings_flush(void) {
     int row = opt_save_pending(), f10 = g_perf_save.exchange(0);
+    cfg_save_settle();   // a write on its own thread would end with the process
     if (!row && !f10) return;
     rt_log("menu: the window closes with a changed setting not written yet: written now");
-    opt_save_tick(1);
+    opt_save_tick(2);
     if (f10) cfg_save();   // writes only what is still changed
 }
 
@@ -3130,7 +3251,7 @@ extern "C" int vk_dlaa_available(void);
 extern "C" int vk_dlaa_fsr1(void);
 extern "C" int vk_dlaa_fsr3(void);
 // Fills labels and v (room for 7 rows of 64 bytes) and returns the number of rows.
-static int perf_picture(const MenuTarget *t, const UiTextId **labels_out, char v[7][64]) {
+static int perf_picture(const MenuTarget *t, double own_fps, const UiTextId **labels_out, char v[7][64]) {
     unsigned out[2], scene[2];
     res_sizes(out, scene);
     snprintf(v[0], 64, menu_text(UI_MENU_OV_FMT_SIZE), t->width, t->height);
@@ -3158,9 +3279,8 @@ static int perf_picture(const MenuTarget *t, const UiTextId **labels_out, char v
                            : !strcmp(cfg_value("REKARINA_UPSCALER"), "nearest") ? UI_MENU_OV_SCALE_NEAREST
                                                                               : UI_MENU_OV_SCALE_BILINEAR));
     }
-    double hz = frame_step_limit_hz();
-    snprintf(v[4], 64, "%s", menu_text(UI_MENU_OV_NONE));
-    if (hz > 0) snprintf(v[4], 64, menu_text(UI_MENU_OV_FPS), hz);
+    if (frame_step_limit_hz() > 0) menu_limit_text(v[4], 64, own_fps);
+    else snprintf(v[4], 64, "%s", menu_text(UI_MENU_OV_NONE));
     const char *pm = present_name(gfx_window_present_mode());
     snprintf(v[5], 64, "%s", pm ? pm : menu_text(UI_MENU_OV_NONE));
     static const UiTextId labels[7] = {UI_MENU_OV_WINDOW, UI_MENU_OV_OUTPUT, UI_MENU_OV_SCENE,
@@ -3201,8 +3321,10 @@ static void perf_full_draw(const MenuTarget *t, float scale) {
     char fps[16], low[2][48], frame[2][64];
     // With frame generation the large number is what the display gets, marked FG, and the frames the game renders
     // stand beside it with the factor between the two.
+    // A multiplier of 1 is no generation: DLSS's swapchain stays after the menu turns generation off and counts each
+    // present as one shown frame, so the mark and "x 1" stayed on (the owner's screenshot, 2026-12-18).
     const double shown = gfx_output_fps();
-    const bool generated = shown > 0 && s.fps > 0;
+    const bool generated = shown > 0 && s.fps > 0 && floor(shown / s.fps + 0.5) >= 2;
     char rendered[48] = "";
     fmt(fps, sizeof fps, UI_MENU_OV_FMT_FPS, generated ? (float)shown : s.fps);
     if (generated) snprintf(rendered, sizeof rendered, "%.0f FPS × %.0f", s.fps, floor(shown / s.fps + 0.5));
@@ -3249,7 +3371,7 @@ static void perf_full_draw(const MenuTarget *t, float scale) {
         fmt(row_value[i], 64, i == TIMES - 1 ? UI_MENU_OV_PER_FRAME : UI_MENU_OV_FMT_MS, times[i]);
     }
     const UiTextId *pic_labels;
-    int pics = perf_picture(t, &pic_labels, row_value + TIMES);
+    int pics = perf_picture(t, s.fps, &pic_labels, row_value + TIMES);
     for (int i = 0; i < pics; i++) row_label[TIMES + i] = menu_text(pic_labels[i]);
     int rows = TIMES + pics;
     char foot[192], game[16], power[32] = "";
@@ -3411,6 +3533,38 @@ static void vram_notice_draw(const MenuTarget *t, float scale) {
     dl->AddText(ImVec2(p.x + (w - b.x) / 2, p.y + pad + a.y + 4 * scale), IM_COL32(232, 219, 189, 255), line[1]);
 }
 
+// The notice while the game's saves cannot be kept (fs_host.c fs_save_write_refused: the save folder refused a test
+// file at start, or a Commit failed): the video memory notice's plate, below it when both show, for SAVE_NOTICE_S
+// seconds each time a refusal is counted (every save that fails), whatever the overlay setting. Windows only: the
+// texts name Windows' folder protection, the cause there (fs_host.c commit_run).
+enum { SAVE_NOTICE_S = 30 };
+static uint64_t g_save_since;   // plat_now_ns when the latest refusal was seen
+static int g_save_seen;         // fs_save_write_refused at that moment
+
+static bool save_notice_active(void) {
+#ifdef _WIN32
+    int n = fs_save_write_refused();
+    if (!n) return g_save_seen = 0, false;
+    uint64_t now = plat_now_ns();
+    if (n != g_save_seen) g_save_seen = n, g_save_since = now;
+    return now - g_save_since < SAVE_NOTICE_S * 1000000000ull;
+#else
+    return false;
+#endif
+}
+
+static void save_notice_draw(const MenuTarget *t, float scale) {
+    const char *l0 = menu_text(UI_SAVE_REFUSED), *l1 = menu_text(UI_SAVE_REFUSED_HINT);
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    ImVec2 a = ImGui::CalcTextSize(l0), b = ImGui::CalcTextSize(l1);
+    float pad = 10 * scale, w = (a.x > b.x ? a.x : b.x) + pad * 2, h = a.y + b.y + pad * 2 + 4 * scale;
+    ImVec2 p(((float)t->width - w) / 2, 14 * scale + (g_vram_short ? h + 10 * scale : 0));
+    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), IM_COL32(14, 20, 15, 230), 10 * scale);
+    dl->AddRect(p, ImVec2(p.x + w, p.y + h), IM_COL32(238, 164, 58, 200), 10 * scale, 0, 1.5f * scale);
+    dl->AddText(ImVec2(p.x + (w - a.x) / 2, p.y + pad), IM_COL32(238, 164, 58, 255), l0);
+    dl->AddText(ImVec2(p.x + (w - b.x) / 2, p.y + pad + a.y + 4 * scale), IM_COL32(232, 219, 189, 255), l1);
+}
+
 // The update notice (update_note.c): two lines on a plate at the top left for the first seconds after the check found a
 // newer release, whatever the overlay setting; the menu's title line keeps saying so afterwards.
 enum { UPDATE_NOTICE_NS_S = 12 };
@@ -3518,13 +3672,25 @@ static int prep_frame(const MenuTarget *t) {
     return ImGui::GetDrawData()->TotalVtxCount > 0;
 }
 
+// A frame the menu's own code held for 8 ms or more, with the page it was on: the game stands still behind the menu, but
+// its picture and the pointer do not. At most 40 lines a session.
+static void slow_frame(uint64_t ns, bool open) {
+    static const char *const names[TAB_COUNT] = {"Screen", "Game", "Sound", "Controls", "Amiibo", "Menu", "Advanced", "Mods",
+                                                 "Cheats", "Achievements"};
+    static int said;
+    if (ns < 8000000 || said >= 40) return;
+    said++;
+    rt_log("menu: a frame of the menu took %.1f ms on the processor (%s page%s)", ns / 1e6, names[g_tab],
+           open ? "" : ", menu closed: a notice or the overlay");
+}
+
 extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const char **shot) {
     *shot = NULL;
     if (prep_screen_active()) return prep_frame(t);
     cheats_frame(frame);   // the data cheats and the buttons of the cheats that need them held
     if (!g_test.parsed) test_parse();
     if (g_test.next_set < g_test.n_sets && frame >= g_test.sets[g_test.next_set].frame) test_apply_sets(frame);
-    if (g_perf_save.exchange(0)) cfg_save();
+    if (g_perf_save.exchange(0)) cfg_save_soon();
     script_frame(frame, t, shot);
     perf_tick(plat_now_ns(), t);
     amiibo_tick();
@@ -3550,7 +3716,8 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
             g_tab_request = kTabs[0];
             set_open(1);
             open = true;
-        } else if (!g_perf_mode && !g_vram_short && !update_notice_active() && !report_notice_active() && !g_script.active &&
+        } else if (!g_perf_mode && !g_vram_short && !update_notice_active() && !report_notice_active() && !save_notice_active() &&
+                   !g_script.active &&
                    !ach_toast_waiting() && !atlas_now) {
             pic_sampling(t, false);
             return 0;
@@ -3640,12 +3807,15 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
     pic_sampling(t, open);
     perf_draw(t, scale);
     if (g_vram_short) vram_notice_draw(t, scale);
+    if (save_notice_active()) save_notice_draw(t, scale);
     if (update_notice_active()) update_notice_draw(scale);
     if (report_notice_active() && !open) report_notice_draw(scale);
     ach_toast_frame(t, scale, open);   // an achievement's toast (ui/achievements_page.cpp)
     ImGui::Render();
     if (open) g_save_pending = opt_save_tick(0);
-    g_cost_ns += plat_now_ns() - t0;
+    uint64_t cost = plat_now_ns() - t0;
+    g_cost_ns += cost;
+    slow_frame(cost, open);
     if (g_test.page >= 0 && frame >= g_test.opened + g_test.per_page * (uint64_t)(g_test.page + 1)) {
         static char path[512];   // this frame's image goes to a file; then the next tab, or the menu closes
         const char *dir = cfg_get("REKARINA_MENU_TEST_DIR");

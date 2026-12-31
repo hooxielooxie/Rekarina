@@ -26,6 +26,7 @@ recomplauncher.json and the folders below, nothing else.
     recomp/, tools/, installer/, THIRD_PARTY_NOTICES.md, LICENSE, VERSION
     recomplauncher.json     the repository's, for RecompLauncher: at the top of the zip and at the AppImage's root, where
                             it reads it (its docs/DEVELOPERS.md), and at the top of the tarball's one folder
+    data/pgo-oot-rt.profdata   the runtime's own profile, from a later training (tools/build_game.py runtime_profile)
     data/pgo-oot.profdata   the execution profile the exe is compiled with (build/pgo; counts per lifted function, no
                             game bytes), when there is one
 
@@ -219,6 +220,9 @@ def linux_release(base, out, appimage=None, renhdrum=None):
     if pgo.is_file():
         (out / 'data').mkdir(exist_ok=True)
         shutil.copy2(pgo, out / 'data' / pgo.name)
+        own = pgo.with_name(pgo.stem + '-rt.profdata')   # the runtime's own (tools/build_game.py runtime_profile)
+        if own.is_file():
+            shutil.copy2(own, out / 'data' / own.name)
     (out / 'AppRun').write_text(APPRUN, encoding='utf-8')
     (out / 'AppRun').chmod(0o755)
     (out / 'rekarina.desktop').write_text(DESKTOP, encoding='utf-8')
@@ -519,6 +523,9 @@ def main():
         profile_check(pgo)
         (out / 'data').mkdir(exist_ok=True)
         shutil.copy2(pgo, out / 'data' / pgo.name)
+        own = pgo.with_name(pgo.stem + '-rt.profdata')   # the runtime's own (tools/build_game.py runtime_profile)
+        if own.is_file():
+            shutil.copy2(own, out / 'data' / own.name)
 
     # the launcher, with the folder's own compiler
     llvm = out / 'llvm' / 'bin'

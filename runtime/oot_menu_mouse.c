@@ -148,6 +148,16 @@ static int boxes_of(uint64_t screen, uint64_t *btn, Box *box) {
     return n;
 }
 
+// A place in the picture (fractions of it, y down) in the layout's units (3840 x 2160, the origin at the middle, y up).
+// On a picture of another shape than 16:9 the interface is squeezed into the middle 16:9 by its projection
+// (widescreen.c), so the buttons' boxes stand in the layout as at 16:9 and the place is taken out of the squeeze: at 21:9
+// a pointer over a button halfway to the side was read a quarter short of it before.
+static void to_layout(float px, float py, float *x, float *y) {
+    float sx, sy;
+    wide_ui_squeeze(&sx, &sy);
+    *x = (px - 0.5f) * 3840.0f / sx, *y = (0.5f - py) * 2160.0f / sy;
+}
+
 // The button under (x, y), the smallest box that holds it (a slot inside a panel); 0 none.
 static uint64_t hit_test(uint64_t screen, float x, float y) {
     uint64_t btn[MAX_BUTTONS];
@@ -225,6 +235,15 @@ static volatile int32_t g_active;               // oot_menu_mouse_poll: the poin
 static volatile int32_t g_wheel;                // wheel notches the poll took for the menu, not yet used
 static volatile uint64_t g_pause_ns;            // plat_now_ns of the pause screen's last update with a focused button
 static volatile uint64_t g_tabs_ns;             // plat_now_ns of the tabbed menu's last update taking pad input
+static volatile uint64_t g_any_ns;              // plat_now_ns of any screen's last update
+static volatile uint64_t g_choice_ns;           // plat_now_ns of the item choice's last update taking pad input
+
+// Whether the item choice is open now: the mouse steps it then, and turns the camera otherwise (input.c selector_of). Without
+// the site (REKARINA_MENU_MOUSE_PATCH=0) no screen is ever seen and the held button has to do.
+int oot_item_choice_open(void) {
+    if (!__atomic_load_n(&g_any_ns, __ATOMIC_RELAXED)) return 1;
+    return plat_now_ns() - __atomic_load_n(&g_choice_ns, __ATOMIC_RELAXED) < 100000000ull;
+}
 
 // vk_texture.c (the eviction sweeps): 1 while the pause screen is shown (updated in the last quarter second with a
 // focused button: the test the front screen takes, so a pause screen object that is only kept is not counted).
@@ -282,6 +301,7 @@ static void tap(int button, uint64_t delay_ms, uint64_t hold_ms) {
 // DEBUG-MENUMOUSESIM: REKARINA_MENU_MOUSE_SIM=<ms>:<x>,<y>[:L|R|W<n>];... the pointer from a list instead of the mouse,
 // in the layout's units, from the first update of a front screen on (ms after it), with the menu taken as the mouse's
 // whatever the window and the last device are: a test of the hover, the clicks and the wheel without the real mouse.
+// REKARINA_MENU_MOUSE_SIM_PICTURE=1: the list's places are over the whole picture taken as 3840 x 2160, as a pointer's.
 static struct { uint64_t ms; float x, y; char act; int wheel; } sim[32];
 static int nsim = -1, sim_next;
 static uint64_t sim_t0;
@@ -310,15 +330,29 @@ static int sim_on(void) {
     return nsim > 0;
 }
 
+void oot_hud_screen(uint64_t screen);   // oot_hud_hide.c
+
 // ---- the site: a menu screen's update
 static void menu_update(Cpu *c) {
     uint64_t screen = c->x[0], now = plat_now_ns();
     if (!screen || (screen & 7) || screen >= RT_ADDRESS_LIMIT) return;
+    oot_hud_screen(screen);   // the interface hidden in play (REKARINA_HUD)
     plat_mutex_lock(&seen_lock);
     Seen *me = seen_of(screen, now);
     me->seen = now;
     me->input = rd64(rd64(screen + 32) + 96) != 0;
+    __atomic_store_n(&g_any_ns, now, __ATOMIC_RELAXED);
     if (me->vt == TABS_VTABLE && me->input) __atomic_store_n(&g_tabs_ns, now, __ATOMIC_RELAXED);
+    if (me->vt == ITEM_CHOICE_VTABLE && me->input) {   // (its item in the frame is no button with a hit box: has_focus is 0)
+        uint64_t last = __atomic_load_n(&g_choice_ns, __ATOMIC_RELAXED);
+        static uint64_t from;
+        if (now - last >= 100000000ull) {
+            if (log_on()) rt_log("menu mouse: the item choice opens%s", last ? "" : " for the first time");
+            if (log_on() && last) rt_log("menu mouse: (it was last open for %.0f ms, until %.0f ms ago)", (last - from) / 1e6, (now - last) / 1e6);
+            from = now;
+        }
+        __atomic_store_n(&g_choice_ns, now, __ATOMIC_RELAXED);
+    }
     if (me->n++ % 6 == 0) {
         int had = me->focus;
         me->focus = me->vt != ITEM_CHOICE_VTABLE && me->vt != SONG_LIST_VTABLE && rd64(rd64(screen + 32) + 96) &&
@@ -381,13 +415,14 @@ static void menu_update(Cpu *c) {
             sim_next++;
         }
         x = sx, y = sy, px = x / 3840.0f + 0.5f, py = 0.5f - y / 2160.0f;
+        if (cfg_env("REKARINA_MENU_MOUSE_SIM_PICTURE")) to_layout(px, py, &x, &y);   // the list's places are the picture's
     } else {
         if (!active || !ikb_pointer(&nx, &ny) || !gfx_picture_rect(rect) || rect[2] <= 0 || rect[3] <= 0) {
             was_active = 0;
             return;
         }
         px = (nx - rect[0]) / rect[2], py = (ny - rect[1]) / rect[3];
-        x = (px - 0.5f) * 3840.0f, y = (0.5f - py) * 2160.0f;
+        to_layout(px, py, &x, &y);
     }
     int moved = was_active && (fabsf(x - last_x) > 2 || fabsf(y - last_y) > 2);
     if (!was_active) asked = 0;   // the pointer has just come: no hover until it moves
@@ -444,7 +479,8 @@ int oot_menu_mouse_poll(uint64_t *buttons) {
              now - __atomic_load_n(&g_front_ns, __ATOMIC_RELAXED) < 100000000ull &&
              ((ikb_foreground() && input_kbm_last()) || sim_on());
     __atomic_store_n(&g_active, on, __ATOMIC_RELAXED);
-    if (on && wheel) __atomic_add_fetch(&g_wheel, wheel, __ATOMIC_RELAXED);
+    if (wheel && input_direct_mouse_selector() >= 1) input_wheel_spare(wheel);   // the carousel's or a quick list's steps (input.c)
+    else if (on && wheel) __atomic_add_fetch(&g_wheel, wheel, __ATOMIC_RELAXED);
     plat_mutex_lock(&tap_lock);
     for (int i = 0; i < ntaps;) {
         if (now >= taps[i].from && now < taps[i].to && on) *buttons |= taps[i].bit;
@@ -488,4 +524,5 @@ int oot_menu_mouse_poll(uint64_t *buttons) {
 int oot_pause_shown(void) { return -1; }
 int oot_pause_age_ms(void) { return -1; }
 int oot_pause_turn_ms(void) { return -1; }
+int oot_item_choice_open(void) { return 1; }
 #endif

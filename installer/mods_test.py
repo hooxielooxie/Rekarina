@@ -304,6 +304,37 @@ class Page(Sandbox):
         app.panel_escape(None)
         self.assertEqual(app.screen, 'home')
 
+    def test_a_mod_goes_to_the_ends_and_past_the_hidden_ones(self):
+        app = self.app
+        for i in range(9):
+            self.mod(f'mod {i}')
+        app.refresh_home()
+        app.open_mods()
+        order = lambda: ''.join(m.name[-1] for m in mods.scan(self.dest))   # noqa: E731
+        app.step_mod(4)
+        app.move_mod(-10**6)
+        self.assertEqual((order(), app.mod_sel, app.mod_at), ('401235678', 'mod 4', 0))
+        self.assertFalse(app.mods_top.enabled)
+        app.move_mod(10**6)
+        self.assertEqual((order(), app.mod_at, app.mods_bottom.enabled), ('012356784', 8, False))
+        self.assertTrue(app.mods_filter.shown)
+        app.toggle_mod()   # 4 off; no mod is off yet when the page opens, so that choice would have been passed over
+        app.step_mod(-10**6)
+        app.step_mod(2)
+        app.toggle_mod()   # 2 off
+        app.next_mod_show()
+        self.assertEqual((app.mod_show, self.shown()), ('on', ['mod 0', 'mod 1', 'mod 3', 'mod 5', 'mod 6', 'mod 7', 'mod 8']))
+        self.assertEqual(app.stage.itemcget(app.mods_count, 'text'), 'Mods: 9  \u00b7  on: 7')
+        app.next_mod_show()
+        self.assertEqual((app.mod_show, self.shown()), ('off', ['mod 2', 'mod 4']))
+        app.step_mod(-10**6)
+        app.move_mod(1)   # past the next mod shown, over the seven between them
+        self.assertEqual((order(), app.mod_sel), ('013567842', 'mod 2'))
+        app.toggle_mod()   # on again: it leaves the rows shown, and the cursor takes the one in its place
+        self.assertEqual((self.shown(), app.mod_sel), (['mod 4'], 'mod 4'))
+        app.toggle_mod()   # nothing is off any more: the page shows all
+        self.assertEqual((app.mod_show, len(app.mod_seen)), ('all', 9))
+
     def test_a_long_list_follows_the_cursor(self):
         app = self.app
         for i in range(10):

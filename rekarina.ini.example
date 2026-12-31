@@ -4,9 +4,9 @@
 # '#' and ';' start a comment; [sections] only group lines.
 
 [frame rate]
-# Frame rate limit: 30, 40, 45, 60, 90, 120, 144, any whole rate from 30 to 240, or display (the refresh rate of the
-# window's monitor, at most 240). A higher rate gives 240: above it the game's physics runs out of memory. Above 60
-# is experimental and needs realtime = 1. Changes while the game runs take effect at once.
+# Frame rate limit: 30, 40, 45, 60, 90, 120, 144, any whole rate from 30 up, none (no limit), display (the refresh
+# rate of the window's monitor) or half (half of that). Above 60 it needs realtime = 1; above the monitor's rate also
+# vk_present = mailbox or immediate, as fifo waits for the monitor. Changes while the game runs take effect at once.
 # With mailbox or fifo presentation (vk_present, the default) a frame reaches the screen at a vertical blank, so a limit
 # that does not divide the monitor's refresh rate keeps each frame on screen for a different number of refreshes. On a
 # 320 Hz monitor 80, 64, 40 and 32 divide it and 90 does not: 90 fps alternates 3 and 4 refreshes per frame, which reads
@@ -90,15 +90,15 @@
 # memory = auto
 # A new texture created over a live texture's memory starts with that content instead of empty.
 # tex_alias = 1
+# Percent of the video memory above which textures the game let go of are dropped (0 to 100; 0 keeps them; they are read
+# again when used). The default is 90 under Windows and 75 under Linux.
+# tex_vram_pressure = 90
 # Host zstd decoder in place of the game's (0 = the game's), and a check that decodes every call both ways and logs
 # the differences (1 = on; slow).
 # zstd_native = 1
 # zstd_check = 0
 
 # Render fixes.
-# Wait for the game to finish rewriting level-of-detail data before the GPU reads it: stops objects flashing in the
-# wrong place and a flat far field for a frame.
-# lod_guard = 1
 # Fill the driver-reserved constant bank c0 (storage sizes, dispatch size, point size, base instance) instead of zeros.
 # fix_c0 = 1
 # New GPU memory pools start zero-filled, as Switch memory does.
@@ -114,19 +114,19 @@
 # push_skip = 1
 # Submit GPU work in parts every N draws between passes so the GPU starts earlier (0 to 1000; 0 = off), each part at
 # least split_us microseconds long (0 to 20000).
-# split_draws = 64
-# split_us = 1000
+# split_draws = 16
+# split_us = 150
 # Threads that record a frame's draws for the GPU, the frame's own thread among them (1 to 12; 1 = that thread alone;
-# 0 = chosen by the processor in OoT: 6 with twelve logical processors or more, 4 with eight, 3 with six,
-# else 1; 1 in other games). The long runs of draws of a frame are cut into chunks that these threads record side by
+# 0 = chosen by the processor in OoT: 6 with 24 logical processors or more, 4 with twelve or more, 3 with six or more,
+# 2 with four or five, else 1; 1 in other games). The long runs of draws of a frame are cut into chunks that these threads record side by
 # side: the forest went from 76 to 96 fps with six.
 # replay_threads = 0
 
 # Vulkan.
 # Vulkan validation layer: checks every call and slows the game down a lot. Needs the layer installed (Vulkan SDK).
 # vk_validation = 0
-# A thread of its own makes the Vulkan calls of each frame, 0 or 1. Default: off (with it, two-minute runs in Castle
-# Town Market lost the device now and then, and frame times were less even).
+# A thread of its own makes the Vulkan calls of each frame, 0 or 1. Default: off (with it, two-minute runs in the
+# Market lost the device now and then, and frame times were less even).
 # vk_recorder = 0
 # Dynamic vertex input, 0 or 1. Default: on, except on Intel's older integrated GPU drivers (Vulkan 1.3.215 and older).
 # vk_dyn_vertex = 1
@@ -155,6 +155,9 @@
 # Performance overlay in the top right corner: off, fps, or full (frame rate, mean and longest frame time). F10
 # cycles the modes in game, as do both stick clicks (L3 + R3) on a controller.
 # perf_overlay = off
+# OoT: the game's interface while you play: full, no_map (without the minimap) or hidden (without the hearts, the magic,
+# the items, the button prompts and the minimap; menus and talk stay). hud_key ([input]) flips it in play. At once.
+# hud = full
 # The notice at the top of the picture when the game needs more video memory than the card has free (the log
 # notes it either way): 1 shows it, 0 (default) does not.
 # vram_notice = 0
@@ -172,9 +175,25 @@
 # gets the camera's view but a 16:9 HUD, stretched over the picture, unless you build its layout with
 # tools/make_romfs_patches.py --aspect WxH. Read at start.
 # output_res = 1920x1080
-# 3D render scale: the scene's size relative to the game resolution, game (5/6, the game's own 1600x900 at 1080p) or
-# a percentage (25 to 400, at most 4096 pixels a side); above 100 supersamples the scene (anti-aliasing). Read at start.
-# render_scale = game
+# OoT: the height of the picture the game draws: 720, 800, 900, 1080, 1440, 1800, 2160, 2880 or window (the window's own
+# height at the start). Its width follows game_aspect. Takes the place of output_res there. A lower height than the one
+# the game started with applies at once, a higher one at the next start.
+# game_res = 1440
+# OoT: the picture's shape: 16:9, window (the shape of the window at the start), 16:10, 21:9 or 32:9. Read at start.
+# game_aspect = 16:9
+# OoT, a picture that is not 16:9: 1 puts the hearts, the items and the minimap at the picture's edges, 0 leaves them in
+# its middle 16:9. Read at start.
+# hud_edges = 1
+# OoT, 3D render scale: the scene's size as a percentage of the picture, 25 to 100. Lower is faster and a little softer: 80
+# draws a third fewer pixels. With DLSS or FSR 3.1 on, their quality mode sets it instead. Applies at once.
+# TotK: game (5/6, the game's own 1600x900 at 1080p) or a percentage of the game resolution, 25 to 400 and at most 4096 pixels
+# a side; above 100 supersamples the scene (anti-aliasing). Read at start.
+# render_scale = 100
+# Dynamic resolution (OoT): a percentage of the picture, 25 to 95, or off. While the graphics card misses the frame limit
+# the 3D scene gets smaller, in steps of 5 down to this share, and grows back to render_scale when there is time again.
+# On a Linux handheld at its power limit it also does so while the processor is late, whose clocks rise with what the
+# graphics save. Works with AMD FSR 1 or without an upscaler (DLSS and FSR 3.1 set the scene's size by their mode). Applies at once.
+# dynamic_scale = off
 # Scaling to the window when it is larger than the game resolution: fsr (AMD FSR 1), bilinear or nearest (nearest
 # neighbour, sharp when the window is a whole multiple of the picture: 720 on 1440, 1080 on 2160), and FSR's sharpening
 # from 0 (off) to 100. Changes while the game runs take effect at once.
@@ -200,12 +219,18 @@
 # window is no longer stretched as it used to be; stretch fills the window. Changes while the game runs take effect at
 # once.
 # aspect = fit
-# Field of view, in percent of the game's own: 70 to 140, 100 (the default) leaves the camera as it is. Higher shows
+# Field of view, in percent of the game's own: 50 to 140, 100 (the default) leaves the camera as it is. Higher shows
 # more of the world around the hero. OoT, and TotK at game version 1.4.3. Changes while the game runs take effect at once.
 # fov = 100
+# A field of view of its own for single areas of OoT: fov_per_area = 1 has them on (the menu's switch "Field of view per
+# area"). fov_areas holds them, "<area>=<percent>" with spaces between, the area by the game's own name for its map; the
+# menu's row "Field of view here" writes it for the area the hero is in. fov counts everywhere else.
+# fov_per_area = 0
+# fov_areas =
 # Anisotropic filtering of surface textures: game (the level the game asks for, as on the Switch) or 2, 4, 8, 16. Keeps
 # ground, roads and walls seen at a shallow angle sharp into the distance. Only filtered, mipmapped textures that tile
-# are raised; shadow maps, data maps and screen-sized buffers keep the game's setting. Read at start.
+# are raised; shadow maps, data maps and screen-sized buffers keep the game's setting.
+# Changes while the game runs take effect at once.
 # aniso = game
 # Colour adjustment of the picture, HUD included, before it is scaled to the window: brightness (-30 to 30, added in %),
 # contrast and saturation (70 to 150 and 50 to 200 %), gamma (0.8 to 1.2, below 1 brightens dark tones). At 0, 100,
@@ -231,14 +256,26 @@
 # or 3072. Larger draws those shadows finer and calmer while the camera moves; at 3072 the nearest cascade also stays
 # put in the world while the camera turns and the hero walks. Changes while the game runs take effect at once.
 # sun_shadow = auto
-# OoT: how far around the hero the short grass blades are drawn, times the game's own 22 m (1, 2, 3 or 4); they also
-# fade out that much farther away. Read at start.
+# OoT: how far around the hero the short grass blades are drawn, times the game's own 22 m (0.5, 1, 2, 3 or 4); they also
+# fade out that much farther away. Changes at once.
 # grass_distance = 1
+# OoT: 1 keeps the game's depth of field (the soft far scenery while you play, the blur behind conversations and
+# cutscenes), 0 leaves it out and the whole picture stays sharp. At once.
+# depth_of_field = 1
+# OoT: how far trees, bushes and the shadows of small trees keep their full models, as a multiple of the game's own
+# distance: 0.6, 0.8, 1, 1.25, 1.5. At once.
+# tree_distance = 1
 # OoT: the size of the far shadow map of the towns (buildings, terrain and trunks; the game's is 12288 a side, 288 MiB of
 # video memory): auto (6144 on cards with under 7 GiB of their own video memory and on an integrated GPU, the game's on
 # the others), game, 6144 (72 MiB) or 4096 (32 MiB). Smaller draws those shadows a little softer. Taken when a map is
 # set up, so a change reaches the next map.
 # far_shadow = auto
+# OoT: 1 keeps the far shadows still while the camera moves, with softer edges; 0 is the game's sharper ones, which
+# crawl a little. Changes while the game runs take effect at once.
+# sun_steady_far = 0
+# OoT: the size large textures are loaded at: auto (by the video memory other programs leave free at the start), full,
+# half or quarter. Half and quarter take 1.5 to 2 GB less video memory and look softer from close by. At once.
+# tex_quality = auto
 
 # Shadow map resolution: the game's sun cascades are 960x960 (and its static shadow maps 1440 and 720) whatever the game
 # resolution; 2 to 4 draws them that many times larger on each side, for sharper shadows. 1 = the game's. The game's
@@ -260,12 +297,27 @@
 # NVIDIA DLSS / DLAA for the 3D scene, on NVIDIA RTX GPUs with the DLSS model from NVIDIA's DLSS SDK next to the
 # executable (Windows: nvngx_dlss.dll next to rekarina.exe; Linux: libnvidia-ngx-dlss.so.<version> next to totk, with the
 # NVIDIA driver's libnvidia-ngx.so.1 installed); elsewhere the setting does nothing. The HUD is drawn after it and is not touched.
-# Read at start.
+# OoT takes a change while it runs, TotK at the next start.
 # dlaa = 0
 # Frame generation (OoT): off, dlss (NVIDIA DLSS Frame Generation, RTX 40 and 50 cards) or fsr3 (AMD FSR 3.1 frame
 # generation, any card). Either takes DLSS / DLAA's depth and motion vectors and turns dlaa on for itself; dlss where
-# DLSS Frame Generation cannot run (an RTX 20 or 30 card, an older driver) runs AMD's in its place. Read at start.
+# DLSS Frame Generation cannot run (an RTX 20 or 30 card, an older driver) runs AMD's in its place. Changes while the game runs
+# take effect at once.
 # framegen = off
+# DLSS Frame Generation: the pictures shown for each one the game draws, 2 to 6 (3 and more on RTX 50 cards). At once.
+# framegen_mult = 2
+# OoT: the upscaler dlaa = 1 runs: dlss (NVIDIA RTX cards), fsr3 (AMD FSR 3.1 or 4, any card) or fsr1 (AMD FSR 1, which
+# keeps no earlier frames). Unset: dlss on an RTX card, else fsr3. Changes while the game runs take effect at once.
+# taa =
+# OoT: which FSR runs with taa = fsr3: auto (4 where the card has it, else 3.1), 4 or 3. At once.
+# fsr_version = auto
+# OoT: edge smoothing without an upscaler: off, fxaa or smaa (finer, costs a little more). At once.
+# edge_aa = off
+# NVIDIA Reflex, which starts each frame later so a press shows sooner: 0 off, 1 on, 2 on with boost (the card's clock
+# is kept high). At once.
+# reflex = 0
+# AMD Anti-Lag 2, the same on Radeon cards that have it. At once.
+# antilag = 0
 # What DLSS works from: dlaa (the 3D scene at full size), quality, balanced, performance or ultra_performance (the
 # scene at 67, 58, 50 or 33 % of the output, scaled up by DLSS; these replace render_scale and sharpen texture filtering
 # to match). They apply only with dlaa = 1 and the DLSS model next to the executable; otherwise the scene follows
@@ -391,6 +443,14 @@
 # 1: no sound while another window is in front (after Alt+Tab, say); it comes back with the game window. Changes while
 # the game runs.
 # bg_mute = 0
+# OoT: 0 leaves out the alarm that repeats while the hero has few hearts left (the picture still shows it), and the
+# companion's calls ("hey!", "listen!"; the messages and prompts stay). Changes while the game runs take effect at once.
+# low_health_alarm = 1
+# companion_voice = 1
+# OoT: the microphone the game hears while it listens for a hummed song: default (the system's), off, or a device's name.
+# mic = default
+# OoT: 1: the whole game stops while another window is in front and goes on when it is back. At once.
+# bg_pause = 0
 # The controller speaker: a DualSense on a USB cable (Vibration on auto) plays some kinds of the game's sounds on its own
 # speaker. 0 keeps every sound on the TV. Each kind: off (the TV), pad (the controller alone) or both. Volume in percent
 # (0 to 200; 100 is twice the game's level); pad_speaker_gain is the speaker's preamp (0 to 7). All change at once.
@@ -424,6 +484,9 @@
 # any other controller, or without the library, as before (a Switch controller its own HD rumble, every other its two
 # motors). basic: every controller's two motors. off: no vibration.
 # vibration = auto
+# On a Steam Deck (Linux) with vibration = auto the game's vibration plays on the actuators behind the trackpads, each
+# side at its own pitch, in place of Steam's rumble. 0: Steam's rumble.
+# deck_haptics = 1
 # A DualSense that RenHDrum plays also kicks back in its triggers and taps through its speaker with the vibration
 # (0 = the vibration alone). Changes while the game runs.
 # dualsense_extras = 1
@@ -460,7 +523,7 @@
 # stick_deadzone = 8
 # Right-stick camera speed (0.1 to 3): multiplies the game's own camera turn rates, top speed included, at each of the
 # five camera sensitivities in the game's Options. Keys bound to the right stick follow it; the mouse keeps mouse_sens.
-# Read at start.
+# OoT takes a change while it runs, TotK at the next start.
 # stick_sens = 1
 # OoT: 1 stops the camera turning by itself toward where the hero walks; it stays where the mouse or the stick left it.
 # The stick, the recenter button and the game's own camera moves in scenes work as before. Changes while the game runs
@@ -503,12 +566,17 @@
 # beside the game; screenshot_overlay = 1 keeps the settings menu and the overlays in the picture.
 # screenshot_key = f12
 # screenshot_overlay = 0
+# OoT: a key that hides the game's interface in play and shows it again: none, f5, f6 or f7. At once.
+# hud_key = none
 # The mouse camera's vertical speed against the horizontal (0.1 to 3) and its inversion. Both change while the game runs.
 # mouse_sens_y = 1
 # mouse_invert_y = 0
 # Windows: 1 takes the mouse's raw motion (no pointer speed or acceleration); 0 takes the hidden pointer's motion, with
 # the desktop's pointer speed and acceleration (a touchpad, say). Changes while the game runs.
 # mouse_raw = 1
+# Windows: 1 puts the default keys where a US keyboard has them, whatever letters your keyboard has there (Z Q S D to
+# move on a French one); 0 takes the US letters. Keys you bound yourself stay. Changes while the game runs.
+# key_places = 1
 # The keyboard's sticks are all or nothing, so the game only sees a full tilt from them; while this key is held the
 # keyboard-driven stick values shrink and the keyboard can walk instead of run. Key names as in the bind_ lines below,
 # none turns it off. 0.2 to 0.9, the default holds for anything else. Only the keyboard is scaled: the mouse camera and
@@ -523,6 +591,24 @@
 # sets both.
 # stick_dash = 0
 # dash_key = v
+# OoT: 1: a press of dash_key turns the dash on, and the hero dashes whenever a direction is held, until the next press;
+# 0: the hero dashes while the key is held. At once.
+# dash_toggle = 0
+# OoT: 1 turns the right stick's camera the other way round, left and right (x) or up and down (y). At once.
+# pad_invert_x = 0
+# pad_invert_y = 0
+# 1: the Guide button (the PS button, or a click of the touchpad) opens and closes the settings menu as F1 does. At once.
+# menu_guide = 1
+# OoT: the key that stops the game and lets it go on: none, pause, f5, f6 or f7. At once.
+# pause_key = pause
+# OoT: what makes the game run faster while it is held: off, f2, f3 or zlzr (both triggers of the gamepad), and how much
+# faster in percent: 150, 200, 300 or 400. At once.
+# fast_forward = off
+# fast_forward_speed = 200
+# OoT: the key that puts the last amiibo of the menu's page on the reader again: none, f4, f3 or f2, and the folder with
+# the player's own amiibo files (unset: amiibo beside the game). At once.
+# amiibo_key = f4
+# amiibo_dir =
 # OoT: keys of their own for the instrument's five notes and four bends while it waits for notes: key names as in the
 # bind_ lines below, comma separated, from the lowest note (bend) to the highest. The notes are the game's L, R, A, Y
 # and X buttons, the bends the left stick down, the d-pad down, the d-pad up and the left stick up. Those keys do nothing else meanwhile; every other key keeps its
@@ -564,6 +650,11 @@
 # A rebuild that failed or was cancelled is not started again for the same cheats. Default: auto.
 # mods_rebuild = auto
 
+[updates]
+# 1: at the start the game asks rekarina.dev once for the newest release and shows a notice when there is one. The request
+# carries the port's version and nothing about the player. 0: it does not ask.
+# update_check = 1
+
 [files]
 # Developer overlay: a folder with RomFS files and a manifest.tsv (tools/make_romfs_patches.py format). Players put
 # their mods into the mods folder instead ([mods]). Default: none.
@@ -575,6 +666,13 @@
 # replaces there, and the oldest beyond this count is deleted (after a lower count, at the next save). The launcher's
 # Saves page brings a backup back. The menu's Game tab sets it too. Default: 3.
 # save_backups = 3
+# One save for several devices: a folder both reach (a cloud drive's, one a sync tool keeps equal with a phone or a
+# handheld), with its full path. It holds the save's files as an emulator's save folder does (account.sav, option.sav,
+# slot_00 to slot_05). At its start the game takes the save from there when another device saved since, and writes its
+# own there otherwise and at each save; when both were played apart, the one saved last is played and the other is kept
+# in profile\save-before-import. The first time, a save already in the folder is the one played. The launcher's Saves
+# page sets it (Import a save, Shared folder). Read at start. Default: none.
+# save_folder = D:\OneDrive\Rekarina save
 # OoT: 1 starts the game straight in the newest save the file list can load (slot_00 to slot_05 with progress.sav and
 # caption.sav), with no title screen, file list or presses. Without such a save the title shows. The menu's Game tab
 # sets it too. Read at start. Default: 0.

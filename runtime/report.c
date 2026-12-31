@@ -12,7 +12,10 @@
 
 #include "cfg.h"
 #include "flight.h"
+#include "gfx.h"
+#include "mods.h"
 #include "host.h"
+#include "nvn_api.h"
 #include "platform/platform.h"
 #include "report.h"
 #include "sysinfo.h"
@@ -372,7 +375,7 @@ int report_make(char *path, size_t n) {
     if (!vk_ctx()) add_vulkan_devices(&t);
     add(&t, "Shader and texture caches beside the game:\n");
     static const char *const caches[] = {"shader-cache", "shader-prepared.bin", "pipeline-cache.bin", "pipeline-keys.bin",
-                                         "pipeline-keys-mesh.bin", "compute-used.bin", "nv-cache", "mesa-cache",
+                                         "pipeline-keys-mesh.bin", "pipeline-places.bin", "compute-used.bin", "nv-cache", "mesa-cache",
                                          RT_FILE_STEM "_xlate.id"};
     for (size_t i = 0; i < sizeof caches / sizeof *caches; i++) add_cache(&t, dir, caches[i]);
     {   // the caches the settings moved (rekarina.ini shader_cache, pipeline_cache, nv_cache_dir): the runs use these
@@ -407,6 +410,7 @@ int report_make(char *path, size_t n) {
     zip_add(&z, "system.txt", (const uint8_t *)buf, t.at);
 
     char p[PLAT_PATH_MAX * 3 + 64], name[64];
+    rt_log_flush(500);
     for (int i = 0; i < 5; i++) {   // this run's log (as far as written) and the four before it
         if (i) snprintf(name, sizeof name, "logs/" RT_FILE_STEM ".%d.log", i);
         else snprintf(name, sizeof name, "logs/" RT_FILE_STEM ".log");
@@ -420,6 +424,11 @@ int report_make(char *path, size_t n) {
     for (int i = 0; i < 3; i++) {
         snprintf(p, sizeof p, "%s/%s", dir, child_logs[i]);
         zip_add_file(&z, child_logs[i], p, 1);
+    }
+    // who waits for whom, frame by frame, when a tester was asked for it (kernel.c REKARINA_CRIT)
+    if (cfg_get("REKARINA_CRIT")) {
+        snprintf(p, sizeof p, "%s/logs/crit.bin", dir);
+        zip_add_file(&z, "logs/crit.bin", p, 0);
     }
     {   // the per-user folder the logs go to when the game folder's cannot be written (main.c log_open)
         char u[PLAT_PATH_MAX * 3];
@@ -475,8 +484,8 @@ int report_make(char *path, size_t n) {
     // next release can prepare for every player, so a first visit there waits for no compile. Lists of keys and
     // answers, no game data; from tens of KiB to some 13 MiB (shader-answers.bin, a third of that deflated). Each goes
     // in only while the zip stays under ZIP_SOFT_MAX, the smallest first; a file over 32 MiB is left out.
-    static const char *const met[] = {"compute-used.bin", "pipeline-keys-mesh.bin", "pipeline-keys.bin",
-                                      "shader-answers.bin"};
+    static const char *const met[] = {"compute-used.bin", "pipeline-keys-mesh.bin", "pipeline-places.bin",
+                                      "pipeline-keys.bin", "shader-answers.bin"};
     char left[160] = "";
     for (size_t i = 0; i < sizeof met / sizeof *met; i++) {
         snprintf(p, sizeof p, "%s/%s", dir, met[i]);
@@ -499,7 +508,7 @@ int report_make(char *path, size_t n) {
                  "started (program errors, graphics driver resets, stop errors, restarts)\n"
                  RT_INI_FILE "  your settings file\n"
                  "met/         the graphics pipelines and shader variants this computer met that the release did not "
-                 "bring (lists of keys), so a later release can prepare them for everyone\n"
+                 "bring, and which places drew them (lists of keys), so a later release can prepare them for everyone\n"
                  "No save data and no game files are in it. Your user name and home folder in any path are replaced by "
                  "<user> and <home>.\n");
     zip_finish(&z);
@@ -595,6 +604,9 @@ void report_last_run_os_events(void) {
     if (log_ended_normally(p) != 0 || !plat_thread_spawn(last_run_os_events, p, "os events", 0)) free(p);
 }
 
+// The line of a run that was started again after a loss at its start (start_again): no error to offer a report about, and
+// no reason to mark the passes of the runs after it.
+#define START_AGAIN "the game starts once more by itself"
 static int lost_device = -1;   // report_last_run_failed: the previous run's log says its graphics device was lost
 
 int report_last_run_lost_device(void) {
@@ -624,7 +636,7 @@ static int log_says_lost(const char *path) {
         if (got > 0) {
             b[got] = 0;
             for (int64_t i = 0; i < got; i++) if (!b[i]) b[i] = ' ';
-            lost = strstr(b, "vk: device lost") != NULL || strstr(b, "the device is lost") != NULL || strstr(b, "failed (-4") != NULL ||
+            lost = strstr(b, START_AGAIN) ? 0 : strstr(b, "vk: device lost") != NULL || strstr(b, "the device is lost") != NULL || strstr(b, "failed (-4") != NULL ||
                    hang_unresolved(b);
         }
     }
@@ -667,8 +679,9 @@ int report_last_run_failed(void) {
         if (got > 0) {
             b[got] = 0;
             for (int64_t i = 0; i < got; i++) if (!b[i]) b[i] = ' ';
-            known = strstr(b, "FATAL") != NULL || strstr(b, "vk: device lost") != NULL || hang_unresolved(b);
-            lost_device = strstr(b, "vk: device lost") != NULL || strstr(b, "the device is lost") != NULL ||
+            int again = strstr(b, START_AGAIN) != NULL && !strstr(b, "it could not be started again");
+            known = !again && (strstr(b, "FATAL") != NULL || strstr(b, "vk: device lost") != NULL || hang_unresolved(b));
+            lost_device = again ? 0 : strstr(b, "vk: device lost") != NULL || strstr(b, "the device is lost") != NULL ||
                           strstr(b, "failed (-4") != NULL || hang_unresolved(b);
         }
     }
@@ -680,15 +693,54 @@ int report_last_run_failed(void) {
 
 static volatile int32_t box_shown;   // the one message box of a run's end (report_crash_notice, report_fatal_box)
 
+// The graphics device lost before the game has shown anything: about one start in a hundred on an RTX 5070 ended at the
+// very first submission ("write invalid at 0", the cause not found; the same
+// start a moment later runs). There is nothing to lose yet, so the game starts once more by itself instead of telling
+// the player it has crashed. Once: the new process carries LOSS_RESTARTED and ends as any other when it happens again.
+// REKARINA_LOSS_RESTART=0: the message box, as before; always: test runs without a box start again too.
+#define LOSS_RESTARTED "REKARINA_LOSS_RESTARTED"
+#define LOSS_START_FRAMES 120
+static void start_again(void) {
+    if (!vk_device_was_lost() || __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) >= LOSS_START_FRAMES) return;
+    const char *e = cfg_get("REKARINA_LOSS_RESTART");
+    if (cfg_env(LOSS_RESTARTED) || (e && !strcmp(e, "0"))) return;
+    rt_log("report: the graphics device was lost before the game's first seconds: " START_AGAIN);
+    plat_setenv(LOSS_RESTARTED, "1");
+    plat_setenv("REKARINA_REEXEC", NULL);   // the new process counts its own address-space retries (memory.c)
+    if (!plat_restart()) {
+        rt_log("report: it could not be started again");
+        return;
+    }
+    rt_log_direct();
+    fflush(stdout);
+    fflush(stderr);
+    _Exit(0);   // as after a restart from the menu: the launcher takes any other code for a game that stopped
+}
+
 static int box_wanted(void) {
     const char *bg = cfg_get("REKARINA_BACKGROUND_WINDOW"), *nobox = cfg_get("REKARINA_NO_CRASH_BOX");
     return rt_log_path() && !(bg && atoi(bg)) && !(nobox && atoi(nobox));   // test runs: no box to wait on
 }
 
 void report_crash_notice(void) {
-    if (!box_wanted() || plat_xchg32(&box_shown, 1)) return;
-    char text[1024];
-    snprintf(text, sizeof text, menu_text(UI_REPORT_CRASHED), rt_log_path());
+    const char *again = cfg_get("REKARINA_LOSS_RESTART");
+    if (!box_wanted() && !(again && !strcmp(again, "always"))) return;
+    if (plat_xchg32(&box_shown, 1)) return;
+    start_again();   // does not come back when it did
+    if (!box_wanted()) return;
+    char text[4096];
+    int n = 0;
+    // The driver itself failed: on some Radeon chips of handhelds and laptops every later start then stops at its first
+    // scene until the computer is restarted (told by players of another port of the game, the Longshot project).
+    if (vk_device_was_lost()) n = snprintf(text, sizeof text, "%s\n\n", menu_text(UI_REPORT_DRIVER_FAILED));
+    else {   // a mod whose code could not be used, on when the game stopped: named, and off from the next start on (mods.c)
+        char mod[300];
+        if (mods_codeless_note(mod, sizeof mod)) {
+            n = snprintf(text, sizeof text, menu_text(UI_REPORT_MOD_CODELESS), mod);
+            n += snprintf(text + n, sizeof text - (size_t)n, "\n\n");
+        }
+    }
+    snprintf(text + n, sizeof text - (size_t)n, menu_text(UI_REPORT_CRASHED), rt_log_path());
     rt_log("report: the player is told the game stopped (a message box)");
     plat_message_box(RT_PORT_NAME, text);
 }

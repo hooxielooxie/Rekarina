@@ -63,9 +63,12 @@ static const char *out_path;
 static HANDLE sampler;
 static volatile LONG stop, written;
 static uintptr_t exe_lo, exe_hi;
-static int only_render;             // REKARINA_PROFILE_RENDER=1: sample the render thread only
+static int only_render;             // REKARINA_PROFILE_RENDER=1: sample the render thread only (the replay thread where there is one)
 static int only_main;               // REKARINA_PROFILE_MAIN=1: sample the guest main thread only
 static int only_guest;              // DEBUG-PROFGUEST: REKARINA_PROFILE_GUEST=1: sample the guest threads only
+static int alone_max;               // REKARINA_PROFILE_ALONE=<k>: guest threads only, while at most k of them run (REKARINA_TRACE=sched)
+int kern_running_tids(uint32_t *tids, uint64_t *since, int max);
+static uint64_t long_ns;            // REKARINA_PROFILE_LONGRUN=<us>, with it: only one that has run that long without a wait
 static int only_par;                // DEBUG-PROFPAR: REKARINA_PROFILE_PAR=1: sample the chunk threads of vk_exec.c only
 // DEBUG-PROFRUN: REKARINA_PROFILE_RUNNING=<cycles> (1: 200000, about 50 us): a thread that ran fewer cycles since its
 // previous sample is not sampled, so the counts are of processor time, not of wall time (a waiting thread sits in
@@ -297,9 +300,28 @@ static DWORD WINAPI sampler_main(void *arg) {
                 t->c1 = cy, t->t1 = tsc, t->k1 = k, t->u1 = u, t->w1 = plat_now_ns();
             }
         }
+        uint32_t run_tid[16];
+        int n_run = 0;
+        if (alone_max) {
+            static uint64_t n_tick, n_alone;
+            uint64_t since[16], now_ns = kern_now_ns();
+            n_run = kern_running_tids(run_tid, since, 16);
+            n_tick++;
+            if (n_run < 1 || n_run > alone_max) continue;
+            for (int k = 0; k < n_run; k++)
+                if (now_ns < since[k] + long_ns) run_tid[k] = 0;
+            if (!(++n_alone % 5000))
+                rt_log("prof: %llu of %llu ticks had 1 to %d guest threads running (REKARINA_PROFILE_ALONE)", (unsigned long long)n_alone,
+                       (unsigned long long)n_tick, alone_max);
+        }
         for (int i = 0; i < n_threads; i++) {
             ThreadSlot *t = &threads[i];
-            if ((only_render && t->tid != render_tid) || (only_main && t->tid != main_tid) || (only_guest && !t->guest)) continue;
+            if (alone_max) {
+                int k = 0;
+                while (k < n_run && run_tid[k] != t->tid) k++;
+                if (k == n_run) continue;
+            }
+            if ((only_render && t->tid != (replay_tid ? replay_tid : render_tid)) || (only_main && t->tid != main_tid) || (only_guest && !t->guest)) continue;
             if (only_par && !is_par(t->tid)) continue;   // DEBUG-PROFPAR
             if (only_running && !slow_ns) {   // DEBUG-PROFRUN
                 uint64_t cy = 0;
@@ -455,6 +477,10 @@ int prof_sampler_start(void) {
     only_render = cfg_get("REKARINA_PROFILE_RENDER") != NULL;
     only_main = !only_render && cfg_get("REKARINA_PROFILE_MAIN") != NULL;
     only_guest = cfg_get("REKARINA_PROFILE_GUEST") != NULL;
+    const char *al = cfg_get("REKARINA_PROFILE_ALONE");
+    const char *lr = cfg_get("REKARINA_PROFILE_LONGRUN");
+    if (lr) long_ns = strtoull(lr, NULL, 10) * 1000;
+    if (al && (alone_max = atoi(al)) > 0) alone_max = alone_max > 16 ? 16 : alone_max, only_guest = 1, only_render = only_main = 0;
     only_par = cfg_get("REKARINA_PROFILE_PAR") != NULL;   // DEBUG-PROFPAR
     {   // DEBUG-PROFRUN
         const char *r = cfg_get("REKARINA_PROFILE_RUNNING");

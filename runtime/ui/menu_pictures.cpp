@@ -23,7 +23,6 @@ int vk_dlaa_available(void);
 int vk_dlaa_fsr1(void);
 int vk_dlaa_fsr3(void);
 int vk_dlaa_dlss_offered(void);
-double gfx_output_fps(void);
 double frame_step_limit_hz(void);
 }
 
@@ -129,7 +128,8 @@ static float draw_pipeline(const char *key, ImDrawList *dl, float x, float y, fl
     } else {
         snprintf(v[1], 64, "%s", menu_text(UI_MENU_OFF));
     }
-    if (gfx_output_fps() > 0) {   // frame generation shows frames of its own between the game's
+    const char *gen = cfg_value("REKARINA_FRAMEGEN");   // the setting: generation itself rests while the menu is open
+    if (temporal && *gen && strcmp(gen, "off")) {
         size_t n = strlen(s[1]);
         snprintf(s[1] + n, 64 - n, "%s+ FG", n ? " " : "");
     }
@@ -288,6 +288,22 @@ static void thin_bar(ImDrawList *dl, float x0, float x1, float cy, float h, floa
     if (share > 0) dl->AddRectFilled(a, ImVec2(x0 + fmaxf(h, (x1 - x0) * fminf(share, 1)), b.y), kAmber, h * 0.5f);
 }
 
+// The frame limit in words. It counts the game's own frames, so with frame generation the times it shows each one stand
+// beside it: 240 alone read as the most the screen could get (the project's owner, 2026-12-22).
+extern "C" double gfx_output_fps(void);
+void menu_limit_text(char *out, size_t n, double own) {
+    double hz = frame_step_limit_hz(), shown = gfx_output_fps();
+    if (hz >= 1000) {
+        snprintf(out, n, "%s", menu_text(UI_MENU_FPS_UNLIMITED));
+        return;
+    }
+    char rate[48];
+    snprintf(rate, sizeof rate, menu_text(UI_MENU_OV_FPS), hz > 0 ? hz : 60.0);
+    int times = shown > 0 && own > 0 ? (int)(shown / own + 0.5) : 1;
+    if (times > 1) snprintf(out, n, "%s \xC3\x97 %d", rate, times);
+    else snprintf(out, n, "%s", rate);
+}
+
 static float draw_perf(ImDrawList *dl, float x, float y0, float w, float scale) {
     float y = y0;
     PerfStats s;
@@ -297,7 +313,7 @@ static float draw_perf(ImDrawList *dl, float x, float y0, float w, float scale) 
     double limit = frame_step_limit_hz();
     {   // the rate and the 1 % low on a line of their own above the graph; the frame limit at the right, all three on
         // one baseline (the font's ascent is three quarters of its size)
-        char fps[64], low[48], lim[64], rate[32];
+        char fps[64], low[48], lim[96], rate[64];
         snprintf(fps, sizeof fps, menu_text(UI_MENU_OV_FPS), s.fps);
         if (s.low1_fps >= 0) snprintf(low, sizeof low, menu_text(UI_MENU_OV_LOW1), s.low1_fps);
         else low[0] = 0;
@@ -305,7 +321,7 @@ static float draw_perf(ImDrawList *dl, float x, float y0, float w, float scale) 
         // the rate's number bold, "FPS" and the 1 % low after it on its baseline
         float rw = menu_rate_text(dl, x, base, floorf(fs * 1.0f), kCream, mid, kCream, fps);
         dl->AddText(ImGui::GetFont(), small, ImVec2(x + rw + fs * 0.6f, sy), kDim, low);
-        snprintf(rate, sizeof rate, menu_text(UI_MENU_OV_FPS), limit > 0 ? limit : 60.0);
+        menu_limit_text(rate, sizeof rate, s.fps);
         snprintf(lim, sizeof lim, "%s %s", menu_text(UI_MENU_OV_LIMIT), rate);
         // the line in the graph that stands for it: a short dash before the words, on their letters' middle
         float lw = text_w(small, lim), dash = fs * 0.8f, lx = x + w - lw;

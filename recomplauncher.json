@@ -130,7 +130,7 @@
     {
       "id": "fps_limit",
       "label": "Frame rate limit",
-      "help": "Display follows the monitor's refresh rate.",
+      "help": "Display follows the monitor's refresh rate. No limit draws as many frames as the PC can.",
       "group": "Display",
       "choices": [
         {
@@ -167,6 +167,12 @@
           "label": "240",
           "set": {
             "fps_limit": "240"
+          }
+        },
+        {
+          "label": "No limit",
+          "set": {
+            "fps_limit": "none"
           }
         }
       ],
@@ -461,9 +467,31 @@
       {
         "path": "{data}/game"
       }
+    ],
+    "mods": [
+      {
+        "path": "{data}/game/mods"
+      }
+    ]
+  },
+  "mods": {
+    "stores": {
+      "gamebanana": 26242
+    },
+    "loader": "folder",
+    "starts_with": [
+      "romfs",
+      "exefs",
+      "cheats"
     ]
   },
   "actions": [
+    {
+      "id": "mods",
+      "label": "Open Mods Folder",
+      "help": "One folder for each mod, with its romfs, exefs or cheats folder inside. The game's own Mods page (Esc) switches and orders them.",
+      "open": "mods"
+    },
     {
       "id": "saves",
       "label": "Saves",
@@ -479,7 +507,7 @@
     {
       "id": "game",
       "label": "Game folder",
-      "help": "The built game, with its settings file and its mods folder.",
+      "help": "The built game, with its settings file.",
       "open": "game"
     }
   ],
@@ -491,7 +519,7 @@
       }
     },
     "linux": {
-      "glibc": "2.31",
+      "glibc": "2.34",
       "graphics": {
         "vulkan": "1.3"
       }

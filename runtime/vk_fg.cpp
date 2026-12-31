@@ -304,26 +304,72 @@ void ctx_failed(VkExtent2D ext, unsigned r) {
 
 }  // namespace
 
+extern "C" int vk_dlssg_wanted(void);   // vk_dlssg.c
+
+// Read again after every change of the settings (cfg_version): the menu turns AMD's frame generation on and off while
+// the game runs (vk_fg_poll has the swapchain made again for it), where the device has its queues (vk_fg_queue_count
+// makes them wherever its libraries are). F.asked stays the start's answer.
 extern "C" int vk_fg_wanted(void) {
-    if (F.wanted < 0) {
-        F.asked = F.wanted = !strcmp(cfg_value("REKARINA_FRAMEGEN"), "fsr3");
-        if (F.wanted && fg_guard_blocked()) {   // it stopped the last start while being set up (report.c)
+    static unsigned seen;
+    unsigned v = cfg_version();
+    if (F.wanted < 0 || (v != seen && !F.instead)) {
+        int first = F.wanted < 0;
+        seen = v;
+        int w = !strcmp(cfg_value("REKARINA_FRAMEGEN"), "fsr3");
+        if (first) F.asked = w;
+        F.why = nullptr;
+        if (w && fg_guard_blocked()) {   // it stopped the last start while being set up (report.c)
             F.why = FG_GUARD_WHY;
-            F.wanted = 0;
-        } else if (F.wanted && !vk_dlaa_wanted()) {
-            rt_log("fg: frame generation needs DLSS or FSR 3.1 upscaling (any mode): off");
+            w = 0;
+        } else if (w && !((vk_dlaa_wanted() || vk_dlaa_available() || (!first && vk_dlaa_applies_live())) &&
+                          cfg_bool("REKARINA_DLAA"))) {
+            if (first) rt_log("fg: frame generation needs DLSS or FSR 3.1 upscaling (any mode): off");
             F.why = "needs DLSS / DLAA on";
-            F.wanted = 0;
+            w = 0;
+        } else if (w && !first && vk_dlssg_wanted()) {
+            w = 0;   // the window's swapchain is DLSS Frame Generation's in this run: from the next start on
         }
+        if (!first && w != F.wanted) rt_log("fg: AMD FSR frame generation turned %s in the running game", w ? "on" : "off");
+        F.wanted = w;
     }
     return F.wanted;
 }
 
-extern "C" int vk_dlssg_wanted(void);   // vk_dlssg.c
+// Once a present, before the swapchain is looked at (gfx_present.c): frame generation turned on or off in the menu has
+// the swapchain made again, AMD's in the plain one's place or the plain one in AMD's. Once per change of the setting:
+// a swapchain that cannot be made (no queues, the libraries missing, a failure) is not asked for at every frame.
+extern "C" void vk_fg_poll(void) {
+    static unsigned asked_at = ~0u;
+    int want = vk_fg_wanted() && !F.failed, have = F.handle != VK_NULL_HANDLE;
+    unsigned v = cfg_version();
+    if (want != have && asked_at != v) {
+        asked_at = v;
+        gfx_window_mark_dirty();
+    }
+}
+
+// The device makes frame generation's queues wherever AMD's libraries are, so the menu can turn it on without a restart
+// (REKARINA_FG_LIVE=0: only when asked at start, as before 2.0.12-rc.4)
+static int fg_live(void) {
+    static int on = -1;
+    const char *why = nullptr;
+    if (on < 0) on = rt_knob("FG_LIVE", "1") && vk_fg_offered(&why);
+    return on;
+}
 
 // Either frame generation asked for: AMD's may take DLSS's place once the device shows DLSS's is missing
 // (vk_fg_take_over), and its queues have to be there from the device's creation.
-extern "C" uint32_t vk_fg_queue_count(void) { return vk_fg_wanted() || vk_dlssg_wanted() ? 3 : 1; }
+extern "C" uint32_t vk_fg_queue_count(void) { return vk_fg_wanted() || vk_dlssg_wanted() || fg_live() ? 3 : 1; }
+
+// Whether the menu's frame generation row going from `from` to `to` (REKARINA_FRAMEGEN values) applies in the running
+// game, so its "Restart now" stays away (ui/option_rows.cpp opt_restart_pending): between Off and AMD FSR, where the
+// device has the queues, DLSS or FSR 3.1 upscaling runs or comes up in the running game (its depth and motion vectors:
+// vk_dlaa.c up_live) and DLSS Frame Generation was not asked at start (Streamline's swapchain is the window's then).
+extern "C" int vk_fg_live_change(const char *from, const char *to) {
+    auto amd_or_off = [](const char *v) { return !strcmp(v, "off") || !strcmp(v, "fsr3"); };
+    return (fg_live() || F.asked) && F.present && !F.failed && !F.instead && !vk_dlssg_wanted() &&
+           (vk_dlaa_available() || vk_dlaa_applies_live()) && amd_or_off(from) && amd_or_off(to);
+}
 
 // DLSS Frame Generation asked for where it cannot run (vk_dlssg.c vk_dlssg_device_ready: no RTX 40 or 50 card, an
 // older driver, its libraries missing): AMD FSR frame generation runs in its place, as it runs on any card. Called
@@ -638,10 +684,11 @@ extern "C" void vk_fg_frame(VkCommandBuffer cb, VkSwapchainKHR sc, VkFormat fmt,
     // The context's largest render size covers the depth and motion vectors it is given. They have the scene's size,
     // which DLAA and the widescreen pictures make larger than the window, and a context made for the window's size alone
     // wrote past its own resources: a crash in amd_fidelityfx_vk.dll, device faults, striped frames. The scene is never
-    // larger than the picture (widescreen.c wide_picture), so the context is made for that once; remaking it while the
-    // swapchain still generated from the old one hung the present. A frame with a larger depth anyway is not generated.
+    // larger than the picture, and the picture never larger than the one the game started with (widescreen.c
+    // wide_picture_start), so the context is made for that once; remaking it while the swapchain still generated from
+    // the old one hung the present. A frame with a larger depth anyway is not generated.
     unsigned pw, ph;
-    wide_picture(&pw, &ph);
+    wide_picture_start(&pw, &ph);
     VkExtent2D max_render = {ext.width > pw ? ext.width : pw, ext.height > ph ? ext.height : ph};
     if (F.fg && (F.fg_ext.width != ext.width || F.fg_ext.height != ext.height || F.fg_fmt != fmt)) {
         vk_queue_lock(), vkDeviceWaitIdle(c->device), vk_queue_unlock();   // a new window size: the context is made for its display size
@@ -857,4 +904,7 @@ extern "C" void vk_fg_release(void) {
     }
     F.sc = nullptr, F.handle = VK_NULL_HANDLE;
     F.fg_ext = {0, 0};
+    // no copy of the picture before the HUD from here on (vk_fg_frame asks again): it went on being made at every frame,
+    // and kept DLSS off the compute queue (vk_dlaa.c async_want)
+    vk_dlaa_hudless_wanted = 0;
 }

@@ -12,6 +12,7 @@
 #include <restartmanager.h>
 #include <shellapi.h>
 #include <timeapi.h>
+#include <tlhelp32.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +25,7 @@
 #include "../ftrace.h"   // DEBUG-FAULTTRACE
 #include "cfg.h"
 #include "platform.h"
+#include "threads.h"
 
 _Static_assert(sizeof(PlatMutex) == sizeof(SRWLOCK), "PlatMutex holds an SRWLOCK");
 _Static_assert(sizeof(PlatCond) == sizeof(CONDITION_VARIABLE), "PlatCond holds a CONDITION_VARIABLE");
@@ -113,6 +115,7 @@ typedef struct {
     DWORD reserved;
     DWORD64 tag;
 } CpuSetInfo;   // SYSTEM_CPU_SET_INFORMATION with its CpuSet member
+uint64_t plat_cpu_last_cores(int n) { return (void)n, 0; }
 int plat_thread_own_core(void) {
     HMODULE k = GetModuleHandleA("kernel32.dll");
     BOOL (WINAPI *info)(void *, ULONG, PULONG, HANDLE, ULONG) = (void *)GetProcAddress(k, "GetSystemCpuSetInformation");
@@ -351,6 +354,30 @@ int plat_cpu_cycles(uint64_t *idle, uint64_t *proc, uint64_t *tsc, int *ncpu) {
     return 1;
 }
 
+// Windows' Game Mode: while a program it takes for a game is in front, the threads of the others are kept off most of the
+// processors (12 of 16 on a Ryzen 7 9700X-class desktop, Windows 11). It takes programs of its own list for games, and
+// those a player adds in the Game Bar. Returns 1 while this process runs that way, 0 when it does not, -1 when Windows
+// does not say; *cpus: the processors a game gets to itself.
+int plat_game_mode(uint32_t *cpus) {
+    static HRESULT(WINAPI *has)(BOOL *);
+    static HRESULT(WINAPI *count)(ULONG *);
+    static int tried;
+    *cpus = 0;
+    if (!tried) {
+        tried = 1;
+        HMODULE m = LoadLibraryExW(L"api-ms-win-gaming-expandedresources-l1-1-0.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (m) {
+            has = (HRESULT(WINAPI *)(BOOL *))(void *)GetProcAddress(m, "HasExpandedResources");
+            count = (HRESULT(WINAPI *)(ULONG *))(void *)GetProcAddress(m, "GetExpandedResourceExclusiveCpuCount");
+        }
+    }
+    BOOL on = FALSE;
+    ULONG n = 0;
+    if (!has || has(&on) < 0) return -1;
+    if (count && count(&n) >= 0) *cpus = n;
+    return on != 0;
+}
+
 // DEBUG-CPUWATCH (kernel.c cpu_watch): each logical processor's time in DPCs and in interrupts so far, in ns
 // (NtQuerySystemInformation's SystemProcessorPerformanceInformation, class 8: idle, kernel, user, DPC, interrupt time in
 // 100 ns units and an interrupt count; the time is charged a clock tick at a time). Returns the processors filled.
@@ -378,6 +405,31 @@ uint64_t plat_thread_cpu_ns(uint32_t tid) {
              100;
     if (th) CloseHandle(th);
     return ns;
+}
+
+int plat_thread_list(PlatThreadName *v, int max) {
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (s == INVALID_HANDLE_VALUE) return 0;
+    int n = 0;
+    DWORD pid = GetCurrentProcessId();
+    THREADENTRY32 e = {.dwSize = sizeof e};
+    for (BOOL ok = Thread32First(s, &e); ok && n < max; e.dwSize = sizeof e, ok = Thread32Next(s, &e)) {
+        if (e.th32OwnerProcessID != pid) continue;
+        v[n].tid = e.th32ThreadID;
+        v[n].name[0] = 0;
+        HANDLE t = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, e.th32ThreadID);
+        PWSTR w = NULL;
+        if (t && SUCCEEDED(GetThreadDescription(t, &w)) && w) {
+            // A name longer than the field is cut: the conversion fails without room for all of it.
+            char u[128];
+            if (WideCharToMultiByte(CP_UTF8, 0, w, -1, u, sizeof u, NULL, NULL) > 0) snprintf(v[n].name, sizeof v[n].name, "%.27s", u);
+            LocalFree(w);
+        }
+        if (t) CloseHandle(t);
+        n++;
+    }
+    CloseHandle(s);
+    return n;
 }
 
 // ---- thread interruption: SuspendThread, Get/SetThreadContext, ResumeThread.
@@ -590,6 +642,10 @@ uint64_t plat_thread_unstick(uint32_t tid, int cpu, uint64_t mask) {
     return ok;
 }
 
+int plat_thread_stalls(uint64_t *read_in, uint64_t *taken_off) {
+    (void)read_in, (void)taken_off;
+    return 0;
+}
 uint64_t plat_thread_cycles(void) {
     ULONG64 c = 0;
     return QueryThreadCycleTime(GetCurrentThread(), &c) ? (uint64_t)c : 0;
@@ -684,6 +740,18 @@ int plat_mem_trim(uint64_t addr, uint64_t n) {
     return VirtualUnlock((void *)(uintptr_t)addr, (SIZE_T)n) || GetLastError() == ERROR_NOT_LOCKED;
 }
 
+int plat_mem_renew(uint64_t addr, uint64_t n) {
+    const uint64_t a = (addr + 0xfff) & ~0xfffull, b = (addr + n) & ~0xfffull;
+    return b > a && VirtualAlloc((void *)(uintptr_t)a, (SIZE_T)(b - a), MEM_RESET, PAGE_NOACCESS) != NULL;
+}
+
+// Large pages for an image's code need a privilege no player's account has (SeLockMemoryPrivilege).
+int plat_code_large_pages(uint32_t want_mib, uint32_t *large, char *why, size_t n) {
+    (void)want_mib, *large = 0;
+    if (n) *why = 0;
+    return 0;
+}
+int plat_data_large_pages(void) { return 0; }
 int plat_code_touch(uint64_t *kept, uint64_t *mapped) {   // the working set's minimum does it here (plat_ws_floor)
     *kept = *mapped = 0;
     return 0;
@@ -775,6 +843,15 @@ int plat_cond_wait_ns(PlatCond *c, PlatMutex *m, uint64_t ns) {
 void plat_cond_signal(PlatCond *c) { WakeConditionVariable((PCONDITION_VARIABLE)c); }
 void plat_cond_broadcast(PlatCond *c) { WakeAllConditionVariable((PCONDITION_VARIABLE)c); }
 
+int plat_park_init(PlatPark *p) { return (p->h = CreateEventW(NULL, FALSE, FALSE, NULL)) != NULL; }
+
+void plat_park(PlatPark *p, uint64_t timeout_ns) {
+    uint64_t ms = (timeout_ns + 999999) / 1000000;
+    WaitForSingleObject(p->h, !timeout_ns ? INFINITE : ms >= INFINITE ? INFINITE - 1 : (DWORD)ms);
+}
+
+void plat_unpark(PlatPark *p) { SetEvent(p->h); }
+
 // WaitOnAddress and WakeByAddressAll (Windows 8 and later, kernelbase.dll), looked up once: the import library that
 // names them (Synchronization.lib) is not linked.
 typedef BOOL(WINAPI *WaitAddrFn)(volatile VOID *, PVOID, SIZE_T, DWORD);
@@ -842,6 +919,165 @@ static int widen(const char *s, wchar_t *w, int cap) {
 }
 
 #define WPATH 2048
+
+static int seek_penalty_of(HANDLE h) {
+    STORAGE_PROPERTY_QUERY q = {.PropertyId = StorageDeviceSeekPenaltyProperty, .QueryType = PropertyStandardQuery};
+    DEVICE_SEEK_PENALTY_DESCRIPTOR d = {0};
+    DWORD got = 0;
+    BOOL ok = DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof q, &d, sizeof d, &got, NULL);
+    return ok && got >= sizeof d ? (d.IncursSeekPenalty ? 1 : 0) : -1;
+}
+
+// The volume holding path, opened for questions only, and in *disk its first disk (\\.\PhysicalDriveN, from the volume's
+// extents). The disk is asked first: the volume itself refused the seek question (ERROR_INVALID_FUNCTION) on the RTX
+// 5070's PC for both volumes of its hard disk, and answered for those of its SSDs.
+static HANDLE disk_open(const char *path, HANDLE *disk) {
+    *disk = INVALID_HANDLE_VALUE;
+    wchar_t w[WPATH], vol[WPATH];
+    if (!widen(path, w, WPATH) || !GetVolumePathNameW(w, vol, WPATH)) return INVALID_HANDLE_VALUE;
+    size_t n = wcslen(vol);
+    if (n == 3 && vol[1] == L':' && vol[2] == L'\\') n = 2;
+    if (n != 2 || vol[1] != L':') return INVALID_HANDLE_VALUE;   // a drive letter's volume only (not a share or a mounted folder)
+    wchar_t dev[8] = L"\\\\.\\X:";
+    dev[4] = vol[0];
+    HANDLE h = CreateFileW(dev, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return h;
+    union { VOLUME_DISK_EXTENTS v; char room[512]; } e;
+    DWORD got = 0;
+    if (DeviceIoControl(h, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, NULL, 0, &e, sizeof e, &got, NULL) &&
+        e.v.NumberOfDiskExtents >= 1) {
+        wchar_t pd[40];
+        swprintf(pd, 40, L"\\\\.\\PhysicalDrive%lu", (unsigned long)e.v.Extents[0].DiskNumber);
+        *disk = CreateFileW(pd, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    }
+    return h;
+}
+
+int plat_disk_seek_penalty(const char *path) {
+    HANDLE d, h = disk_open(path, &d);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    int r = d != INVALID_HANDLE_VALUE ? seek_penalty_of(d) : -1;
+    if (r < 0) r = seek_penalty_of(h);
+    if (d != INVALID_HANDLE_VALUE) CloseHandle(d);
+    CloseHandle(h);
+    return r;
+}
+
+// The bus and the model tell a fast solid-state disk from a cheap one: a player's page file had moved from an NVMe disk to a
+// SATA one without memory of its own, and the game stood still for up to 22 seconds at a time (2.0.12-rc.45).
+int plat_disk_name(const char *path, char *out, size_t cap) {
+    if (cap) *out = 0;
+    HANDLE d, h = disk_open(path, &d);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    STORAGE_PROPERTY_QUERY q = {.PropertyId = StorageDeviceProperty, .QueryType = PropertyStandardQuery};
+    union { STORAGE_DEVICE_DESCRIPTOR s; char room[1024]; } u;
+    DWORD got = 0;
+    memset(&u, 0, sizeof u);
+    int ok = DeviceIoControl(d != INVALID_HANDLE_VALUE ? d : h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof q, &u,
+                             sizeof u - 1, &got, NULL) && got >= FIELD_OFFSET(STORAGE_DEVICE_DESCRIPTOR, RawPropertiesLength);
+    if (ok) {
+        const int bus = (int)u.s.BusType;   // STORAGE_BUS_TYPE
+        const char *m = u.s.ProductIdOffset && u.s.ProductIdOffset < got ? u.room + u.s.ProductIdOffset : "";
+        while (*m == ' ') m++;
+        int n = (int)strlen(m);
+        while (n && m[n - 1] == ' ') n--;
+        snprintf(out, cap, "%s%s%.*s", bus == 17 ? "NVMe" : bus == 11 ? "SATA" : bus == 7 ? "USB" : bus == 8 ? "RAID"
+                 : bus == 12 ? "SD card" : "another bus", n ? ", " : "", n > 48 ? 48 : n, m);
+    }
+    if (d != INVALID_HANDLE_VALUE) CloseHandle(d);
+    CloseHandle(h);
+    return ok;
+}
+
+// IOCTL_DISK_PERFORMANCE asks for no rights. The counting runs while a handle is open that asked (partmgr counts the
+// askers), so the handle of the first call stays open. The disk before its volume, as above.
+int plat_disk_load(const char *path, PlatDiskLoad *o) {
+    static HANDLE h = INVALID_HANDLE_VALUE;
+    static int tried;
+    memset(o, 0, sizeof *o);
+    if (!tried) {
+        HANDLE d, v = disk_open(path, &d);
+        tried = 1;
+        if (d != INVALID_HANDLE_VALUE) {
+            h = d;
+            if (v != INVALID_HANDLE_VALUE) CloseHandle(v);
+        } else {
+            h = v;
+        }
+    }
+    DISK_PERFORMANCE p;
+    DWORD got = 0;
+    memset(&p, 0, sizeof p);
+    if (h == INVALID_HANDLE_VALUE || !DeviceIoControl(h, IOCTL_DISK_PERFORMANCE, NULL, 0, &p, sizeof p, &got, NULL)) return 0;
+    o->at_ns = (uint64_t)p.QueryTime.QuadPart * 100, o->idle_ns = (uint64_t)p.IdleTime.QuadPart * 100;   // units of 100 ns
+    o->rd_bytes = (uint64_t)p.BytesRead.QuadPart, o->wr_bytes = (uint64_t)p.BytesWritten.QuadPart;
+    o->rd_ns = (uint64_t)p.ReadTime.QuadPart * 100, o->wr_ns = (uint64_t)p.WriteTime.QuadPart * 100;
+    o->rd_n = p.ReadCount, o->wr_n = p.WriteCount, o->queue = p.QueueDepth;
+    return 1;
+}
+
+// NtQuerySystemInformation's SystemProcessInformation (class 5), read by offset: the 64-bit layout has not changed since
+// Windows Vista (the counters at 208 to 255, the threads from 256 on); the cycles at 24 since Windows 7.
+int plat_programs(void (*add)(const PlatProgram *, void *), void *ctx) {
+    typedef LONG(NTAPI * QuerySys)(ULONG, PVOID, ULONG, PULONG);
+    QuerySys q = (QuerySys)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
+    if (!q) return 0;
+    ULONG cap = 1u << 20, got = 0;
+    char *b = NULL;
+    for (int i = 0; i < 5; i++) {   // the list grows between the question and the answer
+        free(b);
+        if (!(b = malloc(cap))) return 0;
+        const LONG r = q(5, b, cap, &got);
+        if (r >= 0) break;
+        if (r != (LONG)0xC0000004 || i == 4) { free(b); return 0; }   // STATUS_INFO_LENGTH_MISMATCH: a larger room
+        cap = (got > cap ? got : cap) + (256u << 10);
+    }
+    for (const char *p = b;;) {
+        const uint32_t next = *(const uint32_t *)p;
+        const uint16_t len = *(const uint16_t *)(p + 56);
+        const wchar_t *w = *(const wchar_t *const *)(p + 64);
+        char nm[96] = "";
+        if (w && len) nm[WideCharToMultiByte(CP_UTF8, 0, w, len / 2 > 60 ? 60 : len / 2, nm, sizeof nm - 1, NULL, NULL)] = 0;
+        const PlatProgram g = {(uint32_t)*(const uint64_t *)(p + 80), *(const uint64_t *)(p + 32), *(const uint64_t *)(p + 24),
+                               *(const uint64_t *)(p + 232), *(const uint64_t *)(p + 240), nm};
+        add(&g, ctx);
+        if (!next) break;
+        p += next;
+    }
+    free(b);
+    return 1;
+}
+
+// NtQuerySystemInformation's SystemPerformanceInformation (class 2): four 64-bit fields, then 32-bit ones. Read as words:
+// the structure has grown with Windows, its first fields have stayed.
+int plat_paging(uint32_t *in, uint32_t *reads, uint32_t *out) {
+    typedef LONG(NTAPI * QuerySys)(ULONG, PVOID, ULONG, PULONG);
+    static QuerySys q;
+    static int tried;
+    uint32_t w[256];
+    ULONG got = 0;
+    if (!tried) q = (QuerySys)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation"), tried = 1;
+    *in = *reads = *out = 0;
+    if (!q || q(2, w, sizeof w, &got) < 0 || got < 28 * 4) return 0;
+    *in = w[20], *reads = w[21], *out = w[24];   // PageReadCount, PageReadIoCount, DirtyPagesWriteCount
+    return 1;
+}
+
+typedef struct { void (*add)(const char *, uint64_t, uint64_t, void *); void *ctx; uint64_t page; } PageFileWalk;
+static BOOL CALLBACK page_file_one(LPVOID ctx, PENUM_PAGE_FILE_INFORMATION i, LPCWSTR name) {
+    PageFileWalk *w = ctx;
+    char u[1024];
+    if (!wcsncmp(name, L"\\??\\", 4)) name += 4;
+    if (WideCharToMultiByte(CP_UTF8, 0, name, -1, u, sizeof u, NULL, NULL) > 0)
+        w->add(u, i->TotalSize * w->page >> 20, i->TotalInUse * w->page >> 20, w->ctx);
+    return TRUE;
+}
+int plat_page_files(void (*add)(const char *name, uint64_t mib, uint64_t used, void *ctx), void *ctx) {
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    PageFileWalk w = {add, ctx, si.dwPageSize};
+    return K32EnumPageFilesW(page_file_one, &w) != 0;
+}
 
 int plat_file_exists(const char *path) {
     wchar_t w[WPATH];
@@ -1659,8 +1895,29 @@ __attribute__((constructor)) static void pgo_flush_start(void) {
 }
 #endif
 
+// Every thread of the process at normal priority at least, before the process ends. Windows ends each thread on that
+// thread's own time, and the last one gives the memory back: one at idle priority (the display driver keeps some) gets
+// no time while other programs hold every processor. Beside a video render a closed game stayed in the task list with
+// its 5.5 GB for over ten minutes, its last thread waiting at priority 1, and no new one could start (2026-12-22).
+static void threads_awake(void) {
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (s == INVALID_HANDLE_VALUE) return;
+    DWORD me = GetCurrentThreadId(), pid = GetCurrentProcessId();
+    THREADENTRY32 e = {.dwSize = sizeof e};
+    for (BOOL ok = Thread32First(s, &e); ok; e.dwSize = sizeof e, ok = Thread32Next(s, &e)) {
+        if (e.th32OwnerProcessID != pid || e.th32ThreadID == me) continue;
+        HANDLE t = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, e.th32ThreadID);
+        if (!t) continue;
+        if (GetThreadPriority(t) < THREAD_PRIORITY_NORMAL) SetThreadPriority(t, THREAD_PRIORITY_NORMAL);
+        CloseHandle(t);
+    }
+    CloseHandle(s);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+}
+
 void plat_exit(int code) {
     plat_exit_hooks();
+    threads_awake();
 #ifdef REKARINA_PGO_GEN
     __llvm_profile_dump();
 #endif
@@ -1671,6 +1928,7 @@ void plat_exit(int code) {
 
 void plat_terminate(int code) {
     plat_exit_hooks();
+    threads_awake();
     fflush(stdout);
     fflush(stderr);
     TerminateProcess(GetCurrentProcess(), (UINT)code);
@@ -1679,7 +1937,13 @@ void plat_terminate(int code) {
 
 // _putenv_s, not SetEnvironmentVariableA: getenv reads the C runtime's copy of the environment, which only the CRT's
 // own calls update. An empty value removes the variable.
-int plat_setenv(const char *name, const char *value) { return _putenv_s(name, value ? value : "") == 0; }
+void (*volatile plat_env_hook)(void);
+int plat_setenv(const char *name, const char *value) {
+    int ok = _putenv_s(name, value ? value : "") == 0;
+    void (*hook)(void) = plat_env_hook;
+    if (hook) hook();
+    return ok;
+}
 
 uint32_t plat_process_id(void) { return GetCurrentProcessId(); }
 
@@ -2188,6 +2452,45 @@ uintptr_t plat_code_table_start(uintptr_t pc) {
     return lo && r < ct_rf[lo - 1].EndAddress ? ct_base + ct_rf[lo - 1].BeginAddress : 0;
 }
 
+// The rarely run blocks of a lifted function lie apart from it, behind all other code (tools/coff_split.py), with an entry
+// of their own in the function table. .rksplt holds a pair of image-relative addresses for each: the function, its part.
+__attribute__((section(".rksplt$a"), used)) static const volatile uint32_t split_lo[2] = {0, 0};
+__attribute__((section(".rksplt$z"), used)) static const volatile uint32_t split_hi[2] = {0, 0};
+static uint64_t *split_tab;   // part << 32 | function, sorted
+static size_t split_n;
+static int split_cmp(const void *a, const void *b) {
+    const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+size_t plat_code_split_init(void) {
+    if (split_tab) return split_n;
+    const volatile uint32_t *p = split_lo + 2, *e = split_hi;
+    size_t n = 0;
+    uint64_t *t = malloc(((size_t)(e - p) / 2 + 1) * sizeof *t);
+    if (!t) return 0;
+    for (; p < e; p += 2)
+        if (p[1]) t[n++] = (uint64_t)p[1] << 32 | p[0];   // (the linker may leave zeros between the pieces)
+    qsort(t, n, sizeof *t, split_cmp);
+    split_n = n, split_tab = t;
+    return n;
+}
+uintptr_t plat_code_split_of(uintptr_t start) {
+    const uintptr_t base = (uintptr_t)GetModuleHandleW(NULL);
+    if (!split_n || start < base || start - base > 0xffffffffu) return 0;
+    size_t lo = 0, hi = split_n;
+    while (lo < hi) {
+        size_t m = lo + (hi - lo) / 2;
+        if (split_tab[m] >> 32 < start - base) lo = m + 1;
+        else hi = m;
+    }
+    return lo < split_n && split_tab[lo] >> 32 == start - base ? base + (uint32_t)split_tab[lo] : 0;
+}
+
+uintptr_t plat_code_split_part(size_t i) {
+    return i < split_n ? (uintptr_t)GetModuleHandleW(NULL) + (uintptr_t)(split_tab[i] >> 32) : 0;
+}
+uintptr_t plat_code_split_find(uintptr_t start) { return plat_code_split_init() ? plat_code_split_of(start) : 0; }
+
 int plat_module_of(uintptr_t addr, char *name, size_t cap, uintptr_t *base) {
     HMODULE m = NULL;
     wchar_t w[WPATH];
@@ -2198,6 +2501,26 @@ int plat_module_of(uintptr_t addr, char *name, size_t cap, uintptr_t *base) {
     const wchar_t *n = wcsrchr(w, L'\\') ? wcsrchr(w, L'\\') + 1 : w;
     *base = (uintptr_t)m;
     return WideCharToMultiByte(CP_UTF8, 0, n, -1, name, (int)cap, NULL, NULL) != 0;
+}
+
+int plat_foreign_modules(char (*out)[64], int cap) {
+    HMODULE m[1024];
+    DWORD need = 0;
+    wchar_t sys[WPATH], own[WPATH], w[WPATH];
+    const UINT ns = GetSystemWindowsDirectoryW(sys, WPATH);
+    const DWORD no = GetModuleFileNameW(NULL, own, WPATH);
+    if (!ns || ns >= WPATH || !no || no >= WPATH || !K32EnumProcessModules(GetCurrentProcess(), m, sizeof m, &need))
+        return 0;
+    const wchar_t *cut = wcsrchr(own, L'\\');
+    const size_t nf = cut ? (size_t)(cut + 1 - own) : 0;
+    int n = 0;
+    for (DWORD i = 0; i < need / sizeof *m && i < 1024 && n < cap; i++) {
+        const DWORD k = GetModuleFileNameW(m[i], w, WPATH);
+        if (!k || k >= WPATH || !_wcsnicmp(w, sys, ns) || (nf && !_wcsnicmp(w, own, nf))) continue;
+        const wchar_t *f = wcsrchr(w, L'\\');
+        if (WideCharToMultiByte(CP_UTF8, 0, f ? f + 1 : w, -1, out[n], 64, NULL, NULL)) n++;
+    }
+    return n;
 }
 
 int plat_exe_path(char *out, size_t cap) {
@@ -2622,6 +2945,26 @@ void plat_cpu_load(PlatLoad *l, float *total_pct, float *proc_pct, float *temp_c
         }
         free(it);
     }
+}
+
+// In processor cycles (the idle threads' and this process's against the time stamp counter). GetSystemTimes and
+// GetProcessTimes count whole clock ticks of 15.6 ms: over one long frame the shares were chance, and the programs that
+// timers wake at a tick took all of it (the game 1 %, others 98 % of 16 processors in a frame of 40 ms, 2026-12-23).
+int plat_cpu_split(uint64_t *total, uint64_t *busy, uint64_t *own) {
+    ULONG64 idle_c[256], pc = 0, sum = 0;
+    ULONG size = sizeof idle_c;
+    if (QueryIdleProcessorCycleTime(&size, idle_c) && size >= sizeof idle_c[0] && QueryProcessCycleTime(GetCurrentProcess(), &pc)) {
+        ULONG n = size / sizeof idle_c[0];
+        for (ULONG i = 0; i < n; i++) sum += idle_c[i];
+        *total = __rdtsc() * n, *own = pc;
+        *busy = *total > sum ? *total - sum : 0;
+        return 1;
+    }
+    FILETIME idle, kern, user, cr, ex, pk, pu;
+    if (!GetSystemTimes(&idle, &kern, &user) || !GetProcessTimes(GetCurrentProcess(), &cr, &ex, &pk, &pu)) return 0;
+    *total = ft64(kern) + ft64(user);   // kernel time includes idle time
+    *busy = *total - ft64(idle), *own = ft64(pk) + ft64(pu);
+    return 1;
 }
 
 // The adapter part of an instance name, "luid_0x..._0x...", lower case, into out (40 wide characters).

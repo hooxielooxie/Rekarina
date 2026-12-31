@@ -1,6 +1,7 @@
 // Lower input delay from the driver, without the vendors' SDKs: NVIDIA Reflex through VK_NV_low_latency2
 // (REKARINA_REFLEX: 0 off, 1 on, 2 on with boost) and AMD Anti-Lag 2 through VK_AMD_anti_lag (REKARINA_ANTILAG: 0 off,
-// 1 on). Both are read at start. Streamline's Reflex (vk_dlssg.c) runs only with DLSS Frame Generation, and not on
+// 1 on). The device gets the driver's extension wherever it is offered, so both turn on and off in the running game
+// (follow; REKARINA_REFLEX_LIVE=0: the extension only when on at start, as before 2.0.12-rc.4). Streamline's Reflex (vk_dlssg.c) runs only with DLSS Frame Generation, and not on
 // Linux; these run whenever no frame generation does, on Windows and Linux alike.
 //
 // Reflex: the driver measures each frame from the markers it gets (the frame's start, the end of its submissions, the
@@ -20,6 +21,7 @@
 
 #include "cfg.h"
 #include "gfx.h"
+#include "gfx_wsys.h"
 #include "host.h"
 #include "nvn_api.h"
 #include "vk.h"
@@ -40,7 +42,8 @@ static struct {
     int al_mode;           // REKARINA_ANTILAG: 0 off, 1 on; -1 before it was read
     int offered;           // the driver has VK_NV_low_latency2 / VK_AMD_anti_lag: NV / AMD (vk_reflex_device_exts)
     int exts;              // the extensions vk_reflex_device_exts enabled: NV / AMD
-    int on;                // the device runs it (vk_reflex_device): NV / AMD
+    int on;                // the device can run it (vk_reflex_device): NV / AMD
+    int active;            // the setting is on now (follow): the frames are marked, slept, staged
     VkDevice dev;
     PFN_vkSetLatencySleepModeNV set_mode;
     PFN_vkLatencySleepNV sleep;
@@ -90,11 +93,19 @@ static int has(const VkExtensionProperties *ep, uint32_t ne, const char *name) {
     return 0;
 }
 
+static int live(void) {
+    static int on = -1;
+    if (on < 0) on = rt_knob("REFLEX_LIVE", "1");
+    return on;
+}
+
 // Why the driver's low-latency mode is not used though the driver offers it ("" when it is used, NULL to say nothing).
+// Live, the extension is enabled though the setting is off or AMD's frame generation runs at start: the menu may turn
+// the one on and the other off later (follow; AMD's swapchain has neither meanwhile).
 static const char *not_used(int want) {
-    return !want                                ? "it is off in the settings"
+    return !want && !live()                     ? "it is off in the settings"
            : vk_dlssg_wanted()                  ? NULL   // Streamline's Reflex runs with DLSS Frame Generation (vk_dlssg.c)
-           : vk_fg_wanted()                     ? "AMD frame generation presents through its own swapchain"
+           : vk_fg_wanted() && !live()          ? "AMD frame generation presents through its own swapchain"
            : cfg_get("REKARINA_PRESENT_TIMING") ? "REKARINA_PRESENT_TIMING takes the present ids"
                                                 : "";
 }
@@ -138,7 +149,9 @@ void vk_reflex_device(VkDevice dev, int feature) {
             return;
         }
         R.on = AMD;
-        rt_log("reflex: AMD Anti-Lag 2 through VK_AMD_anti_lag: on (REKARINA_ANTILAG=1)");
+        R.active = al_mode() > 0;
+        rt_log("reflex: AMD Anti-Lag 2 through VK_AMD_anti_lag: %s (REKARINA_ANTILAG=%d)",
+               R.active ? "on" : "off, the menu turns it on in the running game", al_mode());
         return;
     }
     R.set_mode = (PFN_vkSetLatencySleepModeNV)vkGetDeviceProcAddr(dev, "vkSetLatencySleepModeNV");
@@ -153,32 +166,76 @@ void vk_reflex_device(VkDevice dev, int feature) {
         return;
     }
     R.on = NV;
+    R.active = mode() > 0;
     R.markers_only = !rt_knob("REFLEX_SLEEP", "1");   // DEBUG-REFLEXMARK
     rt_log("reflex: NVIDIA Reflex through VK_NV_low_latency2: %s (REKARINA_REFLEX=%d)",
-           R.markers_only ? "markers only, no low-latency mode (REKARINA_REFLEX_SLEEP=0)" : R.mode == 2 ? "on with boost" : "on",
+           !R.active ? "off, the menu turns it on in the running game"
+           : R.markers_only ? "markers only, no low-latency mode (REKARINA_REFLEX_SLEEP=0)" : R.mode == 2 ? "on with boost" : "on",
            R.mode);
 }
 
-int vk_reflex_on(void) { return R.on == NV; }
+static void al_stage(VkAntiLagStageAMD s, uint64_t f);
+static void set_mode_locked(VkSwapchainKHR sc);
+
+// The menu's change of the setting, once a frame on the game's thread (vk_reflex_frame_start). NVIDIA: turned on or off,
+// the window's swapchain is made again with or without its latency mode (gfx_present.c create_swapchain asks
+// vk_reflex_on), which sets the low-latency mode on the new one; between On and Boost the mode is set again in place.
+// AMD: turned off, the driver is told once.
+static void follow(void) {
+    static unsigned seen;
+    unsigned v = cfg_version();
+    if (v == seen) return;
+    seen = v;
+    if (R.on == AMD) {
+        int al = setting("REKARINA_ANTILAG", 0, 1);
+        if (al == R.al_mode) return;
+        R.al_mode = al;
+        __atomic_store_n(&R.active, al > 0, __ATOMIC_RELEASE);
+        if (!al) {
+            VkAntiLagDataAMD d = {.sType = VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD, .mode = VK_ANTI_LAG_MODE_OFF_AMD};
+            R.al_update(R.dev, &d);
+        }
+        rt_log("reflex: AMD Anti-Lag 2 turned %s in the running game", al ? "on" : "off");
+        return;
+    }
+    int m = setting("REKARINA_REFLEX", 0, 2);
+    if (m == R.mode) return;
+    int was = R.mode > 0;
+    plat_mutex_lock(&R.lock);
+    R.mode = m;
+    __atomic_store_n(&R.active, m > 0, __ATOMIC_RELEASE);
+    if (R.sc && m > 0 && was) set_mode_locked(R.sc);   // On <-> Boost
+    plat_mutex_unlock(&R.lock);
+    if ((m > 0) != was) gfx_window_mark_dirty();
+    rt_log("reflex: NVIDIA Reflex set to %s in the running game", m == 2 ? "on with boost" : m ? "on" : "off");
+}
+
+int vk_reflex_on(void) { return R.on == NV && __atomic_load_n(&R.active, __ATOMIC_ACQUIRE); }
 int vk_reflex_offered(void) { return R.offered == NV; }
 int vk_antilag_offered(void) { return R.offered == AMD; }
 
 void vk_reflex_swapchain(VkSwapchainKHR sc) {
     if (R.on != NV) return;
     plat_mutex_lock(&R.lock);
-    R.sc = VK_NULL_HANDLE;
+    __atomic_store_n(&R.sc, VK_NULL_HANDLE, __ATOMIC_RELEASE);
     R.last_id = 0;
-    if (sc) {
-        VkLatencySleepModeInfoNV m = {.sType = VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV, .lowLatencyMode = !R.markers_only,
-                                      .lowLatencyBoost = R.mode == 2 && !R.markers_only, .minimumIntervalUs = 0};
-        VkResult r = R.set_mode(R.dev, sc, &m);
-        if (r == VK_SUCCESS) R.sc = sc;
-        static int said;
-        if (r != VK_SUCCESS || !said++)
-            rt_log("reflex: the swapchain's low-latency mode%s: %d", R.mode == 2 ? " with boost" : "", (int)r);
-    }
+    if (sc) set_mode_locked(sc);
     plat_mutex_unlock(&R.lock);
 }
+
+// The low-latency mode on swapchain sc, as the setting is now; sc is R.sc once the driver took it. Under R.lock.
+static void set_mode_locked(VkSwapchainKHR sc) {
+    VkLatencySleepModeInfoNV m = {.sType = VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV, .lowLatencyMode = !R.markers_only,
+                                  .lowLatencyBoost = R.mode == 2 && !R.markers_only, .minimumIntervalUs = 0};
+    VkResult r = R.set_mode(R.dev, sc, &m);
+    if (r == VK_SUCCESS) __atomic_store_n(&R.sc, sc, __ATOMIC_RELEASE);
+    static int said;
+    if (r != VK_SUCCESS || said++ < 4)
+        rt_log("reflex: the swapchain's low-latency mode%s: %d", R.mode == 2 ? " with boost" : "", (int)r);
+}
+
+// Anti-Lag 2 runs: on in the settings, and the window's swapchain the plain one (AMD's frame generation has its own)
+static int al_running(void) { return __atomic_load_n(&R.active, __ATOMIC_ACQUIRE) && !vk_fg_swapchain(); }
 
 static void mark(uint64_t id, VkLatencyMarkerNV m) {
     VkSetLatencyMarkerInfoNV mi = {.sType = VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV, .presentID = id, .marker = m};
@@ -224,7 +281,7 @@ static void report(void) {
 }
 
 uint64_t vk_reflex_present_id(uint64_t frame) {
-    if (!R.on || (R.on == NV && !R.sc) || frame <= R.last_id) return 0;   // a present again of a frame has none
+    if (!R.on || (R.on == NV && !R.sc) || (R.on == AMD && !al_running()) || frame <= R.last_id) return 0;   // a present again of a frame has none
     return R.last_id = frame;
 }
 
@@ -250,10 +307,11 @@ void vk_reflex_frame_start(void) {
     uint32_t f = __atomic_load_n(&R.game, __ATOMIC_RELAXED) + 1;
     if (f == R.started) return;
     R.started = f;
+    follow();
     uint64_t hosted = __atomic_load_n(&R.hosted_ns, __ATOMIC_RELAXED), t0 = kern_now_ns(), v = 0;
     int hold = hosted && t0 - hosted < HOLD_IDLE_NS;
     if (R.on == AMD) {   // the input stage: the driver's wait, when it wants one
-        if (hold) al_stage(VK_ANTI_LAG_STAGE_INPUT_AMD, f);
+        if (hold && al_running()) al_stage(VK_ANTI_LAG_STAGE_INPUT_AMD, f);
         return;
     }
     plat_mutex_lock(&R.lock);
@@ -307,7 +365,7 @@ void vk_reflex_submitted(uint64_t frame) {
 // n counts (asynchronous replay), the game's thread submits it before its present (synchronous). The present thread's
 // blit of frame n tags itself (vk_backend.c present_main).
 uint64_t vk_reflex_submit_id(void) {
-    if (R.on != NV) return 0;
+    if (R.on != NV || !__atomic_load_n(&R.sc, __ATOMIC_ACQUIRE)) return 0;   // no swapchain in the low-latency mode
     return t_tag ? t_tag : __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
 }
 

@@ -166,6 +166,9 @@ static class SwshXlate
         public bool QueryZeroLocals() => _job["zero_locals"] is JsonValue v && v.TryGetValue<bool>(out bool b) && b;
         // "float_atomics": true: the device enabled shaderBufferFloat32AtomicAdd (runtime/vk_device.c), so float add reductions are one atomic (patch 0031).
         public bool QueryHostSupportsFloatAtomicAdd() => _job["float_atomics"] is JsonValue v && v.TryGetValue<bool>(out bool b) && b;
+        // "subgroup_arith": true (runtime/gfx_shader.c, only without float atomics): the device's subgroups sum in every stage, so a float add
+        // every active lane makes to one word is summed over the subgroup and added once (patch 0051).
+        public bool QueryHostSupportsSubgroupArithmetic() => _job["subgroup_arith"] is JsonValue v && v.TryGetValue<bool>(out bool b) && b;
         // "coop_matrix": true: the device runs 16 x 8 x 16 f16 cooperative matrices (VK_NV_cooperative_matrix, runtime/vk_device.c),
         // so HMMA.16816 with an f16 accumulator uses the tensor cores (patch 0033).
         public bool QueryHostSupportsCooperativeMatrix() => _job["coop_matrix"] is JsonValue v && v.TryGetValue<bool>(out bool b) && b;
@@ -210,11 +213,12 @@ static class SwshXlate
         int primVerts = m["prim_verts"] is JsonNode pv ? (int)pv : 3;
         if (primVerts < 1 || primVerts > 3) throw new NotSupportedException($"mesh shader with {primVerts} vertices a primitive");
         // "as_compute": n: the stage as a compute kernel for a GPU without VK_EXT_mesh_shader (MeshStage.AsCompute): a task shader, or a
-        // mesh shader of triangles (with a task or without; per-primitive attributes give each triangle vertices of its own); n is the
-        // runtime's revision of the layout
+        // mesh shader of triangles (with a task or without; per-primitive attributes give each triangle vertices of its own) or of
+        // points (the grass's blade tips into a shadow map, seven of OoT's mesh shaders: drawn as a point list, each point's size in a
+        // vec4 of its vertex; refused with per-primitive attributes, which none of them has); n is the runtime's revision of the layout
         bool asCompute = Field("as_compute") != 0;
-        if (asCompute && stage == "ms" && primVerts != 3)
-            throw new NotSupportedException("mesh shader as compute: only triangles");
+        if (asCompute && stage == "ms" && primVerts == 2)
+            throw new NotSupportedException("mesh shader as compute: lines");
         int threads = job["local"] is JsonArray l && l.Count > 0 ? (int)l[0] : 1;
         bool task = stage == "ts";
         if (code.Length < 0x90 || (code.Length & 15) != 0) throw new ArgumentException($"{stage} code of {code.Length} bytes: no SPH and instructions");
@@ -254,6 +258,7 @@ static class SwshXlate
             if (sph == null || sph.Length < 0x80) throw new NotSupportedException($"mesh shader whose per-primitive SPH (+0x{primSph:x}) is not in the job");
             for (int n = 0; n < 32; n++) for (int c = 0; c < 4; c++) if ((sph[0x36 + n / 2] >> (4 * (n % 2) + c) & 1) != 0) primComps.Add(4 * n + c);
             if (primComps.Any(pc => comps.Any(vc => vc >= 0 && vc >> 2 == pc >> 2))) throw new NotSupportedException("mesh shader with a location both per vertex and per primitive");
+            if (asCompute && primVerts == 1 && primComps.Count != 0) throw new NotSupportedException("mesh shader as compute: points with per-primitive attributes");
         }
         if (maxV < 1 || maxV > 256 || maxP < 1 || maxP > 256) throw new NotSupportedException($"mesh shader with {maxV} vertices and {maxP} primitives");
         int blocks = (Math.Max(Math.Max(maxV, maxP), 1) + MeshStage.Block - 1) / MeshStage.Block;
@@ -262,6 +267,20 @@ static class SwshXlate
             MaxPrimitives = maxP, VertexComponents = comps.ToArray(), PrimitiveComponents = primComps.ToArray(), Offsets = new[] { 0, 0x10, output, prim },
             Size = prim + ((4 + primVerts * maxP + 3) & ~3), FirstWorkgroupOffset = MeshFirstWorkgroupOffset, PrimitiveVertices = primVerts, WholeIndices = Field("whole_indices") != 0,
             AsCompute = asCompute };
+    }
+
+    // Whether SPIR-V words hold an OpAtomicCompareExchange (opcode 230)
+    static bool HasCompareExchange(byte[] spv)
+    {
+        for (int i = 20; i + 4 <= spv.Length;)
+        {
+            uint w = BitConverter.ToUInt32(spv, i);
+            int words = (int)(w >> 16);
+            if ((w & 0xffff) == 230) return true;
+            if (words == 0) return false;
+            i += words * 4;
+        }
+        return false;
     }
 
     internal static string Translate(JsonObject job, string outDir)   // also called by the --service mode (Service.cs)
@@ -312,8 +331,10 @@ static class SwshXlate
                 {
                     int[] locs = mesh.EmuLocations();
                     res["stage"] = "msc";
-                    res["mesh"]["as_compute"] = new JsonObject { ["vec4s"] = 1 + locs.Length, ["max_meshlets"] = mesh.EmuMaxMeshlets(1 + locs.Length),
+                    res["mesh"]["as_compute"] = new JsonObject { ["vec4s"] = mesh.EmuVec4s, ["max_meshlets"] = mesh.EmuMaxMeshlets(mesh.EmuVec4s),
                         ["locations"] = new JsonArray(locs.Select(x => (JsonNode)x).ToArray()), ["task"] = mesh.HasTask ? 1 : 0 };
+                    // a kernel of points: a point list, the size in the vertex's last vec4 (runtime/gfx_shader.c meshc_vs_make)
+                    if (mesh.PrimitiveVertices == 1) res["mesh"]["as_compute"]["points"] = 1;
                 }
                 foreach (var b in p.Info.CBuffers) res["cbufs"].AsArray().Add((JsonNode)new JsonObject { ["binding"] = b.Binding, ["slot"] = b.Slot });
                 foreach (var b in p.Info.SBuffers) res["sbufs"].AsArray().Add((JsonNode)new JsonObject { ["binding"] = b.Binding, ["slot"] = b.Slot, ["cb_slot"] = b.SbCbSlot, ["cb_offset"] = b.SbCbOffset, ["flags"] = (int)b.Flags });
@@ -322,6 +343,10 @@ static class SwshXlate
                 // translates a cached one without it again (runtime/gfx_shader.c gmem_rev_stale); every other shader translates as
                 // the build before the patch did, so the translator identity stays.
                 if (p.Info.SBuffers.Any(b => b.SbCbSlot == 255)) res["gmem_rev"] = 3;
+                // A translation for a device with subgroup sums and no float atomics whose words hold a compare-and-swap says it was made
+                // with patch 0051 (a float add of every lane into one word summed over the subgroup): the runtime translates a cached one
+                // without it again there (runtime/gfx_shader.c fadd_rev_stale). Everywhere else every shader translates as before.
+                if (acc.QueryHostSupportsSubgroupArithmetic() && HasCompareExchange(p.BinaryCode)) res["fadd_rev"] = 1;
                 foreach (var (list, name) in new[] { (p.Info.Textures, "textures"), (p.Info.Images, "images") })
                     foreach (var t in list) res[name].AsArray().Add((JsonNode)new JsonObject { ["binding"] = t.Binding, ["type"] = (int)t.Type, ["format"] = t.Format.ToString(), ["cbuf_slot"] = t.CbufSlot, ["handle"] = t.HandleIndex, ["array"] = t.ArrayLength, ["separate"] = t.Separate, ["flags"] = (int)t.Flags });
                 File.WriteAllText(Path.Combine(outDir, key + ".res.json"), res.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));

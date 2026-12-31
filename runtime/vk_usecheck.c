@@ -544,6 +544,7 @@ void uc_vmaDestroyImage(VmaAllocator vma, VkImage img, VmaAllocation alloc) {
 
 VkResult uc_vkCreateImageView(VkDevice d, const VkImageViewCreateInfo *ci, const VkAllocationCallbacks *a, VkImageView *out) {
     VkResult r = vkCreateImageView(d, ci, a, out);
+    if (vk_tail_views && r == VK_SUCCESS) vk_tail_view_born((uint64_t)(uintptr_t)*out, (uint64_t)(uintptr_t)ci->image);
     if (__builtin_expect(vk_uc_on_, 0) && r == VK_SUCCESS) {
         plat_mutex_lock(&uc_lock);
         hc_born_locked(HC_VIEW, (uint64_t)(uintptr_t)*out, (uint64_t)(uintptr_t)ci->image, __builtin_return_address(0));
@@ -558,6 +559,7 @@ void uc_vkDestroyImageView(VkDevice d, VkImageView v, const VkAllocationCallback
         hc_gone_locked(HC_VIEW, (uint64_t)(uintptr_t)v, __builtin_return_address(0));
         plat_mutex_unlock(&uc_lock);
     }
+    if (vk_tail_views && v) vk_tail_view_gone((uint64_t)(uintptr_t)v);
     vkDestroyImageView(d, v, a);
 }
 

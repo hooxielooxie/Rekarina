@@ -749,6 +749,85 @@ static void probe_pins(void) {
     CALL(nvnTextureFinalize, U(&tex3));
 }
 
+// A large recording called into another stays where it is (nvn_api_cmd.c, REKARINA_CMD_PIECES): the submission names the
+// caller's own records and the called recording one after the other, the records are the ones the copy held, and
+// the called one outlives its control memory while a caller names it.
+static int ops_of(const uint64_t *v, int n, uint32_t *barriers, int max) {   // the barriers' bits in order, all recordings
+    int k = 0;
+    for (int i = 0; i < n; i++) {
+        CHECK(nvn_op_first(v[i])->op == OP_BEGIN, "piece %d begins with OP_BEGIN", i);
+        for (const op_hdr *o = nvn_op_next(nvn_op_first(v[i])); o->op != OP_END; o = nvn_op_next(o))
+            if (o->op == OP_BARRIER && k < max) barriers[k++] = (uint32_t)((const p_barrier *)nvn_op_payload(o))->bits;
+    }
+    return k;
+}
+static void probe_pieces(void) {
+    enum { BIG = 1200 };
+    uint8_t *ctl[4];
+    for (int i = 0; i < 4; i++) ctl[i] = mem_kernel_alloc(0x1000, 16);
+    set_tex(NVN_FORMAT_RGBA8, 16, 16, 1, 0x20000);
+    CHECK((uint8_t)CALL(nvnTextureInitialize, U(&tex3), U(&texb)) == 1, "pieces probe texture");
+    const NVNtexture *colors[1] = {&tex3};
+    uint64_t live0, freed0, live, freed, *v = NULL;
+    nvn_pins_sweep(nvn_submit_count() + 10 * NVN_PIN_AGE, NULL, 0);   // (what probe_pins left)
+    nvn_pins_stats(&live0, &freed0);
+    begin(&cmd2, ctl[0], 0x38000);   // the large one: a target and more barriers than 16 KiB
+    CALL(nvnCommandBufferSetRenderTargets, U(&cmd2), 1, U(colors), 0, 0, 0);
+    for (int i = 0; i < BIG; i++) CALL(nvnCommandBufferBarrier, U(&cmd2), 1 + (i & 7));
+    const uint64_t big = CALL(nvnCommandBufferEndRecording, U(&cmd2));
+    begin(&cmd2, ctl[1], 0x38000);   // a small one
+    CALL(nvnCommandBufferBarrier, U(&cmd2), 3);
+    const uint64_t small = CALL(nvnCommandBufferEndRecording, U(&cmd2));
+    CHECK(nvn_submit_pieces(&big, 1, &v) == 1 && !v, "a recording without pieces is submitted as it is");
+    begin(&cmd2, ctl[2], 0x38000);   // the caller: own, small, large, own, large, large
+    const uint64_t used0 = CALL(nvnCommandBufferGetCommandMemoryUsed, U(&cmd2));
+    CALL(nvnCommandBufferBarrier, U(&cmd2), 5);
+    const uint64_t used1 = CALL(nvnCommandBufferGetCommandMemoryUsed, U(&cmd2));
+    CALL(nvnCommandBufferCallCommands, U(&cmd2), 1, U(&small));
+    const uint64_t used2 = CALL(nvnCommandBufferGetCommandMemoryUsed, U(&cmd2));
+    CALL(nvnCommandBufferCallCommands, U(&cmd2), 1, U(&big));
+    CALL(nvnCommandBufferBarrier, U(&cmd2), 6);
+    const uint64_t two[2] = {big, big};
+    CALL(nvnCommandBufferCallCommands, U(&cmd2), 2, U(two));
+    CHECK(used1 > used0 && used2 == used1 + nvn_handle_bytes(small) - 16, "a call counts the called records as used");
+    const uint64_t caller = CALL(nvnCommandBufferEndRecording, U(&cmd2));
+    CHECK(caller && nvn_handle_live(caller), "the caller's handle is live");
+    int n = nvn_submit_pieces(&caller, 1, &v);
+    static uint32_t got[4 * BIG], want[4 * BIG];
+    int k = 0, w = 0;
+    want[w++] = 5, want[w++] = 3;
+    for (int i = 0; i < BIG; i++) want[w++] = 1 + (uint32_t)(i & 7);
+    want[w++] = 6;
+    for (int j = 0; j < 2; j++)
+        for (int i = 0; i < BIG; i++) want[w++] = 1 + (uint32_t)(i & 7);
+    CHECK(n == 5 && v && v[1] == big && v[3] == big && v[4] == big, "own, large, own, large, large: %d pieces", n);
+    if (v) k = ops_of(v, n, got, 4 * BIG);
+    CHECK(k == w && !memcmp(got, want, sizeof *got * (size_t)w), "the pieces hold the records in order: %d of %d", k, w);
+    free(v), v = NULL;
+    begin(&cmd2, ctl[3], 0x38000);   // a caller of the caller, with nothing of its own
+    CALL(nvnCommandBufferCallCommands, U(&cmd2), 1, U(&caller));
+    const uint64_t outer = CALL(nvnCommandBufferEndRecording, U(&cmd2));
+    // the large one and the first caller give their memory away: the outer one still has everything
+    CALL(nvnCommandBufferAddControlMemory, U(&cmd2), U(ctl[0]), 0x1000);
+    CALL(nvnCommandBufferAddControlMemory, U(&cmd2), U(ctl[2]), 0x1000);
+    CHECK(!nvn_handle_live(big) && !nvn_handle_live(caller) && nvn_handle_live(outer), "the called recordings are retired, their caller lives");
+    const uint64_t s = nvn_submit_count();
+    nvn_pins_sweep(s + 10 * NVN_PIN_AGE, NULL, 0);
+    nvn_pins_stats(&live, &freed);
+    CHECK(live == live0 + 1 && freed == freed0, "a piece keeps the texture it names");
+    n = nvn_submit_pieces(&outer, 1, &v);
+    k = v ? ops_of(v, n, got, 4 * BIG) : 0;
+    CHECK(n == 5 && k == w && !memcmp(got, want, sizeof *got * (size_t)w), "the outer caller holds the records in order: %d pieces, %d of %d", n, k, w);
+    free(v);
+    CALL(nvnCommandBufferAddControlMemory, U(&cmd2), U(ctl[3]), 0x1000);
+    nvn_pins_sweep(s + 20 * NVN_PIN_AGE, NULL, 0);
+    nvn_pins_stats(&live, &freed);
+    CHECK(live == live0 && freed == freed0 + 1, "with the last caller the large recording goes, and its texture");
+    CALL(nvnCommandBufferAddControlMemory, U(&cmd2), U(ctl[1]), 0x1000);
+    CALL(nvnCommandBufferFinalize, U(&cmd2));
+    CALL(nvnTextureFinalize, U(&tex3));
+}
+
 static void probe_commands(void) {
     ctlmem1 = mem_kernel_alloc(0x1000, 16);
     ctlmem2 = mem_kernel_alloc(0x1000, 16);
@@ -778,6 +857,7 @@ static void probe_commands(void) {
     CHECK(!nvn_handle_live(h2) && nvn_handle_live(h), "reusing control memory retires only the handles recorded in it");
     CALL(nvnCommandBufferFinalize, U(&cmd2));
     probe_pins();
+    probe_pieces();
     n_objects += 5;
 }
 

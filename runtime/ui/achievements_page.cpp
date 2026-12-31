@@ -11,7 +11,7 @@
 // Settings and System screens.
 //
 // Textures: each ArtImage goes to a Vulkan image of its own with a mip chain (box-filtered on the CPU, in premultiplied
-// alpha), one image a frame, the first time the screen or a toast needs them; the menu's Dear ImGui back end draws
+// alpha) by a thread of their own, the first time the screen or a toast needs them; the menu's Dear ImGui back end draws
 // them through descriptor sets of its pool (menu.cpp vk_up sizes it). They are made again after a device loss.
 #include <math.h>
 #include <stdio.h>
@@ -29,6 +29,7 @@ extern "C" {
 #ifdef GAME_OOT
 #include "oot_achievements.h"
 #include "oot_game_art.h"
+#include "platform/platform.h"
 #endif
 void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void vk_queue_lock(void);
@@ -39,13 +40,14 @@ ImFont *menu_title_font(void);   // menu.cpp
 #ifdef GAME_OOT
 // ---- the textures
 namespace {
+enum { TEX_NONE, TEX_QUEUED, TEX_READY, TEX_IN, TEX_FAILED };   // READY: on the card, without its descriptor yet
 struct Tex {
     VkImage img = VK_NULL_HANDLE;
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
     VkDescriptorSet set = VK_NULL_HANDLE;
     int w = 0, h = 0;
-    bool failed = false;
+    int state = TEX_NONE;   // written by the upload thread (__atomic): see "the upload thread"
 };
 enum { ICON_SLOTS = 24, TAB_PLATE = ART_N };   // the open tab's plate: ART_TAB coloured on the CPU
 Tex g_art[ART_N + 1];
@@ -104,65 +106,106 @@ void tex_free(Tex &t) {
     t = Tex();
 }
 
-// The image with its mips in a device-local image, through a host-visible staging buffer; waits for the copy.
-bool upload(const MenuTarget *t, const uint8_t *rgba, int w, int h, Tex &out, bool repeat) {
-    out.failed = true;
-    if (!rgba || w <= 0 || h <= 0 || !samplers()) return false;
-    int levels = 1;
-    while (levels < 12 && ((w >> levels) > 0 || (h >> levels) > 0)) levels++;
-    size_t total = 0, offs[12];
-    for (int k = 0; k < levels; k++) {
-        int lw = w >> k > 0 ? w >> k : 1, lh = h >> k > 0 ? h >> k : 1;
-        offs[k] = total, total += (size_t)lw * lh * 4;
+// ---- the upload thread
+// The pictures go to the card on a thread of their own, as many as are asked for at once: their mips are made in ordinary
+// memory, copied into one staging buffer and sent with one submission, whose end the thread waits for. The frame that
+// asked draws without them and takes each (tex_take: its descriptor, on the drawing thread) once it is there, a few
+// frames later. Until 2026-12-22 the drawing thread did all of it and made the mips inside the staging buffer, reading
+// the level above back from it: memory the processor does not cache, so the first look at the screen held frames for up
+// to a second (16 icons in one frame: 990 ms on an RTX 5070).
+struct Job {
+    Tex *out;
+    const uint8_t *rgba;   // the art's own bytes (kept for the session), or own
+    uint8_t *own;          // freed after the copy
+    int w, h;
+};
+enum { JOB_CAP = ART_N + 1 + ICON_SLOTS, MIPS = 12 };
+Job g_job[JOB_CAP];
+int g_njob;
+bool g_up_ended;           // the thread found nothing left and returns
+PlatThread *g_up;          // joined before the next one starts and before the device goes (up_join)
+PlatMutex g_up_lock = PLAT_MUTEX_INIT;
+VkQueue g_queue = VK_NULL_HANDLE;
+uint32_t g_family;
+
+struct Chain { int levels; size_t off[MIPS], size; };
+
+Chain chain_of(int w, int h) {
+    Chain c = {1, {0}, 0};
+    while (c.levels < MIPS && ((w >> c.levels) > 0 || (h >> c.levels) > 0)) c.levels++;
+    for (int k = 0; k < c.levels; k++) {
+        c.off[k] = c.size;
+        c.size += (size_t)(w >> k > 0 ? w >> k : 1) * (h >> k > 0 ? h >> k : 1) * 4;
     }
-    VkBuffer buf = VK_NULL_HANDLE;
-    VkDeviceMemory bmem = VK_NULL_HANDLE;
-    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    bi.size = total, bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    VkMemoryRequirements req;
-    bool ok = vkCreateBuffer(g_dev, &bi, nullptr, &buf) == VK_SUCCESS;
-    if (ok) {
-        vkGetBufferMemoryRequirements(g_dev, buf, &req);
-        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        ai.allocationSize = req.size;
-        ai.memoryTypeIndex = mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        ok = ai.memoryTypeIndex != UINT32_MAX && vkAllocateMemory(g_dev, &ai, nullptr, &bmem) == VK_SUCCESS &&
-             vkBindBufferMemory(g_dev, buf, bmem, 0) == VK_SUCCESS;
-    }
-    void *map = nullptr;
-    if (ok && vkMapMemory(g_dev, bmem, 0, total, 0, &map) == VK_SUCCESS) {
-        uint8_t *m = (uint8_t *)map;
-        memcpy(m, rgba, (size_t)w * h * 4);
-        for (int k = 1; k < levels; k++) {
-            int pw = w >> (k - 1) > 0 ? w >> (k - 1) : 1, ph = h >> (k - 1) > 0 ? h >> (k - 1) : 1;
-            int lw = w >> k > 0 ? w >> k : 1, lh = h >> k > 0 ? h >> k : 1;
-            half(m + offs[k - 1], pw, ph, m + offs[k], lw, lh);
-        }
-        vkUnmapMemory(g_dev, bmem);
-    } else {
-        ok = false;
-    }
+    return c;
+}
+
+bool image_make(Tex &t, int w, int h, int levels) {
     VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ii.imageType = VK_IMAGE_TYPE_2D, ii.format = VK_FORMAT_R8G8B8A8_UNORM;
     ii.extent = {(uint32_t)w, (uint32_t)h, 1}, ii.mipLevels = (uint32_t)levels, ii.arrayLayers = 1;
     ii.samples = VK_SAMPLE_COUNT_1_BIT, ii.tiling = VK_IMAGE_TILING_OPTIMAL;
     ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    ok = ok && vkCreateImage(g_dev, &ii, nullptr, &out.img) == VK_SUCCESS;
-    if (ok) {
-        vkGetImageMemoryRequirements(g_dev, out.img, &req);
-        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        ai.allocationSize = req.size;
-        ai.memoryTypeIndex = mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        ok = ai.memoryTypeIndex != UINT32_MAX && vkAllocateMemory(g_dev, &ai, nullptr, &out.mem) == VK_SUCCESS &&
-             vkBindImageMemory(g_dev, out.img, out.mem, 0) == VK_SUCCESS;
+    if (vkCreateImage(g_dev, &ii, nullptr, &t.img) != VK_SUCCESS) return false;
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(g_dev, t.img, &req);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(g_dev, &ai, nullptr, &t.mem) != VK_SUCCESS ||
+        vkBindImageMemory(g_dev, t.img, t.mem, 0) != VK_SUCCESS)
+        return false;
+    VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = t.img, vi.viewType = VK_IMAGE_VIEW_TYPE_2D, vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, (uint32_t)levels, 0, 1};
+    return vkCreateImageView(g_dev, &vi, nullptr, &t.view) == VK_SUCCESS;
+}
+
+void up_batch(const Job *job, int n) {
+    static Chain c[JOB_CAP];
+    static size_t at[JOB_CAP];
+    size_t total = 0, most = 0;
+    for (int i = 0; i < n; i++) {
+        c[i] = chain_of(job[i].w, job[i].h);
+        at[i] = total, total += c[i].size;
+        if (c[i].size > most) most = c[i].size;
     }
+    uint8_t *mips = (uint8_t *)malloc(most);
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory bmem = VK_NULL_HANDLE;
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cb = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
+    void *map = nullptr;
+    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = total, bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    bool ok = mips && vkCreateBuffer(g_dev, &bi, nullptr, &buf) == VK_SUCCESS;
+    if (ok) {
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(g_dev, buf, &req);
+        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        ok = ai.memoryTypeIndex != UINT32_MAX && vkAllocateMemory(g_dev, &ai, nullptr, &bmem) == VK_SUCCESS &&
+             vkBindBufferMemory(g_dev, buf, bmem, 0) == VK_SUCCESS &&
+             vkMapMemory(g_dev, bmem, 0, total, 0, &map) == VK_SUCCESS;
+    }
+    for (int i = 0; ok && i < n; i++) {
+        const Job &j = job[i];
+        memcpy(mips, j.rgba, (size_t)j.w * j.h * 4);
+        for (int k = 1; k < c[i].levels; k++) {
+            int pw = j.w >> (k - 1) > 0 ? j.w >> (k - 1) : 1, ph = j.h >> (k - 1) > 0 ? j.h >> (k - 1) : 1;
+            int lw = j.w >> k > 0 ? j.w >> k : 1, lh = j.h >> k > 0 ? j.h >> k : 1;
+            half(mips + c[i].off[k - 1], pw, ph, mips + c[i].off[k], lw, lh);
+        }
+        memcpy((uint8_t *)map + at[i], mips, c[i].size);   // written only, never read
+        ok = image_make(*j.out, j.w, j.h, c[i].levels);
+    }
+    if (map) vkUnmapMemory(g_dev, bmem);
     if (ok) {
         VkCommandPoolCreateInfo pi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-        pi.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, pi.queueFamilyIndex = t->queue_family;
+        pi.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, pi.queueFamilyIndex = g_family;
         VkCommandBufferAllocateInfo ci = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         ok = vkCreateCommandPool(g_dev, &pi, nullptr, &pool) == VK_SUCCESS &&
@@ -174,27 +217,30 @@ bool upload(const MenuTarget *t, const uint8_t *rgba, int w, int h, Tex &out, bo
         VkCommandBufferBeginInfo bb = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bb.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vkBeginCommandBuffer(cb, &bb);
-        VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b.image = out.img, b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, (uint32_t)levels, 0, 1};
-        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
-        VkBufferImageCopy rg[12] = {};
-        for (int k = 0; k < levels; k++) {
-            rg[k].bufferOffset = offs[k];
-            rg[k].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, (uint32_t)k, 0, 1};
-            rg[k].imageExtent = {(uint32_t)(w >> k > 0 ? w >> k : 1), (uint32_t)(h >> k > 0 ? h >> k : 1), 1};
+        for (int i = 0; i < n; i++) {
+            int w = job[i].w, h = job[i].h, levels = c[i].levels;
+            VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image = job[i].out->img, b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, (uint32_t)levels, 0, 1};
+            b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+            VkBufferImageCopy rg[MIPS] = {};
+            for (int k = 0; k < levels; k++) {
+                rg[k].bufferOffset = at[i] + c[i].off[k];
+                rg[k].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, (uint32_t)k, 0, 1};
+                rg[k].imageExtent = {(uint32_t)(w >> k > 0 ? w >> k : 1), (uint32_t)(h >> k > 0 ? h >> k : 1), 1};
+            }
+            vkCmdCopyBufferToImage(cb, buf, b.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32_t)levels, rg);
+            b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
         }
-        vkCmdCopyBufferToImage(cb, buf, out.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32_t)levels, rg);
-        b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
         vkEndCommandBuffer(cb);
         VkSubmitInfo sub = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
         sub.commandBufferCount = 1, sub.pCommandBuffers = &cb;
         vk_queue_lock();
-        ok = vkQueueSubmit(t->queue, 1, &sub, fence) == VK_SUCCESS;
+        ok = vkQueueSubmit(g_queue, 1, &sub, fence) == VK_SUCCESS;
         vk_queue_unlock();
         ok = ok && vkWaitForFences(g_dev, 1, &fence, VK_TRUE, 2000000000ull) == VK_SUCCESS;
     }
@@ -202,22 +248,64 @@ bool upload(const MenuTarget *t, const uint8_t *rgba, int w, int h, Tex &out, bo
     if (pool) vkDestroyCommandPool(g_dev, pool, nullptr);
     if (buf) vkDestroyBuffer(g_dev, buf, nullptr);
     if (bmem) vkFreeMemory(g_dev, bmem, nullptr);
-    if (ok) {
-        VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-        vi.image = out.img, vi.viewType = VK_IMAGE_VIEW_TYPE_2D, vi.format = VK_FORMAT_R8G8B8A8_UNORM;
-        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, (uint32_t)levels, 0, 1};
-        ok = vkCreateImageView(g_dev, &vi, nullptr, &out.view) == VK_SUCCESS;
+    free(mips);
+    if (!ok) rt_log("achievements: %d textures could not be made for the menu; the screen draws without them", n);
+    for (int i = 0; i < n; i++) {
+        free(job[i].own);
+        job[i].out->w = job[i].w, job[i].out->h = job[i].h;
+        __atomic_store_n(&job[i].out->state, ok ? TEX_READY : TEX_FAILED, __ATOMIC_RELEASE);
     }
-    if (ok) ok = (out.set = ImGui_ImplVulkan_AddTexture(repeat ? g_repeat : g_clamp, out.view,
-                                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)) != VK_NULL_HANDLE;
-    if (!ok) {
-        tex_free(out);
-        out.failed = true;
-        rt_log("achievements: a texture of %dx%d could not be made for the menu; the screen draws without it", w, h);
-        return false;
+}
+
+void up_main(void *) {
+    static Job j[JOB_CAP];
+    for (;;) {
+        plat_mutex_lock(&g_up_lock);
+        int n = g_njob;
+        memcpy(j, g_job, sizeof *j * (size_t)n);
+        g_njob = 0;
+        if (!n) g_up_ended = true;
+        plat_mutex_unlock(&g_up_lock);
+        if (!n) return;
+        up_batch(j, n);
     }
-    out.w = w, out.h = h, out.failed = false;
-    return true;
+}
+
+void up_join(void) {
+    if (g_up) plat_thread_join(g_up);
+    g_up = nullptr;
+}
+
+// Asks for a picture; own: the caller's malloc, taken over. The drawing thread only.
+void upload(const MenuTarget *t, const uint8_t *rgba, uint8_t *own, int w, int h, Tex &out) {
+    if (!rgba || w <= 0 || h <= 0) {
+        out.state = TEX_FAILED;
+        return;
+    }
+    plat_mutex_lock(&g_up_lock);
+    bool room = g_njob < JOB_CAP, start = !g_up || g_up_ended;
+    if (room) {
+        g_queue = t->queue, g_family = t->queue_family;
+        out.state = TEX_QUEUED;
+        g_job[g_njob++] = {&out, rgba, own, w, h};
+    }
+    if (start) g_up_ended = false;
+    plat_mutex_unlock(&g_up_lock);
+    if (!room) return;   // cannot be: a place for every texture there is
+    if (start) {
+        up_join();
+        g_up = plat_thread_new(up_main, nullptr, "menu pictures");
+        if (!g_up) up_main(nullptr);   // no thread: here, as slow as it is
+    }
+}
+
+// The picture's descriptor once it is on the card; true when it can be drawn.
+bool tex_take(Tex &t, bool repeat) {
+    if (t.set) return true;
+    if (__atomic_load_n(&t.state, __ATOMIC_ACQUIRE) != TEX_READY) return false;
+    if (samplers()) t.set = ImGui_ImplVulkan_AddTexture(repeat ? g_repeat : g_clamp, t.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    t.state = t.set ? TEX_IN : TEX_FAILED;
+    return t.set != VK_NULL_HANDLE;
 }
 
 // The open tab's plate from ART_TAB: its inside only (the outer columns hold the transparent edge, whose colour streaks
@@ -240,44 +328,45 @@ uint8_t *plate_pixels(const ArtImage *a, int *w, int *h) {
     return p;
 }
 
-// One texture a frame until the set is in; true when every one wanted is there (or cannot be). toast: only the
-// banner's three small masks, so a toast during play never waits for the screen's large textures (the header band,
-// the panel: a few milliseconds each, paid when the menu opens on the screen).
+// Asks for the set and takes what has arrived; true when every one wanted is there (or cannot be). toast: only the
+// banner's three small masks: a toast during play does not send the screen's large textures (the header band, the panel).
 bool textures(const MenuTarget *t, bool toast) {
     if (game_art_state() != 1) return false;
     if (g_dev != t->device) {
         g_dev = t->device;
         vkGetPhysicalDeviceMemoryProperties(t->phys, &g_mem);
     }
+    bool all = true;
     for (int i = 0; i <= ART_N; i++) {
-        if (g_art[i].set || g_art[i].failed) continue;
         if (toast && i != ART_BANNER && i != ART_BANNER_DECO && i != ART_BANNER_SHADOW) continue;
-        if (i == TAB_PLATE) {
-            int w, h;
-            uint8_t *p = plate_pixels(game_art(ART_TAB), &w, &h);
-            if (!p) g_art[i].failed = true;
-            else upload(t, p, w, h, g_art[i], false), free(p);
-        } else {
-            const ArtImage *a = game_art(i);
-            if (!a || !a->rgba) g_art[i].failed = true;
-            else upload(t, a->rgba, a->w, a->h, g_art[i], i == ART_GRAIN);
+        Tex &x = g_art[i];
+        if (x.state == TEX_NONE) {
+            if (i == TAB_PLATE) {
+                int w = 0, h = 0;
+                uint8_t *p = plate_pixels(game_art(ART_TAB), &w, &h);
+                upload(t, p, p, w, h, x);
+            } else if (const ArtImage *a = game_art(i)) {
+                upload(t, a->rgba, nullptr, a->w, a->h, x);
+            } else {
+                x.state = TEX_FAILED;
+            }
         }
-        return false;
+        if (!tex_take(x, i == ART_GRAIN) && __atomic_load_n(&x.state, __ATOMIC_RELAXED) != TEX_FAILED) all = false;
     }
-    return true;
+    return all;
 }
 
 const Tex *icon_tex(const MenuTarget *t, const char *name) {
     if (!name || game_art_state() == 0) return nullptr;
     for (int i = 0; i < g_nicon; i++)
-        if (!strcmp(g_icon_name[i], name)) return g_icon[i].set ? &g_icon[i] : nullptr;
+        if (!strcmp(g_icon_name[i], name)) return tex_take(g_icon[i], false) ? &g_icon[i] : nullptr;
     if (g_nicon >= ICON_SLOTS) return nullptr;
     const ArtImage *a = game_art_icon(name);
     snprintf(g_icon_name[g_nicon], sizeof g_icon_name[0], "%s", name);
     Tex &tx = g_icon[g_nicon++];
-    if (!a || !a->rgba) return tx.failed = true, nullptr;
     if (g_dev != t->device) g_dev = t->device, vkGetPhysicalDeviceMemoryProperties(t->phys, &g_mem);
-    return upload(t, a->rgba, a->w, a->h, tx, false) ? &tx : nullptr;
+    upload(t, a ? a->rgba : nullptr, nullptr, a ? a->w : 0, a ? a->h : 0, tx);
+    return nullptr;
 }
 
 // ---- the faces
@@ -329,6 +418,7 @@ const char *ach_page_foe_words(void) {
 }
 
 void ach_page_vk_release(void) {
+    up_join();
     if (!g_dev) return;
     for (Tex &t : g_art) tex_free(t);
     for (int i = 0; i < g_nicon; i++) tex_free(g_icon[i]);
@@ -470,20 +560,22 @@ void soft_glow(ImDrawList *dl, ImVec2 c, float r0, float r1, ImU32 col) {
 }
 
 // A step's diamond: a cream edge round the tier's colour (or a dark one not reached yet), a light facet.
-void diamond(ImDrawList *dl, float cx, float cy, float r, int tier, bool glow = false) {
+// a: the opacity of the whole mark (the toast's fade in and out: until 2.0.12-rc.4 the toast drew it opaque, so it
+// stayed after the plate and the text had gone)
+void diamond(ImDrawList *dl, float cx, float cy, float r, int tier, bool glow = false, float a = 1) {
     if (glow && tier >= 0)
         for (int k = 3; k >= 1; k--) {
             float g = r + U(2.0f * k);
-            dl->AddQuadFilled(ImVec2(cx, cy - g), ImVec2(cx + g, cy), ImVec2(cx, cy + g), ImVec2(cx - g, cy), alpha(TIER_COL[tier], 0.12f));
+            dl->AddQuadFilled(ImVec2(cx, cy - g), ImVec2(cx + g, cy), ImVec2(cx, cy + g), ImVec2(cx - g, cy), alpha(TIER_COL[tier], 0.12f * a));
         }
-    dl->AddQuadFilled(ImVec2(cx, cy - r), ImVec2(cx + r, cy), ImVec2(cx, cy + r), ImVec2(cx - r, cy), IM_COL32(232, 224, 205, 255));
+    dl->AddQuadFilled(ImVec2(cx, cy - r), ImVec2(cx + r, cy), ImVec2(cx, cy + r), ImVec2(cx - r, cy), alpha(IM_COL32(232, 224, 205, 255), a));
     float ri = r - fmaxf(U(2), r / 5);
     ImU32 in = tier >= 0 ? TIER_COL[tier] : IM_COL32(14, 12, 8, 255);
-    dl->AddQuadFilled(ImVec2(cx, cy - ri), ImVec2(cx + ri, cy), ImVec2(cx, cy + ri), ImVec2(cx - ri, cy), in);
+    dl->AddQuadFilled(ImVec2(cx, cy - ri), ImVec2(cx + ri, cy), ImVec2(cx, cy + ri), ImVec2(cx - ri, cy), alpha(in, a));
     if (tier >= 0) {
         ImVec4 c = ImGui::ColorConvertU32ToFloat4(in);
         ImU32 hi = ImGui::ColorConvertFloat4ToU32(ImVec4(fminf(1, c.x + 0.16f), fminf(1, c.y + 0.16f), fminf(1, c.z + 0.16f), 1));
-        dl->AddTriangleFilled(ImVec2(cx, cy - ri), ImVec2(cx - ri, cy), ImVec2(cx - ri / 3, cy - ri / 3), hi);
+        dl->AddTriangleFilled(ImVec2(cx, cy - ri), ImVec2(cx - ri, cy), ImVec2(cx - ri / 3, cy - ri / 3), alpha(hi, a));
     }
 }
 
@@ -1181,7 +1273,7 @@ void banner(ImDrawList *dl, const MenuTarget *t, float top, float a, const char 
         image(dl, *it, ImVec2(gx, iy), ImVec2(gx + isz, iy + isz), IM_COL32(255, 255, 255, (int)(255 * a)));
         float tx = gx + isz + gap;
         if (kind[0]) {
-            diamond(dl, roundf(tx + U(9)), roundf(y1m), U(9), tier, tier >= 0);
+            diamond(dl, roundf(tx + U(9)), roundf(y1m), U(9), tier, tier >= 0, a);
             text(dl, f1, s1, tx + dia, y1m, alpha(GOLDTXT, a), kind);
         }
         text(dl, f2, s2, tx, y2m, alpha(WHITE, a), title);
@@ -1189,7 +1281,7 @@ void banner(ImDrawList *dl, const MenuTarget *t, float top, float a, const char 
     } else {   // no icon: the lines centred
         if (kind[0]) {
             float kw = dia + tw(f1, s1, kind);
-            diamond(dl, roundf(cx - kw / 2 + U(9)), roundf(y1m), U(9), tier, tier >= 0);
+            diamond(dl, roundf(cx - kw / 2 + U(9)), roundf(y1m), U(9), tier, tier >= 0, a);
             text(dl, f1, s1, cx - kw / 2 + dia, y1m, alpha(GOLDTXT, a), kind);
         }
         text(dl, f2, s2, cx, y2m, alpha(WHITE, a), title, 1);

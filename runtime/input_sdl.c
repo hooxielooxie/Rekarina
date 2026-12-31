@@ -23,6 +23,9 @@ static volatile uint8_t key_held[KEY_COUNT];
 static volatile int32_t esc_held, f8_held, focused;
 static volatile int32_t mouse_dx, mouse_dy;   // relative motion since the last ikb_mouse_take, whole counts
 static float rem_x, rem_y;                    // window thread: the fractions SDL reported beyond them
+static volatile int32_t mouse_wheel;          // the wheel's turn not yet taken (ikb_wheel_take), 120 a notch
+static volatile int32_t ptr_pos;              // the shown cursor in the window: x << 16 | y, each 0..32767 (ikb_pointer)
+static volatile int32_t ptr_in, ptr_warp;     // it is over the window; the game asked to move it (ikb_pointer_set)
 static volatile int32_t captured;             // relative mouse mode is on
 static int32_t confined;                      // window thread: the shown cursor is kept inside the window (cursor_apply)
 enum { CUR_REL = 1, CUR_ESC = 2 };            // as input_win.c: released by Esc or a click elsewhere; by Esc
@@ -110,6 +113,9 @@ static int mouse_key(uint8_t button) {
     return 0;
 }
 
+int input_key_placed(int key) { return key; }   // SDL's scancodes are places already
+unsigned input_key_layout(void) { return 0; }
+
 uint32_t input_key_char(int key) {
     if (key < KEY_MINUS || key > KEY_GRAVE) return 0;
     SDL_Keycode k = SDL_GetKeyFromScancode(key_sc(key), SDL_KMOD_NONE, false);
@@ -146,6 +152,11 @@ static void cursor_apply(void) {
             rem_x = rem_y = 0;
             plat_xchg32(&captured, want);
         } else rt_log("input: relative mouse mode %s failed (%s)", want ? "on" : "off", SDL_GetError());
+    }
+    if (!captured && plat_xchg32(&ptr_warp, 0) && focused) {   // (a captured cursor has no place to move to: dropped)
+        int w = 0, h = 0;
+        int32_t p = ptr_pos;
+        if (SDL_GetWindowSize(win, &w, &h)) SDL_WarpMouseInWindow(win, (float)(p >> 16) * w / 32767, (float)(p & 0xffff) * h / 32767);
     }
     int confine = may && !captured && (fl & SDL_WINDOW_FULLSCREEN) && confine_on();
     if (confine != confined) {
@@ -211,6 +222,15 @@ void input_sdl_idle(void) {
     idle_check();
 }
 
+// Window thread: the shown cursor is at (x, y) in the window's own units.
+static void pointer_at(float x, float y) {
+    int w = 0, h = 0;
+    if (!win || !SDL_GetWindowSize(win, &w, &h) || w < 1 || h < 1) return;
+    int in = x >= 0 && y >= 0 && x < w && y < h;
+    if (in) plat_xchg32(&ptr_pos, (int32_t)(x * 32767 / w) << 16 | (int32_t)(y * 32767 / h));
+    plat_xchg32(&ptr_in, in);
+}
+
 void input_sdl_event(const SDL_Event *e) {
     switch (e->type) {
     case SDL_EVENT_KEY_DOWN:
@@ -244,7 +264,16 @@ void input_sdl_event(const SDL_Event *e) {
             rem_x -= (float)dx, rem_y -= (float)dy;
             if (dx) plat_add32(&mouse_dx, dx);
             if (dy) plat_add32(&mouse_dy, dy);
-        }
+        } else pointer_at(e->motion.x, e->motion.y);
+        break;
+    case SDL_EVENT_MOUSE_WHEEL:
+        plat_add32(&mouse_wheel, (int32_t)(e->wheel.y * 120.0f));   // a smooth wheel turns by parts of a notch
+        break;
+    case SDL_EVENT_WINDOW_MOUSE_ENTER:
+        plat_xchg32(&ptr_in, 1);
+        break;
+    case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+        plat_xchg32(&ptr_in, 0);
         break;
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
         plat_xchg32(&focused, 1);
@@ -266,10 +295,35 @@ int ikb_foreground(void) { return focused != 0; }
 int ikb_down(int key) { return key > 0 && key < KEY_COUNT && key_held[key]; }
 int ikb_escape(void) { return esc_held != 0; }
 int ikb_captured(void) { return captured != 0; }
-int ikb_pointer(float *nx, float *ny) { (void)nx, (void)ny; return 0; }   // (menu_cursor.c: Windows only for now)
-void ikb_pointer_set(float nx, float ny) { (void)nx, (void)ny; }
+
+int ikb_pointer(float *nx, float *ny) {
+    if (!focused || captured || !ptr_in) return 0;
+    int32_t p = ptr_pos;
+    *nx = (float)(p >> 16) / 32767, *ny = (float)(p & 0xffff) / 32767;
+    return 1;
+}
+
+// Any thread. The place counts at once; the window thread moves the cursor itself (cursor_apply), after it let go of a
+// capture. Where the system refuses (some Wayland desktops), the next motion of the mouse says where it really is.
+void ikb_pointer_set(float nx, float ny) {
+    if (!focused || !(nx >= 0 && nx <= 1 && ny >= 0 && ny <= 1)) return;
+    plat_xchg32(&ptr_pos, (int32_t)(nx * 32767) << 16 | (int32_t)(ny * 32767));
+    plat_xchg32(&ptr_in, 1);
+    plat_xchg32(&ptr_warp, 1);
+    ikb_cursor_update();
+}
+
+// Not counted here: motion alone does not make the mouse the device used last, a click or a key does. On a Steam Deck
+// the gyro and the trackpads reach the game as a mouse in many players' layouts, and a hand's tremor would take the menus
+// from the pad.
 uint32_t ikb_mouse_travel(void) { return 0; }
-int ikb_wheel_take(void) { return 0; }   // (oot_menu_mouse.c: Windows only for now)   // (the last-device switch: keys and buttons only for now)
+
+// The wheel's whole notches since the last call (up positive); what is left of a notch stays for the next.
+int ikb_wheel_take(void) {
+    int32_t n = mouse_wheel / 120;
+    if (n) plat_add32(&mouse_wheel, -n * 120);
+    return n;
+}
 
 void ikb_mouse_take(int32_t *dx, int32_t *dy) {
     *dx = plat_xchg32(&mouse_dx, 0);

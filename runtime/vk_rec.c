@@ -13,6 +13,7 @@
 
 #include "cfg.h"
 #include "host.h"
+#include "hw_policy.h"
 #include "vk.h"
 #include "platform/platform.h"
 
@@ -528,11 +529,13 @@ void rc_vkCmdBindVertexBuffers2(VkCommandBuffer cb, uint32_t first, uint32_t n, 
 #define UC_NOTE(cb, img, op)                                                                                             \
     do {                                                                                                                \
         if (__builtin_expect(vk_uc_on_, 0)) vk_uc_note(cb, (uint64_t)(uintptr_t)(img), op, __builtin_return_address(0)); \
+        if (vk_tail_watch) vk_tail_image(cb, (uint64_t)(uintptr_t)(img), op);                                          \
     } while (0)
 #define UC_NOTE_VIEW(cb, view, op)                                                                                       \
     do {                                                                                                                \
         if (__builtin_expect(vk_uc_on_, 0) && (view))                                                                  \
             vk_uc_note_view(cb, (uint64_t)(uintptr_t)(view), op, __builtin_return_address(0));                         \
+        if (vk_tail_watch && (view)) vk_tail_view(cb, (uint64_t)(uintptr_t)(view), op);                                \
     } while (0)
 
 #define UC_BlitImage_SRC UC_BLIT_SRC
@@ -633,8 +636,72 @@ void rc_vkCmdPushConstants(VkCommandBuffer cb, VkPipelineLayout l, VkShaderStage
     pub();
 }
 
+// ---- barriers that leave the card's L2 cache as it is (REKARINA_KEEP_L2; auto: RADV on RDNA 1 to 3, hw_policy.c)
+//
+// RADV writes back and empties the card's whole L2 cache at a barrier that names writes without an image
+// (radv_cmd_buffer.c radv_src_access_flush: AC_BARRIER_INV_L2 wherever no image known to be coherent goes with them),
+// and every memory barrier of ours is of that kind, most of the hundreds of cache flushes of a frame. On a Steam Deck
+// that is 1 MiB which goes out to the PC's memory and has to come back from there each time.
+// On these chips nothing asks for it. Shaders, render targets, copies, indirect arguments, indices and the conditions of
+// draws all go through L2: what was written is there for the next reader as soon as the writer is done and its own small
+// caches are out. AMD's OpenGL driver for them empties L2 for none of these readers on GFX9 to GFX11 (Mesa's radeonsi,
+// si_barrier.c, si_query.c, si_compute.c), and RADV says the same on the other half of the barrier
+// (can_skip_buffer_l2_flushes), where it empties L2 for a read only after rendering to an image that is not coherent, and
+// goes on doing that here. The processor's own reads wait for the submission's end, whose fence writes L2 back; its
+// writes are there before a submission, which starts with an empty L2.
+// On the stand-in for a Deck, with RADV's flushes counted: 1,009 and 1,167 of them emptied L2 in a frame of the village and the
+// field, 143 and 158 with this, which are the driver's own at its copies of query results.
+// So the writes go unnamed: the barrier still waits for the stages before it, and its second half empties the shader
+// caches and L2's metadata as before. Where the writes may be a render target's or a copy's, which can be a draw of the
+// driver's own, the render targets' caches have to go into L2 as well: an attachment read named in the second half asks
+// for that as the write did in the first (l2_targets: what the driver makes of "every write" of the stages). The
+// specification wants the writes named; this is for one driver whose code says what it does, and off everywhere else.
+#define L2_BARRIERS 8
+#define L2_COPIES (VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT | \
+                   VK_PIPELINE_STAGE_2_RESOLVE_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT)
+static int l2_targets(const VkMemoryBarrier2 *m) {   // 1: colour, 2: depth
+    const VkPipelineStageFlags2 st = m->srcStageMask, gfx = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    const int every = (m->srcAccessMask & VK_ACCESS_2_MEMORY_WRITE_BIT) != 0;
+    if (m->srcAccessMask & VK_ACCESS_2_TRANSFER_WRITE_BIT) return 3;
+    if (every && st & (L2_COPIES | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)) return 3;
+    const int colour = (m->srcAccessMask & VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT) ||
+                       (every && st & (gfx | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT));
+    const int depth = (m->srcAccessMask & VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT) ||
+                      (every && st & (gfx | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT));
+    return colour | depth << 1;
+}
+static int l2_keep = -1;
+static const VkDependencyInfo *l2_kept(const VkDependencyInfo *di, VkDependencyInfo *d, VkMemoryBarrier2 *m) {
+    if (l2_keep < 0) {
+        static int said;
+        const char *e = cfg_get("REKARINA_KEEP_L2");
+        const int set = e && *e && strcmp(e, "auto"), on = set ? *e != '0' : hw_pol.keep_l2;
+        if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED) && (set || on))
+            rt_log("vk: barriers %s (REKARINA_KEEP_L2=%s)",
+                   on ? "leave the card's L2 cache as it is: this driver would empty it at every one" : "as the driver makes them", set ? e : "auto");
+        l2_keep = on;
+    }
+    if (!l2_keep || !di->memoryBarrierCount || di->memoryBarrierCount > L2_BARRIERS) return di;
+    for (uint32_t i = 0; i < di->memoryBarrierCount; i++) {
+        const int t = l2_targets(&di->pMemoryBarriers[i]);
+        m[i] = di->pMemoryBarriers[i];
+        m[i].srcAccessMask = 0;
+        if (t & 1)
+            m[i].dstStageMask |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, m[i].dstAccessMask |= VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT;
+        if (t & 2)
+            m[i].dstStageMask |= VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+            m[i].dstAccessMask |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+    }
+    *d = *di;
+    d->pMemoryBarriers = m;
+    return d;
+}
+
 void rc_vkCmdPipelineBarrier2(VkCommandBuffer cb, const VkDependencyInfo *di) {
-    for (uint32_t i = 0; __builtin_expect(vk_uc_on_, 0) && i < di->imageMemoryBarrierCount; i++)
+    VkDependencyInfo l2_d;
+    VkMemoryBarrier2 l2_m[L2_BARRIERS];
+    di = l2_kept(di, &l2_d, l2_m);
+    for (uint32_t i = 0; __builtin_expect(vk_uc_on_ | vk_tail_watch, 0) && i < di->imageMemoryBarrierCount; i++)
         UC_NOTE(cb, di->pImageMemoryBarriers[i].image, UC_BARRIER);
     if (!OWNED(cb)) { vkCmdPipelineBarrier2(cb, di); return; }
     int chained = di->pNext != NULL;
@@ -655,7 +722,7 @@ void rc_vkCmdPipelineBarrier2(VkCommandBuffer cb, const VkDependencyInfo *di) {
 }
 
 void rc_vkCmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo *ri) {
-    if (__builtin_expect(vk_uc_on_, 0)) {
+    if (vk_uc_on_ | vk_tail_watch) {
         for (uint32_t i = 0; i < ri->colorAttachmentCount; i++) {
             UC_NOTE_VIEW(cb, ri->pColorAttachments[i].imageView, UC_COLOR_TARGET);
             UC_NOTE_VIEW(cb, ri->pColorAttachments[i].resolveImageView, UC_RESOLVE_TARGET);
@@ -696,7 +763,7 @@ typedef struct { PFN_vkCmdPushDescriptorSetKHR fn; VkPipelineBindPoint bp; VkPip
                  VkWriteDescriptorSet *w; } A_Push;
 void rec_push(PFN_vkCmdPushDescriptorSetKHR fn, VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout layout,
               uint32_t set, uint32_t n, const VkWriteDescriptorSet *w) {
-    for (uint32_t i = 0; __builtin_expect(vk_uc_on_, 0) && i < n; i++)
+    for (uint32_t i = 0; (vk_uc_on_ | vk_tail_watch) && i < n; i++)
         for (uint32_t k = 0; w[i].pImageInfo && k < w[i].descriptorCount; k++)
             UC_NOTE_VIEW(cb, w[i].pImageInfo[k].imageView,
                          w[i].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? UC_STORAGE : UC_SAMPLED);

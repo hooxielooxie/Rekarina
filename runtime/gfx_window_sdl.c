@@ -155,6 +155,15 @@ static SDL_Scancode pause_key_scancode(void) {
     return !strcmp(k, "pause") ? SDL_SCANCODE_PAUSE : !strcmp(k, "f5") ? SDL_SCANCODE_F5 : !strcmp(k, "f6") ? SDL_SCANCODE_F6
            : !strcmp(k, "f7") ? SDL_SCANCODE_F7 : SDL_SCANCODE_UNKNOWN;
 }
+#ifdef GAME_OOT
+// The key that hides and shows the game's interface in play (REKARINA_HUD_KEY, oot_hud_hide.c).
+void oot_hud_key(void);
+static SDL_Scancode hud_key_scancode(void) {
+    const char *k = cfg_value("REKARINA_HUD_KEY");
+    return !strcmp(k, "f5") ? SDL_SCANCODE_F5 : !strcmp(k, "f6") ? SDL_SCANCODE_F6 : !strcmp(k, "f7") ? SDL_SCANCODE_F7
+           : SDL_SCANCODE_UNKNOWN;
+}
+#endif
 // The game paused or going on (kernel.c kern_pause_set, on this thread): the title says it.
 void gfx_window_paused(int on) {
     if (g_win) SDL_SetWindowTitle(g_win, on ? RT_WINDOW_TITLE " \xe2\x80\x94 Paused" : RT_WINDOW_TITLE);
@@ -179,10 +188,13 @@ static void handle(const SDL_Event *e) {
     case SDL_EVENT_KEY_DOWN:
         if (!e->key.repeat && pause_key_scancode() != SDL_SCANCODE_UNKNOWN && e->key.scancode == pause_key_scancode())
             kern_pause_toggle(KERN_PAUSE_KEY);   // the game stops or goes on
+#ifdef GAME_OOT
+        if (!e->key.repeat && hud_key_scancode() != SDL_SCANCODE_UNKNOWN && e->key.scancode == hud_key_scancode()) oot_hud_key();
+#endif
         if (e->key.scancode == SDL_SCANCODE_F11 && !e->key.repeat) {
             set_fullscreen(!is_fullscreen());
             cfg_set("REKARINA_FULLSCREEN", is_fullscreen() ? "1" : "0");   // the menu shows it; the next start keeps it
-            cfg_save();
+            cfg_save_soon();
             note_applied();
         }
         break;
@@ -219,6 +231,11 @@ static void window_main(void *arg) {
     SDL_SetHint(SDL_HINT_APP_ID, "totk-recomp");   // Wayland's app id: the desktop file and the taskbar match it
 #endif
     SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "0");
+    // The gamepads and their sensors have a thread of their own (input.c pad_main, 250 times a second). With SDL's automatic
+    // updates on, this thread's wait for a window event woke every millisecond while a gamepad was open and read them all
+    // again: 7 % of a Steam Deck's core for nothing.
+    SDL_SetHint(SDL_HINT_AUTO_UPDATE_JOYSTICKS, "0");
+    SDL_SetHint(SDL_HINT_AUTO_UPDATE_SENSORS, "0");
     g_video_ok = SDL_Init(SDL_INIT_VIDEO);
     if (!g_video_ok) rt_log("gfx: SDL video init failed (%s)", SDL_GetError());
     // SDL's Vulkan queries need its Vulkan loader, which a window would load at creation: the instance and the device
@@ -322,6 +339,10 @@ void wsys_client_size(int *w, int *h) {
 }
 
 int wsys_minimized(void) { return g_win && (SDL_GetWindowFlags(g_win) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN)); }
+const char *wsys_place(void) {
+    if (!g_win) return "none";
+    return wsys_minimized() ? "minimised or hidden" : SDL_GetWindowFlags(g_win) & SDL_WINDOW_INPUT_FOCUS ? "in front" : "behind another one";
+}
 
 static void resize_window(void *arg) {
     const int *wh = arg;

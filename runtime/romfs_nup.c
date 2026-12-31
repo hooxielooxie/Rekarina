@@ -234,10 +234,9 @@ const uint8_t *nup_inflated(PlatFile *f, uint64_t i, uint64_t extent, uint64_t s
     if (!z || !out) rt_fatal("NUP: out of memory inflating a %llu-byte file", (unsigned long long)size);
     for (uint64_t done = 0; done < cs;) {
         uint32_t n = cs - done > (64u << 20) ? (64u << 20) : (uint32_t)(cs - done);
-        int64_t r = plat_file_pread(f, z + done, n, extent + done);
-        if (r <= 0) rt_fatal("NUP: read failure at %#llx", (unsigned long long)(extent + done));
-        done += (uint64_t)r;
+        done += (uint64_t)romfs_container_read(f, z + done, n, extent + done);   // (ends the game when it cannot be read)
     }
+    romfs_ahead_note(extent, cs);
     uint64_t t1 = plat_now_ns();
     size_t got = ZSTD_decompress(out, size, z, cs);
     free(z);

@@ -1,5 +1,6 @@
-"""Write the pipeline keys a release carries (runtime/vk_pipeline.c keys_seed, mk_open, cu_load):
-tools/data/pipeline-keys-oot.bin.gz, pipeline-keys-mesh-oot.bin.gz and compute-used-oot.bin.gz.
+"""Write the pipeline keys a release carries (runtime/vk_pipeline.c keys_seed, mk_open, cu_load, places_open):
+tools/data/pipeline-keys-oot.bin.gz, pipeline-keys-mesh-oot.bin.gz, compute-used-oot.bin.gz and
+pipeline-places-oot.bin.gz.
 
     python tools/make_seed_keys.py <key file or game folder> [...]
 
@@ -7,7 +8,8 @@ Each input is a key file a game folder gathered in play, or a folder holding the
 a player's problem report, runtime/report.c): pipeline-keys.bin beside the exe (a
 record per graphics pipeline built, its render state and the ids of its two shaders' inputs), pipeline-keys-mesh.bin
 (a record per mesh or geometry pipeline, the ids of its three stages' inputs and its state) or compute-used.bin (the
-input id of every compute shader a dispatch asked for). Each goes to the seed of its kind, merged with the records of
+input id of every compute shader a dispatch asked for) or pipeline-places.bin (a record per pipeline or compute shader
+and the place that drew it, by the hash of the map's name: vk_pipeline.c "place sets"). Each goes to the seed of its kind, merged with the records of
 the seed file there already is, each kept once. Nothing of the game is in a record: hashes and state only. The files
 are gzip-compressed (the records are mostly zero bytes); tools/package_oot.py unpacks them into the game folder, where
 the game's entry step builds every one before play, in any order: the records are written sorted.
@@ -20,8 +22,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 OUT = {b'TOTKPKEY': ROOT / 'tools' / 'data' / 'pipeline-keys-oot.bin.gz',
        b'TOTKMKEY': ROOT / 'tools' / 'data' / 'pipeline-keys-mesh-oot.bin.gz',
-       b'TOTKCUSE': ROOT / 'tools' / 'data' / 'compute-used-oot.bin.gz'}
-FOLDER_FILES = ('pipeline-keys.bin', 'pipeline-keys-mesh.bin', 'compute-used.bin')
+       b'TOTKCUSE': ROOT / 'tools' / 'data' / 'compute-used-oot.bin.gz',
+       b'RKPLACES': ROOT / 'tools' / 'data' / 'pipeline-places-oot.bin.gz'}
+FOLDER_FILES = ('pipeline-keys.bin', 'pipeline-keys-mesh.bin', 'compute-used.bin', 'pipeline-places.bin')
 
 
 def records(path):

@@ -33,6 +33,20 @@ static int rdna4(const HwFacts *f) {
     return has(f->name, "(RADV GFX12") || f->device == 0x7550 || f->device == 0x7551 || f->device == 0x7590;
 }
 
+// RDNA 1, 2 and 3 under RADV, by the code name it puts behind the card's own ("AMD Custom GPU 0932 (RADV VANGOGH)"), or
+// their GFX level for a chip without one. A name not in the list is no such chip.
+static int radv_rdna123(const HwFacts *f) {
+    static const char *const n[] = {"NAVI1", "NAVI2", "NAVI3", "VANGOGH", "REMBRANDT", "RAPHAEL", "MENDOCINO", "PHOENIX", "HAWK",
+                                    "STRIX", "KRACKAN", "GFX10", "GFX11"};
+    char want[32];
+    if (f->driver_id != HW_DRV_MESA_RADV) return 0;
+    for (size_t i = 0; i < sizeof n / sizeof *n; i++) {
+        snprintf(want, sizeof want, "(RADV %s", n[i]);
+        if (has(f->name, want)) return 1;
+    }
+    return 0;
+}
+
 void hw_policy_decide(const HwFacts *f, HwPolicy *p) {
     memset(p, 0, sizeof *p);
     // who
@@ -56,6 +70,9 @@ void hw_policy_decide(const HwFacts *f, HwPolicy *p) {
     p->rtx_fg = p->nvidia && !has(f->name, "Quadro") &&
                 (has(f->name, "RTX 20") || has(f->name, "TITAN RTX") || has(f->name, "RTX 30") || has(f->name, "RTX A") ||
                  has(f->name, "RTX 40") || has(f->name, "RTX 50") || has(f->name, "Ada") || has(f->name, "RTX PRO"));
+    // The menu shows the DLSS 5 row on these without NVIDIA's model file, saying where it goes (the owner, 2026-12-16)
+    p->rtx_40plus = p->nvidia && !has(f->name, "Quadro") &&
+                    (has(f->name, "RTX 40") || has(f->name, "RTX 50") || has(f->name, "Ada") || has(f->name, "RTX PRO"));
 
     // device creation
     p->gpl = !p->amd_sc;                       // vk_caps.c vk_caps_gpl: RDNA 1/2 crashed linking stage libraries in play
@@ -66,6 +83,7 @@ void hw_policy_decide(const HwFacts *f, HwPolicy *p) {
     p->mesh_whole = !p->nvidia;                // vk_device.c: AMD's RDNA 1/2 driver loses split index stores
     p->gather_bias = p->nvidia ? 0 : (uint8_t)f->subtexel_bits;   // vk_caps.c vk_caps_init: NVIDIA rounds as Maxwell
     p->async_compute = p->nvidia;              // vk_sync.c: shared resources without ownership transfers, NVIDIA only
+    p->keep_l2 = (uint8_t)radv_rdna123(f);     // vk_rec.c l2_kept: RADV empties the L2 cache at every memory barrier
 
     // pipelines
     p->dyn_vertex = !p->intel_legacy;          // vk_pipeline.c: Intel's older integrated GPUs draw nothing with it
@@ -113,11 +131,11 @@ size_t hw_policy_line(const HwPolicy *p, char *out, size_t n) {
         "nvidia=%u amd=%u intel=%u amd_prop=%u amd_sc=%u amd_llpc=%u mesa=%u intel_win=%u intel_legacy=%u rtx=%u rtx_fg=%u "
         "gpl=%u coop_khr_allowed=%u fsr4_exts=%u feedback_layout=%u nonuniform=%u mesh_whole=%u gather_bias=%u "
         "async_compute=%u dyn_vertex=%u dyn_a2c=%u mesh_noopt=%u mesh_gpl=%u cache_fresh=%u warm_no_app_cache=%u "
-        "gmem_cache_off=%u cache_reset_mb=%u pred_wait=%u foliage_shadow_off=%u shadow_noclamp=%u mesh_task_cond=%u mesh_task_emu=%u color_tail_refused=%u "
+        "gmem_cache_off=%u keep_l2=%u cache_reset_mb=%u pred_wait=%u foliage_shadow_off=%u shadow_noclamp=%u mesh_task_cond=%u mesh_task_emu=%u color_tail_refused=%u "
         "mirror_sparse=%u import_grace_s=%u",
         p->nvidia, p->amd, p->intel, p->amd_prop, p->amd_sc, p->amd_llpc, p->mesa, p->intel_win, p->intel_legacy, p->rtx,
         p->rtx_fg, p->gpl, p->coop_khr_allowed, p->fsr4_exts, p->feedback_layout, p->nonuniform, p->mesh_whole,
         p->gather_bias, p->async_compute, p->dyn_vertex, p->dyn_a2c, p->mesh_noopt, p->mesh_gpl, p->cache_fresh,
-        p->warm_no_app_cache, p->gmem_cache_off, p->cache_reset_mb, p->pred_wait, p->foliage_shadow_off, p->shadow_noclamp,
+        p->warm_no_app_cache, p->gmem_cache_off, p->keep_l2, p->cache_reset_mb, p->pred_wait, p->foliage_shadow_off, p->shadow_noclamp,
         p->mesh_task_cond, p->mesh_task_emu, p->color_tail_refused, p->mirror_sparse, p->import_grace_s);
 }

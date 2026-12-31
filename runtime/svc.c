@@ -40,13 +40,7 @@ static int readable(uint64_t a, uint64_t n) { return plat_mem_readable(a, n); }
 void kern_backtrace(const Cpu *c) {
     char d[160];
     rt_logf("  lr %s\n", ldr_describe(c->x[30], d, sizeof d));
-    uint64_t fp = c->x[29];
-    for (int n = 0; n < 32 && fp && !(fp & 7) && readable(fp, 16); n++) {
-        uint64_t next = LD64(fp), lr = LD64(fp + 8);
-        rt_logf("  guest frame %2d: %s\n", n, ldr_describe(lr, d, sizeof d));
-        if (next <= fp || next - fp > (64u << 20)) break;
-        fp = next;
-    }
+    rt_log_guest_stack((uint64_t)(uintptr_t)__builtin_frame_address(0));
 }
 
 static const struct { uint32_t imm; const char *name; } unimplemented[] = {

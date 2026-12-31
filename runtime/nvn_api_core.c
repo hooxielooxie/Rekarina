@@ -29,6 +29,7 @@
 // The call count goes to the shared counter 1024 at a time: the main thread and the job workers all record command
 // buffers, and one locked add per call kept the counter's cache line moving between their cores (0.8k samples a
 // fight). The count lags by at most 1023 calls per thread.
+int nvn_counting = 1;   // nvn_api.h
 void nvn_called(uint8_t *seen, const char *name) {
     static _Thread_local uint32_t calls;
     if (++calls == 1024) {
@@ -69,14 +70,19 @@ static void ov_memcpy(Cpu *c) {
     // 2 to 4 ms each, and a thread that holds a core in a host call cannot be preempted, so the frame's better threads
     // pinned to that core waited for the copy's end. On the console they would preempt it.
     int away = n >= (1u << 20) ? kern_core_away() : 0;
+    if (n >= (64u << 10) && (dst + n <= src || src + n <= dst)) {
+        if (src_mode() == 3) src_new(dst, n);   // mem_source.c
+        mem_renew(dst, n);
+    }
     memmove((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, n);
     mem_wrote(dst, n);   // the soft write watch (memory.c): the game's own stores mark their pages, this copy too
-    if (n >= (64u << 10)) gfx_guest_moved(dst, src, n);
+    if (n >= (64u << 10)) gfx_guest_moved(dst, src, n), src_copied(dst, src, n);
     kern_core_back(&away);
     ret_x(c, dst);
 }
 HOST_OVERRIDE("memcpy", ov_memcpy);
 
+__attribute__((weak)) int nvn_submit_pieces(const uint64_t *h, int n, uint64_t **out) { (void)h, *out = NULL; return n; }
 __attribute__((weak)) void nvn_submit_prepare(const uint64_t *handles, int n) { (void)handles, (void)n; }
 __attribute__((weak)) void nvn_submit_prepare_async(const uint64_t *handles, uint64_t *out, int n) {
     memcpy(out, handles, sizeof *out * (size_t)n);
@@ -439,13 +445,9 @@ NVN_API(nvnMemoryPoolInitialize) {
             int n = snprintf(ln, sizeof ln, "POOLLOG pool %p mem %p size %#llx flags %#x storage %p%s, called from %s;",
                              (void *)o, (void *)o->mem, (unsigned long long)o->size, o->flags, (void *)o->game_mem,
                              ok ? "" : " failed", ldr_describe(c->x[30], d, sizeof d));
-            uint64_t fp = c->x[29];   // the guest call chain (frame records), as the hang dump walks it
-            for (int k = 0; k < 8 && fp && !(fp & 7) && n < 800; k++) {
-                const uint64_t *fr = (const uint64_t *)(uintptr_t)fp;
-                n += snprintf(ln + n, sizeof ln - (size_t)n, " %s", ldr_describe(fr[1], d, sizeof d));
-                if (fr[0] <= fp || fr[0] - fp > (64u << 20)) break;
-                fp = fr[0];
-            }
+            uint64_t fn[8];
+            const int nf = rt_guest_stack((uint64_t)(uintptr_t)__builtin_frame_address(0), fn, 8);
+            for (int k = 0; k < nf && n < 800; k++) n += snprintf(ln + n, sizeof ln - (size_t)n, " %s", ldr_describe(fn[k], d, sizeof d));
             rt_log("%s", ln);
         }
     }
@@ -995,6 +997,9 @@ NVN_API(nvnQueueSubmitCommands) {
     int n = (int)arg_x(c, 1);
     const uint64_t *h = arg_p(c, 2);
     if (n < 0 || (n && !h)) rt_fatal("nvn: QueueSubmitCommands with %d handles at %p", n, (const void *)h);
+    uint64_t *pieces;
+    n = nvn_submit_pieces(h, n, &pieces);
+    if (pieces) h = pieces;
     {   // nvn_api_obj.c: the presenting thread's first submission after its present is the game's handover
         void nvn_present_handover(void);
         nvn_present_handover();
@@ -1059,9 +1064,11 @@ NVN_API(nvnQueueSubmitCommands) {
     while (f > prev && !__atomic_compare_exchange_n(&last_fence, &prev, f, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
     __atomic_store_n(&lod_fence[no % LOD_RING], f, __ATOMIC_RELAXED);
     __atomic_store_n(&lod_issued, no, __ATOMIC_SEQ_CST);
+    free(pieces);
     FT(FT_SUB1, f, 0, 0);
 }
 
+#ifndef GAME_OOT   // an address of TotK's code: in OoT every release of a read lock went through the host for nothing
 // The producer (1.2.1 main f_70008c6460) releases the read lock on obj+0x538 at lr 0x70008c70c8; when
 // [obj+0x529] == [obj+0x528] (x19 = obj) it goes on to rewrite the back half. Waits off the core, at most ~400 ms.
 static void obs_release_read(Cpu *c) {
@@ -1081,3 +1088,4 @@ static void obs_release_read(Cpu *c) {
     if (gfx_backend()->fence_done() < f) gfx_backend()->fence_wait(f, 200000000ull);
 }
 HOST_OBSERVER("_ZN2nn2os15ReleaseReadLockEPNS0_20ReaderWriterLockTypeE", obs_release_read);
+#endif

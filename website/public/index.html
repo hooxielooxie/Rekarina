@@ -56,13 +56,13 @@
         <div class="dl-item">
         <!-- release:hero -->
         <a class="plate play cursor" href="/download">Download for Windows</a>
-        <span class="meta">Rekarina.exe &middot; version 2.0.11 &middot; 160 MB &middot; Windows 10 or 11, 64-bit</span>
+        <span class="meta">Rekarina.exe &middot; version 2.0.12 &middot; 172 MB &middot; Windows 10 or 11, 64-bit</span>
         <!-- /release:hero -->
         </div>
         <div class="dl-item">
         <!-- release:linux -->
-        <a class="plate play" href="https://dl.rekarina.dev/releases/2.0.11/Rekarina-2.0.11-x86_64.AppImage">Download for Linux</a>
-        <span class="meta">AppImage &middot; version 2.0.11 &middot; 228 MB &middot; Linux and Steam Deck, 64-bit &middot; <a href="https://dl.rekarina.dev/releases/2.0.11/SHA256SUMS-linux">SHA-256</a></span>
+        <a class="plate play" href="https://dl.rekarina.dev/releases/2.0.12/Rekarina-2.0.12-x86_64.AppImage">Download for Linux</a>
+        <span class="meta">AppImage &middot; version 2.0.12 &middot; 230 MB &middot; Linux and Steam Deck, 64-bit &middot; <a href="https://dl.rekarina.dev/releases/2.0.12/SHA256SUMS-linux">SHA-256</a></span>
         <!-- /release:linux -->
         </div>
       </div>
@@ -249,7 +249,7 @@
           <p>Every release is signed with the project&rsquo;s key, and the launcher refuses an update whose signature does not fit.</p>
         <!-- release:sums -->
         <p>Rekarina.exe has no code-signing certificate, so Windows SmartScreen shows an &ldquo;unknown publisher&rdquo; page until enough people have run the file. To be sure the file is the one published here, compare its SHA-256 with the line below.</p>
-        <div class="sum"><b>SHA-256 of Rekarina.exe 2.0.11</b><code>98cc869edbb064a9a988e9eef7ec3fae0612038d3262291a152aa5f5723146e7</code></div>
+        <div class="sum"><b>SHA-256 of Rekarina.exe 2.0.12</b><code>3335e73cdc924710f3c4a0cdc14b8290af2853274cab62968885764132ff5a5b</code></div>
         <p class="how">In a terminal: <code>certutil -hashfile Rekarina.exe SHA256</code></p>
         <!-- /release:sums -->
         </div>
@@ -262,12 +262,13 @@
       <div class="card issues rv d1">
         <h3>Known issues</h3>
         <ul>
-          <li><b>Steam Deck</b>: about 50 fps in the benchmark&rsquo;s places with the test build, not a steady 60 yet; the forest is the slowest.</li>
-          <li><b>Radeon RX 5000 and 6000, the Steam Deck, GeForce GTX 10 and Intel Arc</b> draw the plants through our own compute path instead of mesh shaders. That costs frame rate, and far trees or grass can flash white.</li>
-          <li><b>Radeon RX 7000 and 9000</b>: building shadows can jump while the camera moves. The test build has Steady far shadows against it.</li>
+          <li><b>Steam Deck</b>: about 62 fps on average in the benchmark&rsquo;s five places, with dips to about 46. The forest is the slowest.</li>
+          <li><b>Radeon RX 500, 5000 and 6000, the Steam Deck, GeForce GTX 10 and Intel Arc</b> draw the plants through our own compute path instead of mesh shaders. That costs some frame rate.</li>
+          <li><b>Radeon RX 7000 and 9000</b>: building shadows can jump while the camera moves. Turn on Steady far shadows (Esc, Screen) against it.</li>
           <li><b>Cards with 3 or 4 GB</b> are slow in the towns: set Texture quality to Quarter and lower the Picture height.</li>
           <li><b>AMD&rsquo;s frame generation</b> can freeze on 8 GB cards and drops frames on laptops with two graphics chips.</li>
           <li>DLSS leaves a slight smear on moving grass and water.</li>
+          <li><b>A PC with 16 GB of memory</b> can run full, and the game then stands still for half a second or longer while Windows moves memory to the disk. Keep Windows&rsquo; paging file on your fastest SSD (search for &ldquo;Adjust the appearance and performance of Windows&rdquo;, Advanced, Virtual memory).</li>
           <li>With another program holding most of the video memory (a video editor, a second game) the frame rate collapses; the game says so at the top of the screen.</li>
           <li>A shader that no run has met yet is built when it first appears: a few milliseconds for most, longer for plants.</li>
           <li>A rare graphics crash (&ldquo;device lost&rdquo;) on some PCs. A problem report made after it carries what we need to look at it.</li>

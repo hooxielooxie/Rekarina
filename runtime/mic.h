@@ -12,5 +12,6 @@ int mic_capture_read(int h, void *out, int frames);               // frames copi
 void mic_capture_drop(int h, int frames);                         // frames thrown away (the oldest first)
 void mic_capture_clear(int h);                                    // all it holds thrown away
 
-// The menu's Microphone row: the PC's recording devices now (names valid until the next call), at most max
+// The menu's Microphone row: the PC's recording devices (names valid until the next call), at most max. The system is
+// asked at most once a second on a thread of its own and the call never waits: the first one knows none yet.
 int mic_device_names(const char **names, int max);

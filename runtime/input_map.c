@@ -34,8 +34,10 @@
 enum { DEFAULT_KEY_COUNT = 27, DEFAULT_PAD_COUNT = 16 };
 _Static_assert(sizeof (Binding[]){DEFAULT_KEYS} / sizeof (Binding) == DEFAULT_KEY_COUNT, "DEFAULT_KEY_COUNT");
 
-static const InputMap defaults = {{DEFAULT_KEYS}, DEFAULT_KEY_COUNT, {{NINTENDO_PADS}, {XBOX_PADS}},
-                                  {DEFAULT_PAD_COUNT, DEFAULT_PAD_COUNT}};
+static const Binding us_keys[] = {DEFAULT_KEYS};
+// The default keys, at the places of us_keys on the keyboard in use (input_map_place), and the default gamepad buttons.
+static InputMap defaults = {{DEFAULT_KEYS}, DEFAULT_KEY_COUNT, {{NINTENDO_PADS}, {XBOX_PADS}},
+                            {DEFAULT_PAD_COUNT, DEFAULT_PAD_COUNT}};
 InputMap input_map = {{DEFAULT_KEYS}, DEFAULT_KEY_COUNT, {{NINTENDO_PADS}, {XBOX_PADS}},
                       {DEFAULT_PAD_COUNT, DEFAULT_PAD_COUNT}};
 
@@ -64,6 +66,41 @@ const char *input_key_name(int key) { return key > KEY_NONE && key < KEY_COUNT ?
 const char *input_pad_name(int pad) { return pad > PAD_NONE && pad < PAD_COUNT ? pad_names[pad] : NULL; }
 
 void input_map_reset(void) { input_map = defaults; }
+
+// The default keys are chosen by their places on a US keyboard: W A S D under one hand, Q and E beside W. Windows names a
+// key by the letter the keyboard in use has on it, so on a French keyboard (AZERTY) those four letters lie apart, and
+// the keys under the hand did other things. at gives the key at a US key's place (input_key_placed); NULL: the US keys.
+// M opens the map and is found by its letter, so it stays M.
+void input_map_place(int (*at)(int key)) {
+    for (int i = 0; i < DEFAULT_KEY_COUNT; i++) {
+        int k = us_keys[i].key, p = at && k != KEY_M ? at(k) : k;
+        defaults.keys[i].key = (uint8_t)(p > KEY_NONE && p < KEY_COUNT ? p : k);
+    }
+}
+
+// Default keys that moved with the keyboard give way to the bind lines: a key a line gives to another button is taken
+// off the button it only moved to (a French player who had put a button on W by a line keeps it, and Z's W goes).
+static void moved_keys_yield(void) {
+    for (int i = 0; i < DEFAULT_KEY_COUNT; i++) {
+        const Binding d = defaults.keys[i];
+        if (d.key == us_keys[i].key) continue;
+        int taken = 0, w = 0;
+        for (int j = 0; j < input_map.nkeys; j++) {
+            const Binding *b = &input_map.keys[j];
+            if (b->key != d.key || b->action == d.action) continue;
+            int def = 0;   // another button's own default has no line behind it
+            for (int n = 0; n < DEFAULT_KEY_COUNT; n++) def |= defaults.keys[n].key == b->key && defaults.keys[n].action == b->action;
+            taken |= !def;
+        }
+        char var[40];
+        snprintf(var, sizeof var, "REKARINA_BIND_%s", action_names[d.action]);
+        const char *line = cfg_get(var);
+        if (!taken || (line && *line)) continue;
+        for (int j = 0; j < input_map.nkeys; j++)
+            if (input_map.keys[j].key != d.key || input_map.keys[j].action != d.action) input_map.keys[w++] = input_map.keys[j];
+        input_map.nkeys = w;
+    }
+}
 
 static int key_id(const char *name) {
     for (int k = KEY_A; k < KEY_COUNT; k++)
@@ -187,6 +224,7 @@ int input_map_bind(const char *button, const char *list) {
 }
 
 void input_map_configure(void) {
+    input_map_place(cfg_bool("REKARINA_KEY_PLACES") ? input_key_placed : NULL);
     input_map_reset();
     for (int a = 0; a < ACTION_COUNT; a++) {
         char var[32];
@@ -194,6 +232,7 @@ void input_map_configure(void) {
         const char *v = cfg_get(var);
         if (v && *v && input_map_bind(action_names[a], v)) rt_log("input: %s = %s", var + strlen("REKARINA_"), v);
     }
+    moved_keys_yield();
     // A bind_ line gives its button the pads it names without taking them from other buttons (the menu's remapping
     // swaps instead), so a line written by hand can leave one pad button on two Switch buttons and another on none: a
     // player's "B dashes and rolls, A does nothing" looks like that. Said once per layout, with the buttons involved.

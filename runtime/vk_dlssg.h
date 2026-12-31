@@ -12,6 +12,8 @@ PFN_vkVoidFunction vk_dlssg_instance_proc(VkInstance inst, const char *name);   
 VkResult vk_dlssg_create_device(VkInstance inst, VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, VkDevice *out);
 void vk_dlssg_device_ready(VkDevice dev);   // after the device: checks DLSS-G and takes the swapchain hooks
 int vk_dlssg_active(void);
+int vk_dlssg_no_mailbox(void);   // generation is asked and a mailbox swapchain would drop its frames
+int vk_dlssg_live_change(const char *from, const char *to);   // the menu's row: Off <-> DLSS applies now
 // DLSS Frame Generation through NGX itself instead of Streamline (vk_dlaa.c vk_ngxfg_*, vk_ngxsc.c): always on
 // Linux, where Streamline does not run; REKARINA_DLSSG_NGX=1 on Windows (test)
 int vk_dlssg_ngx_path(void);

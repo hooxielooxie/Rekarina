@@ -1,0 +1,51 @@
+// SMAA, pass 1 of 3 (runtime/vk_fsr.c vk_fsr_smaa, edge_aa = smaa): the edges of the picture the game's scaler reads,
+// by luma, into an RGBA8 image (red: an edge on the pixel's left, green: on its top), as the SMAA reference's
+// SMAALumaEdgeDetectionPS finds them (runtime/shaders/smaa.glsl, MIT): an edge where the luma steps by the threshold
+// to the left or top neighbour, kept only if no step around the pixel (right, bottom, two to the left or top) is more
+// than twice as large (local contrast adaptation). The picture holds the square roots of the light as RGB9E5 words
+// (fxaa.comp says why), close to the eye's scale; the luma is l / (1 + l) of its Rec. 709 weights as in fxaa.comp, so
+// bright HDR edges keep a bounded contrast, and the threshold is SMAA's ultra one (0.05): that luma halves the steps
+// of the mid tones, which brings it to the high preset's 0.1 there.
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D src;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D edges;
+
+layout(push_constant) uniform Params {
+    vec4 metrics;   // 1 / width, 1 / height, width, height
+    vec4 more;      // x: the debug view (vk_fsr.c), unused here
+} pc;
+
+const float THRESHOLD = 0.05;
+const float ADAPTATION = 2.0;   // SMAA_LOCAL_CONTRAST_ADAPTATION_FACTOR
+
+float luma(vec3 c) {
+    float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    return l / (1.0 + l);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = ivec2(pc.metrics.zw);
+    if (p.x >= size.x || p.y >= size.y) return;
+    ivec2 hi = size - 1;
+#define LUMA(dx, dy) luma(texelFetch(src, clamp(p + ivec2(dx, dy), ivec2(0), hi), 0).rgb)
+    float l = LUMA(0, 0), left = LUMA(-1, 0), top = LUMA(0, -1);
+    vec4 delta;
+    delta.xy = abs(l - vec2(left, top));
+    vec2 e = step(THRESHOLD, delta.xy);
+    if (e.x + e.y == 0.0) {
+        imageStore(edges, p, vec4(0.0));
+        return;
+    }
+    delta.zw = abs(l - vec2(LUMA(1, 0), LUMA(0, 1)));
+    vec2 most = max(delta.xy, delta.zw);
+    delta.zw = abs(vec2(left, top) - vec2(LUMA(-2, 0), LUMA(0, -2)));
+    most = max(most, delta.zw);
+    float largest = max(most.x, most.y);
+    e *= step(largest, ADAPTATION * delta.xy);
+#undef LUMA
+    imageStore(edges, p, vec4(e, 0.0, 0.0));
+}

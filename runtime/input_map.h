@@ -67,6 +67,11 @@ typedef struct InputMap {
 extern InputMap input_map;
 
 void input_map_reset(void);
+// Lays the default keys out for a keyboard: at gives the key at a US key's place on it, NULL the US keys themselves.
+// input_map_configure does it with input_key_placed (input.h) unless REKARINA_KEY_PLACES is 0.
+void input_map_place(int (*at)(int key));
+int input_key_placed(int key);        // input_win.c, input_sdl.c
+unsigned input_key_layout(void);      // changes when the keyboard's layout does (the tables are built again)
 // The script and rekarina.ini names, any case when parsed; NULL for an id without one. Actions: A B X Y LCLICK RCLICK L R ZL
 // ZR PLUS MINUS LEFT UP RIGHT DOWN, then LSTICK_LEFT LSTICK_UP LSTICK_RIGHT LSTICK_DOWN and the same for RSTICK (the
 // stick directions the keys drive), then SHAKE. Keys: a-z 0-9 space tab lshift ... (key_names in input_map.c). Pads: south east ...

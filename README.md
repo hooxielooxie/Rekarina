@@ -124,6 +124,7 @@ generation. Quiet places run faster. Each PC place by place, and what to change 
 <summary><b>Tools</b></summary>
 
 - A performance overlay (F10), screenshots (F12) and a built-in benchmark that visits five heavy places
+- A free camera for looking around and for pictures, with the game stopped or running
 - A problem report in one press: logs, settings and hardware in one zip, no saves, your user name taken out. Nothing is
   sent anywhere
 - Test builds and any earlier version from the launcher's Versions page, one click each way

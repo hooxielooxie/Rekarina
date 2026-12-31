@@ -71,7 +71,7 @@ enum { SPV_OP_ENTRY_POINT = 15, SPV_OP_TYPE_INT = 21, SPV_OP_TYPE_FLOAT = 22, SP
        SPV_SC_OUTPUT = 3 };
 
 #define MAX_BINDINGS 128
-#define PIPE_BUCKETS 4096
+#define PIPE_BUCKETS 32768   // a long session holds 15,000 to 20,000 entries (one whose pipeline was let go stays)
 #define LAYOUT_BUCKETS 256
 
 // ---- device capabilities and the pipeline cache (set up on first use, under P.lock)
@@ -150,10 +150,15 @@ typedef struct Pipe {
     uint8_t cs_used;                   // compute: a dispatch has asked for it (cs_use)
     uint8_t evictable;                 // a graphics pipeline of graphics() (pipe_miss), or a compute one of
                                        // vk_pipeline_compute or the prebuild: vk_pipeline_graphics_evict may drop it
-    uint8_t evicted;                   // dropped: info.pipeline is VK_NULL_HANDLE until a draw asks for it again (pipe_rebuild)
+    uint8_t evicted;                   // dropped: info.pipeline is VK_NULL_HANDLE until a draw asks for it again (pipe_rebuild);
+                                       // 1 by the PC's memory short (or the entry step's let-go), 2 + L by the soft rule
+                                       // at idle level L, 10 + L by the card short at idle level L
     uint8_t hold;                      // of the hole list (HL): never let go while video memory is short
-    uint64_t cs_until;                 // compute, building: the end of the one CS_WAIT_MS window its build gives the
+    uint64_t rec;                      // graphics: its record's hash (rec_of; 0 the runtime's own shaders), for the place sets
+    uint32_t place_keep;               // vk_place_gen of the visit whose set named it: not let go while that visit lasts
+    uint64_t cs_until;                // compute, building: the end of the one CS_WAIT_MS window its build gives the
                                        // dispatches that ask meanwhile (plat_now_ns), 0 until the first asks
+    uint64_t cs_hold_until;            // the same for frames that are not shown (CS_HOLD_WAIT_MS), 0 until the first asks
     size_t key_size;
     uint8_t key[];
 } Pipe;
@@ -194,7 +199,16 @@ static void fast_retire(Pipe *p) {
 }
 
 volatile uint32_t vk_pipe_sec;
-static struct { uint64_t evicted, rebuilt, passes; } EV;   // P.lock
+// soft_ev/soft_rb[L]: let go by the soft rule with its idle time doubled L times, and of those built again; hard_ev/
+// hard_rb[L] the same for the card short (or memory refused), its tag 10 + L
+// made_play: table entries made after the guest started (new keys, not rebuilds); hard_total: let go with the card short
+static struct { uint64_t evicted, rebuilt, passes, soft_ev[8], soft_rb[8], hard_ev[8], hard_rb[8], made_play, hard_total; } EV;   // P.lock
+static void place_job_done(int built);   // place sets (below), P.lock held
+static void place_cs_done(int built);
+static void places_open(const char *keys_path);
+static void places_flush(void);
+static void places_stop(void);
+static void places_report(void);
 
 static uint64_t fnv(uint64_t h, const void *p, size_t n) {
     const uint8_t *b = p;
@@ -233,12 +247,18 @@ static void cache_path_init(void) {
 // from the driver's own disk cache or are compiled), to see what the driver keeps of ours.
 // The log says how large the file was and how long the driver took to take it in (a refused one starts empty).
 static int warm_libraries;   // --warm-libraries (vk_pipeline_warm_libraries): pipeline-cache.bin is neither read nor written
+// ... but where the places' pipelines are prepared into it: AMD's own driver without the pipeline library (places_warm)
+static int places_in_app_cache(void) { return hw_pol.amd_prop && !P.gpl; }
+static int cache_dir(char *dir, size_t n);
+static void gpu_key(char *out, size_t n);
 static void cache_load(VkCtx *c) {
     cache_path_init();
+    char gd[PLAT_PATH_MAX * 2], gk[40];
+    if (P.cache_path[0] && cache_dir(gd, sizeof gd)) gpu_key(gk, sizeof gk), vk_drvguard_init(gd, gk);
     const void *data = NULL;
     uint64_t len = 0;
     size_t size = 0;
-    P.cache_unloaded = !rt_knob("PIPELINE_CACHE_LOAD", "1") || warm_libraries;
+    P.cache_unloaded = !rt_knob("PIPELINE_CACHE_LOAD", "1") || (warm_libraries && !places_in_app_cache());
     if (P.cache_unloaded) rt_log("vk_pipeline: %s not loaded and not saved (REKARINA_PIPELINE_CACHE_LOAD=0)", P.cache_path);
     if (P.cache_fresh && !hw_pol.cache_fresh) P.cache_fresh = 0;
     if (P.cache_fresh)
@@ -339,10 +359,14 @@ static int ensure_init(void) {
                    "the optimised build replaces it when done"
                  : "vk_pipeline: graphics pipeline library off: draws wait for or skip pipelines that are building");
     const char *ps = cfg_get("REKARINA_PUSH_STAGE"), *vo = cfg_get("REKARINA_VS_OUTS");
-    P.push_stage = ps && !strcmp(ps, "fs") ? GFX_STAGE_FS : GFX_STAGE_VS;
+    // REKARINA_PUSH_STAGE=none (what a run under the validation layer takes): both stages' sets are allocated and bound,
+    // none pushed. The layer (SDK 1.4.363, PipelineLayoutCompatDef::operator==) takes any two INDEPENDENT_SETS layouts as
+    // compatible, so it keeps the push set it made for an earlier layout and writes past it: false
+    // VUID-vkCmdDrawIndexed-None-08114, then an access violation inside the layer within a minute of the game.
+    P.push_stage = ps && !strcmp(ps, "fs") ? GFX_STAGE_FS : (ps ? !strcmp(ps, "none") : c->validation) ? -1 : GFX_STAGE_VS;
     P.vs_outs_all = vo && !strcmp(vo, "all");
     if (P.indep) rt_log("vk_pipeline: stage-independent layouts: vertex set 0, fragment set 1, %s set pushed; vertex outputs: %s",
-                        P.push_stage == GFX_STAGE_VS ? "vertex" : "fragment", P.vs_outs_all ? "all 32 locations" : "union of paired fragment inputs");
+                        P.push_stage == GFX_STAGE_VS ? "vertex" : P.push_stage == GFX_STAGE_FS ? "fragment" : "no", P.vs_outs_all ? "all 32 locations" : "union of paired fragment inputs");
     // vk_device.c enables every feature the GPU reports in this chain, so the query tells what is enabled.
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT e3 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
     VkPhysicalDeviceProvokingVertexFeaturesEXT pvf = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT,
@@ -1206,9 +1230,22 @@ static VkShaderModule make_module(const uint32_t *w, uint64_t words) {
     uint64_t fc_n = 0;
     uint32_t *fc = fs_contract_module(w, words, &fc_n);
     if (fc) w = fc, words = fc_n;
+    {   // DEBUG-SPVDIR: REKARINA_SPV_DIR=<folder>: every module as the driver gets it, named by the FNV-1a hash of its words;
+        // a crash dump names a shader by the hash of exactly these
+        const char *dir = cfg_env("REKARINA_SPV_DIR");
+        if (dir && *dir) {
+            uint64_t h = 0xcbf29ce484222325ull;
+            for (uint64_t i = 0; i < words; i++) h = (h ^ w[i]) * 0x100000001b3ull;
+            char path[600];
+            snprintf(path, sizeof path, "%s/%016llx.spv", dir, (unsigned long long)h);
+            FILE *f = fopen(path, "wb");
+            if (f) fwrite(w, 4, (size_t)words, f), fclose(f);
+        }
+    }
     VkShaderModuleCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = (size_t)words * 4, .pCode = w};
     VkShaderModule m = VK_NULL_HANDLE;
     VkResult r = vkCreateShaderModule(P.device, &ci, NULL, &m);
+    if (r == VK_SUCCESS) vk_drvguard_module(m, w, words);
     free(fc);
     free(dbg);
     free(fixed);
@@ -1221,6 +1258,8 @@ static VkShaderModule make_module(const uint32_t *w, uint64_t words) {
 // shaders in 253 places or more (the translator's notes stop counting there), each load a table walk of up to four
 // dependent loads before the one asked for (the reflections' notes, 2026-12-07).
 static uint32_t *gmem_cache_module(const uint32_t *code, uint64_t words, uint64_t *nw);
+static uint32_t *gmem_flat_module(const uint32_t *code, uint64_t words, uint64_t *nw);
+static int gmem_flat_mode(void);
 static VkShaderModule make_module_g(const uint32_t *w, uint64_t words) {
     static int on = -1;
     if (on < 0) {
@@ -1228,7 +1267,7 @@ static VkShaderModule make_module_g(const uint32_t *w, uint64_t words) {
         if (on) rt_log("vk_pipeline: the graphics stages' global memory loads take the kernels' cache too (REKARINA_GMEM_CACHE_GFX)");
     }
     uint64_t nw = 0;
-    uint32_t *gc = on ? gmem_cache_module(w, words, &nw) : NULL;
+    uint32_t *gc = on ? gmem_cache_module(w, words, &nw) : gmem_flat_mode() == 2 ? gmem_flat_module(w, words, &nw) : NULL;
     VkShaderModule m = make_module(gc ? gc : w, gc ? nw : words);
     free(gc);
     return m;
@@ -1682,7 +1721,12 @@ static Layout *layout_pair(Bindings *B, Bindings *F) {
 // Vertex outputs with independent layouts: each vertex shader declares the union of the inputs of every fragment
 // shader met with it (pipeline-keys.bin at the prewarm, then each pipeline built), so its module does not depend on the
 // fragment shader of one pipeline. Unwritten ones read (0, 0, 0, 1) as before. REKARINA_VS_OUTS=all declares all 32.
-#define VS_OUTS_CAP 8192
+// The table held 6,143 of them while the release's records grew to 9,028 vertex shaders (2.0.12-rc.43; the developer's own
+// folder names 3,895, so no run here ever filled it). The rest had no union. That matters to a vertex shader whose
+// fragment shaders read something it does not write, 608 of the 9,028: the preparation built its pre-rasterization library as
+// if nothing were missing, play asked for it with the pair's missing outputs and built it while a draw waited. The more
+// places a player had left to see, the more of them. 3.5 MiB.
+#define VS_OUTS_CAP 32768
 static struct {
     PlatMutex lock;
     const GfxShader *vs[VS_OUTS_CAP];
@@ -1755,6 +1799,7 @@ static Pipe *pipe_add(const void *key, size_t size, uint64_t h, VkPipeline pipel
                       VkPipelineBindPoint bp, uint32_t vs_inputs) {
     Pipe *p = pipe_new(key, size, h, pipeline, l, B, bp, vs_inputs);
     if (!p) return NULL;
+    if (prep_in_play()) EV.made_play++;
     Pipe **head = &pipes[h % PIPE_BUCKETS];
     p->next = *head;
     *head = p;
@@ -1777,6 +1822,14 @@ typedef struct {                       // normalized: zero where the state is dy
     uint8_t indep;                     // P.indep when built: the probe draws through both layouts
     uint8_t pad2[2];
 } GKey;
+
+// The feedback loop flags a pipeline of this run may have (VkPipeState.feedback: 1 colour, 2 depth). A record of a run
+// that took another way (a card's of another make, or an AMD card's from before its depth targets left the feedback layout)
+// is the pipeline without them.
+static uint8_t fbl_bits(void) {
+    const VkCtx *c = vk_ctx();
+    return c->feedback != VK_FEEDBACK_LAYOUT ? 0 : c->feedback_depth ? 3 : 1;
+}
 
 static int blendable(VkFormat f) {
     return f != VK_FORMAT_UNDEFINED && (format_features(f, 1) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT);
@@ -1820,6 +1873,12 @@ static uint32_t target_wmask(const VkPipeState *s, int i) {
 
 uint32_t vk_pipeline_target_wmask(const VkPipeState *s, int i) { return target_wmask(s, i); }
 
+uint32_t vk_pipeline_static_state(void) {
+    if (!ensure_init()) return ~0u;
+    return (P.dyn_clamp ? 0u : VK_STATIC_CLAMP) | (P.dyn_poly ? 0u : VK_STATIC_POLY) | (P.dyn_a2c ? 0u : VK_STATIC_A2C) |
+           (P.dyn_wmask ? 0u : VK_STATIC_WMASK) | (P.dyn_vi ? 0u : VK_STATIC_VTX);
+}
+
 static void gkey_fill(const VkPipeState *s, GKey *k) {
     memset(k, 0, sizeof *k);
     k->vs = s->vs, k->fs = s->fs;
@@ -1834,7 +1893,7 @@ static void gkey_fill(const VkPipeState *s, GKey *k) {
     k->topo_class = (uint8_t)topology_class(vk_pipeline_topology(s->prim));
     k->minus_w = s->depth_minus_w != 0;
     k->dsb = s->fs && P.f_dual_src && uses_src1(s);
-    k->fbl = s->fs ? s->feedback : 0;
+    k->fbl = s->fs ? s->feedback & fbl_bits() : 0;
     if (!P.dyn_clamp) k->clamp = s->depth_clamp && P.f_depth_clamp;
     if (!P.dyn_poly) k->poly_mode = (uint8_t)polygon_mode(s->poly.mode);
     if (!P.dyn_a2c) k->a2c = s->ms.a2c != 0;
@@ -2056,7 +2115,7 @@ out:
 // Background build signalling, both with P.lock: work_cv wakes the pipeline workers, done_cv wakes threads waiting for a
 // pipeline or a stage library to be published.
 static PlatCond work_cv = PLAT_COND_INIT, done_cv = PLAT_COND_INIT;
-#define LIB_BUCKETS 1024
+#define LIB_BUCKETS 32768   // a full start prepares about 37,000 libraries: 36 to a chain with 1,024
 enum { LIB_VI, LIB_PR, LIB_FS, LIB_FO, LIB_PRM };   // LIB_PRM: the task and mesh stages' pre-rasterization library
 
 // REKARINA_MESH_OPT=auto|0|1: whether the driver's optimizer builds task and mesh stages. Without it they are built with
@@ -2145,6 +2204,22 @@ static void cache_give(void) { plat_mutex_unlock_shared(&cache_rw); }
 static VkPipelineCache build_cache(void) { return build_no_app_cache ? VK_NULL_HANDLE : cache_take(); }
 static void build_cache_give(void) {
     if (!build_no_app_cache) cache_give();
+}
+
+// Fragment shaders AMD's own Windows driver crashes on as a library, and builds as part of a whole pipeline: no library is
+// made of them there, so their draws take the whole pipeline from the start, as with REKARINA_GPL=0. By the first eight
+// bytes of the input id. b3809355: an effect of the last fight, at the same hit of every try (RX 6800 XT, 26.12.1:
+// Sascha3dArt's two logs of 2.0.12-rc.52 both asked for it and never got it, and gpl = 0 ended the crash, 2026-12-30).
+static int fs_lib_crashes(const GfxShader *fs) {
+    static const uint8_t bad[][8] = {{0xb3, 0x80, 0x93, 0x55, 0xac, 0x03, 0xe0, 0x1e}};
+    if (!hw_pol.amd_prop || !fs) return 0;
+    const uint8_t *id = gfx_shader_input_id(fs);
+    for (size_t i = 0; id && i < sizeof bad / sizeof *bad; i++)
+        if (!memcmp(id, bad[i], 8)) {
+            LOG_ONCE("vk_pipeline: a fragment shader AMD's driver crashes on as a library is built in its whole pipelines only");
+            return 1;
+        }
+    return 0;
 }
 
 // Builds one library from the pipeline's state; key is the library's key (PrKey: fin holds the added outputs).
@@ -2259,6 +2334,7 @@ static VkPipeline lib_create(int kind, const VkPipeState *s, const GKey *k, VkPi
         pi.stageCount = 1, pi.pStages = &st, pi.pViewportState = &vp, pi.pRasterizationState = &rs;
         pi.layout = lay;
     } else if (kind == LIB_FS) {
+        if (fs_lib_crashes(s->fs)) return VK_NULL_HANDLE;   // (nothing is made yet that would need freeing)
         if (s->fs) {
             uint64_t fw, sw, n2 = 0;
             const uint32_t *fcode = gfx_shader_spirv(s->fs, &fw), *scode = fcode;
@@ -2589,12 +2665,13 @@ typedef struct Job {
     uint32_t fs_off;
     uint8_t low;                       // in the low queue, or running at below-normal priority
     uint8_t prebuild, demanded;        // from the key file; a draw asked for it before it was ready
+    uint8_t place;                     // a place set's (place_build): optimised at once, no fast link unless demanded
     int worker;                        // running on A.thread[worker]; -1 queued
     VkPipeState s;
     GKey k;
 } Job;
 
-#define MAX_WORKERS 4
+#define MAX_WORKERS 8
 
 static struct {
     int on;                            // set once by vk_pipeline_async_enable, before the replay runs
@@ -2694,6 +2771,68 @@ static void rec_fill(KeyRec *r, const VkPipeState *s) {
     r->s.prim_restart = 0;   // dynamic state: the same pipeline either way
 }
 
+// The record store (RS): every record's state with its shaders, by the record's hash, for the place sets (place_build),
+// which name records by hash and build them long after the entry step let the key file go. Filled by the entry step
+// (vk_pipeline_prewarm: the PC's records and the release's, those left to their first draw too) and by keys_note (the
+// ones play builds). About 360 bytes a record: 13 MiB for the 36,000 records of a Steam Deck. Caller holds P.lock.
+static struct {
+    uint64_t *h;                       // open addressing set of record hashes (0 empty), cap entries
+    uint32_t *ix;                      // index into s of each
+    uint32_t cap, n, scap;
+    VkPipeState *s;                    // n states, shaders resolved
+} RS;
+
+static void rs_reserve(uint32_t want) {
+    if (want <= RS.scap) return;
+    VkPipeState *t = realloc(RS.s, (size_t)want * sizeof *t);
+    if (t) RS.s = t, RS.scap = want;
+}
+
+static const VkPipeState *rs_get(uint64_t h) {
+    if (!h || !RS.cap) return NULL;
+    for (uint32_t j = (uint32_t)h & (RS.cap - 1); RS.h[j]; j = (j + 1) & (RS.cap - 1))
+        if (RS.h[j] == h) return &RS.s[RS.ix[j]];
+    return NULL;
+}
+
+static void rs_put(uint64_t h, const VkPipeState *s) {
+    if (!h || !s->vs || rs_get(h)) return;
+    if ((RS.n + 1) * 2 > RS.cap) {
+        uint32_t cap = RS.cap ? RS.cap * 2 : 4096;
+        while ((RS.n + 1) * 2 > cap) cap *= 2;
+        uint64_t *nh = calloc(cap, sizeof *nh);
+        uint32_t *ni = malloc((size_t)cap * sizeof *ni);
+        if (!nh || !ni) {
+            free(nh), free(ni);
+            return;
+        }
+        for (uint32_t i = 0; i < RS.cap; i++) {
+            if (!RS.h[i]) continue;
+            uint32_t j = (uint32_t)RS.h[i] & (cap - 1);
+            while (nh[j]) j = (j + 1) & (cap - 1);
+            nh[j] = RS.h[i], ni[j] = RS.ix[i];
+        }
+        free(RS.h), free(RS.ix);
+        RS.h = nh, RS.ix = ni, RS.cap = cap;
+    }
+    if (RS.n == RS.scap) rs_reserve(RS.scap ? RS.scap * 2 : 4096);
+    if (RS.n == RS.scap) return;
+    uint32_t j = (uint32_t)h & (RS.cap - 1);
+    while (RS.h[j]) j = (j + 1) & (RS.cap - 1);
+    RS.s[RS.n] = *s;
+    RS.h[j] = h, RS.ix[j] = RS.n++;
+}
+
+// The record hash of a pipeline's state, as keys_note would name it; 0 for the runtime's own shaders (gfx_shader_own).
+static uint64_t rec_of(const VkPipeState *s) {
+    static const uint8_t none[32];
+    if (!s->vs || !memcmp(gfx_shader_input_id(s->vs), none, 32) || (s->fs && !memcmp(gfx_shader_input_id(s->fs), none, 32)))
+        return 0;
+    KeyRec r;
+    rec_fill(&r, s);
+    return rec_hash(&r);
+}
+
 // A pipeline was built for a draw: queue its record for the file. Caller holds P.lock.
 static void keys_note(const VkPipeState *s) {
     if (!A.on || !K.path[0]) return;
@@ -2701,7 +2840,9 @@ static void keys_note(const VkPipeState *s) {
     if (s->fs && !memcmp(gfx_shader_input_id(s->fs), none, 32)) return;   // the runtime's own shader (gfx_shader_own)
     KeyRec r;
     rec_fill(&r, s);
-    if (!seen_add(rec_hash(&r))) return;
+    uint64_t rh = rec_hash(&r);
+    rs_put(rh, s);   // (the place sets may name it from this visit on)
+    if (!seen_add(rh)) return;
     if (K.pend_n == K.pend_cap) {
         uint32_t cap = K.pend_cap ? K.pend_cap * 2 : 64;
         KeyRec *t = realloc(K.pend, cap * sizeof *t);
@@ -2885,6 +3026,28 @@ static void holes_flush(void) {
     free(v);
 }
 
+// The release's lists (pipeline-keys-seed.bin, -hole-seed, -mesh-seed, pipeline-places-seed.bin, compute-used-seed.bin)
+// lie in the game folder, where every update writes them anew. The runs look beside the PC's own lists, which follow
+// pipeline_cache: a player who moved the caches off a slow drive had none of the release's 27,000 pipelines, 1,200 mesh
+// draws and 45,000 place records, so every place met for the first time built its pipelines in play (a tester's GTX 1650,
+// "0 of the release's" in each of ten logs, 2.0.12-rc.28 to rc.38). The game folder's list is the one read then, also
+// when an older copy lies beside the moved caches.
+static void seed_find(char *p, size_t cap) {
+    char exe[PLAT_PATH_MAX * 2], alt[PLAT_PATH_MAX * 2 + 48];
+    const char *name = plat_last_sep(p);
+    if (!name || !plat_exe_path(exe, sizeof exe)) return;
+    char *cut = plat_last_sep(exe);
+    if (!cut) return;
+    *cut = 0;
+    snprintf(alt, sizeof alt, "%s/%s", exe, name + 1);
+    if (strlen(alt) >= cap || !plat_file_exists(alt)) return;
+    static int said;
+    if (!plat_file_exists(p) && !__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+        rt_log("vk_pipeline: no %s in the caches' folder: the release's lists are read from the game folder (the caches were "
+               "moved)", name + 1);
+    snprintf(p, cap, "%s", alt);
+}
+
 // A release's own records (pipeline-keys-seed.bin beside the key file; tools/package_oot.py puts it there): the
 // pipelines its makers' and players' play met, so a player's first run finds them built instead of building each at
 // its first draw (the first 50 s at a place without them: 660 stage libraries built in play and 7 draws that waited;
@@ -2965,6 +3128,32 @@ static double seed_room_gib = -1;
 //   developer's card: 3,389 MiB counted with the PC's 4,404 graphics records built ahead, 2,685 MiB without them.
 //   Mesh and geometry records and compute shaders are built ahead as before (a mesh draw has no cheap stand-in).
 static int seed_none;                   // seed_mode's "none": the PC's own graphics records left to their first draw too
+// "used" is also the default on AMD's own driver with under 24 GiB of RAM, though no stand-in covers a pipeline that is
+// building there: that driver keeps memory of the process for each built pipeline. An RX 580 with 16 GB on driver
+// 26.12 had 8.8 GiB of commit after the entry step built 16,287 graphics pipelines of the whole seed, all of them found in
+// the pipeline cache: about 360 KiB each beside the shaders' code and the card's memory. Another RX 580 on the same Vulkan
+// driver (2.0.279) had 4.3 GiB with 17,362 found there, 60 KiB each, and 8.0 GiB in the run that compiled 6,762 of them; an
+// RX 570 on 23.4 had 4.4 GiB with 16,237, 60 KiB each. What the first PC has that the others have not is not known (12
+// logical processors against 4; other programs' layers), so each start measures it (pipe_kib). The PC paged there, and the
+// 1 % low was 4-5 fps with 27 frames over 100 ms a minute. The same PC by use
+// (2.0.11 with REKARINA_SEED_PREBUILD=used): 2.7 GiB of commit after the entry step, 1 % low 24 fps, 0 to 6 frames over
+// 50 ms a minute; 240 draws waited for their pipeline in 11 minutes of play, 73 ms at most (pato, 2026-12-19).
+static int seed_amd_ram;                // seed_mode: "used" because of that driver and RAM
+// "place": of the graphics records only those this PC has drawn that PLACE_COMMON places or more name (the place sets,
+// below); every other one is built by its place's set while the map loads, or at its first draw. The default where
+// "used" was one because of AMD's driver and the RAM and the release's place sets are there. Why: "used" grows with the
+// play. The same RX 580 with 16 GB, a week on (2.0.12-rc.43, 2026-12-25): 14,894 records of its own, 23 s of builds at
+// every start, 6.3 GiB more in the C heap after the step, the process at 20.9 GiB of commit; the PC paged, the 1 % low
+// was 3.9 fps and 26 frames a minute stood 0.3 to 1.1 s with the game at 1 % of the processors. The release's 78 sets
+// name 8,945 graphics records in all, 1,966 of them in four places or more, and 361 are a place's median.
+// Pipelines of places left behind go again there: vk_pipeline_place_over.
+static int seed_place;
+static volatile uint32_t pipe_kib;      // KiB of the process's memory for a pipeline, by the entry step's builds; 0: not measured
+#define PLACE_COMMON 4
+#define PLACE_SETS_MIN 20               // sets known (a folder without the release's list keeps "used")
+static int places_known(void);
+static void place_counts_make(void);
+static uint32_t place_count(uint64_t rec);
 
 // Caller holds P.lock (keys_open, from ensure_init: the device is there).
 static int seed_mode(void) {
@@ -2978,10 +3167,13 @@ static int seed_mode(void) {
     int tight = (seed_card_gib >= 0 && seed_card_gib < 7.0) || (ram_mb > 0 && ram_mb < 20480);
     const char *e = cfg_value("REKARINA_SEED_PREBUILD");
     seed_none = !strcmp(e, "none") ? P.gpl : !strcmp(e, "auto") && P.gpl && ((seed_card_gib > 0 && seed_card_gib < 5.0) || seed_room_gib > 0);
-    seed_used = seed_none || (!strcmp(e, "used") ? 1 : !strcmp(e, "all") ? 0 : tight && P.gpl);
+    seed_amd_ram = !strcmp(e, "auto") && hw_pol.amd_prop && ram_mb > 0 && ram_mb < 24 * 1024;
+    seed_place = !strcmp(e, "place") || (seed_amd_ram && !seed_none && places_known() >= PLACE_SETS_MIN);
+    seed_used = seed_none || seed_place || (!strcmp(e, "used") ? 1 : !strcmp(e, "all") ? 0 : (tight && P.gpl) || seed_amd_ram);
     return seed_used;
 }
 
+static void seed_find(char *p, size_t cap);
 static void keys_seed(void) {
     K.own_n = K.file_n;
     char p[sizeof K.path];
@@ -2989,6 +3181,7 @@ static void keys_seed(void) {
     char *dot = strrchr(p, '.');
     if (!dot || (size_t)(dot - p) + sizeof "-seed.bin" > sizeof p) return;
     strcpy(dot, "-seed.bin");
+    seed_find(p, sizeof p);
     FILE *f = fopen(p, "rb");
     if (!f) return;
     KeysHeader h;
@@ -3017,6 +3210,43 @@ static void keys_seed(void) {
     fclose(f);
 }
 
+// Mode 5's last choice (vk_exec_draw.c vk_exec_mesh_auto_frame): mesh-auto.txt beside pipeline-keys.bin, "1" where
+// the last session chose the emulation, "0" where it chose the card's own mesh shaders. The choice is made in play,
+// after the entry step, so without it the entry step built neither the emulation's kernels nor its draws' pipelines on
+// the NVIDIA cards that take the emulation (a GTX 1650 at 1080, an RTX 5070 at 2160), and each session built them in
+// play at the first places it reached: a tester's GTX 1650 left 56 draws out while their pipelines were built, and
+// showed up to 18 frames with draws missing in the 10 s after an arrival (2.0.12-rc.20, Crisward). -1: not known yet.
+int vk_pipeline_side_file(const char *name, char *out, size_t cap) {   // a file beside the pipelines' keys
+    if (!K.path[0]) return 0;
+    snprintf(out, cap, "%s", K.path);
+    char *slash = strrchr(out, '\\'), *fslash = strrchr(out, '/');
+    if (fslash > slash) slash = fslash;
+    snprintf(slash ? slash + 1 : out, cap - (size_t)(slash ? slash + 1 - out : 0), "%s", name);
+    return 1;
+}
+static int mesh_auto_side(char *out, size_t cap) { return vk_pipeline_side_file("mesh-auto.txt", out, cap); }
+int vk_pipeline_mesh_auto_last(void) {
+    static int last = -2;
+    int v = __atomic_load_n(&last, __ATOMIC_ACQUIRE);
+    if (v != -2) return v;
+    char p[sizeof K.path];
+    if (!mesh_auto_side(p, sizeof p)) return -1;   // (before keys_open: asked again later)
+    FILE *f = fopen(p, "rb");
+    int c = f ? fgetc(f) : EOF;
+    if (f) fclose(f);
+    v = c == '1' ? 1 : c == '0' ? 0 : -1;
+    __atomic_store_n(&last, v, __ATOMIC_RELEASE);
+    if (v == 1) rt_log("vk_pipeline: the last session's mesh draws were emulated (mesh-auto.txt): the entry step builds the "
+                       "emulation's kernels and its draws' pipelines");
+    return v;
+}
+void vk_pipeline_mesh_auto_note(int emu) {
+    char p[sizeof K.path];
+    if (!mesh_auto_side(p, sizeof p) || vk_pipeline_mesh_auto_last() == !!emu) return;
+    FILE *f = fopen(p, "wb");
+    if (f) fputc(emu ? '1' : '0', f), fclose(f);
+}
+
 // Reads the key file into K.file and its record hashes into the set. Caller holds P.lock (ensure_init).
 static void keys_open(void) {
     if (!A.on || !P.cache_path[0]) return;
@@ -3025,11 +3255,13 @@ static void keys_open(void) {
     if (fslash > slash) slash = fslash;
     snprintf(slash ? slash + 1 : K.path, sizeof K.path - (size_t)(slash ? slash + 1 - K.path : 0), "pipeline-keys.bin");
     gfx_shader_record_at(K.path);   // shader-answers.bin next to it (gfx_shader.c)
+    places_open(K.path);            // pipeline-places.bin (the place sets)
     {   // the hole lists (HL): this PC's, then the release's
         int base = (int)strlen(K.path) - 4;   // "pipeline-keys" of "pipeline-keys.bin"
         char seed[sizeof HL.path];
         snprintf(HL.path, sizeof HL.path, "%.*s-hole.bin", base, K.path);
         snprintf(seed, sizeof seed, "%.*s-hole-seed.bin", base, K.path);
+        seed_find(seed, sizeof seed);
         holes_read(HL.path, 1);
         holes_read(seed, 0);
     }
@@ -3070,17 +3302,45 @@ static void prebuild_report(void) {
            "ready", K.built, K.failed, K.promoted, now_ms() - K.t0);
 }
 
+// The rest of a worker after an optimised build nobody waits for (a place's set, the build after a fast link) that the
+// driver compiled for real instead of finding it in its cache: so many times the build's length, while frames are shown.
+// Such builds are a new PC's, a driver update's or a cache's that was started over: a tester's laptop (4 cores, GTX 1650,
+// 2.0.12-rc.38) had some 3,000 of them for a benchmark's five places, about 0.2 s each, and the two workers took one and a
+// half of its four cores for the whole tour, more than the replay thread and its chunks together. The draws wait for
+// nothing meanwhile: they run on the fast link, and a draw's own job wakes a resting worker at once.
+// REKARINA_PIPE_REST: the factor, 0 (default) none. A Ryzen 7 9700X held to 8 logical processors with an emptied driver
+// cache, a 4 GB card's budget, the benchmark's five places at 1080p (2026-12-24): 118.8 fps without the rest, 120.1 with 3
+// (1 % low 72.9 and 73.1), so it stays a switch to try; the pipelines built before the game starts (places_warm) made
+// it 138.9 and 97.1.
+static int pipe_rest(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = cfg_get("REKARINA_PIPE_REST");
+        v = e && *e ? atoi(e) : 0;
+        if (v < 0) v = 0;
+    }
+    return v;
+}
+
+static struct { uint64_t rests, builds; double rest_ms, build_ms; } PR;   // P.lock held
+int vk_arrive_holding(void);   // vk_arrive.c: the frames are not shown (an arrival), so the builds may take what they need
+
 static void pipe_worker(void *arg) {
     int me = (int)(intptr_t)arg;
+    double rest_until = 0;
     plat_mutex_lock(&P.lock);
     for (;;) {
         gfx_shader_code_release();   // between two jobs: no shader code pointer is held
         // With 3 or more workers one never takes low-queue work, so a waiting draw's library starts at once
         // (not with REKARINA_PIPE_WAIT=draw). While the entry step's builders own the low queue (K.pw), none takes it:
         // they note what they hand the driver in the entry step's journal (vk_pipeline_prewarm).
-        while (!U.head && !A.head && !(A.low && !K.pw && (A.threads < 3 || !U.on || A.low_running < A.threads - 1))) {
+        for (;;) {
+            int low = A.low && !K.pw && (A.threads < 3 || !U.on || A.low_running < A.threads - 1);
+            double left = low && rest_until > 0 ? rest_until - now_ms() : 0;
+            if (U.head || A.head || (low && left <= 0)) break;
             U.idle++;
-            plat_cond_wait(&work_cv, &P.lock);
+            if (left > 0) plat_cond_wait_ns(&work_cv, &P.lock, (uint64_t)(left * 1e6) + 1);
+            else plat_cond_wait(&work_cv, &P.lock);
             U.idle--;
         }
         if (U.head) {   // a library a draw waits for
@@ -3112,7 +3372,7 @@ static void pipe_worker(void *arg) {
         }
         // Step 1 for a job a draw waits for: its stage libraries and the fast link. Step 2, the optimised build, goes to
         // the head of the low queue, so a burst of new pipelines gets every fast link before any optimised build.
-        if (P.gpl && (!j->prebuild || j->demanded) && !j->p->info.pipeline && !j->p->fast_tried && j->p->lay) {
+        if (P.gpl && ((!j->prebuild && !j->place) || j->demanded) && !j->p->info.pipeline && !j->p->fast_tried && j->p->lay) {
             int final;
             VkPipeline f = gpl_link(&j->s, &j->k, j->p->lay, 1, &final);   // releases P.lock while building
             j->p->fast_tried = 1;
@@ -3152,15 +3412,25 @@ static void pipe_worker(void *arg) {
             continue;
         }
         plat_mutex_unlock(&P.lock);
+        double t0 = now_ms();
         VkPipeline pipe = create_graphics(&j->s, &j->k, j->l, j->fs_off);
+        double took = now_ms() - t0;
+        int shown = !vk_arrive_holding();
         plat_mutex_lock(&P.lock);
+        rest_until = 0;
+        if (lowrun) PR.builds++, PR.build_ms += took;
+        if (lowrun && took > 8 && shown && pipe_rest() > 0 && !j->demanded) {
+            double r = took * pipe_rest();
+            if (r > 1000) r = 1000;
+            rest_until = now_ms() + r, PR.rests++, PR.rest_ms += r;
+        }
         if (pipe || !j->p->fast) j->p->info.pipeline = pipe;   // a failed optimised build keeps the fast-linked one
         if (pipe && j->p->fast) P.g.swaps++, fast_retire(j->p);
         j->p->building = 0;
         j->p->job = NULL;
         if (pipe) {
             P.stats.graphics++, P.stats.async_built++;
-            if (!j->prebuild) keys_note(&j->s);
+            if (!j->prebuild && !j->place) keys_note(&j->s);
         } else {
             P.stats.failures++;
             rt_log("vk_pipeline: graphics pipeline not built: pipeline creation failed");
@@ -3174,7 +3444,8 @@ static void pipe_worker(void *arg) {
         A.low_running -= lowrun;
         if (!--A.inflight) plat_cond_broadcast(&A.idle);
         plat_cond_broadcast(&done_cv);
-        if (pipe && (!j->prebuild || j->demanded)) perf_count(PERF_CNT_PIPE_ASYNC);   // a draw waited for it
+        if (pipe && ((!j->prebuild && !j->place) || j->demanded)) perf_count(PERF_CNT_PIPE_ASYNC);   // a draw waited for it
+        if (j->place) place_job_done(pipe != VK_NULL_HANDLE);
         free(j);
     }
     return;
@@ -3184,7 +3455,10 @@ static void pipe_worker(void *arg) {
 static int workers_start(void) {
     if (A.threads) return 1;
     uint32_t cpus = plat_cpu_usable();
-    int n = cpus / 4 < 2 ? 2 : cpus / 4 > MAX_WORKERS ? MAX_WORKERS : (int)(cpus / 4);
+    int n = cpus / 4 < 2 ? 2 : cpus / 4 > 4 ? 4 : (int)(cpus / 4);
+    // where the places' sets hold the pipelines (seed_place) a map's load builds hundreds of them: more hands, which run
+    // below the game's threads (prio_low) for all but a draw that waits
+    if (seed_place) n = cpus / 2 < 2 ? 2 : cpus / 2 > MAX_WORKERS ? MAX_WORKERS : (int)(cpus / 2);
     for (int i = 0; i < n; i++) {
         PlatThread *t = plat_thread_new(pipe_worker, (void *)(intptr_t)A.threads, "pipe worker");
         if (!t) break;
@@ -3198,10 +3472,11 @@ static int workers_start(void) {
 static void workers_drain(void) {
     plat_mutex_lock(&P.lock);
     K.loading = 0;
-    for (Job *j = A.low, *n; j; j = n) {   // queued prebuild jobs are dropped, not built
+    for (Job *j = A.low, *n; j; j = n) {   // queued prebuild and place jobs are dropped, not built
         n = j->next;
         j->p->building = 0, j->p->job = NULL;
-        A.inflight--, K.left--;
+        A.inflight--;
+        if (j->prebuild) K.left--;
         free(j);
     }
     A.low = A.low_tail = NULL;
@@ -3216,10 +3491,22 @@ static void workers_drain(void) {
     plat_mutex_unlock(&P.lock);
 }
 
+// REKARINA_PIPE_SYNC=1 (a test): every pipeline is built where it is asked for and nothing is left out of a frame. The
+// mesh pipelines and the compute ones go by it as well: with the vertex ones alone a player's test of plants that blink,
+// which are mesh draws, said nothing about them (2.0.12-rc.30).
+static int pipe_sync_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = cfg_get("REKARINA_PIPE_SYNC");
+        on = e && *e && strcmp(e, "0") != 0;
+        if (on) rt_log("vk_pipeline: every pipeline is built where it is asked for, no draw or dispatch is left out (REKARINA_PIPE_SYNC)");
+    }
+    return on;
+}
+
 void vk_pipeline_async_enable(void) {
     U.on = strcmp(cfg_value("REKARINA_PIPE_WAIT"), "draw") != 0;
-    const char *e = cfg_get("REKARINA_PIPE_SYNC");
-    if (e && *e && strcmp(e, "0")) return;
+    if (pipe_sync_on()) return;
     A.on = 1;
 }
 
@@ -3247,8 +3534,8 @@ static void promote(Pipe *p) {
     }
 }
 
-// Enters a missing pipeline: built here (mode 0), or queued for a draw (1) or for the prebuild (2). Failures are
-// entered too. *queued: 1 when a job owns it. Caller holds P.lock.
+// Enters a missing pipeline: built here (mode 0), or queued for a draw (1), for the prebuild (2) or for a place set (3,
+// place_build: the head of the low queue). Failures are entered too. *queued: 1 when a job owns it. Caller holds P.lock.
 static Pipe *pipe_miss(const VkPipeState *s, const GKey *k, uint64_t h, int mode, int *queued) {
     *queued = 0;
     const char *why = NULL;
@@ -3269,7 +3556,8 @@ static Pipe *pipe_miss(const VkPipeState *s, const GKey *k, uint64_t h, int mode
     VkPipeline pipe = VK_NULL_HANDLE;
     Job *j = NULL;
     if (!why && mode && workers_start() && (j = calloc(1, sizeof *j))) {
-        *j = (Job){.l = l, .fs_off = span - 1, .low = mode == 2, .prebuild = mode == 2, .worker = -1, .s = *s, .k = *k};
+        *j = (Job){.l = l, .fs_off = span - 1, .low = mode >= 2, .prebuild = mode == 2, .place = mode == 3, .worker = -1,
+                   .s = *s, .k = *k};
     } else if (!why && !(pipe = create_graphics(s, k, l, span - 1))) {
         why = "pipeline creation failed";
     }
@@ -3278,10 +3566,11 @@ static Pipe *pipe_miss(const VkPipeState *s, const GKey *k, uint64_t h, int mode
         rt_log("vk_pipeline: graphics pipeline not built: %s", why);
     } else if (!j) {
         P.stats.graphics++;
-        if (mode != 2) keys_note(s);
+        if (mode < 2) keys_note(s);
     }
     Pipe *p = pipe_add(k, sizeof *k, h, pipe, l, l ? &B : NULL, VK_PIPELINE_BIND_POINT_GRAPHICS, gfx_shader_inputs(s->vs, NULL));
     if (p && !why) p->evictable = 1, p->info.used_sec = vk_pipe_sec;
+    if (p) p->rec = rec_of(s);
     if (!j || !p) {
         free(j);
         return p;
@@ -3294,6 +3583,11 @@ static Pipe *pipe_miss(const VkPipeState *s, const GKey *k, uint64_t h, int mode
         else A.low = j;
         A.low_tail = j;
         K.left++;
+    } else if (mode == 3) {
+        j->prev = NULL, j->next = A.low;
+        if (A.low) A.low->prev = j;
+        else A.low_tail = j;
+        A.low = j;
     } else {
         if (A.tail) A.tail->next = j;
         else A.head = j;
@@ -3340,7 +3634,7 @@ static int job_take(Pipe *p) {
     p->job = NULL;
     if (pipe) {
         P.stats.graphics++, P.stats.async_built++;
-        if (!j->prebuild) keys_note(&j->s);
+        if (!j->prebuild && !j->place) keys_note(&j->s);
     } else {
         P.stats.failures++;
         rt_log("vk_pipeline: graphics pipeline not built: pipeline creation failed");
@@ -3450,6 +3744,8 @@ static void lib_wait(const VkPipeState *s, const GKey *k, Layout *l, double end,
 // P.lock held: the draw that found p evicted has it built again (a job, as pipe_miss queues one, or here).
 static void pipe_rebuild(Pipe *p, const VkPipeState *s, const GKey *k, int async) {
     uint32_t span = P.indep ? 1 : binding_span(s->vs);
+    if (p->evicted >= 10) EV.hard_rb[(p->evicted - 10) & 7]++;
+    else if (p->evicted >= 2) EV.soft_rb[(p->evicted - 2) & 7]++;
     p->evicted = 0, p->fast_tried = 0;
     EV.rebuilt++;
     Job *j = async && workers_start() ? calloc(1, sizeof *j) : NULL;
@@ -3470,26 +3766,32 @@ static void pipe_rebuild(Pipe *p, const VkPipeState *s, const GKey *k, int async
 
 // Up to max_pass evictable pipelines no draw or dispatch used for secs seconds (0: every one) leave their Pipe, destroyed
 // once the GPU is past every submission handed out so far; their next draw builds them again (pipe_rebuild). With
-// graphics_only the compute pipelines stay. *ncs: how many were compute pipelines.
-static uint32_t evict_batch(uint32_t max_pass, uint32_t secs, int graphics_only, uint32_t *ncs) {
+// graphics_only the compute pipelines stay. *ncs: how many were compute pipelines. tag: the Pipe's evicted value (1, or
+// 2 + the soft rule's idle level, whose own count of let go goes up by n).
+static uint32_t evict_batch(uint32_t max_pass, uint32_t secs, int graphics_only, uint32_t *ncs, uint8_t tag) {
     Retired **rs = malloc(max_pass * sizeof *rs);
     if (!rs) return 0;
     uint32_t now = __atomic_load_n(&vk_pipe_sec, __ATOMIC_RELAXED), n = 0;
+    // the current visit's pipelines stay: its place set's (place_build) and the ones drawn in it (vk_pipe_mark)
+    const uint32_t pg = __atomic_load_n(&vk_place_gen, __ATOMIC_RELAXED);
     plat_mutex_lock(&P.lock);
     for (int i = 0; i < PIPE_BUCKETS && n < max_pass; i++)
         for (Pipe *p = pipes[i]; p && n < max_pass; p = p->next) {
             if (!p->evictable || p->hold || p->evicted || p->building || p->fast || p->alt || !p->info.pipeline) continue;
+            if (pg && (p->place_keep == pg || __atomic_load_n(&p->info.place_gen, __ATOMIC_RELAXED) == pg)) continue;
             if (graphics_only && p->info.bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) continue;
             if (secs && now - __atomic_load_n(&p->info.used_sec, __ATOMIC_RELAXED) < secs) continue;
             Retired *r = malloc(sizeof *r);
             if (!r) break;
             r->pipe = p->info.pipeline, r->gen = __atomic_load_n(&retire_gen, __ATOMIC_RELAXED);
             __atomic_store_n(&p->info.pipeline, VK_NULL_HANDLE, __ATOMIC_RELEASE);
-            p->evicted = 1;
+            p->evicted = tag;
             *ncs += p->info.bind_point == VK_PIPELINE_BIND_POINT_COMPUTE;
             rs[n++] = r;
         }
     EV.evicted += n, EV.passes++;
+    if (tag >= 10) EV.hard_ev[(tag - 10) & 7] += n, EV.hard_total += n;
+    else if (tag >= 2) EV.soft_ev[(tag - 2) & 7] += n;
     plat_mutex_unlock(&P.lock);
     if (n) {
         vk_defer_past_reserved(1);
@@ -3504,9 +3806,44 @@ static uint32_t evict_batch(uint32_t max_pass, uint32_t secs, int graphics_only,
 // Then the idle time before a pipeline goes grows while the ones let go come back. A 16 GB laptop with a 4 GB card
 // stayed past three quarters nearly all of a 35-minute session (Crisward, rc.42, 2026-12-15): with 120 s it let 4,987
 // pipelines go and built 3,084 of them again, one in eight of the first thousand and over half of the last as he went
-// back to places he had been, each a link or a worker's build with its draws left out meanwhile. Every 256 let go, the
-// soft idle time doubles, up to 30 minutes, when more than an eighth as many were built again in the same stretch. The
-// memory nearly full or the card short still lets go whatever no draw used for REKARINA_PIPE_EVICT_SECS.
+// back to places he had been, each a link or a worker's build with its draws left out meanwhile. The soft idle time
+// doubles, up to 30 minutes, once more than an eighth of the pipelines it let go at the current idle time (256 at least)
+// have been built again. Each pipeline it lets go carries that idle level, so one built again minutes later still counts
+// for the level that let it go: the first form compared the next ten seconds' rebuilds with each batch of 256, while a
+// player comes back to a place minutes later, and it never doubled (rc.43, Crisward's long session: 3,084 of 4,987 built
+// again). The memory nearly full or the card short still lets go whatever no draw used for REKARINA_PIPE_EVICT_SECS.
+// Where the places' sets hold the pipelines (seed_place): 1 while more than REKARINA_PLACE_KEEP (default 5000; 0: no
+// limit) graphics pipelines are alive, so the sweep lets the ones of places left behind go (vk_texture.c, every ten
+// seconds; the visit's own stay, evict_batch). Counted at most every five seconds. Where the driver keeps more than
+// 150 KiB of the PC's memory for each (pipe_kib), unset means as many as fit 700 MiB, 1,500 at least: the RX 580 with
+// 16 GB above had 4,367 graphics and 619 compute pipelines alive after seven minutes in three places, about 1.9 GiB, and
+// none had been let go, being under 5,000, while the PC had all its memory in use and the game stood for up to a second at
+// a time (2.0.12-rc.46, 2026-12-28).
+int vk_pipeline_place_over(void) {
+    static uint64_t at;
+    static int over, keep = -1;
+    if (!seed_place || !P.ready) return 0;
+    if (keep < 0) {
+        const char *e = cfg_get("REKARINA_PLACE_KEEP");
+        const uint32_t kib = __atomic_load_n(&pipe_kib, __ATOMIC_RELAXED);
+        const int fit = kib >= 150 ? (int)(700 * 1024 / kib) : 5000;
+        keep = e && *e ? atoi(e) : fit < 1500 ? 1500 : fit;
+    }
+    if (keep <= 0) return 0;
+    const uint64_t now = plat_now_ns();
+    uint64_t t = __atomic_load_n(&at, __ATOMIC_RELAXED);
+    if ((t && now - t < 5000000000ull) || !__atomic_compare_exchange_n(&at, &t, now, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return __atomic_load_n(&over, __ATOMIC_RELAXED);
+    int n = 0;
+    plat_mutex_lock(&P.lock);
+    for (int i = 0; i < PIPE_BUCKETS; i++)
+        for (const Pipe *p = pipes[i]; p; p = p->next)
+            n += p->evictable && p->info.pipeline && p->info.bind_point != VK_PIPELINE_BIND_POINT_COMPUTE;
+    plat_mutex_unlock(&P.lock);
+    __atomic_store_n(&over, n > keep, __ATOMIC_RELAXED);
+    return n > keep;
+}
+
 uint32_t vk_pipeline_graphics_evict(int soft) {
     static int secs = -2;
     if (secs == -2) {
@@ -3519,33 +3856,74 @@ uint32_t vk_pipeline_graphics_evict(int soft) {
     // and 4,096 at once held another thread's vkEndCommandBuffer for 30 ms (a frame of 47-62 ms, rc.29 on an RTX 5070).
     // With the PC's own memory short (vk_mem_pipes_short: a Steam Deck's entry step left ~18,000 graphics pipelines no
     // map draws all of) 1,024 at a time, so the idle ones go within a few minutes instead of half an hour.
-    const int ram = vk_mem_pipes_short();
-    static uint32_t soft_secs;
-    static uint64_t w_ev, w_rb;
-    uint32_t use = (uint32_t)secs;
+    const int ram = vk_mem_pipes_short() || vk_pipeline_place_over();
+    static uint32_t soft_secs, level;
+    uint32_t use = (uint32_t)secs, cap = ram ? 1024 : 256;
+    uint8_t tag = 1;
     if (soft && !ram) {
         if (!soft_secs) soft_secs = use;
         plat_mutex_lock(&P.lock);
-        const uint64_t ev = EV.evicted, rb = EV.rebuilt;
+        const uint64_t ev = EV.soft_ev[level & 7], rb = EV.soft_rb[level & 7];
         plat_mutex_unlock(&P.lock);
-        if (!w_ev && !w_rb) w_ev = ev, w_rb = rb;
-        if (ev - w_ev >= 256) {
-            if ((rb - w_rb) * 8 > ev - w_ev && soft_secs < 1800) {
-                soft_secs = soft_secs * 2 < 1800 ? soft_secs * 2 : 1800;
-                rt_log("vk_pipeline: %llu built again while %llu were let go: with the PC's memory three quarters used, "
-                       "idle pipelines go after %u s now (REKARINA_PIPE_EVICT_SECS=%d with the memory nearly full or the "
-                       "card short)", (unsigned long long)(rb - w_rb), (unsigned long long)(ev - w_ev), soft_secs, secs);
-            }
-            w_ev = ev, w_rb = rb;
+        if (ev >= 256 && rb * 8 > ev && soft_secs < 1800 && level < 7) {
+            const uint32_t was = soft_secs;
+            soft_secs = soft_secs * 2 < 1800 ? soft_secs * 2 : 1800, level++;
+            rt_log("vk_pipeline: %llu of the %llu pipelines let go after %u s idle were built again: with the PC's memory "
+                   "three quarters used, idle pipelines go after %u s now (REKARINA_PIPE_EVICT_SECS=%d with the memory "
+                   "nearly full or the card short)", (unsigned long long)rb, (unsigned long long)ev, was,
+                   soft_secs, secs);
         }
-        use = soft_secs;
+        use = soft_secs, tag = (uint8_t)(2 + level);
+    } else if (!soft && !ram) {
+        // The card short (or memory refused): the same doubling. NVIDIA's driver keeps most of a destroyed pipeline's
+        // memory for its next ones (vk_pipeline_compute_trim), so a pipeline let go and built again gave nothing back
+        // and left its draws out while it built: a 4 GB GTX 1650 SUPER let 10,195 go in a session and built 5,771 of
+        // them again (auditionsanz, 2.0.12-rc.3), every 120 s at whatever place he stood. Once more than an eighth of
+        // those let go at the current idle time come back, the idle time doubles, up to 30 minutes; a pipeline no draw
+        // used for that long still goes.
+        static uint32_t hard_secs, hlevel;
+        if (!hard_secs) hard_secs = use;
+        plat_mutex_lock(&P.lock);
+        const uint64_t ev = EV.hard_ev[hlevel & 7], rb = EV.hard_rb[hlevel & 7];
+        plat_mutex_unlock(&P.lock);
+        if (ev >= 256 && rb * 8 > ev && hard_secs < 1800 && hlevel < 7) {
+            const uint32_t was = hard_secs;
+            hard_secs = hard_secs * 2 < 1800 ? hard_secs * 2 : 1800, hlevel++;
+            rt_log("vk_pipeline: %llu of the %llu pipelines let go after %u s idle with the card short were built again: "
+                   "idle pipelines go after %u s now", (unsigned long long)rb, (unsigned long long)ev, was, hard_secs);
+        }
+        use = hard_secs, tag = (uint8_t)(10 + hlevel);
+        // NVIDIA's driver keeps a destroyed pipeline's memory for the ones it builds next (vk_pipeline_compute_trim), so
+        // letting one go gives the card nothing back unless play goes on building new ones: then the next ones take its
+        // memory instead of adding to the total, which is what the 3 GB card above needed. With the card short of video
+        // memory, as many go as play has made new pipelines (not built again) since the guest started. The owner's RTX
+        // 5070 with other programs holding 3.8 GiB let 6,604 go in 17 minutes while the driver's memory outside our
+        // allocations never fell (1,082 to 1,387 MiB), and built 454 of them again in play, each a draw that waited or
+        // was left out (2.0.12-rc.24 + passes, 2026-12-20). REKARINA_PIPE_EVICT_NV=0 lets them go as on other drivers.
+        static int nv_rule = -1;
+        if (nv_rule < 0) nv_rule = hw_pol.nvidia && !hw_pol.mesa && rt_knob("PIPE_EVICT_NV", "1") != 0;
+        if (nv_rule) {
+            plat_mutex_lock(&P.lock);
+            uint64_t made = EV.made_play, gone = EV.hard_total;
+            plat_mutex_unlock(&P.lock);
+            static int said;
+            if (made <= gone) {
+                if (!said++)
+                    rt_log("vk_pipeline: the card is short of video memory, but its driver keeps a let-go pipeline's memory "
+                           "for its next ones: idle pipelines stay while play makes no new ones (%llu made in play, %llu "
+                           "let go; REKARINA_PIPE_EVICT_NV=0 lets them go)", (unsigned long long)made,
+                           (unsigned long long)gone);
+                return 0;
+            }
+            cap = made - gone < cap ? (uint32_t)(made - gone) : cap;
+        }
     }
-    uint32_t ncs = 0, n = evict_batch(ram ? 1024 : 256, use, 0, &ncs);
+    uint32_t ncs = 0, n = evict_batch(cap, use, 0, &ncs, tag);
     if (n)
         rt_log("vk_pipeline: %u graphics and %u compute pipelines no draw or dispatch used for %u s let go: %s ("
                "%llu so far, %llu of them built again; REKARINA_PIPE_EVICT_SECS)", n - ncs, ncs, use,
-               ram ? "the PC's memory is short" : vk_mem_pipes_soon() ? "the PC's memory is three quarters used"
-                   : "video memory is short",
+               ram ? (vk_pipeline_place_over() ? "more than REKARINA_PLACE_KEEP are kept" : "the PC's memory is short") : soft ? "the PC's memory is three quarters used"
+                   : "the system refused memory or video memory is short",
                (unsigned long long)EV.evicted, (unsigned long long)EV.rebuilt);
     return n;
 }
@@ -3580,7 +3958,7 @@ static void entry_release(void) {
     int on = e && *e ? strcmp(e, "0") != 0 : igpu && hw_pol.mesa && seed_ram_gib > 0 && seed_ram_gib < 20.0;
     if (!on || !ensure_init()) return;
     uint32_t n = 0, ncs = 0, got;
-    do got = evict_batch(4096, 0, 1, &ncs), n += got;   // in steps of 4,096: the retire list's mallocs, not the driver's
+    do got = evict_batch(4096, 0, 1, &ncs, 1), n += got;   // in steps of 4,096: the retire list's mallocs, not the driver's
     while (got == 4096);
     if (!n) return;
     vk_defer_past_reserved(1);
@@ -3930,8 +4308,8 @@ static uint32_t *cs_contract_module(const uint32_t *code, uint64_t words, uint64
 // With the host-read marks (REKARINA_GMEM_READ_MIRROR, vk_memory.c "Mirrors for loads from host memory") the helpers
 // of modes 2 and 0 set an entry's mark when they read its range in host memory; mode 0 then becomes 3, the walk at every
 // call in the rewritten helper (spv_gmem_cache.c). Only where pools get mirrors (vk_mem_gmem_read_marks: a discrete GPU,
-// vk_mem_class_log at the device's creation, before any pipeline): on one memory (the Deck, integrated GPUs) every pool
-// is host memory and nothing would be moved, so the kernels keep their form and their prepared variants.
+// vk_mem_class_log at the device's creation, before any pipeline): on one memory (the Deck, integrated GPUs) nothing would
+// be gained by moving them.
 uint32_t *spv_gmem_cache(const uint32_t *code, uint64_t words, uint64_t *nw, int *helpers, int mode, int marks);
 static int gmem_cache_mode(void) {
     static int mode = -1;
@@ -3966,6 +4344,30 @@ static uint32_t *gmem_cache_module(const uint32_t *code, uint64_t words, uint64_
     return out;
 }
 
+// REKARINA_GMEM_FLAT=auto|0|1|2 (gmem_flat in rekarina.ini): the load helpers walk the table without a branch
+// (spv_gmem_cache.c body4), 1 in the mesh emulation's kernels, 2 in the graphics stages too. By the statistics of the Steam
+// Deck's driver the 25 emulation kernels that walk it take less than half the time (their waits for memory: 933,000 cycles
+// against 452,000), with a third fewer spilled registers and a sixth fewer loads, and 60 of the game's 1,244 vertex programs
+// that do 6.0 million cycles against 14.4. auto: 2 on AMD's cards, 0 elsewhere: on an RTX 5070, whose compiler loads the
+// entry's words one by one, it made no difference in the emulation's kernels (8.50 against 8.67 ms in ten frames) nor in the
+// graphics stages (4K: 8.94 and 9.08 against 8.84 ms a frame).
+static int gmem_flat_mode(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = cfg_get("REKARINA_GMEM_FLAT");   // a number (rt_knob reads switches only)
+        const int set = e && *e && strcmp(e, "auto"), m = set ? atoi(e) : hw_pol.amd ? 2 : 0;
+        mode = m < 0 ? 0 : m > 2 ? 2 : m;
+        if (set || mode)
+            rt_log("vk_pipeline: global memory loads walk the table without a branch in %s (REKARINA_GMEM_FLAT=%d)",
+                   mode == 2 ? "the graphics stages and the mesh emulation's kernels" : mode ? "the mesh emulation's kernels" : "no shader", mode);
+    }
+    return mode;
+}
+static uint32_t *gmem_flat_module(const uint32_t *code, uint64_t words, uint64_t *nw) {
+    int helpers = 0;
+    return spv_gmem_cache(code, words, nw, &helpers, 4, 0);
+}
+
 static VkPipeline compute_create_v(const GfxShader *cs, const Layout *l, int passthrough) {
     uint64_t words;
     const uint32_t *code = gfx_shader_spirv(cs, &words);
@@ -3987,7 +4389,14 @@ static VkPipeline compute_create_v(const GfxShader *cs, const Layout *l, int pas
     if (net) code = net, words = nw;
     uint32_t *hq = !emu && !net ? vk_hmma_quad_module(code, words, &nw) : NULL;   // the HMMA stand-in in quad broadcasts
     if (hq) code = hq, words = nw;
-    uint32_t *gc = !emu && !net ? gmem_cache_module(code, words, &nw) : NULL;   // the load helper with a page cache
+    // The load helper with a page cache. The mesh emulation's kernels go without it unless REKARINA_GMEM_CACHE_EMU=1: the
+    // dearest of them, the plants', walk the table 137 times a vertex and hold every register there is already. By the
+    // statistics of the Steam Deck's driver the 25 kernels with a walk take a quarter less time with the cache, and twice
+    // the spilled registers; the same code as a mesh shader ran slower with it on an RTX 5070.
+    static int emu_cache = -1;
+    if (emu_cache < 0) emu_cache = rt_knob("GMEM_CACHE_EMU", "0");
+    uint32_t *gc = net ? NULL : !emu || emu_cache ? gmem_cache_module(code, words, &nw)
+                   : gmem_flat_mode() ? gmem_flat_module(code, words, &nw) : NULL;
     if (gc) code = gc, words = nw;
     uint32_t *ni = !emu && !net ? gmem_noinline_module(code, words) : NULL;   // the same size
     if (ni) code = ni;
@@ -4098,7 +4507,8 @@ void vk_pipeline_draw_mesh_indirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize
 
 // mesh: 0 a geometry pipeline (vertex, geometry, fragment), 1 a mesh pipeline (task, mesh, fragment), 2 an emulated mesh
 // draw (vk_exec_draw.c mesh_emulate): gfx_shader_meshc_vs's vertex shader and the fragment shader, the vertices from
-// the emulation buffer (binding 0: vec4s of 16 bytes, one a vertex input) as a triangle list.
+// the emulation buffer (binding 0: vec4s of 16 bytes, one a vertex input; of a direct kernel the address of the draw's
+// vertices, one an instance, and the shader loads them) as a triangle list.
 // Test only (REKARINA_MESH_COLD=<text>): the module with an OpModuleProcessed "<text>" added after its debug names, so
 // the driver's caches know it under another hash and compile it cold, as a player's driver does for a pairing met for
 // the first time. NULL when there is no place for it.
@@ -4171,6 +4581,9 @@ static VkPipeline stages_create(const VkPipeState *s, const GfxShader *const sh[
         vertex_input(s, &v);
         for (uint32_t i = 0; i < v.n_attr; i++) va[na++] = (VkVertexInputAttributeDescription){v.a[i].location, v.a[i].binding, v.a[i].format, v.a[i].offset};
         for (uint32_t i = 0; i < v.n_bind; i++) vb[nb++] = (VkVertexInputBindingDescription){v.b[i].binding, v.b[i].stride, v.b[i].inputRate};
+    } else if (mesh == 2 && gfx_shader_emu_direct(sh[0])) {
+        va[na++] = (VkVertexInputAttributeDescription){0, 0, VK_FORMAT_R32G32_UINT, 0};
+        vb[nb++] = (VkVertexInputBindingDescription){0, 8, VK_VERTEX_INPUT_RATE_INSTANCE};
     } else if (mesh == 2) {
         GfxShaderIo io[32];
         uint32_t in = gfx_shader_inputs(sh[0], io);
@@ -4184,7 +4597,9 @@ static VkPipeline stages_create(const VkPipeState *s, const GfxShader *const sh[
     static const VkPrimitiveTopology class_base[4] = {VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
                                                       VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST};
     VkPipelineInputAssemblyStateCreateInfo ia = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-                                                 .topology = mesh == 2 ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : class_base[k->topo_class]};
+                                                 .topology = mesh != 2 ? class_base[k->topo_class]
+                                                             : gfx_shader_emu_points(sh[0]) ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
+                                                                                             : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
     VkPipelineViewportDepthClipControlCreateInfoEXT clip = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT,
                                                             .negativeOneToOne = k->minus_w};
     VkPipelineViewportStateCreateInfo vp = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .pNext = &clip};
@@ -4323,6 +4738,7 @@ static void mesh_worker(void *arg) {
         }
         plat_mutex_lock(&P.lock);
         j->p->info.pipeline = pipe;
+        j->p->info.made_ns = plat_now_ns();
         j->p->building = 0;
         if (pipe) {
             P.stats.graphics++;
@@ -4340,7 +4756,7 @@ static void mesh_worker(void *arg) {
 // Whether misses build in the background; starts the thread on first use. Caller holds P.lock.
 static int mesh_async_on(void) {
     if (MJ.on < 0) {
-        MJ.on = rt_knob("MESH_ASYNC", "1") != 0;
+        MJ.on = rt_knob("MESH_ASYNC", "1") != 0 && !pipe_sync_on();
         int n = 0;
         for (int i = 0; MJ.on && i < MESH_THREADS; i++)
             if ((MJ.thread[n] = plat_thread_new(mesh_worker, NULL, "mesh pipelines"))) n++;
@@ -4631,6 +5047,7 @@ static Pipe *mesh_fast(Pipe *p, const VkPipeState *t, const GfxShader *const sh[
         return NULL;
     }
     a->fast = f;
+    a->info.made_ns = plat_now_ns(), a->info.stand_in = 1;
     p->alt = a;
     MG.links++, MG.link_ms += ms;
     if (ms > MG.link_max) MG.link_max = ms;
@@ -4744,7 +5161,11 @@ static int mk_pending(void) { return *(volatile uint32_t *)&MK.pend_n != 0; }
 
 // A mesh or geometry pipeline was built for a draw. Caller holds P.lock.
 static void mk_note(const VkPipeState *t, const GfxShader *const sh[3], int mesh) {
-    if (!A.on || !MK.path[0] || mesh == 2) return;   // 2: the runtime's own vertex stage (no input id)
+    // 2: an emulated mesh draw (the runtime's own vertex stage, gfx_shader.c meshc_vs_make). Until its vertex shader had an
+    // input id (emu-vs.bin) none was noted, so every one was built at its first draw in every session, its draw left out
+    // meanwhile (it has no stand-in): 41 such draws in each of the developer's emulated tours, at every arrival, the
+    // grass of a place missing for a frame or more.
+    if (!A.on || !MK.path[0]) return;
     static const uint8_t none[32];
     MeshKeyRec r;
     memset(&r, 0, sizeof r);
@@ -4838,6 +5259,7 @@ static void mk_open(void) {
     size_t mine = MK.own_n = MK.file_n;
     char seed[sizeof MK.path];
     snprintf(seed, sizeof seed, "%.*s-mesh-seed.bin", (int)(dot - MK.path), MK.path);
+    seed_find(seed, sizeof seed);
     long n = mk_read(seed, 0);
     if (own >= 0 || n >= 0)
         rt_log("vk_pipeline: mesh and geometry pipeline keys: %ld in this machine's file, %ld in the release's (%zu of "
@@ -4900,8 +5322,13 @@ static uint32_t mk_queue(const uint8_t (*ids)[32], size_t u, const GfxShader **s
     MeshKeyRec *r = MKT.r;
     size_t n = MKT.n, no = 0;
     MKT.r = NULL, MKT.n = 0;
-    MkOrd *o = n ? calloc(n, sizeof *o) : NULL;
+    enum { NOW = 16 };                 // the vertex shaders an emulated draw's record may stand for (gfx_shader_emu_vs_now)
+    size_t n2 = 0, more = 0;
+    for (size_t i = 0; i < n; i++) n2 += r[i].mesh == 2;
+    MkOrd *o = n ? calloc(n + n2 * (NOW - 1), sizeof *o) : NULL;
     uint32_t queued = 0, cut = 0, emu_left = 0;
+    int vk_exec_mesh_emu_any(void);
+    const int mk_emu = vk_exec_mesh_emu_any();
     // DEBUG-MESHDROP: REKARINA_MESH_KEYS_DROP=<percent>: that share of the records (by record hash) is not built here,
     // nor its libraries, so play meets those pipelines as new ones (a test of what a draw does with a pairing no seed
     // holds; the records stay in the files)
@@ -4920,7 +5347,8 @@ static uint32_t mk_queue(const uint8_t (*ids)[32], size_t u, const GfxShader **s
             continue;
         }
         MkOrd e = {i, 0, {NULL, NULL, NULL}, libs_only};
-        int ok = r[i].mesh <= 1 && (r[i].mesh != 1 || vk_pipeline_mesh_on()), skip = 0;
+        // (2: an emulated mesh draw's pipeline, built where mesh draws run emulated)
+        int ok = r[i].mesh <= 2 && (r[i].mesh != 1 || vk_pipeline_mesh_on()) && (r[i].mesh != 2 || mk_emu), skip = 0;
         for (int j = 0; ok && j < 3; j++) {
             if (!(r[i].has & 1u << j)) continue;
             const uint8_t (*f)[32] = bsearch(r[i].sh[j], ids, u, 32, id_cmp);
@@ -4943,8 +5371,25 @@ static uint32_t mk_queue(const uint8_t (*ids)[32], size_t u, const GfxShader **s
             prep_progress_step(1);
             continue;
         }
-        o[no++] = e;
+        // A record of an emulated draw made while the kernels copied their vertices names the vertex shader of that layout:
+        // the shaders of the kernels of this run take its place (a kernel each, those of one layout).
+        const GfxShader *now[NOW];
+        const int nnow = r[i].mesh == 2 ? gfx_shader_emu_vs_now(e.s3[0], now, NOW) : -1;
+        if (!nnow) {
+            ++*skipped;
+            prep_progress_step(1);
+            continue;
+        }
+        for (int j = 0; j < nnow; j++) {
+            if (j) prep_progress_total(1), more++;
+            e.s3[0] = now[j];
+            o[no++] = e;
+        }
+        if (nnow < 0) o[no++] = e;
     }
+    if (more)
+        rt_log("vk_pipeline: entry step: %zu more pipelines of emulated mesh draws: a recorded vertex shader stands for those of "
+               "several kernels", more);
     if (emu_left)
         rt_log("vk_pipeline: entry step: %u mesh records of triangles left out: this card draws them through the emulation",
                emu_left);
@@ -5046,13 +5491,33 @@ static struct {
     volatile int32_t kept;                                // libraries entered in libs[] so far
     int32_t keep_n;
     int idle;                                          // build at PLAT_PRIO_IDLE (boot), normal (preparation)
-    int idle_workers;                                  // lb_warm_prepared for the launcher's background build: workers at idle
+    int idle_workers;                                  // 1: workers at idle priority (lb_warm_prepared for the launcher's
+                                                       // background build), 2: at LB_PRIO (lb_rest_main, during play)
     PlatMutex stat;
     // Boot prebuild only: the variant each worker has handed to the driver and since when (ms, 0: none), for lb_watch
     uint8_t cur_iid[LB_MAX_THREADS][32], cur_stage[LB_MAX_THREADS], cur_said[LB_MAX_THREADS];
     volatile uint64_t cur_t0[LB_MAX_THREADS];
     PlatThread *watch;
 } LB = {.stat = PLAT_MUTEX_INIT};
+
+// The entry step's time for the prepared variants (REKARINA_ENTRY_LIBRARY_S, seconds; 0: no limit): past it no worker
+// takes another variant, and the rest go to lb_rest_main, which builds them during play on a few threads at idle
+// priority once the boot prebuild (lb_start) is done. Until 2.0.12 the step built every one the driver lacked: an
+// update that adds prepared variants then held the loading screen for minutes on a cold driver cache (0.47 s of a thread
+// a library: 11,000 more variants are 5 minutes on 16 threads, 11 on 8), or the variants were left out of the seed and
+// play built them at their first draw (a 206 ms frame in the woods, 2026-12-16). The list is in priority order, so the
+// step builds the warm-up variants first. In play they go to the driver's disk cache like the step's (the game's own
+// process: a child's builds land in a cache file of its own that the game never reads, NVIDIA's "_1" files), and the
+// done list (WD) marks them, so the next start's step skips them.
+static double lb_deadline;   // now_ms() past which lb_warm_worker takes no new variant; 0: none
+static double lb_entry_budget_ms;   // the game's entry step sets it for lb_warm_prepared (not --warm-libraries/-shaders)
+static struct {
+    GfxWarmEnt *e;           // the rest of the entry step's list (LB.e, lb_ord) handed over, its next index
+    uint32_t *ord;
+    size_t n, next;
+    PlatThread *th;
+    volatile int32_t stop;
+} LR;
 
 // ---- preparation that outlives a driver crash. A bug in the driver's shader compiler can kill the process inside
 // vkCreate*Pipelines: NVIDIA 615.78.08 on an RTX 5080 crashed on the same vertex library at the same point of every
@@ -5284,10 +5749,11 @@ static void skip_init(const char *dir) {
                "preparation, on this GPU and driver (%s)", SK.n, SK.nsus, sp);
 }
 
+// Not to be built ahead of play: a variant of the list, and the movies' U-Net where it never runs (vk_movienet.c).
 static int skip_listed(const uint8_t iid[32]) {
     for (size_t i = 0; i < SK.n; i++)
         if (!memcmp(SK.iid[i], iid, 32)) return 1;
-    return 0;
+    return vk_movienet_unbuilt(iid);
 }
 
 static int skip_suspect(const uint8_t iid[32]) {
@@ -5353,6 +5819,7 @@ static void journal_mark(int slot, const GfxWarmEnt *e) {
 static struct {
     uint8_t (*iid)[32];
     size_t n, cap;
+    size_t saved;              // the first ones, which the file holds or the release's list named
     char path[PLAT_PATH_MAX * 2];
     int loaded;
 } CU;
@@ -5385,6 +5852,7 @@ static void cu_load(void) {
     // one list, which the entry step builds before play (vk_pipeline_prewarm)
     char seed[PLAT_PATH_MAX * 2 + 32];
     snprintf(seed, sizeof seed, "%s/compute-used-seed.bin", dir);
+    seed_find(seed, sizeof seed);
     const char *const files[2] = {CU.path, seed};
     for (int k = 0; k < 2; k++) {
         FILE *f = fopen(files[k], "rb");
@@ -5398,25 +5866,37 @@ static void cu_load(void) {
         fclose(f);
         if (k) rt_log("vk_pipeline: the release's compute shaders: %zu not in this machine's list (%s)", CU.n - before, seed);
     }
+    CU.saved = CU.n;
 }
 
-// P.lock held: a dispatch asked for p. Notes it in the pipeline and, the first time on this machine, in the file.
+// P.lock held: a dispatch asked for p. Notes it in the pipeline and, the first time on this machine, in the list; the file
+// gets it from the saving thread (cu_flush). Written here, a dispatch waited for a busy disk with the lock held.
 static void cs_use(Pipe *p, const GfxShader *cs) {
     if (p->cs_used) return;
     p->cs_used = 1;
     cu_load();
     const uint8_t *iid = gfx_shader_input_id(cs);
-    if (!iid || !CU.path[0] || cu_has(iid) || !cu_add(iid)) return;
-    int fresh = plat_file_size(CU.path) < 12;   // no file yet, or not one of ours
-    FILE *f = fopen(CU.path, fresh ? "wb" : "ab");
-    if (!f) return;
-    if (fresh) {
+    if (iid && CU.path[0] && !cu_has(iid)) cu_add(iid);
+}
+static int cu_pending(void) { return *(volatile size_t *)&CU.n != *(volatile size_t *)&CU.saved; }   // a racy look
+static void cu_flush(void) {
+    static PlatMutex io = PLAT_MUTEX_INIT;   // one writer at a time: the saving thread, the end
+    plat_mutex_lock(&io);
+    const int fresh = CU.path[0] && plat_file_size(CU.path) < 12;   // no file yet, or not one of ours: the whole list goes in
+    plat_mutex_lock(&P.lock);
+    const size_t from = fresh ? 0 : CU.saved, n = CU.n > CU.saved ? CU.n - from : 0;
+    uint8_t (*r)[32] = n ? malloc(n * 32) : NULL;
+    if (r) memcpy(r, CU.iid + from, n * 32), CU.saved = CU.n;
+    plat_mutex_unlock(&P.lock);
+    FILE *f = r ? fopen(CU.path, fresh ? "wb" : "ab") : NULL;
+    if (f) {
         static const char head[12] = {'T', 'O', 'T', 'K', 'C', 'U', 'S', 'E', 1, 0, 0, 0};
-        fwrite(head, 1, sizeof head, f);
-        for (size_t i = 0; i + 1 < CU.n; i++) fwrite(CU.iid[i], 1, 32, f);   // what the list held before this one
+        if (fresh) fwrite(head, 1, sizeof head, f);
+        fwrite(r, 32, n, f);
+        fclose(f);
     }
-    fwrite(iid, 1, 32, f);
-    fclose(f);
+    free(r);
+    plat_mutex_unlock(&io);
 }
 
 static int lb_prebuild_idle(void);
@@ -5469,11 +5949,90 @@ uint32_t vk_pipeline_compute_trim(void) {
 // out 56 dispatches whose shaders were building, each after a wait of its own of 4 ms. REKARINA_CS_ASYNC=0 builds on the replay thread as before;
 // REKARINA_CS_BUILD_DELAY_MS=<ms> makes every such build that much longer, for a test.
 #define CS_WAIT_MS 4
-typedef struct { const GfxShader *cs; const Layout *l; Pipe *p; double t0; int pass12; } CsJob;   // pass12: vk_pipeline_compute_passthrough
+// In a frame that is shown the game's own dispatches have a longer window (REKARINA_CS_PLAY_WAIT_MS, 0: CS_WAIT_MS): a
+// frame that leaves one out is not shown (vk_exec_draw.c cs_hole_on), which costs that frame anyway, and what the
+// dispatch writes is missing from the frames after it too. On a 4 GB GTX 1650 SUPER, which builds the compute pipelines at
+// their first dispatch, 181 builds in play took 1.6 ms in the middle, 8.3 ms at the ninetieth of a hundred and 30.8 ms at
+// most, and 20 dispatches were left out in one walk through the woods (auditionsanz, 2.0.12-rc.30). The mesh emulation's
+// kernels, 94 in one frame at an arrival, and the movies' network keep the short one.
+#define CS_PLAY_WAIT_MS "33"
+// pass12: vk_pipeline_compute_passthrough; place: a place set's (place_compute), not a dispatch's
+typedef struct CsJob { const GfxShader *cs; const Layout *l; Pipe *p; double t0; int pass12; struct CsJob *next; int place; } CsJob;
 static struct { uint64_t built, late, skipped; double late_ms; } CSA;   // P.lock
 static _Thread_local int cs_pending;   // the last vk_pipeline_compute of this thread left its dispatch out
 
+// The end of a dispatch's wait for its pipeline being built: its build's window, and no later than CS_WAIT_MS after the
+// first wait of this frame on this thread. One window a build still let many new pipelines of one frame stall the
+// replay one after another: at a GTX 1050 Ti's arrival in the field 94 emulation kernels were built in play in one
+// frame, each taking 5 to 9 ms from the driver's cache, and each was waited for 4 ms, about 380 ms of that frame
+// (sunrihui, 2.0.12-rc.15). Past the frame's window the dispatch is left out at once; a draw left so is held as a
+// hole (vk_exec_draw.c skip_hole) or, at an arrival, keeps the hold (vk_arrive.c).
+// A frame that is not shown is the exception (vk_arrive.c vk_arrive_unshown_likely: the arrival hold, a loading screen
+// and the first scene frame after one, which the hold takes): there a dispatch waits for the build itself, within
+// CS_HOLD_WAIT_MS of the first ask for that pipeline and CS_HOLD_FRAME_MS of the frame's first such wait, and nobody
+// sees the wait. Some of the game's compute work runs once, as a place is entered, and is not run again: left out
+// there, what it writes stays wrong until something makes the game run it again. A 4 GB GTX 1650 SUPER, which builds
+// every compute pipeline at its first dispatch, showed the open pit of the first dungeon's entrance room as a flat dark
+// glossy disc for about two seconds after each entry, more often after an update (a cold driver cache, slower builds):
+// seven dispatches had been left out in the hold's first frames, and the hold's last frames left out nothing
+// (auditionsanz, 2.0.12-rc.21 and rc.23). REKARINA_CS_HOLD_WAIT=0 leaves them out as before.
+// While a movie plays the same holds within CS_MOVIE_FRAME_MS a frame (vk_arrive.c vk_arrive_movie_behind): the place
+// loads behind the movie, and its once-only work came there too. A GTX 1650 showed a big rock arch with holes and
+// loose triangles in the air for the whole visit, compute shader 6154c85e left out three frames into the loading movie
+// (wRahim, 2.0.12-rc.23), the same shader the dark pit above lost two frames into a movie. The movie's picture waits
+// that long at most, once; the movies' own network does not wait (vk_movienet.c: its frames come again).
+#define CS_HOLD_WAIT_MS 1000
+#define CS_HOLD_FRAME_MS 600
+#define CS_MOVIE_FRAME_MS 100
+static _Thread_local int cs_hold_wait;   // the last cs_wait_until gave a frame that is not shown its long window
+static struct { uint64_t waits, built; double ms; int logs; } CSH;   // P.lock
+static int cs_hold_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        on = rt_knob("CS_HOLD_WAIT", "1") != 0;
+        rt_log("vk_pipeline: in frames that are not shown (the arrival hold, loading screens) a dispatch waits for its "
+               "compute pipeline up to %d ms instead of being left out, behind a movie up to %d ms a frame%s", CS_HOLD_WAIT_MS,
+               CS_MOVIE_FRAME_MS,
+               on ? " (REKARINA_CS_HOLD_WAIT=0 turns it off)" : ": off (REKARINA_CS_HOLD_WAIT=0)");
+    }
+    return on;
+}
+static uint64_t cs_wait_until(Pipe *p, int movie_ok, int own) {   // own: the game's own compute work
+    static _Thread_local uint64_t frame = UINT64_MAX, frame_t0, hold_frame = UINT64_MAX, hold_until;
+    uint64_t now = plat_now_ns(), f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    int vk_arrive_unshown_likely(void), vk_arrive_movie_behind(void);   // vk_arrive.c
+    cs_hold_wait = 0;
+    int held = vk_arrive_unshown_likely(), movie = !held && movie_ok && vk_arrive_movie_behind();
+    if ((held || movie) && cs_hold_on()) {
+        if (!p->cs_hold_until) p->cs_hold_until = now + CS_HOLD_WAIT_MS * 1000000ull;
+        if (f != hold_frame) hold_frame = f, hold_until = now + (movie ? CS_MOVIE_FRAME_MS : CS_HOLD_FRAME_MS) * 1000000ull;
+        uint64_t u = p->cs_hold_until < hold_until ? p->cs_hold_until : hold_until;
+        if (u > now) {
+            cs_hold_wait = 1;
+            return u;
+        }
+    }
+    static int play_ms = -1;
+    if (play_ms < 0) play_ms = rt_knob("CS_PLAY_WAIT_MS", CS_PLAY_WAIT_MS);
+    const uint64_t win = (own && play_ms > CS_WAIT_MS ? (uint64_t)play_ms : CS_WAIT_MS) * 1000000ull;
+    if (!p->cs_until) p->cs_until = now + win;
+    if (f != frame) frame = f, frame_t0 = now;   // each kind's window counts from the frame's first wait of either
+    return p->cs_until < frame_t0 + win ? p->cs_until : frame_t0 + win;
+}
+
 int vk_pipeline_compute_pending(void) { return cs_pending; }
+
+// A wait of a frame that is not shown (cs_wait_until), under P.lock: counted, and the first ones that took long logged.
+static void cs_hold_note(const Pipe *p, uint64_t w0) {
+    double ms = (double)(plat_now_ns() - w0) / 1e6;
+    CSH.waits++, CSH.ms += ms, CSH.built += !p->building;
+    if (ms >= CS_WAIT_MS && CSH.logs < 12) {
+        CSH.logs++;
+        rt_log("vk_pipeline: frame %llu, not shown or behind a movie: a dispatch waited %.1f ms for its compute pipeline (%s; %llu such "
+               "waits so far, %.0f ms in all)", (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1,
+               ms, p->building ? "still building: left out" : "built", (unsigned long long)CSH.waits, CSH.ms);
+    }
+}
 
 static void cs_build_thread(void *arg) {
     CsJob *j = arg;
@@ -5483,11 +6042,19 @@ static void cs_build_thread(void *arg) {
     VkPipeline pipe = compute_create_v(j->cs, j->l, j->pass12);
     gfx_shader_code_release();   // this thread ends with its job
     double ms = now_ms() - j->t0;
-    prep_note(PREP_CS, ms < CS_WAIT_MS ? ms : CS_WAIT_MS, ms);   // in play only (prep.c)
+    if (!j->place) prep_note(PREP_CS, ms < CS_WAIT_MS ? ms : CS_WAIT_MS, ms);   // in play only (prep.c)
     plat_mutex_lock(&P.lock);
     j->p->info.pipeline = pipe;
     j->p->building = 0;
     CSA.built++;
+    if (j->place) {
+        place_cs_done(pipe != VK_NULL_HANDLE);
+        if (pipe) P.stats.compute++;
+        else P.stats.failures++;
+        plat_mutex_unlock(&P.lock);
+        free(j);
+        return;
+    }
     if (pipe) P.stats.compute++, LB.cs_draw++, LB.cs_draw_ms += ms;
     else P.stats.failures++;
     if (ms > LB.cs_draw_max) LB.cs_draw_max = ms;
@@ -5507,6 +6074,70 @@ static void cs_build_thread(void *arg) {
     free(j);
 }
 
+// The builds beside the replay run on at most cs_build_cap() threads at once, the rest queued in order: a thread
+// each let a 4-core i5-4690 start 94 at a field's arrival, which took all its processors; the frame took 438 ms with
+// the replay thread off its processor for 202 of them (a GTX 1050 Ti, sunrihui, 2.0.12-rc.15). A build from the
+// driver's cache takes milliseconds, so a queue of them is through within the arrival's hold (vk_arrive.c), whose
+// frames wait for the draws and dispatches they left out. As many threads as weighted processors (2 to 8): no more
+// run at once anyway. One thread drained a held arrival's queue too slowly: 82 frames were then shown with a draw
+// over a depth prepass still missing, against 4 with a thread each (4 processors, builds slowed by 8 ms).
+static struct { CsJob *head, *tail; int running, peak_queue, queued; } CQ;   // P.lock
+static int cs_build_cap(void) {
+    static int cap;
+    if (!cap) {
+        int w = (int)plat_cpu_weighted();
+        cap = w < 2 ? 2 : w > 8 ? 8 : w;
+    }
+    return cap;
+}
+static void cs_worker(void *arg) {
+    for (CsJob *j = arg; j;) {
+        cs_build_thread(j);   // builds the pipeline and frees j
+        plat_mutex_lock(&P.lock);
+        j = CQ.head;
+        if (j) {
+            CQ.head = j->next;
+            if (!CQ.head) CQ.tail = NULL;
+        } else {
+            CQ.running--;
+        }
+        plat_mutex_unlock(&P.lock);
+    }
+}
+// P.lock held (dropped meanwhile when no thread can be made: built here, as before).
+static void cs_build_start(CsJob *j) {
+    j->next = NULL;
+    if (CQ.running >= cs_build_cap()) {
+        if (CQ.tail) CQ.tail->next = j;
+        else CQ.head = j;
+        CQ.tail = j;
+        if (!CQ.queued++)
+            rt_log("vk_pipeline: compute pipelines are built beside the replay on at most %d threads at once (%u weighted "
+                   "processors); the others wait their turn", cs_build_cap(), plat_cpu_weighted());
+        int n = 0;
+        for (CsJob *q = CQ.head; q; q = q->next) n++;
+        if (n > CQ.peak_queue) CQ.peak_queue = n;
+        return;
+    }
+    CQ.running++;
+    if (plat_thread_spawn(cs_worker, j, "compute pipeline", 1024 * 1024)) return;
+    CQ.running--;
+    plat_mutex_unlock(&P.lock);
+    cs_build_thread(j);
+    plat_mutex_lock(&P.lock);
+}
+
+// A kernel of the mesh emulation (a mesh or task shader run as compute) is never let go while memory is short
+// (vk_pipeline_graphics_evict): its draw has no stand-in, so one let go and built again at the draw is the grass missing
+// or white for the frames the build takes. With another program holding 4.5 GiB of an RTX 5070 (a budget of 6.7 GiB at
+// 720p), every 120 s let 30 to 37 kernels go with the idle graphics pipelines, and the next arrival at a place left
+// their draws out again (the developer's tour with every mesh draw emulated, 2026-12-19). About a hundred of them hold
+// some 10 MiB of the driver's memory.
+static int cs_emu_kernel(const GfxShader *cs) {
+    int st = cs ? gfx_shader_stage(cs) : -1;
+    return st == GFX_STAGE_MSC || st == GFX_STAGE_TSC;
+}
+
 VkPipeline vk_pipeline_compute(const GfxShader *cs, const VkPipeInfo **info) {
     if (info) *info = NULL;
     cs_pending = 0;
@@ -5514,20 +6145,18 @@ VkPipeline vk_pipeline_compute(const GfxShader *cs, const VkPipeInfo **info) {
     struct { const GfxShader *cs; uint32_t compute; } k = {cs, 1};
     uint64_t h = key_hash(&k, sizeof k);
     static int async = -1;
-    if (async < 0) async = rt_knob("CS_ASYNC", "1");
+    if (async < 0) async = rt_knob("CS_ASYNC", "1") && !pipe_sync_on();
     plat_mutex_lock(&P.lock);
     Pipe *p = pipe_find(&k, sizeof k, h);
     if (p && p->evicted && !p->building && p->lay) {   // let go while video memory was short: built again beside
         CsJob *j = malloc(sizeof *j);
         if (j) {
             *j = (CsJob){cs, (Layout *)p->lay, p, now_ms()};
-            p->evicted = 0, p->building = 1, p->cs_until = 0;
+            if (p->evicted >= 10) EV.hard_rb[(p->evicted - 10) & 7]++;
+            else if (p->evicted >= 2) EV.soft_rb[(p->evicted - 2) & 7]++;
+            p->evicted = 0, p->building = 1, p->cs_until = 0, p->cs_hold_until = 0;
             EV.rebuilt++;
-            if (!plat_thread_spawn(cs_build_thread, j, "compute pipeline", 1024 * 1024)) {
-                plat_mutex_unlock(&P.lock);
-                cs_build_thread(j);
-                plat_mutex_lock(&P.lock);
-            }
+            cs_build_start(j);
         }
     }
     if (!p && async) {   // built on a thread of its own (above)
@@ -5536,19 +6165,25 @@ VkPipeline vk_pipeline_compute(const GfxShader *cs, const VkPipeInfo **info) {
         Layout *l = compute_layout(cs, &B, &why);
         CsJob *j = why ? NULL : malloc(sizeof *j);
         if (j) p = pipe_add(&k, sizeof k, h, VK_NULL_HANDLE, l, &B, VK_PIPELINE_BIND_POINT_COMPUTE, 0);
-        if (j && p) p->evictable = 1, p->info.used_sec = vk_pipe_sec;
+        if (j && p) p->evictable = !cs_emu_kernel(cs), p->info.used_sec = vk_pipe_sec;
         if (j && p) {
             *j = (CsJob){cs, l, p, now_ms()};
-            p->building = 1, p->cs_until = 0;
+            p->building = 1, p->cs_until = 0, p->cs_hold_until = 0;
             // In the list from the ask on (cs_use), not only at a dispatch after the build: a mesh emulation kernel of the
             // forest took 5 to 14 s to build, the hero had left by then and no later dispatch asked again, so the next
             // start's entry step (which builds the list) never had it and it was built in play at every start.
-            cs_use(p, cs);
-            if (!plat_thread_spawn(cs_build_thread, j, "compute pipeline", 1024 * 1024)) {   // no thread: here, as before
-                plat_mutex_unlock(&P.lock);
-                cs_build_thread(j);
-                plat_mutex_lock(&P.lock);
+            int st = gfx_shader_stage(cs);
+            if (st == GFX_STAGE_MSC || st == GFX_STAGE_TSC) {   // the entry step builds those the list names (keys_prewarm)
+                static int said;
+                cu_load();
+                const uint8_t *iid = gfx_shader_input_id(cs);
+                if (said++ < 16)
+                    rt_log("vk_pipeline: an emulation kernel built in play (%s, input id %02x%02x%02x%02x, %s)",
+                           st == GFX_STAGE_MSC ? "mesh" : "task", iid[0], iid[1], iid[2], iid[3],
+                           cu_has(iid) ? "in compute-used.bin: the entry step did not build it" : "new to this PC");
             }
+            cs_use(p, cs);
+            cs_build_start(j);
         } else {
             free(j);
             P.stats.failures++;
@@ -5557,13 +6192,16 @@ VkPipeline vk_pipeline_compute(const GfxShader *cs, const VkPipeInfo **info) {
         }
     }
     if (p && p->building) {   // being built beside: a cached build is done within the window
-        if (!p->cs_until) p->cs_until = plat_now_ns() + CS_WAIT_MS * 1000000ull;
-        uint64_t until = p->cs_until;
+        int vk_movienet_known(const GfxShader *cs);   // vk_movienet.c
+        const int net = vk_movienet_known(cs);
+        uint64_t until = cs_wait_until(p, !net, !net && !cs_emu_kernel(cs)), w0 = cs_hold_wait ? plat_now_ns() : 0;
+        if (pipe_sync_on()) until = UINT64_MAX;
         while (p->building && plat_now_ns() < until) {
             plat_mutex_unlock(&P.lock);
             plat_sleep_ns(100000);
             plat_mutex_lock(&P.lock);
         }
+        if (w0) cs_hold_note(p, w0);
         if (p->building) {
             CSA.skipped++;
             cs_pending = 1;
@@ -5599,7 +6237,7 @@ VkPipeline vk_pipeline_compute(const GfxShader *cs, const VkPipeInfo **info) {
             LB.cs_draw++;
         }
         p = pipe_add(&k, sizeof k, h, pipe, l, l ? &B : NULL, VK_PIPELINE_BIND_POINT_COMPUTE, 0);
-        if (p && pipe) p->evictable = 1, p->info.used_sec = vk_pipe_sec;
+        if (p && pipe) p->evictable = !cs_emu_kernel(cs), p->info.used_sec = vk_pipe_sec;
     }
     if (p) cs_use(p, cs);
     plat_mutex_unlock(&P.lock);
@@ -5629,24 +6267,21 @@ VkPipeline vk_pipeline_compute_passthrough(const GfxShader *cs, const VkPipeInfo
         CsJob *j = why || !p ? NULL : malloc(sizeof *j);
         if (j) {
             *j = (CsJob){cs, l, p, now_ms(), 1};
-            p->building = 1, p->cs_until = 0;
-            if (!plat_thread_spawn(cs_build_thread, j, "compute pipeline", 1024 * 1024)) {   // no thread: here
-                plat_mutex_unlock(&P.lock);
-                cs_build_thread(j);
-                plat_mutex_lock(&P.lock);
-            }
+            p->building = 1, p->cs_until = 0, p->cs_hold_until = 0;
+            cs_build_start(j);
         } else {
             rt_log("vk_pipeline: pass 12 of the movies' network without the U-Net could not be built: %s", why ? why : "out of memory");
         }
     }
     if (p && p->building) {   // as vk_pipeline_compute: a cached build is done within the window
-        if (!p->cs_until) p->cs_until = plat_now_ns() + CS_WAIT_MS * 1000000ull;
-        uint64_t until = p->cs_until;
+        uint64_t until = cs_wait_until(p, 0, 0), w0 = cs_hold_wait ? plat_now_ns() : 0;
+        if (pipe_sync_on()) until = UINT64_MAX;
         while (p->building && plat_now_ns() < until) {
             plat_mutex_unlock(&P.lock);
             plat_sleep_ns(100000);
             plat_mutex_lock(&P.lock);
         }
+        if (w0) cs_hold_note(p, w0);
         if (p->building) {
             CSA.skipped++;
             cs_pending = 1;
@@ -5658,6 +6293,526 @@ VkPipeline vk_pipeline_compute_passthrough(const GfxShader *cs, const VkPipeInfo
     if (!p || !p->info.pipeline) return VK_NULL_HANDLE;
     if (info) *info = &p->info;
     return p->info.pipeline;
+}
+
+// ---- place sets (pipeline-places.bin beside the key file)
+// Which pipelines each place draws, so that a visit builds them while its map loads instead of at their first draws.
+// The key file says which pipelines the PC has built, not where: the entry step can build all of them, which holds the
+// driver's memory for the whole run, or leave some to their first draws (seed_mode, entry_release), and the card short
+// of video memory lets idle ones go (vk_pipeline_graphics_evict). Every pipeline built in play is a draw that waits or is
+// left out. The owner's session on an RTX 5070 with other programs holding 3.8 GiB of it (2.0.12-rc.24 + passes, 17
+// minutes): 6,604 pipelines let go while the card was short, 454 of them built again in play, 357 draws waited 631 ms
+// in all, one of them 173 ms for a library. Players' sessions show 450 to 4,500 such waits a session where the entry
+// step leaves records to their first draw (4 GB cards: "none"; a Steam Deck lets the step's pipelines go, 571 to 641
+// waits in a benchmark tour). A record did not say where it was met, so nothing narrower than the whole list could be
+// built ahead.
+// Now a draw notes its pipeline in the current place's set once a visit (vk_pipe_mark, vk.h: a compare per draw, this
+// lock once per pipeline and visit), a dispatch its compute shader; the place is the map the game data names
+// (oot_warp.c place_watch, as a map starts to load) or whose file the game opened (prep.c prep_map_open). The sets are appended to pipeline-places.bin (and the release's pipeline-places-seed.bin is
+// read beside it). When the game opens a map, place_main queues the set's graphics pipelines that are not there, or
+// were let go, at the head of the low queue (optimised builds from the driver's cache, about 1 ms each, no fast link
+// unless a draw asks first) and builds its compute pipelines beside, so they are ready when the map's first frames
+// draw. While a visit lasts its set's pipelines and the ones drawn in it are not let go (evict_batch): what goes while
+// memory is short is other places', built again at their next visit while that map loads.
+// REKARINA_PLACE_SETS=0 turns the building ahead off (the sets are still noted).
+#define PLACE_MAX 512
+#define PLACE_CS 1u                    // PlaceRec.kind: a compute shader (id: its input id)
+#define PLACES_VERSION 1
+typedef struct { uint64_t place; uint32_t kind, pad; uint8_t id[32]; } PlaceRec;   // kind 0: id[0..8) the record hash
+typedef struct { char magic[8]; uint32_t version, rec_size; } PlacesHeader;
+typedef struct {
+    uint64_t *g;
+    uint32_t gn, gcap;
+    uint8_t (*c)[32];
+    uint32_t cn, ccap;
+    uint32_t own_g, own_c;             // the first so many are this PC's own: drawn there in an earlier run
+} PlaceSet;
+static struct {
+    PlatMutex lock;                    // taken after P.lock (vk_pipe_mark runs under it), never before
+    int on;                            // the file's path is known (places_open)
+    int build;                         // REKARINA_PLACE_SETS
+    char path[PLAT_PATH_MAX * 2];
+    int header_ok;
+    uint32_t n;
+    uint64_t hash[PLACE_MAX];          // fnv of the map's name
+    char name[PLACE_MAX][48];          // known once visited in this run
+    PlaceSet set[PLACE_MAX];
+    uint64_t *seen;                    // open addressing set of hashes of whole PlaceRecs (0 empty)
+    uint32_t seen_cap, seen_n;
+    PlaceRec *pend;                    // to append
+    uint32_t pend_n, pend_cap;
+    volatile uint32_t cur;             // the current place's index + 1 (0 before the first map)
+    uint32_t req, req_gen;             // a visit place_main has not taken: index + 1, its vk_place_gen
+    PlatCond cv;
+    PlatThread *th;
+    int stop;
+    uint64_t own, seed, noted, visits, logged;
+    // this run's builds ahead (place_build; the done counts under P.lock)
+    uint64_t g_queued, g_again, g_have, g_norec, c_queued, c_again, c_have, c_noshader, g_done, g_fail, c_done, c_fail;
+} PS = {.lock = PLAT_MUTEX_INIT, .cv = PLAT_COND_INIT};
+volatile uint32_t vk_place_gen;
+
+// How many places' sets name each graphics record: the hashes sorted, a count each (place_counts_make, once, before the
+// entry step looks through the records; seed_place).
+static struct { uint64_t *h; uint16_t *c; size_t n; } PN;
+static int places_known(void) {
+    int n = 0;
+    plat_mutex_lock(&PS.lock);
+    for (uint32_t i = 0; PS.build && i < PS.n; i++) n += PS.set[i].gn != 0;
+    plat_mutex_unlock(&PS.lock);
+    return n;
+}
+static int place_hash_cmp(const void *a, const void *b) {
+    const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+static void place_counts_make(void) {
+    if (PN.h) return;
+    size_t cap = 0, n = 0, u = 0;
+    plat_mutex_lock(&PS.lock);
+    for (uint32_t i = 0; i < PS.n; i++) cap += PS.set[i].gn;
+    uint64_t *h = malloc((cap + 1) * sizeof *h);
+    uint16_t *c = malloc((cap + 1) * sizeof *c);
+    for (uint32_t i = 0; h && i < PS.n; i++) memcpy(h + n, PS.set[i].g, PS.set[i].gn * sizeof *h), n += PS.set[i].gn;
+    plat_mutex_unlock(&PS.lock);
+    if (!h || !c) {
+        free(h), free(c);
+        return;
+    }
+    qsort(h, n, sizeof *h, place_hash_cmp);
+    for (size_t i = 0; i < n; i++) {
+        if (u && h[u - 1] == h[i]) c[u - 1]++;
+        else h[u] = h[i], c[u++] = 1;
+    }
+    PN.h = h, PN.c = c, PN.n = u;
+}
+static uint32_t place_count(uint64_t rec) {
+    const uint64_t *e = PN.n ? bsearch(&rec, PN.h, PN.n, sizeof *PN.h, place_hash_cmp) : NULL;
+    return e ? PN.c[e - PN.h] : 0;
+}
+
+static void place_job_done(int built) { built ? PS.g_done++ : PS.g_fail++; }   // P.lock held (pipe_worker)
+static void place_cs_done(int built) { built ? PS.c_done++ : PS.c_fail++; }   // P.lock held (cs_build_thread)
+
+// PS.lock held. The index of the place with name hash h, added when new; -1 when the table is full.
+static int place_index(uint64_t h) {
+    for (uint32_t i = 0; i < PS.n; i++)
+        if (PS.hash[i] == h) return (int)i;
+    if (PS.n == PLACE_MAX) return -1;
+    PS.hash[PS.n] = h;
+    return (int)PS.n++;
+}
+
+// PS.lock held. 1 when e was new and is now in its place's set.
+static int place_add(const PlaceRec *e) {
+    int i = place_index(e->place);
+    if (i < 0) return 0;
+    uint64_t h = fnv(FNV0, e, sizeof *e);
+    if (!h) h = 1;
+    if ((PS.seen_n + 1) * 2 > PS.seen_cap) {
+        uint32_t cap = PS.seen_cap ? PS.seen_cap * 2 : 8192;
+        uint64_t *t = calloc(cap, sizeof *t);
+        if (!t) return 0;
+        for (uint32_t k = 0; k < PS.seen_cap; k++) {
+            if (!PS.seen[k]) continue;
+            uint32_t j = (uint32_t)PS.seen[k] & (cap - 1);
+            while (t[j]) j = (j + 1) & (cap - 1);
+            t[j] = PS.seen[k];
+        }
+        free(PS.seen);
+        PS.seen = t, PS.seen_cap = cap;
+    }
+    uint32_t j = (uint32_t)h & (PS.seen_cap - 1);
+    while (PS.seen[j]) {
+        if (PS.seen[j] == h) return 0;
+        j = (j + 1) & (PS.seen_cap - 1);
+    }
+    PlaceSet *st = &PS.set[i];
+    if (e->kind == PLACE_CS) {
+        if (st->cn == st->ccap) {
+            uint32_t cap = st->ccap ? st->ccap * 2 : 64;
+            uint8_t (*t)[32] = realloc(st->c, (size_t)cap * 32);
+            if (!t) return 0;
+            st->c = t, st->ccap = cap;
+        }
+        memcpy(st->c[st->cn++], e->id, 32);
+    } else {
+        if (st->gn == st->gcap) {
+            uint32_t cap = st->gcap ? st->gcap * 2 : 256;
+            uint64_t *t = realloc(st->g, (size_t)cap * sizeof *t);
+            if (!t) return 0;
+            st->g = t, st->gcap = cap;
+        }
+        memcpy(&st->g[st->gn++], e->id, 8);
+    }
+    PS.seen[j] = h, PS.seen_n++;
+    return 1;
+}
+
+static void place_pend(const PlaceRec *e) {   // PS.lock held
+    if (PS.pend_n == PS.pend_cap) {
+        uint32_t cap = PS.pend_cap ? PS.pend_cap * 2 : 256;
+        PlaceRec *t = realloc(PS.pend, (size_t)cap * sizeof *t);
+        if (!t) return;
+        PS.pend = t, PS.pend_cap = cap;
+    }
+    PS.pend[PS.pend_n++] = *e;
+}
+
+// Reads one file into the sets; own: this PC's (a torn tail is rewritten), else the release's. Returns the records read.
+static uint64_t places_read(const char *path, int own) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    PlacesHeader h;
+    fseek(f, 0, SEEK_END);
+    long len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint64_t n = 0;
+    if (len >= (long)sizeof h && fread(&h, sizeof h, 1, f) == 1 && !memcmp(h.magic, "RKPLACES", 8) &&
+        h.version == PLACES_VERSION && h.rec_size == sizeof(PlaceRec)) {
+        size_t cnt = ((size_t)len - sizeof h) / sizeof(PlaceRec);
+        PlaceRec buf[256];
+        for (size_t done = 0; done < cnt;) {
+            size_t want = cnt - done < 256 ? cnt - done : 256, got = fread(buf, sizeof *buf, want, f);
+            for (size_t i = 0; i < got; i++) {
+                if (buf[i].kind > PLACE_CS) continue;
+                n++;
+                if (place_add(&buf[i]) && own && len != (long)(sizeof h + cnt * sizeof(PlaceRec))) place_pend(&buf[i]);
+            }
+            if (got < want) break;
+            done += got;
+        }
+        if (own) PS.header_ok = len == (long)(sizeof h + cnt * sizeof(PlaceRec));   // torn: rewritten from the sets
+    } else if (own) {
+        rt_log("vk_pipeline: %s has another format or version; it is rewritten", path);
+    }
+    fclose(f);
+    return n;
+}
+
+// From keys_open (P.lock held): the PC's file, then the release's.
+static void places_open(const char *keys_path) {
+    PS.build = rt_knob("PLACE_SETS", "1") != 0;
+    int base = (int)strlen(keys_path) - (int)strlen("-keys.bin");   // "pipeline" of "pipeline-keys.bin"
+    if (base <= 0) return;
+    char seed[sizeof PS.path];
+    snprintf(PS.path, sizeof PS.path, "%.*s-places.bin", base, keys_path);
+    snprintf(seed, sizeof seed, "%.*s-places-seed.bin", base, keys_path);
+    seed_find(seed, sizeof seed);
+    plat_mutex_lock(&PS.lock);
+    PS.own = places_read(PS.path, 1);
+    for (uint32_t i = 0; i < PS.n; i++) PS.set[i].own_g = PS.set[i].gn, PS.set[i].own_c = PS.set[i].cn;
+    PS.seed = places_read(seed, 0);
+    PS.on = 1;
+    uint64_t g = 0, c = 0;
+    for (uint32_t i = 0; i < PS.n; i++) g += PS.set[i].gn, c += PS.set[i].cn;
+    rt_log("vk_pipeline: place sets: %u places, %llu graphics pipelines and %llu compute shaders (%llu records of this PC's, "
+           "%llu of the release's); a place's set is built while its map loads%s", PS.n, (unsigned long long)g,
+           (unsigned long long)c, (unsigned long long)PS.own, (unsigned long long)PS.seed,
+           PS.build ? "" : ": off (REKARINA_PLACE_SETS=0)");
+    plat_mutex_unlock(&PS.lock);
+}
+
+static void places_flush(void) {   // the present thread's autosave or the exit (K.io held by the caller's keys_flush order)
+    if (!PS.on) return;
+    plat_mutex_lock(&PS.lock);
+    PlaceRec *r = PS.pend;
+    uint32_t n = PS.pend_n;
+    int whole = !PS.header_ok;
+    PS.pend = NULL, PS.pend_n = PS.pend_cap = 0;
+    plat_mutex_unlock(&PS.lock);
+    if (!n) {
+        free(r);
+        return;
+    }
+    FILE *f = fopen(PS.path, whole ? "wb" : "ab");
+    int ok = f != NULL;
+    if (ok && whole) {
+        PlacesHeader h = {{'R', 'K', 'P', 'L', 'A', 'C', 'E', 'S'}, PLACES_VERSION, sizeof(PlaceRec)};
+        ok = fwrite(&h, sizeof h, 1, f) == 1;
+    }
+    if (ok) ok = fwrite(r, sizeof *r, n, f) == n;
+    if (ok) ok = plat_file_sync(f);
+    if (f) ok = !fclose(f) && ok;
+    if (ok) {
+        plat_mutex_lock(&PS.lock);
+        PS.header_ok = 1;
+        plat_mutex_unlock(&PS.lock);
+    } else {
+        rt_log("vk_pipeline: cannot write %s", PS.path);
+    }
+    free(r);
+}
+
+void vk_pipe_place_note(const VkPipeInfo *i, uint32_t gen) {
+    uint32_t old = __atomic_load_n(&i->place_gen, __ATOMIC_RELAXED);
+    if (old == gen || !__atomic_compare_exchange_n(&((VkPipeInfo *)i)->place_gen, &old, gen, 0, __ATOMIC_RELAXED,
+                                                   __ATOMIC_RELAXED))
+        return;
+    uint32_t cur = __atomic_load_n(&PS.cur, __ATOMIC_ACQUIRE);
+    if (!cur || !PS.on) return;
+    const Pipe *p = (const Pipe *)(const void *)((const char *)i - offsetof(Pipe, info));
+    PlaceRec e;
+    memset(&e, 0, sizeof e);
+    if (i->bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
+        struct { const GfxShader *cs; uint32_t compute; } k;   // vk_pipeline_compute's key; 2: pass 12 of the movies
+        if (p->key_size != sizeof k) return;
+        memcpy(&k, p->key, sizeof k);
+        static const uint8_t none[32];
+        if (k.compute != 1 || !k.cs || !memcmp(gfx_shader_input_id(k.cs), none, 32)) return;
+        memcpy(e.id, gfx_shader_input_id(k.cs), 32);
+        e.kind = PLACE_CS;
+    } else {
+        if (!p->rec) return;   // the runtime's own, mesh and geometry pipelines (built ahead whatever the place)
+        memcpy(e.id, &p->rec, sizeof p->rec);
+    }
+    plat_mutex_lock(&PS.lock);
+    e.place = PS.hash[cur - 1];
+    if (place_add(&e)) place_pend(&e), PS.noted++;
+    plat_mutex_unlock(&PS.lock);
+}
+
+// P.lock held: an evicted pipeline of the place's set built again on a pool worker, at the head of the low queue.
+static int place_rebuild(Pipe *p, const VkPipeState *s, const GKey *k) {
+    if (!p->lay || !workers_start()) return 0;
+    Job *j = calloc(1, sizeof *j);
+    if (!j) return 0;
+    uint32_t span = P.indep ? 1 : binding_span(s->vs);
+    *j = (Job){.l = p->lay, .fs_off = span - 1, .low = 1, .place = 1, .worker = -1, .s = *s, .k = *k};
+    j->p = p;
+    p->evicted = 0, p->fast_tried = 0, p->building = 1, p->job = j;
+    j->prev = NULL, j->next = A.low;
+    if (A.low) A.low->prev = j;
+    else A.low_tail = j;
+    A.low = j;
+    A.inflight++;
+    plat_cond_signal(&work_cv);
+    return 1;
+}
+
+// P.lock held: a compute shader of the place's set: 0 there already, 1 queued, 2 let go and queued again, -1 not buildable.
+static int place_compute(const GfxShader *cs, uint32_t gen) {
+    struct { const GfxShader *cs; uint32_t compute; } k = {cs, 1};
+    uint64_t h = key_hash(&k, sizeof k);
+    Pipe *p = pipe_find(&k, sizeof k, h);
+    if (p) {
+        p->place_keep = gen;
+        if (!p->evicted || p->building || !p->lay) return 0;
+        CsJob *j = malloc(sizeof *j);
+        if (!j) return -1;
+        *j = (CsJob){cs, p->lay, p, now_ms(), 0, NULL, 1};
+        p->evicted = 0, p->building = 1, p->cs_until = 0, p->cs_hold_until = 0;
+        cs_build_start(j);
+        return 2;
+    }
+    const char *why = NULL;
+    Bindings B = {0};
+    Layout *l = compute_layout(cs, &B, &why);
+    CsJob *j = why ? NULL : malloc(sizeof *j);
+    if (!j) return -1;
+    if (!(p = pipe_add(&k, sizeof k, h, VK_NULL_HANDLE, l, &B, VK_PIPELINE_BIND_POINT_COMPUTE, 0))) {
+        free(j);
+        return -1;
+    }
+    p->evictable = !cs_emu_kernel(cs), p->info.used_sec = vk_pipe_sec, p->place_keep = gen;
+    *j = (CsJob){cs, l, p, now_ms(), 0, NULL, 1};
+    p->building = 1, p->cs_until = 0, p->cs_hold_until = 0;
+    cs_build_start(j);
+    return 1;
+}
+
+static void place_build(const char *name, uint32_t gen, const uint64_t *gl, uint32_t gn, const uint8_t (*cl)[32],
+                        uint32_t cn) {
+    double t0 = now_ms();
+    for (;;) {   // the entry step's builders own the low queue until it ends (K.pw); its jobs are counted as the step's
+        plat_mutex_lock(&P.lock);
+        int busy = K.pw;
+        plat_mutex_unlock(&P.lock);
+        if (!busy) break;
+        plat_sleep_ns(20000000);
+    }
+    // A variant the driver died over (skip_listed) stays out here as in the entry step: the first dispatch or draw that
+    // needs it builds it. 2.0.12-rc.31's sets named one that no Mesa driver for AMD ends building, and this queued it.
+    uint32_t q = 0, again = 0, have = 0, norec = 0, cq = 0, cagain = 0, chave = 0, cno = 0, out = 0;
+    for (uint32_t i = 0; i < gn;) {   // in slices, so the replay's lookups wait for a few dozen at most
+        plat_mutex_lock(&P.lock);
+        for (uint32_t end = i + 64 < gn ? i + 64 : gn; i < end; i++) {
+            const VkPipeState *rs = rs_get(gl[i]);
+            if (!rs) {
+                norec++;
+                continue;
+            }
+            VkPipeState s = *rs;   // (the store may move when keys_note adds to it)
+            if ((s.vs && skip_listed(gfx_shader_input_id(s.vs))) || (s.fs && skip_listed(gfx_shader_input_id(s.fs)))) {
+                out++;
+                continue;
+            }
+            GKey k;
+            gkey_fill(&s, &k);
+            uint64_t h = key_hash(&k, sizeof k);
+            Pipe *p = pipe_find(&k, sizeof k, h);
+            if (p) {
+                p->place_keep = gen;
+                if (p->evicted && !p->building) again += (uint32_t)place_rebuild(p, &s, &k);
+                else have++;
+            } else {
+                int queued = 0;
+                if ((p = pipe_miss(&s, &k, h, 3, &queued))) p->place_keep = gen;
+                q += (uint32_t)queued;
+            }
+        }
+        plat_mutex_unlock(&P.lock);
+    }
+    for (uint32_t i = 0; i < cn; i++) {
+        if (skip_listed(cl[i])) {
+            out++;
+            continue;
+        }
+        const GfxShader *cs = gfx_shader_load_input(cl[i], 0);   // from the shader cache (a file read at most)
+        if (!cs) {
+            cno++;
+            continue;
+        }
+        if (vk_dlaa_net_idle(cs)) {
+            out++;
+            continue;
+        }
+        plat_mutex_lock(&P.lock);
+        int r = place_compute(cs, gen);
+        plat_mutex_unlock(&P.lock);
+        if (r == 1) cq++;
+        else if (r == 2) cagain++;
+        else if (r == 0) chave++;
+        else cno++;
+    }
+    plat_mutex_lock(&P.lock);
+    PS.g_queued += q, PS.g_again += again, PS.g_have += have, PS.g_norec += norec;
+    PS.c_queued += cq, PS.c_again += cagain, PS.c_have += chave, PS.c_noshader += cno;
+    int say = PS.logged++ < 200;
+    plat_mutex_unlock(&P.lock);
+    if (say)
+        rt_log("vk_pipeline: place %s: its set names %u graphics pipelines and %u compute shaders: graphics %u queued to be "
+               "built ahead, %u let go and queued again, %u there, %u without a record; compute %u queued, %u queued again, "
+               "%u there, %u not loadable; %u left out (shader-prepare-skip.txt, the movies' network) (%.1f ms)", name, gn,
+               cn, q, again, have, norec, cq, cagain, chave, cno, out, now_ms() - t0);
+}
+
+// 1 where the driver keeps so much of the PC's memory for a pipeline, and there is so little of it, that a place's whole
+// set is too dear: the release's sets hold what all testers drew there, at other settings and with things this player has
+// not met. The RX 580 with 16 GB above had 2,801 graphics pipelines built for the field alone; ten minutes in several places
+// without the sets had made 1,538 there in all. A place this PC has drawn PLACE_OWN graphics pipelines of before then gets
+// those alone; the others are built at their first draw, from the pipeline cache. REKARINA_PLACE_LEAN: 1 or 0 whatever
+// the PC.
+#define PLACE_OWN 300
+static int place_lean(void) {
+    const char *e = cfg_get("REKARINA_PLACE_LEAN");
+    if (e && *e) return atoi(e) != 0;
+    return seed_amd_ram && __atomic_load_n(&pipe_kib, __ATOMIC_RELAXED) >= 150;
+}
+
+static void place_main(void *arg) {
+    (void)arg;
+    plat_mutex_lock(&PS.lock);
+    while (!PS.stop) {
+        if (!PS.req) {
+            plat_cond_wait(&PS.cv, &PS.lock);
+            continue;
+        }
+        uint32_t idx = PS.req - 1, gen = PS.req_gen;
+        PS.req = 0;
+        const PlaceSet *st = &PS.set[idx];
+        uint32_t gn = st->gn, cn = st->cn;
+        const int lean = st->own_g >= PLACE_OWN && st->own_g < gn && place_lean();
+        if (lean) {
+            static int said;
+            if (said++ < 40)
+                rt_log("vk_pipeline: place %s: built ahead only what this PC has drawn there, %u of %u graphics pipelines and "
+                       "%u of %u compute shaders: the driver keeps %u KiB of the PC's memory for each (REKARINA_PLACE_LEAN)",
+                       PS.name[idx], st->own_g, gn, st->own_c, cn, __atomic_load_n(&pipe_kib, __ATOMIC_RELAXED));
+            gn = st->own_g, cn = st->own_c;
+        }
+        uint64_t *gl = gn ? malloc((size_t)gn * sizeof *gl) : NULL;
+        uint8_t (*cl)[32] = cn ? malloc((size_t)cn * 32) : NULL;
+        if (gl) memcpy(gl, st->g, (size_t)gn * sizeof *gl);
+        else gn = 0;
+        if (cl) memcpy(cl, st->c, (size_t)cn * 32);
+        else cn = 0;
+        char name[48];
+        memcpy(name, PS.name[idx], sizeof name);
+        plat_mutex_unlock(&PS.lock);
+        if (gn || cn) place_build(name, gen, gl, gn, (const uint8_t(*)[32])cl, cn);
+        free(gl), free(cl);
+        plat_mutex_lock(&PS.lock);
+    }
+    plat_mutex_unlock(&PS.lock);
+}
+
+void vk_pipeline_place_enter(const char *map) {
+    if (!PS.on || !map || !*map || !strcmp(map, "-")) return;
+    uint64_t h = fnv(FNV0, map, strlen(map));
+    plat_mutex_lock(&PS.lock);
+    int i = place_index(h);
+    // (the game data names the map as it starts to load, before its file opens: the file's word then is the same visit)
+    if (i >= 0 && __atomic_load_n(&PS.cur, __ATOMIC_RELAXED) == (uint32_t)i + 1) i = -1;
+    if (i >= 0) {
+        if (!PS.name[i][0]) snprintf(PS.name[i], sizeof PS.name[i], "%s", map);
+        __atomic_store_n(&PS.cur, (uint32_t)i + 1, __ATOMIC_RELEASE);
+        uint32_t gen = __atomic_add_fetch(&vk_place_gen, 1, __ATOMIC_ACQ_REL);
+        PS.visits++;
+        if (PS.build && !PS.stop) {
+            PS.req = (uint32_t)i + 1, PS.req_gen = gen;
+            if (!PS.th) PS.th = plat_thread_new(place_main, NULL, "place sets");
+            plat_cond_signal(&PS.cv);
+        }
+    }
+    plat_mutex_unlock(&PS.lock);
+}
+
+// oot_warp.c place_watch, every half second in play: the map the game data names. The file rule (prep.c
+// prep_map_open) keeps the map it has for 10 s after a change, as the game then reads other maps' files too (a boss
+// room's enemy, the field beside a town); a map entered within those 10 s was not seen, and its draws went into the
+// place before: the benchmark's Market, entered 9 s after the start's forest, had no set and filled the forest's.
+// When the two disagree the game's map is the place. The game data names the next map as it starts to load, before
+// its file opens (the benchmark, 2026-12-21): the file then names the same visit (vk_pipeline_place_enter).
+void vk_pipeline_place_is(const char *map) {
+    if (!PS.on || !map || !*map) return;
+    uint64_t h = fnv(FNV0, map, strlen(map));
+    uint32_t cur = __atomic_load_n(&PS.cur, __ATOMIC_ACQUIRE);
+    if (cur && PS.hash[cur - 1] == h) return;   // (an entry of PS.hash is written once, before PS.cur names it)
+    static int said;
+    if (said++ < 50)
+        rt_log("vk_pipeline: place sets: the game is in %s, the map files said %s", map,
+               cur && PS.name[cur - 1][0] ? PS.name[cur - 1] : "nothing yet");
+    vk_pipeline_place_enter(map);
+}
+
+static void places_stop(void) {
+    plat_mutex_lock(&PS.lock);
+    PS.stop = 1;
+    plat_cond_broadcast(&PS.cv);
+    PlatThread *t = PS.th;
+    PS.th = NULL;
+    plat_mutex_unlock(&PS.lock);
+    if (t) plat_thread_join(t);
+}
+
+static void places_report(void) {
+    if (!PS.on) return;
+    plat_mutex_lock(&P.lock);
+    rt_log("vk_pipeline: at exit: place sets: %llu visits, %llu pipelines noted in their places this run; built ahead: "
+           "graphics %llu queued and %llu let go queued again (%llu built, %llu failed), %llu there already, %llu without "
+           "a record; compute %llu queued and %llu again (%llu built, %llu failed), %llu there, %llu not loadable; let go "
+           "while the card was short %llu, of %llu made in play",
+           (unsigned long long)PS.visits, (unsigned long long)PS.noted, (unsigned long long)PS.g_queued,
+           (unsigned long long)PS.g_again, (unsigned long long)PS.g_done, (unsigned long long)PS.g_fail,
+           (unsigned long long)PS.g_have, (unsigned long long)PS.g_norec, (unsigned long long)PS.c_queued,
+           (unsigned long long)PS.c_again, (unsigned long long)PS.c_done, (unsigned long long)PS.c_fail,
+           (unsigned long long)PS.c_have, (unsigned long long)PS.c_noshader, (unsigned long long)EV.hard_total,
+           (unsigned long long)EV.made_play);
+    rt_log("vk_pipeline: at exit: optimised builds nobody waited for: %llu, %.1f s of the workers' time; %llu rests after one the "
+           "driver compiled, %.1f s (REKARINA_PIPE_REST=%d)", (unsigned long long)PR.builds, PR.build_ms / 1000,
+           (unsigned long long)PR.rests, PR.rest_ms / 1000, pipe_rest());
+    plat_mutex_unlock(&P.lock);
 }
 
 // The priority of the boot prebuild's threads. Idle priority gets no time at all while another program keeps every
@@ -5726,7 +6881,7 @@ static void lb_compute(const GfxShader *cs) {
     lb_lock();
     if (pipe && !pipe_find(&k, sizeof k, h)) {
         Pipe *np = pipe_add(&k, sizeof k, h, pipe, l, &B, VK_PIPELINE_BIND_POINT_COMPUTE, 0);
-        if (np) np->evictable = 1;   // used_sec 0: no dispatch yet (vk_pipeline_graphics_evict)
+        if (np) np->evictable = !cs_emu_kernel(cs);   // used_sec 0: no dispatch yet (vk_pipeline_graphics_evict)
         P.stats.compute++;
     } else if (pipe) {
         vkDestroyPipeline(P.device, pipe, NULL);
@@ -5738,8 +6893,11 @@ static void lb_compute(const GfxShader *cs) {
 
 // The pre-rasterization (vertex) or fragment-shader library of one shader with the LB state.
 // keep 0: build into the driver's pipeline cache only (sh is a private copy; the library is destroyed).
-// Returns the driver's build time in ms, -1 when nothing was built (kept already, or no layout).
+// Returns the driver's build time in ms, -1 when nothing was built (kept already, or no layout). lb_cpu_ms: the part of
+// that time the calling thread was on the processor (-1: unknown), for the done list's check (wd_probe).
+static __thread double lb_cpu_ms = -1;
 static double lb_library(const GfxShader *sh, int vertex, int keep) {
+    lb_cpu_ms = -1;
     int kind = vertex ? LIB_PR : LIB_FS, stat = vertex ? 0 : 1;
     VkPipeState s;
     vk_pipe_state_defaults(&s);
@@ -5782,8 +6940,11 @@ static double lb_library(const GfxShader *sh, int vertex, int keep) {
         return -1;
     }
     double t0 = now_ms();
+    uint64_t w0 = sec_clock(), c0 = plat_thread_cycles();
     VkPipeline pipe = lib_create(kind, &s, &k, lay, key);
+    uint64_t w1 = sec_clock(), c1 = plat_thread_cycles();
     double ms = now_ms() - t0;
+    if (c0 && c1 >= c0 && w1 > w0) lb_cpu_ms = ms * (double)(c1 - c0) / (double)(w1 - w0);
     if (!keep) {
         if (pipe) vkDestroyPipeline(P.device, pipe, NULL);
         lb_count(stat, pipe ? 3 : 2, ms);
@@ -6015,6 +7176,8 @@ static void lb_worker(void *arg) {
             plat_mutex_lock(&LB.stat);
             LB.noshader++;
             plat_mutex_unlock(&LB.stat);
+        } else if (vk_dlaa_net_idle(sh)) {
+            skip_count();
         } else if (gfx_shader_stage(sh) == GFX_STAGE_CS) {
             lb_compute(sh);
         } else if (gfx_shader_stage(sh) == GFX_STAGE_VS || gfx_shader_stage(sh) == GFX_STAGE_FS) {
@@ -6041,12 +7204,21 @@ static void lb_state(const uint32_t pr_hist[16], const uint32_t fs_hist[4]) {
     LB.samples = (uint8_t)(1u << bf);
 }
 
-// REKARINA_CS_KEEP unset on a card of 4.5 GiB or less: none (the comment above CS_USED_MIN)
+// REKARINA_CS_KEEP unset on a card of 4.5 GiB or less: none (the comment above CS_USED_MIN). Also none on AMD's own
+// Windows driver with less than 24 GiB of RAM: it keeps memory of the process for every compute pipeline, about
+// 0.9 MiB each on an RX 7700S (2,519 kept: the C heap 4.2 GiB against 1.9 with none) and 320 KiB on an RX 580 (2,572
+// kept: 9.6 GiB of commit after the entry step against 8.8 with none, both with 16,280 graphics pipelines). That RX
+// 580's PC has 16 GiB: Windows paged the game out in play, and frames took 40 to 80 ms with the processor and the card
+// mostly idle (a tester, 2.0.11, 2026-12-18). A shader left out is built at its first dispatch from the driver's own
+// cache, under a millisecond.
 double vk_mem_card_gib(void);   // vk_memory.c: the card's own video memory, 0 on an integrated GPU, -1 before the device
 static int cs_keep_none(const char *ck) {
     if (ck && *ck && strcmp(ck, "auto")) return !strcmp(ck, "none");
     double gib = vk_mem_card_gib();
-    return gib > 0 && gib <= 4.5;
+    if (gib > 0 && gib <= 4.5) return 1;
+    float used = 0, total = 0, proc = 0;
+    plat_mem_info(&used, &total, &proc);
+    return hw_pol.amd_prop && total > 0 && total < 24 * 1024;
 }
 
 // Boot: compute shaders of the warm list (recorded and prepared), then the first KEEP recorded graphics variants.
@@ -6081,7 +7253,7 @@ static void lb_start(const uint32_t pr_hist[16], const uint32_t fs_hist[4]) {
     n_cs = n;
     if (none)
         rt_log("vk_pipeline: no compute pipeline built at boot (%s): each of the %zu is built at its first dispatch",
-               ck && !strcmp(ck, "none") ? "REKARINA_CS_KEEP=none" : "a card of 4.5 GiB or less; REKARINA_CS_KEEP=used builds the used ones",
+               ck && !strcmp(ck, "none") ? "REKARINA_CS_KEEP=none" : "a card of 4.5 GiB or less, or AMD's own driver with under 24 GiB of RAM; REKARINA_CS_KEEP=used builds the used ones",
                n_all_cs);
     else if (used_only)
         rt_log("vk_pipeline: compute pipelines kept at boot: the %zu a dispatch has used of %zu (REKARINA_CS_KEEP=all keeps "
@@ -6117,10 +7289,12 @@ static void lb_start(const uint32_t pr_hist[16], const uint32_t fs_hist[4]) {
 
 static void lb_stop(void) {
     plat_xchg32(&LB.stop, 1);
+    plat_xchg32(&LR.stop, 1);
     for (int i = 0; i < LB.threads; i++)
         if (LB.th[i]) plat_thread_join(LB.th[i]), LB.th[i] = NULL;
     LB.threads = 0;
     if (LB.watch) plat_thread_join(LB.watch), LB.watch = NULL;
+    if (LR.th) plat_thread_join(LR.th), LR.th = NULL;
 }
 
 // ---- which prepared variants this driver has: <dir>/shader-warm-done.bin
@@ -6142,6 +7316,7 @@ static struct {
     int dirty;
 } WD = {.lock = PLAT_MUTEX_INIT};
 
+static uint8_t wd_key_last[32];   // the key of the last list opened (places_warm)
 static void wd_open(const char *dir, const uint8_t *list, uint64_t list_size, size_t n) {
     VkCtx *c = vk_ctx();
     struct {
@@ -6161,15 +7336,20 @@ static void wd_open(const char *dir, const uint8_t *list, uint64_t list_size, si
     struct { char tag[4]; uint8_t marks, dyn_a2c, rev, zero; } pf = {{'P', 'F', 'M', 'K'}, (uint8_t)vk_tpool_feedback_on(),
                                                                      (uint8_t)P.dyn_a2c, 1, 0};
     // The mesh emulation's strict multiplies (gfx_shader.c strict_fmul_on) change its kernels likewise: in the key where on.
-    extern int gfx_shader_strict_fmul(void);
-    struct { char tag[4]; uint8_t on, rev, z0, z1; } sf = {{'S', 'F', 'M', 'L'}, (uint8_t)gfx_shader_strict_fmul(), 1, 0, 0};
-    size_t el = strlen(exe), kn = sizeof id + el + 32 + (pf.marks ? sizeof pf : 0) + (sf.on ? sizeof sf : 0);
+    extern int gfx_shader_strict_fmul(void), gfx_shader_emu_snap(void);   // and the rounding of its vertices' positions
+    // flat: the graphics stages' table walks without a branch (gmem_flat_mode) change every module of theirs that has one.
+    // (The kernels that write their vertices themselves, spv_mesh_direct.c, and their draws' pipelines are not in the key:
+    // the entry step builds those at every start, and the variants noted under it stay what they were.)
+    const uint8_t flat = gmem_flat_mode() == 2;
+    struct { char tag[4]; uint8_t on, rev, snap, flat; } sf = {{'S', 'F', 'M', 'L'}, (uint8_t)gfx_shader_strict_fmul(), 2,
+                                                              (uint8_t)gfx_shader_emu_snap(), flat};
+    size_t el = strlen(exe), kn = sizeof id + el + 32 + (pf.marks ? sizeof pf : 0) + (sf.on || flat ? sizeof sf : 0);
     uint8_t *buf = malloc(kn);
     if (!buf) return;
     memcpy(buf, &id, sizeof id), memcpy(buf + sizeof id, exe, el);
     rt_sha256(list, (size_t)list_size, buf + sizeof id + el);
     if (pf.marks) memcpy(buf + sizeof id + el + 32, &pf, sizeof pf);
-    if (sf.on) memcpy(buf + sizeof id + el + 32 + (pf.marks ? sizeof pf : 0), &sf, sizeof sf);
+    if (sf.on || flat) memcpy(buf + sizeof id + el + 32 + (pf.marks ? sizeof pf : 0), &sf, sizeof sf);
     rt_sha256(buf, kn, WD.key);
     free(buf);
     snprintf(WD.path, sizeof WD.path, "%s/shader-warm-done.bin", dir);
@@ -6320,9 +7500,10 @@ static int lb_entry;            // lb_warm_prepared runs in the entry step: its 
 static void lb_warm_worker(void *arg) {
     int slot = (int)(intptr_t)arg;
     build_no_app_cache = warm_no_app_cache;
-    if (LB.idle_workers) plat_thread_priority(PLAT_PRIO_IDLE);   // the launcher's background build (lb_warm_prepared)
+    if (LB.idle_workers) plat_thread_priority(LB.idle_workers > 1 ? LB_PRIO : PLAT_PRIO_IDLE);
     for (;;) {
         if (__atomic_load_n(&LB.stop, __ATOMIC_ACQUIRE)) break;   // warm_stop_watch: the launcher wants the PC back
+        if (lb_deadline > 0 && now_ms() > lb_deadline) break;      // the entry step's time is up (lb_rest_main)
         size_t i = (size_t)plat_inc64(&LB.next) - 1;
         if (i >= LB.n) break;
         int owned = 0, skip = skip_listed(LB.e[i].iid);
@@ -6335,6 +7516,8 @@ static void lb_warm_worker(void *arg) {
             plat_mutex_lock(&LB.stat);
             LB.noshader++;
             plat_mutex_unlock(&LB.stat);
+        } else if (vk_dlaa_net_idle(sh)) {   // the game's scaler network, which never runs here
+            skip_count();
         } else if (st == GFX_STAGE_CS) {
             Bindings B = {0};
             const char *why = NULL;
@@ -6404,6 +7587,14 @@ static void records_hist(uint32_t pr_hist[16], uint32_t fs_hist[4]) {
 // Up to 24 variants the list marks, spread over it, are built again as the warm-up builds them (past our own pipeline
 // cache); a median of WD_PROBE_COLD_MS or more says the driver no longer has them, and the list starts from nothing
 // (variants the driver still has go back to it at about 0.1 to 1 ms each). REKARINA_WARM_PROBE=0 leaves it out.
+// A slow build is a cold one only when the thread spent it on the processor: a driver that finds the pipeline in its
+// cache on a hard disk waits for the read, 10 to 80 ms under load. A tester's RTX 2060 with the game on a hard disk
+// (GitHub #20, 2.0.11, the game's own file reads 4 to 15 ms each) had a median of 10 to 23 ms, some at 0.2 ms, so every
+// start emptied the list and handed all 42,868 prepared variants to the driver again (ten minutes on its 4 cores, their
+// reads in the way of the game's own), and play stuttered where something appeared for the first time. A median on the
+// processor under WD_PROBE_COLD_CPU_MS says the driver was reading, not compiling: the list stays. NVIDIA compiles on
+// the calling thread: on the RTX 5070's PC the check built cold (an empty cache folder) took 68.1 ms a variant,
+// 67.9 of them on the processor, and warm 0.3 to 0.6 ms with 0.3 on it.
 // An RX 7900 XTX on AMD's own driver (26.11.1, LLPC) ended every start, and the launcher's background step, at this
 // check's first build (a tester, 2.0.11-rc.2), so on AMD it is off unless REKARINA_WARM_PROBE=1: the list is trusted
 // as before. Everywhere, a run that dies inside the check leaves <dir>/shader-warm-probe.lock with the count of such
@@ -6412,6 +7603,7 @@ static void records_hist(uint32_t pr_hist[16], uint32_t fs_hist[4]) {
 // pressed (installer/oot.py background_child), and one such kill inside the check switched it off for good while the
 // player then emptied the driver's cache (a GTX 1650, 2026-12-10).
 #define WD_PROBE_COLD_MS 8.0
+#define WD_PROBE_COLD_CPU_MS 3.0
 static int dbl_cmp(const void *a, const void *b) {
     double x = *(const double *)a, y = *(const double *)b;
     return x < y ? -1 : x > y;
@@ -6456,8 +7648,8 @@ static void wd_probe(const char *dir, const uint8_t *list, size_t n) {
     char dn[8];
     snprintf(dn, sizeof dn, "%d\n", deaths + 1);
     plat_file_write(lock, dn, strlen(dn));   // gone again below; left only by a run that died in between
-    double ms[24];
-    int got = 0;
+    double ms[24], cpu[24];
+    int got = 0, cpu_known = 1;
     size_t stride = done / 24, seen = 0;
     int was = build_no_app_cache;
     build_no_app_cache = 1;
@@ -6472,19 +7664,28 @@ static void wd_probe(const char *dir, const uint8_t *list, size_t n) {
         double m = lb_library(sh, st == GFX_STAGE_VS, 0);
         if (owned) gfx_shader_release_private(sh);
         gfx_shader_code_release();
-        if (m >= 0) ms[got++] = m;
-        if (got == 8 && ms[0] >= WD_PROBE_COLD_MS * 4 && ms[7] >= WD_PROBE_COLD_MS * 4) break;   // plainly cold
+        if (m >= 0) {
+            if (lb_cpu_ms < 0) cpu_known = 0;
+            cpu[got] = lb_cpu_ms, ms[got++] = m;
+        }
+        if (got == 8 && ms[0] >= WD_PROBE_COLD_MS * 4 && ms[7] >= WD_PROBE_COLD_MS * 4 &&
+            (!cpu_known || (cpu[0] >= WD_PROBE_COLD_CPU_MS * 4 && cpu[7] >= WD_PROBE_COLD_CPU_MS * 4)))
+            break;   // plainly cold
     }
     build_no_app_cache = was;
     plat_file_delete(lock);
     if (got < 4) return;
     qsort(ms, (size_t)got, sizeof *ms, dbl_cmp);
-    double med = ms[got / 2];
-    int cold = med >= WD_PROBE_COLD_MS;
-    rt_log("vk_pipeline: the done list's check: %d of its %zu variants built again, median %.1f ms (%.1f to %.1f), %.0f ms "
-           "in all: %s", got, done, med, ms[0], ms[got - 1], now_ms() - t0,
-           cold ? "the driver's cache no longer holds them; every variant goes to the driver again"
-                : "the driver's cache holds them");
+    double med = ms[got / 2], cmed = -1;
+    if (cpu_known) qsort(cpu, (size_t)got, sizeof *cpu, dbl_cmp), cmed = cpu[got / 2];
+    int slow = med >= WD_PROBE_COLD_MS, cold = slow && (cmed < 0 || cmed >= WD_PROBE_COLD_CPU_MS);
+    char on_cpu[48] = "";
+    if (cmed >= 0) snprintf(on_cpu, sizeof on_cpu, ", %.1f ms of it on the processor", cmed);
+    rt_log("vk_pipeline: the done list's check: %d of its %zu variants built again, median %.1f ms (%.1f to %.1f)%s, %.0f "
+           "ms in all: %s", got, done, med, ms[0], ms[got - 1], on_cpu, now_ms() - t0,
+           cold   ? "the driver's cache no longer holds them; every variant goes to the driver again"
+           : slow ? "the driver's cache holds them, read from a slow disk (the thread waited, it did not compile)"
+                  : "the driver's cache holds them");
     if (cold) {
         plat_mutex_lock(&WD.lock);
         memset(WD.bits, 0, (WD.n + 7) / 8), WD.dirty = 1;
@@ -6512,11 +7713,68 @@ static size_t lb_list_load(const char *dir, const uint32_t *pr_hist, const uint3
             lb_ord[m++] = (uint32_t)i;
         }
     free(f);
+    memcpy(wd_key_last, WD.key, 32);
+    if (m) {   // variants the driver lacks: its cache was emptied, or never had them; the places' pipelines go again too
+        snprintf(path, sizeof path, "%s/place-warm-done.bin", dir);
+        plat_file_delete(path);
+    }
     if (n) rt_log("vk_pipeline: %zu of %zu prepared variants have not been handed to this driver yet (shader-warm-done.bin)",
                   m, n);
     if (!m) free(LB.e), LB.e = NULL, free(lb_ord), lb_ord = NULL;
     LB.n = m;
     return m;
+}
+
+// The vertex output unions' form: a pre-rasterization library declares its vertex shader's union (vs_outs), and until
+// 2.0.12-rc.44 the table of them was too small for the release's records, so libraries of vertex shaders past its end that
+// lack an output were handed to the driver in another form than play asks for. A note without
+// <dir>/shader-warm-done.unions was made then: every recorded vertex shader that lacks an output (608 in the release's
+// lists) goes to the driver once more; the ones it has in the right form come out of its cache. After lb_list_load and
+// the unions: the variants join LB.e. ids, u, sh: the records' shaders. How many joined.
+static size_t lb_union_form(const char *dir, const uint8_t (*ids)[32], size_t u, const GfxShader *const *sh) {
+    char want[32], had[32] = "", pp[PLAT_PATH_MAX * 2 + 48];
+    if (!P.indep || !P.gpl || !WD.bits) return 0;
+    snprintf(want, sizeof want, "unions %d\n", VS_OUTS_CAP);
+    snprintf(pp, sizeof pp, "%s/shader-warm-done.unions", dir);
+    uint64_t size = 0;
+    uint8_t *f = plat_file_read(pp, &size);
+    if (f && size < sizeof had) memcpy(had, f, (size_t)size), had[size] = 0;
+    free(f);
+    if (!strcmp(had, want)) return 0;
+    char path[PLAT_PATH_MAX * 2 + 32];
+    gfx_shader_prepared_path(dir, path, sizeof path);
+    f = plat_file_read(path, &size);
+    size_t n = f && size >= 16 ? (size_t)(size - 16) / 36 : 0, add = 0, had_n = LB.e ? LB.n : 0;
+    GfxWarmEnt *e = n ? malloc((had_n + n) * sizeof *e) : NULL;
+    uint32_t *ord = n ? malloc((had_n + n) * sizeof *ord) : NULL;
+    if (e && ord) {
+        if (had_n) memcpy(e, LB.e, had_n * sizeof *e), memcpy(ord, lb_ord, had_n * sizeof *ord);
+        for (size_t i = 0; i < n && i < WD.n; i++) {
+            const uint8_t *v = f + 16 + 36 * i;
+            if (v[0] != GFX_STAGE_VS || !wd_has(i)) continue;
+            const uint8_t (*at)[32] = bsearch(v + 4, ids, u, 32, id_cmp);
+            GfxShaderIo io[32];
+            if (!at || !sh[at - ids] || !vs_union_peek(sh[at - ids], io)) continue;
+            plat_mutex_lock(&WD.lock);
+            WD.bits[i >> 3] &= (uint8_t)~(1u << (i & 7)), WD.dirty = 1;
+            plat_mutex_unlock(&WD.lock);
+            memset(&e[had_n + add], 0, sizeof *e);
+            memcpy(e[had_n + add].iid, v + 4, 32), e[had_n + add].stage = v[0], e[had_n + add].prio = v[1];
+            ord[had_n + add++] = (uint32_t)i;
+        }
+    }
+    free(f);
+    if (add) {
+        free(LB.e), free(lb_ord);
+        LB.e = e, lb_ord = ord, LB.n = had_n + add;
+        wd_flush(1);   // the cleared bits before the marker below, as in wd_kernel_form
+        rt_log("vk_pipeline: %zu prepared vertex shaders that lack an output of their union go to the driver again: the table "
+               "of unions held 6,143 of the recorded ones before", add);
+    } else {
+        free(e), free(ord);
+    }
+    plat_file_write_atomic(pp, want, strlen(want));
+    return add;
 }
 
 // Preparation: every variant of <dir>/shader-prepared.bin this driver does not have yet, on every core at normal
@@ -6563,6 +7821,7 @@ static void lb_warm_prepared(const char *dir, const uint32_t *pr_hist, const uin
         rt_log("vk_pipeline: %zu suspect shader variants built first and alone in %.0f ms", m, now_ms() - t1);
     }
     int cpus = (int)plat_cpu_usable(), k = 0;
+    lb_deadline = lb_entry && lb_entry_budget_ms > 0 ? LB.t0 + lb_entry_budget_ms : 0;
     // The launcher's background build (--warm-libraries) runs while the player uses the PC: half the processors, the
     // process below normal (the driver's own compile threads too) and its workers at idle. With a worker on every
     // processor at normal priority a tester's 4-core laptop froze until he closed it (2.0.11-rc.14). The setup's
@@ -6578,6 +7837,18 @@ static void lb_warm_prepared(const char *dir, const uint32_t *pr_hist, const uin
     if (!k) lb_warm_worker((void *)(intptr_t)0);
     for (int i = 0; i < k; i++) plat_thread_join(t[i]);
     if (SK.journal) plat_file_close(SK.journal), SK.journal = NULL, plat_file_delete(jp);   // every build returned
+    size_t taken = (size_t)LB.next < LB.n ? (size_t)LB.next : LB.n;
+    int timed_out = lb_entry && lb_deadline > 0 && taken < LB.n && !__atomic_load_n(&LB.stop, __ATOMIC_ACQUIRE);
+    lb_deadline = 0;
+    if (timed_out) {   // the rest to lb_rest_main: the list, its order and the open done list stay
+        prep_part_step(PREP_PART_LIBS, (int64_t)(n - taken));   // the loading bar's part ends here
+        LR.e = LB.e, LR.ord = lb_ord, LR.n = LB.n, LR.next = taken;
+        rt_log("vk_pipeline: entry step: %zu of %zu prepared variants built in its %.0f s; the other %zu are built during "
+               "play at low priority (REKARINA_ENTRY_LIBRARY_S)", taken, n, (now_ms() - LB.t0) / 1000.0, n - taken);
+        lb_report("preparation stopped for play");
+        LB.e = NULL, LB.n = 0, LB.next = 0, LB.done = 0, LB.skipped = 0, lb_ord = NULL;
+        return;
+    }
     int stopped = __atomic_load_n(&LB.stop, __ATOMIC_ACQUIRE) != 0;
     if (!stopped) skip_clear_suspects(dir);   // (a stopped run did not build them all)
     lb_report(stopped ? "preparation stopped" : "preparation done");
@@ -6611,6 +7882,56 @@ static void lb_warm_prepared(const char *dir, const uint32_t *pr_hist, const uin
                "run (shader-prepare-skip.txt); they build at their first draw\n", skipped);
     free(LB.e), LB.e = NULL, LB.n = 0, LB.next = 0, LB.done = 0, LB.skipped = 0;
     free(lb_ord), lb_ord = NULL;
+    wd_close();
+}
+
+// The prepared variants the entry step left (LR, lb_deadline), built during play: after the boot prebuild (lb_start)
+// is done, on a quarter of the processors (1 to 4) at LB_PRIO (idle priority got no time on a busy PC, LB_PRIO's
+// comment), into the driver's disk cache, the done list marking
+// each. lb_stop ends it at the game's exit; what it did not reach the next start's entry step takes.
+static void lb_rest_main(void *arg) {
+    (void)arg;
+    plat_thread_priority(LB_PRIO);
+    while (!__atomic_load_n(&LR.stop, __ATOMIC_ACQUIRE) && !lb_prebuild_idle()) plat_sleep_ms(500);
+    // the boot prebuild's last worker writes its report right after it leaves the count (lb_worker): let it finish
+    // reading LB's counters before they are reset
+    for (int i = 0; i < 4 && !__atomic_load_n(&LR.stop, __ATOMIC_ACQUIRE); i++) plat_sleep_ms(500);
+    if (__atomic_load_n(&LR.stop, __ATOMIC_ACQUIRE)) {
+        free(LR.e), free(LR.ord), LR.e = NULL, LR.ord = NULL;
+        wd_close();
+        return;
+    }
+    plat_mutex_lock(&LB.stat);
+    free(LB.e);   // lb_start's list, its workers done
+    LB.e = LR.e, LB.n = LR.n, LB.next = (int64_t)LR.next, lb_ord = LR.ord, LR.e = NULL, LR.ord = NULL;
+    memset(LB.built, 0, sizeof LB.built), memset(LB.have, 0, sizeof LB.have), memset(LB.fail, 0, sizeof LB.fail);
+    memset(LB.warmed, 0, sizeof LB.warmed), memset(LB.warm_ms, 0, sizeof LB.warm_ms), memset(LB.ms, 0, sizeof LB.ms);
+    LB.noshader = LB.nolib = LB.skipped = 0, LB.done = (uint64_t)LR.next;
+    plat_mutex_unlock(&LB.stat);
+    LB.idle_workers = 2, LB.t0 = now_ms();
+    warm_no_app_cache = 1;
+    char dir[PLAT_PATH_MAX * 2], jp[PLAT_PATH_MAX * 2 + 48];
+    jp[0] = 0;
+    if (cache_dir(dir, sizeof dir)) {   // a crash among them names its variant for the next start (skip_init)
+        snprintf(jp, sizeof jp, "%s/shader-prepare-journal.bin", dir);
+        SK.journal = plat_fs_create(jp, NULL);
+    }
+    int cpus = (int)plat_cpu_usable(), t = cpus / 4, k = 0;
+    t = t < 1 ? 1 : t > 4 ? 4 : t;
+    rt_log("vk_pipeline: the %zu prepared variants the entry step left are built during play on %d low-priority threads",
+           LB.n - LR.next, t);
+    PlatThread *th[4];
+    for (int i = 0; i < t; i++)
+        if ((th[k] = plat_thread_new(lb_warm_worker, (void *)(intptr_t)k, "lib rest"))) k++;
+    for (int i = 0; i < k; i++) plat_thread_join(th[i]);
+    if (SK.journal) plat_file_close(SK.journal), SK.journal = NULL, plat_file_delete(jp);
+    int stopped = __atomic_load_n(&LB.stop, __ATOMIC_ACQUIRE) != 0;
+    if (!stopped && jp[0]) skip_clear_suspects(dir);   // (built first at the entry step, and no crash since)
+    lb_report(stopped ? "during play stopped (the game closed)" : "during play done");
+    plat_mutex_lock(&LB.stat);
+    free(LB.e), LB.e = NULL, LB.n = 0, LB.next = 0;
+    free(lb_ord), lb_ord = NULL;
+    plat_mutex_unlock(&LB.stat);
     wd_close();
 }
 
@@ -6680,6 +8001,21 @@ static void warm_stdin_watch(void *arg) {
 }
 
 static int pw_no_lb;   // --warm-shaders: the entry step starts no boot prebuild after it (the process ends)
+static void places_warm(const char *dir);
+
+// A start of the game that misses many prepared variants: a new graphics driver, or its cache was emptied. The launcher
+// counts its background build as done since the last update of the game, so it is asked for another one, which takes the
+// rest and the pipelines of the places play has not visited (warm-again in the game folder; installer/oot.py
+// background_pending).
+static void warm_again_note(void) {
+    char exe[PLAT_PATH_MAX * 2 + 16];
+    if (!plat_exe_path(exe, PLAT_PATH_MAX * 2)) return;
+    char *cut = plat_last_sep(exe);
+    if (!cut) return;
+    strcpy(cut + 1, "warm-again");
+    FILE *f = fopen(exe, "wb");
+    if (f) fclose(f);
+}
 int vk_pipeline_warm_shaders(void);
 // rekarina.exe --warm-libraries: the prepared variants' libraries this driver lacks, as the game's entry step would build
 // them (the records' shaders and unions first), and nothing else; stops on the stop file or when its input closes.
@@ -6689,6 +8025,150 @@ int vk_pipeline_warm_libraries(void) {
     return vk_pipeline_warm_shaders();
 }
 static int pw_libs_only;   // --warm-libraries: the entry step builds no pipeline, only libraries
+
+// The preparation's last part: the optimised pipelines of every place's set (pipeline-places.bin and the release's), each
+// once into the driver's disk cache and let go again. A visit builds its place's set while the map loads and into play,
+// which costs about a millisecond a pipeline the driver finds in its cache and 0.1 to 0.3 s of a processor for one it
+// has to compile. After a driver update, an emptied cache or a new translation it finds none: a tester's laptop
+// (4 cores, GTX 1650) had been given all 52,211 prepared variants by the launcher over 37 minutes, and then compiled
+// 3,000 pipelines beside the game at one and a half cores for the whole of two benchmarks (2.0.12-rc.38). The launcher's
+// background build does it while no game runs: 6,959 pipelines in 145 s on 8 threads, 385 MiB of the driver's cache, and
+// the benchmark after it at 138.9 fps against 118.8 (1 % low 97.1 against 72.9; 8 logical processors, 2026-12-24).
+// NVIDIA and Mesa, whose own caches hold them all. AMD's Windows driver keeps to a limit: there they go into the game's
+// own cache file (pipeline-cache.bin), which the entry step reads and play builds from, where the driver has no graphics
+// pipeline library (with it the libraries are what play needs, and they fill the limit already).
+// place-warm-done.bin: "RKPLWM01", the 32-byte key of shader-warm-done.bin's list (WD: device, driver, state, folder,
+// list), then the record hashes handed over, 8 bytes each. It goes when that list misses variants (lb_list_load: the
+// driver's cache was emptied), so the places' pipelines go again too. REKARINA_WARM_PLACES=0 leaves the part out.
+static struct {
+    uint64_t *h;
+    size_t n;
+    volatile int64_t next, done, failed, norec;
+    FILE *f;
+    PlatMutex lock;
+    double flushed;
+} PLW = {.lock = PLAT_MUTEX_INIT};
+
+static int u64_cmp(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+static int plw_app_cache;   // the places' pipelines go into P.cache (AMD's own driver without the library)
+static void places_warm_worker(void *arg) {
+    (void)arg;
+    build_no_app_cache = !plw_app_cache;
+    if (LB.idle_workers) plat_thread_priority(LB.idle_workers > 1 ? LB_PRIO : PLAT_PRIO_IDLE);
+    for (;;) {
+        if (__atomic_load_n(&LB.stop, __ATOMIC_ACQUIRE)) break;   // the launcher wants the PC back
+        size_t i = (size_t)plat_inc64(&PLW.next) - 1;
+        if (i >= PLW.n) break;
+        gfx_shader_code_release();   // between two jobs: no shader code pointer is held
+        VkPipeState s;
+        GKey k;
+        const Layout *l = NULL;
+        uint32_t span = 1;
+        plat_mutex_lock(&P.lock);
+        const VkPipeState *rs = rs_get(PLW.h[i]);
+        int have = rs != NULL;
+        if (have) {
+            s = *rs;
+            if ((s.vs && skip_listed(gfx_shader_input_id(s.vs))) || (s.fs && skip_listed(gfx_shader_input_id(s.fs)))) have = 0;
+        }
+        if (have) {   // the layout as pipe_miss makes it
+            char lack[128];
+            Bindings B = {0}, F = {0};
+            gkey_fill(&s, &k);
+            if (P.indep) {
+                if (add_stage(&B, s.vs, 0) && (!s.fs || add_stage(&F, s.fs, 0))) l = layout_pair(&B, &F);
+            } else {
+                span = binding_span(s.vs);
+                if (add_stage(&B, s.vs, 0) && (!s.fs || add_stage(&B, s.fs, span - 1))) l = layout_get(&B);
+            }
+            if (l && !layout_covers(&s, l, span - 1, lack, sizeof lack)) l = NULL;
+        }
+        plat_mutex_unlock(&P.lock);
+        if (!have) plat_inc64(&PLW.norec);
+        else {
+            VkPipeline pipe = l ? create_graphics(&s, &k, l, span - 1) : VK_NULL_HANDLE;
+            if (pipe) vkDestroyPipeline(P.device, pipe, NULL);
+            else plat_inc64(&PLW.failed);
+        }
+        int64_t dn = plat_inc64(&PLW.done);
+        plat_mutex_lock(&PLW.lock);
+        if (PLW.f && have) fwrite(&PLW.h[i], 8, 1, PLW.f);
+        double now = now_ms();
+        if (now - PLW.flushed >= 2000) {
+            PLW.flushed = now;
+            if (PLW.f) fflush(PLW.f);
+            printf("vk_pipeline: stage library prebuild preparation progress: %lld of %zu variants\n", (long long)dn, PLW.n);
+            fflush(stdout);
+        }
+        plat_mutex_unlock(&PLW.lock);
+    }
+    gfx_shader_code_release();
+    build_no_app_cache = 0;
+}
+
+static void places_warm(const char *dir) {
+    plw_app_cache = places_in_app_cache() && P.cache != VK_NULL_HANDLE;
+    if (!PS.on || !(hw_pol.cache_fresh || hw_pol.mesa || plw_app_cache) || !rt_knob("WARM_PLACES", "1") ||
+        __atomic_load_n(&LB.stop, __ATOMIC_ACQUIRE))
+        return;
+    size_t cap = 0, n = 0;
+    plat_mutex_lock(&PS.lock);
+    for (uint32_t i = 0; i < PS.n; i++) cap += PS.set[i].gn;
+    PLW.h = cap ? malloc(cap * sizeof *PLW.h) : NULL;
+    for (uint32_t i = 0; PLW.h && i < PS.n; i++) memcpy(PLW.h + n, PS.set[i].g, PS.set[i].gn * sizeof *PLW.h), n += PS.set[i].gn;
+    plat_mutex_unlock(&PS.lock);
+    if (!n) return;
+    qsort(PLW.h, n, sizeof *PLW.h, u64_cmp);
+    size_t u = 0;
+    for (size_t i = 0; i < n; i++)
+        if (PLW.h[i] && (!u || PLW.h[u - 1] != PLW.h[i])) PLW.h[u++] = PLW.h[i];
+    char path[PLAT_PATH_MAX * 2 + 48];
+    snprintf(path, sizeof path, "%s/place-warm-done.bin", dir);
+    uint64_t size = 0;
+    uint8_t *f = plat_file_read(path, &size);
+    int kept = f && size >= 40 && !memcmp(f, "RKPLWM01", 8) && !memcmp(f + 8, wd_key_last, 32);
+    size_t had = kept ? (size_t)(size - 40) / 8 : 0, m = 0;
+    uint64_t *dn = had ? malloc(had * 8) : NULL;
+    if (dn) memcpy(dn, f + 40, had * 8), qsort(dn, had, 8, u64_cmp);
+    else had = 0;
+    for (size_t i = 0; i < u; i++)
+        if (!had || !bsearch(&PLW.h[i], dn, had, 8, u64_cmp)) PLW.h[m++] = PLW.h[i];
+    free(dn), free(f);
+    PLW.n = m, PLW.next = PLW.done = 0, PLW.flushed = now_ms();
+    if (!m) {
+        rt_log("vk_pipeline: the %zu pipelines of %u places' sets were handed to this driver already (place-warm-done.bin)", u, PS.n);
+        return;
+    }
+    PLW.f = fopen(path, kept ? "ab" : "wb");
+    if (PLW.f && !kept) fwrite("RKPLWM01", 8, 1, PLW.f), fwrite(wd_key_last, 32, 1, PLW.f);
+    int cpus = (int)plat_cpu_usable(), k = 0;
+    if (warm_libraries) {   // as lb_warm_prepared: the player uses the PC
+        cpus = cpus > 1 ? cpus / 2 : 1;
+        plat_process_priority(-1);
+        LB.idle_workers = 1;
+    }
+    double t0 = now_ms();
+    PlatThread *t[64];
+    for (int i = 0; i < cpus && i < 64; i++)
+        if ((t[k] = plat_thread_new(places_warm_worker, NULL, "place warm"))) k++;
+    if (!k) places_warm_worker(NULL);
+    for (int i = 0; i < k; i++) plat_thread_join(t[i]);
+    if (PLW.f) fclose(PLW.f), PLW.f = NULL;
+    if (plw_app_cache) vk_pipeline_save();
+    int64_t did = __atomic_load_n(&PLW.done, __ATOMIC_ACQUIRE);
+    rt_log("vk_pipeline: the pipelines of %u places' sets: %zu, %zu of them new to this driver; %lld handed to it in %.0f ms "
+           "(%.1f ms each on %d threads), %lld failed, %lld without a record", PS.n, u, m, (long long)did, now_ms() - t0,
+           did ? (now_ms() - t0) * (k ? k : 1) / (double)did : 0.0, k ? k : 1, (long long)PLW.failed, (long long)PLW.norec);
+    printf("vk_pipeline: stage library prebuild preparation %s: %lld of %zu variants\n", (size_t)did < m ? "stopped" : "done",
+           (long long)did, m);
+    fflush(stdout);
+    free(PLW.h), PLW.h = NULL;
+}
+
 int vk_pipeline_warm_shaders(void) {
     // --warm-libraries (the launcher's background build): the entry step without its
     // pipelines: the records' shaders loaded and their vertex output unions taken, so that each prepared variant's
@@ -6985,6 +8465,87 @@ static int pw_skipped(const uint8_t (*iid)[32], int n) {
     return 0;
 }
 
+// REKARINA_PIPE_WARM (on for NVIDIA cards, 0 off): once every pipeline of the entry step is there, one command buffer
+// binds each of them, and the start waits for it (8,970 pipelines, 14 ms on an RTX 5070). Now and then that card lost the
+// device at the first scene, at a draw through mesh shaders recorded on a thread of its own ("write invalid at 0",
+// 2026-12-22). NVIDIA's users describe the same loss where command buffers recorded early run after ones recorded later
+// and their pipelines come from the driver's shader cache: after this, no prepared pipeline is bound for the first time in
+// such an order.
+// The step meets that fault itself, in one start of about ninety: of 432 starts of the game on that card in three days it
+// took 9 to 117 ms in the 427 that ran, and 322 to 594 ms in the five that the game then ended at its first submission, up
+// to 38 s later. No draw or dispatch is in this command buffer, so some pipelines are bad as the driver hands them out,
+// and which ones changes from start to start. So the step is the test of them: a device lost here ends the start at once,
+// and the game starts again by itself (report.c start_again) before anything was shown, where the bad pipeline would have
+// waited for its first draw in play. A mark every WARM_STEP binds says how far the card came, and the log names the
+// pipelines about there. REKARINA_PIPE_WARM=lost: taken as lost once, to see that.
+#define WARM_STEP 16
+static void warm_name(int passed) {   // after a loss: P.lock is free, the table as it was bound
+    char b[1500];
+    size_t len = 0;
+    int k = 0;
+    plat_mutex_lock(&P.lock);
+    for (int i = 0; i < PIPE_BUCKETS; i++)
+        for (Pipe *p = pipes[i]; p; p = p->next) {
+            if (!p->info.pipeline) continue;
+            k++;
+            if (k <= passed - WARM_STEP || k > passed + 2 * WARM_STEP || len > sizeof b - 40) continue;
+            const GfxShader *s = NULL;
+            int stages = p->key_size == sizeof(StagesKey);
+            if (p->info.bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) memcpy(&s, p->key, sizeof s);
+            else if (stages) s = ((const StagesKey *)p->key)->sh[0];
+            const uint8_t *id = s ? gfx_shader_input_id(s) : NULL;
+            if (id) len += (size_t)snprintf(b + len, sizeof b - len, " %s:%02x%02x%02x%02x", stages ? "mesh" : "compute", id[0], id[1], id[2], id[3]);
+            else len += (size_t)snprintf(b + len, sizeof b - len, " graphics:%016llx", (unsigned long long)p->rec);
+        }
+    plat_mutex_unlock(&P.lock);
+    rt_log("vk_pipeline: the card had passed %d of the binds; the pipelines from %d on:%s", passed,
+           passed > WARM_STEP ? passed - WARM_STEP + 1 : 1, len ? b : " none");
+}
+static void pipe_warm(void) {
+    const char *e = cfg_env("REKARINA_PIPE_WARM");
+    VkCtx *c = vk_ctx();
+    const int pretend = e && !strcmp(e, "lost") && !cfg_env("REKARINA_LOSS_RESTARTED");
+    if (!(pretend || (e ? atoi(e) != 0 : vk_caps.vendor == 0x10de)) || pw_no_lb || pw_libs_only) return;
+    double t0 = now_ms();
+    VkResult r = VK_SUCCESS;
+    VkCommandPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = c->gfx_family};
+    VkCommandPool pool;
+    if (vkCreateCommandPool(c->device, &pi, NULL, &pool) != VK_SUCCESS) return;
+    VkCommandBufferAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool,
+                                      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    VkCommandBuffer cb;
+    int n = 0;
+    if (vkAllocateCommandBuffers(c->device, &ai, &cb) == VK_SUCCESS) {
+        VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        vkBeginCommandBuffer(cb, &bi);
+        plat_mutex_lock(&P.lock);
+        for (int b = 0; b < PIPE_BUCKETS; b++)
+            for (Pipe *p = pipes[b]; p; p = p->next)
+                if (p->info.pipeline) {
+                    vkCmdBindPipeline(cb, p->info.bind_point, p->info.pipeline);
+                    if (++n % WARM_STEP == 0) vk_crumb_binds(cb, (uint32_t)n);
+                }
+        plat_mutex_unlock(&P.lock);
+        VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
+        if (vkEndCommandBuffer(cb) == VK_SUCCESS) {
+            vk_queue_lock();
+            r = vkQueueSubmit(c->gfx_queue, 1, &si, VK_NULL_HANDLE);
+            if (r == VK_SUCCESS) r = vkQueueWaitIdle(c->gfx_queue);
+            vk_queue_unlock();
+        }
+    }
+    if (pretend) r = VK_ERROR_DEVICE_LOST;
+    if (r == VK_ERROR_DEVICE_LOST) {
+        rt_log("vk_pipeline: the graphics device was lost while the %d prepared pipelines were bound once, after %.0f ms", n, now_ms() - t0);
+        warm_name((int)vk_crumb_binds_passed());
+        vk_device_fault_report(r);
+        rt_fatal("vk: the graphics device was lost at the prepared pipelines' first bind (%d)", (int)r);
+    }
+    vkDestroyCommandPool(c->device, pool, NULL);
+    rt_log("vk_pipeline: %d pipelines bound once before the first scene, %.0f ms (REKARINA_PIPE_WARM)", n, now_ms() - t0);
+}
+
 void vk_pipeline_prewarm(void) {
     const char *gpu = rt_config()->gpu;
     uint32_t pr_hist[16] = {0}, fs_hist[4] = {0};   // library state of the recorded pipelines (lb_start)
@@ -7011,6 +8572,7 @@ void vk_pipeline_prewarm(void) {
     size_t n = K.file_n, own = K.own_n, mn = mk_take();
     seed_mode();   // (keys_seed decides it where the release's seed file is there; without one it is decided here)
     int seed_by_use = seed_used == 1;   // the release's records past own are left to their first draw (keys_seed)
+    if (seed_place) place_counts_make();
     cu_load();
     size_t cn = CU.n;
     static const char *ck;
@@ -7018,7 +8580,15 @@ void vk_pipeline_prewarm(void) {
     // none on a card of 4.5 GiB or less too (cs_keep_none), as lb_start says: the entry step built the used list there
     // all the same, 2,965 compute pipelines made by its end on a 4 GB GTX 1650 while the log said none were built at
     // boot (2.0.11-rc.37; the driver held 384 MiB outside our allocations then, the graphics ones included)
-    if (cs_keep_none(ck)) cn = 0;   // DEBUG-CSNONE: every compute pipeline at its first dispatch
+    // ... except the mesh emulation's kernels where mesh draws run emulated (below): their draws have no stand-in, so one
+    // built in play is a draw left out, and there are about a hundred of them (some 10 MiB of the driver's memory against
+    // the 274 MiB of the 2,414 the list named). With none, a GTX 1050 Ti built 94 of them in one frame at its arrival in
+    // the field (sunrihui, 2.0.12-rc.15), every start, and its grass was missing or white for the frames they took.
+    int cs_none = cs_keep_none(ck);
+    {
+        int vk_exec_mesh_emu_any(void);
+        if (cs_none && !vk_exec_mesh_emu_any()) cn = 0;   // DEBUG-CSNONE: every compute pipeline at its first dispatch
+    }
     uint8_t (*ids)[32] = malloc((2 * n + 3 * mn + cn + 1) * 32);
     size_t m = 0;
     if (ids) {
@@ -7048,6 +8618,7 @@ void vk_pipeline_prewarm(void) {
     uint32_t lib_pr[16], lib_fs[4];   // the library state of the records (records_hist), for them and their done list
     records_hist(lib_pr, lib_fs);
     size_t nlib = have_dir && rt_knob("ENTRY_LIBRARIES", "1") ? lb_list_load(dir, lib_pr, lib_fs) : 0;
+    if (P.gpl && !pw_no_lb && nlib > 1000) warm_again_note();
     // the textures the texture cache lacks: walked by a child from now, beside the builds (tex_prepare.c); not in
     // --warm-libraries, whose launcher runs the walk after it
     if (!pw_libs_only) tex_prepare_entry_start();
@@ -7058,9 +8629,10 @@ void vk_pipeline_prewarm(void) {
     prep_part_total(PREP_PART_PIPES, 0, 0.6 / (cpus > 0 ? cpus : 1));   // a graphics job takes 0.6 s cold on average
     // (0.47 s of a thread a library with a cold cache: the setup's driver phase built 56,402 in 1,650 s on 16 threads)
     if (nlib) prep_part_total(PREP_PART_LIBS, (int64_t)nlib, 0.47 / (cpus > 0 ? cpus : 1));
-    else wd_close();   // (none missing: the list read is all)
+    else if (!P.indep) wd_close();   // (none missing: the list read is all; with the unions below: lb_union_form)
     const char *pe = cfg_get("REKARINA_PREWARM_XLATE");   // no fixed default: half the CPUs, at most 16, when unset
     int procs = pe && *pe ? atoi(pe) : cpus / 2 > 16 ? 16 : cpus / 2;
+    gfx_shader_emu_vs_load();   // the emulated mesh draws' vertex shaders: their records resolve like any other
     gfx_shader_prewarm((const uint8_t(*)[32])ids, u, sh, cpus, procs < 1 ? 1 : procs);
     double t1 = now_ms();
     prep_progress_phase(PREP_PHASE_MESH);   // pw_builder moves it on when the mesh queue is empty
@@ -7075,16 +8647,24 @@ void vk_pipeline_prewarm(void) {
             vs_outs(sh[v - ids], sh[f - ids], io);
             pair += (uint64_t)__builtin_popcount(gfx_shader_inputs(sh[f - ids], NULL)), pairs++;
         }
-        for (uint32_t j = 0; j < VS_OUTS_CAP; j++) uni += VO.vs[j] ? (uint64_t)__builtin_popcount(VO.mask[j]) : 0;
-        rt_log("vk_pipeline: vertex output unions: %u vertex shaders, %.2f locations each; %llu pairs read %.2f each",
-               VO.n, VO.n ? (double)uni / VO.n : 0.0, (unsigned long long)pairs, pairs ? (double)pair / pairs : 0.0);
+        uint32_t lacking = 0;
+        GfxShaderIo io[32];
+        for (uint32_t j = 0; j < VS_OUTS_CAP; j++)
+            if (VO.vs[j]) uni += (uint64_t)__builtin_popcount(VO.mask[j]), lacking += vs_union_peek(VO.vs[j], io) != 0;
+        rt_log("vk_pipeline: vertex output unions: %u vertex shaders, %.2f locations each, %u of them lack an output of theirs; "
+               "%llu pairs read %.2f each", VO.n, VO.n ? (double)uni / VO.n : 0.0, lacking, (unsigned long long)pairs,
+               pairs ? (double)pair / pairs : 0.0);
+        size_t more = have_dir && rt_knob("ENTRY_LIBRARIES", "1") ? lb_union_form(dir, (const uint8_t(*)[32])ids, u, sh) : 0;
+        if (more) nlib += more, prep_part_total(PREP_PART_LIBS, (int64_t)nlib, 0.47 / (cpus > 0 ? cpus : 1));
+        if (!nlib) wd_close();
     }
-    uint32_t queued = 0, dropped = 0, known = 0, skipped = 0, seed_left = 0;
+    uint32_t queued = 0, dropped = 0, known = 0, skipped = 0, seed_left = 0, own_dropped = 0;
     plat_mutex_lock(&P.lock);
     K.t0 = t1;
     K.loading = 1;
     K.pw = 1;   // pipe_worker leaves the low queue to the builders below
     // (a record left to its first draw still counts in the library state, as it does in records_hist)
+    rs_reserve(RS.n + (uint32_t)n);   // every resolved record into the record store, for the place sets
     for (size_t i = 0; i < n; i++) {
         const uint8_t (*v)[32] = bsearch(r[i].vs, ids, u, 32, id_cmp);
         const uint8_t (*f)[32] = r[i].has_fs ? bsearch(r[i].fs, ids, u, 32, id_cmp) : NULL;
@@ -7092,17 +8672,27 @@ void vk_pipeline_prewarm(void) {
         int q = 0;
         if (!vs || (r[i].has_fs && !fs)) {
             dropped++;
+            if (i < own && ++own_dropped <= 3) {   // this PC's own: a pipeline built in play in every session
+                const uint8_t *m = !vs ? r[i].vs : r[i].fs;
+                rt_log("vk_pipeline: entry step: a record of this PC's own dropped: its %s shader (input id "
+                       "%02x%02x%02x%02x%02x%02x%02x%02x) %s", !vs ? "vertex" : "fragment", m[0], m[1], m[2], m[3], m[4],
+                       m[5], m[6], m[7], (!vs ? v : f) ? "listed, its translation not loadable" : "neither cached nor stored");
+            }
         } else if (pw_skipped(&r[i].vs, 1) || (r[i].has_fs && pw_skipped(&r[i].fs, 1))) {
             skipped++;
         } else {
             VkPipeState s = r[i].s;
             s.vs = vs, s.fs = fs;
+            rs_put(rec_hash(&r[i]), &s);
             GKey k;
             gkey_fill(&s, &k);
             pr_hist[(k.clamp & 1) | (k.poly_mode & 3) << 1 | (k.minus_w & 1) << 3]++;
             fs_hist[k.samples >= 8 ? 3 : k.samples >= 4 ? 2 : k.samples >= 2 ? 1 : 0]++;
             uint64_t h = key_hash(&k, sizeof k);
-            int left = (i >= own && seed_by_use) || seed_none;
+            // an emulated mesh draw's pipeline is built ahead whatever the mode: its draw has no stand-in while it builds
+            // (left out: grass missing or white for frames), as the mesh records below
+            int left = ((i >= own && seed_by_use) || seed_none || (seed_place && place_count(rec_hash(&r[i])) < PLACE_COMMON)) &&
+                       !gfx_shader_is_emu_vs(vs);
             int hole = left && HL.n && hole_has(hole_hash(&k, r[i].vs, r[i].fs));   // built ahead all the same (HL)
             if (pipe_find(&k, sizeof k, h)) known++;
             else if (left && !hole) seed_left++;
@@ -7138,15 +8728,22 @@ void vk_pipeline_prewarm(void) {
         const uint8_t (*e)[32] = bsearch(CU.iid[i], ids, u, 32, id_cmp);
         const GfxShader *c = e ? sh[e - ids] : NULL;
         int st = c ? gfx_shader_stage(c) : -1;
-        int kind = st == GFX_STAGE_CS || (emu && (st == GFX_STAGE_MSC || st == GFX_STAGE_TSC));
-        if (PW.cs && c && kind && !skip_listed(CU.iid[i])) PW.cs[PW.ncs++] = c;
-        else cs_dropped++, prep_progress_step(1);
+        int kind = (st == GFX_STAGE_CS && !cs_none) || (emu && (st == GFX_STAGE_MSC || st == GFX_STAGE_TSC));
+        if (PW.cs && c && kind && !skip_listed(CU.iid[i]) && !vk_dlaa_net_idle(c)) PW.cs[PW.ncs++] = c;
+        else cs_dropped += !(c && st == GFX_STAGE_CS && cs_none), prep_progress_step(1);   // (not those left to play)
     }
     plat_mutex_unlock(&P.lock);
     free(ids), free(sh);
 
-    // the builders: every logical processor, at most PW_THREADS; the journal while they run
-    int work = queued || mk_queued || PW.ncs;
+    // the builders: every logical processor, at most PW_THREADS; the journal while they run. The mesh stage libraries
+    // queued for the release's records left to their first draw (mk_queue, mesh_libs_ahead) count as work: only these
+    // builders take them. A tight card's first start after an install has nothing else to build (seed_none: no graphics
+    // record; the release's mesh records are all left, libraries only; no compute pipeline queued), so the 668 libraries
+    // stayed queued and no builder ran: a 4 GB GTX 1650 SUPER (auditionsanz, 2.0.12-rc.5, a fresh install) had no fast
+    // link for any mesh draw all session, 65 first draws waited for libraries nobody built, and the field's and the
+    // Market's rocks, road and mountains were left out or white for 10 s after each arrival while their optimised
+    // pipelines built one by one at 230 ms each. His next start, with his own records, built all 668 in 1.6 s.
+    int work = queued || mk_queued || PW.ncs || MQ.head;
     if (have_dir) {
         snprintf(jp, sizeof jp, "%s/pipeline-prewarm-journal.bin", dir);
         plat_file_delete(jp);
@@ -7155,6 +8752,11 @@ void vk_pipeline_prewarm(void) {
     double t2 = now_ms();
     uint64_t fa0, fv0, fh0, fn0;   // the driver's creation feedback before the builders (vk_device.c vk_pipe_feedback)
     vk_pipe_feedback(&fa0, &fv0, &fh0, &fn0);
+    double cm0 = 0, cm1 = 0, cm_used, cm_limit;   // the process's commit and the card's part of it, around the builds
+    uint64_t vr0 = 0, vr1 = 0, vr_budget;
+    int vr_exact;
+    plat_commit_info(&cm0, &cm_used, &cm_limit);
+    vk_mem_vram(&vr0, &vr_budget, &vr_exact);
     PW.lib_run = 0, PW.lib_cap = cpus - cpus / 4 < 1 ? 1 : cpus - cpus / 4;
     PlatThread *t[PW_THREADS];
     int nt = 0, nb = SK.serial ? 1 : cpus;   // one builder where an entry step died on this GPU and driver (skip_init)
@@ -7189,15 +8791,19 @@ void vk_pipeline_prewarm(void) {
         plat_file_delete(jp);   // every build returned
     }
     rt_log("vk_pipeline: entry step: %zu graphics records (%s and the release's seed): %u built, %u failed, %u already "
-           "built, %u dropped (shader neither cached nor stored), %u skipped (shader-prepare-skip.txt); %zu mesh and "
+           "built, %u dropped (shader neither cached nor stored; %u of this PC's own), %u skipped (shader-prepare-skip.txt); %zu mesh and "
            "geometry records: %u queued (%u built, %u failed), %u already built, %u dropped, %u skipped; %zu compute "
-           "shaders dispatched before: %zu built here (%u not loadable); shaders %.0f ms, pipelines %.0f ms on %d "
-           "threads, total %.0f ms", n, K.path, K.built, K.failed, known, dropped, skipped, mn, mk_queued, PW.mesh_built,
-           PW.mesh_failed, mk_known, mk_dropped, mk_skipped, cn, PW.ncs, cs_dropped, t1 - t0, now_ms() - t2, nt,
+           "shaders dispatched before: %zu built here (%u not loadable%s); shaders %.0f ms, pipelines %.0f ms on %d "
+           "threads, total %.0f ms", n, K.path, K.built, K.failed, known, dropped, own_dropped, skipped, mn, mk_queued, PW.mesh_built,
+           PW.mesh_failed, mk_known, mk_dropped, mk_skipped, cn, PW.ncs, cs_dropped,
+           cs_none ? "; the game's own left to their first dispatch on this card, the mesh emulation's kernels built" : "",
+           t1 - t0, now_ms() - t2, nt,
            now_ms() - t0);
     if (!pw_no_lb && (n > own || mk_left_n || seed_none)) {   // which of the release's records were built, and why (keys_seed)
         const char *e = cfg_value("REKARINA_SEED_PREBUILD");
         const char *why = !strcmp(e, "used") || !strcmp(e, "all") || !strcmp(e, "none") ? "set"
+                          : seed_amd_ram && !seed_none ? "AMD's own driver keeps built pipelines in RAM, RAM under 24 GiB"
+                          : seed_place ? "set"
                           : !seed_by_use && !P.gpl ? "no stand-in for a building pipeline on this driver"
                           : seed_none && seed_room_gib > 0 ? "the card's room for the game under 5 GiB"
                           : seed_none ? "the card's video memory under 5 GiB"
@@ -7207,8 +8813,9 @@ void vk_pipeline_prewarm(void) {
         if (seed_room_gib > 0) snprintf(rm, sizeof rm, " with %.1f GiB of it for the game at the start", seed_room_gib);
         rt_log("vk_pipeline: entry step: the release's seed %s (REKARINA_SEED_PREBUILD=%s: %s; the card %.1f GiB%s, RAM "
                "%.1f GiB): %u graphics and %u mesh and geometry records %s left to their first draw",
-               seed_none ? "by use, the PC's own graphics records too" : seed_by_use ? "by use" : "whole", e, why,
-               seed_card_gib, rm, seed_ram_gib, seed_left, mk_left_n, seed_none ? "" : "this PC has not drawn");
+               seed_none ? "by use, the PC's own graphics records too" : seed_place ? "by place, the PC's own graphics records too"
+               : seed_by_use ? "by use" : "whole", e, why, seed_card_gib, rm, seed_ram_gib, seed_left, mk_left_n,
+               seed_none ? "" : seed_place ? "fewer than four places name" : "this PC has not drawn");
     }
     if (HL.n)
         rt_log("vk_pipeline: entry step: %u pipelines of draws over a depth prepass built ahead though the seed mode leaves "
@@ -7225,6 +8832,18 @@ void vk_pipeline_prewarm(void) {
             rt_log("vk_pipeline: entry step: the driver found %llu of %llu builds in the pipeline cache (creation feedback, %llu "
                    "answered; its build time %.0f ms in all)", (unsigned long long)(fh - fh0), (unsigned long long)(fa - fa0),
                    (unsigned long long)(fv - fv0), (fn - fn0) / 1e6);
+        // What the driver keeps of the PC's memory for each: the growth of the process's commit over the builds, without the
+        // card's (a card with memory of its own has it in the commit too). The shaders' code was read before them
+        // (gfx_shader_prewarm). A few hundred builds at least: other threads' memory is in the difference as well.
+        plat_commit_info(&cm1, &cm_used, &cm_limit);
+        vk_mem_vram(&vr1, &vr_budget, &vr_exact);
+        const double grew = cm1 - cm0 - (vr1 > vr0 ? (double)(vr1 - vr0) / 1048576.0 : 0.0);
+        if (fa - fa0 >= 300) {
+            const double kib = grew > 0 ? grew * 1024.0 / (double)(fa - fa0) : 0;
+            __atomic_store_n(&pipe_kib, (uint32_t)kib, __ATOMIC_RELAXED);
+            rt_log("vk_pipeline: entry step: %.0f KiB of the PC's memory for each pipeline built (the process's commit %.0f MiB "
+                   "before the builds, %.0f after, %.0f of the difference the card's)", kib, cm0, cm1, cm1 - cm0 - grew);
+        }
     }
 #ifdef GAME_NS2
     if (MG.libs_ahead)
@@ -7246,18 +8865,30 @@ void vk_pipeline_prewarm(void) {
     if (nlib) {
         double tl = now_ms();
         lb_entry = 1;
+        lb_entry_budget_ms = 0;
+        if (!pw_no_lb && !pw_libs_only && !warm_libraries) {   // the game's own start: play goes on with the rest
+            const char *ls = cfg_get("REKARINA_ENTRY_LIBRARY_S");
+            double s = ls && *ls ? atof(ls) : 60.0;
+            lb_entry_budget_ms = s > 0 ? s * 1000.0 : 0;
+        }
         lb_warm_prepared(dir, lib_pr, lib_fs);
-        lb_entry = 0;
-        if (!pw_libs_only)
+        lb_entry = 0, lb_entry_budget_ms = 0;
+        if (!pw_libs_only && !LR.e)   // (a step stopped for play said its own count)
             rt_log("vk_pipeline: entry step: %zu prepared variants handed to the driver in %.0f ms", nlib, now_ms() - tl);
     }
+    if (pw_no_lb) places_warm(dir);   // a preparation (the launcher's background build, the setup's): no game runs after it
     double tj = now_ms();
     tex_prepare_entry_join();   // play reads the texture cache: every texture the step walks is there before it
     if (now_ms() - tj > 100) rt_log("vk_pipeline: entry step: waited %.0f ms for the textures", now_ms() - tj);
     prep_progress_end();
     if (!pw_no_lb && !pw_libs_only) entry_release();
     vk_mem_footprint_log("after the entry step");
+    pipe_warm();
     if (!pw_no_lb) lb_start(pr_hist, fs_hist);
+    if (LR.e && !(LR.th = plat_thread_new(lb_rest_main, NULL, "lib rest main"))) {
+        free(LR.e), free(LR.ord), LR.e = NULL, LR.ord = NULL;
+        wd_close();
+    }
 }
 
 // ---- dynamic state
@@ -7294,6 +8925,7 @@ enum { DY_CULL, DY_FF, DY_TOPO, DY_DT, DY_DW, DY_DOP, DY_ST, DY_SOPF, DY_SOPB, D
 // A pipeline with this state static was bound (vk_exec_draw.c mesh_emulate): the next draw sets every dynamic state.
 void vk_pipeline_dynamic_forget(void) { DS.have = 0; }
 
+_Thread_local int vk_pipeline_sun_bias;    // vk_exec_draw.c sun_slope: the draw's depth bias is on, the game's or not
 _Thread_local int vk_pipeline_emu_relax;   // vk_exec_draw.c mesh_emulate: an emulated draw's EQUAL depth test, relaxed
 // vk_exec_draw.c prepare_stages: the bound pipeline has its topology and primitive restart static (an emulated mesh
 // draw's): neither is set, a set one being invalid with it bound (VUID-vkCmdDrawIndexedIndirect-None-08608)
@@ -7352,7 +8984,7 @@ void vk_pipeline_set_dynamic(VkCommandBuffer cb, const VkPipeState *s) {
     }
     // NVN_POLYGON_OFFSET_ENABLE_* bit of the polygon mode in use: point 1, line 2, fill 4
     unsigned mode = pl->mode <= NVN_POLYGON_MODE_FILL ? pl->mode : NVN_POLYGON_MODE_FILL;
-    VkBool32 dbe = (pl->offset_en >> mode & 1) != 0 || vk_pipeline_emu_relax, rd = s->raster_discard != 0, pr = s->prim_restart != 0;
+    VkBool32 dbe = (pl->offset_en >> mode & 1) != 0 || vk_pipeline_emu_relax || vk_pipeline_sun_bias, rd = s->raster_discard != 0, pr = s->prim_restart != 0;
     if (DY_NEW(DY_DBE, dbe, dbe)) vkCmdSetDepthBiasEnable(cb, dbe);
     if (DY_NEW(DY_RD, rd, rd)) vkCmdSetRasterizerDiscardEnable(cb, rd);
     if (!vk_pipeline_topo_static && DY_NEW(DY_PR, pr, pr)) vkCmdSetPrimitiveRestartEnable(cb, pr);
@@ -7456,7 +9088,7 @@ void vk_pipeline_cache_drop(void) {
 }
 
 void vk_pipeline_save(void) {
-    if (P.ready) keys_flush(), mk_flush();
+    if (P.ready) keys_flush(), mk_flush(), places_flush(), cu_flush();
     vk_pbin_flush();   // vk_pipe_binary.c: this run's compiled pipelines to its file
     {   // the driver's creation feedback so far (vk_device.c vk_pipe_feedback), where it changed: at most 8 lines
         static uint64_t said_asked;
@@ -7614,8 +9246,9 @@ static void autosave_once(void) {
     static uint64_t last_n, last_ms, last_keys;
     if (!P.ready) return;
     uint64_t now = plat_now_ms();
-    if ((*(volatile uint32_t *)&K.pend_n || *(volatile uint32_t *)&HL.pend_n || mk_pending()) && now - last_keys >= 2000)
-        last_keys = now, keys_flush(), mk_flush();
+    if ((*(volatile uint32_t *)&K.pend_n || *(volatile uint32_t *)&HL.pend_n || mk_pending() ||
+         *(volatile uint32_t *)&PS.pend_n || cu_pending()) && now - last_keys >= 2000)
+        last_keys = now, keys_flush(), mk_flush(), places_flush(), cu_flush();
     gfx_shader_record_flush(0);
     if (now - last_ms < 20000) return;
     VkPipeStats s;
@@ -7644,6 +9277,7 @@ void vk_pipeline_autosave(void) {
 }
 
 void vk_pipeline_draw_wait_report(void) {
+    places_report();
     if (DW.waits)
         rt_log("vk_pipeline: at exit: scene draws that waited for their pipeline being built: %llu, %llu of them drawn in "
                "their frame, %.1f ms in all", (unsigned long long)DW.waits, (unsigned long long)DW.drawn, DW.spent_ns / 1e6);
@@ -7652,6 +9286,7 @@ void vk_pipeline_draw_wait_report(void) {
 void vk_pipeline_shutdown(void) {
     if (!P.ready) return;
     lb_stop();
+    places_stop();     // its builds hold Pipe entries freed below
     workers_drain();   // jobs point at layouts and Pipe entries freed below
 #ifdef GAME_NS2
     mesh_drain();      // so do mesh jobs

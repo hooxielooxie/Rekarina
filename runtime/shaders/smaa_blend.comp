@@ -1,0 +1,58 @@
+// SMAA, pass 3 of 3 (runtime/vk_fsr.c vk_fsr_smaa): the picture blended with its neighbours by pass 2's weights, by
+// the SMAA reference's SMAANeighborhoodBlendingVS and PS (runtime/shaders/smaa.glsl, MIT, unchanged; see
+// smaa_weight.comp), into an R32UI image of RGB9E5 words, which the caller copies back over the input as fxaa.comp's.
+// The blend happens on the stored square roots of the light, as SMAA does on a gamma-encoded picture.
+// pc.more.x, REKARINA_SMAA_DEBUG (a development aid): 1 writes the edges instead (red left, green top), 2 the weights.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D src;
+layout(set = 0, binding = 1, r32ui) uniform writeonly uimage2D dst;
+layout(set = 0, binding = 2) uniform sampler2D weights;
+layout(set = 0, binding = 3) uniform sampler2D edges;
+
+layout(push_constant) uniform Params {
+    vec4 metrics;   // 1 / width, 1 / height, width, height
+    vec4 more;      // x: the debug view
+} pc;
+
+#define SMAA_RT_METRICS pc.metrics
+#define SMAA_GLSL_4 1
+#define SMAA_PRESET_HIGH 1
+#define discard
+#include "smaa.glsl"
+
+// The shared-exponent packing of EXT_texture_shared_exponent (N = 9 mantissa bits, bias 15), as in fxaa.comp
+uint pack_rgb9e5(vec3 c) {
+    c = clamp(c, vec3(0.0), vec3(65408.0));
+    float m = max(c.r, max(c.g, c.b));
+    int e = max(-16, int(floor(log2(max(m, 1.0e-30))))) + 16;
+    float denom = exp2(float(e - 24));
+    if (floor(m / denom + 0.5) >= 512.0) {
+        denom *= 2.0;
+        e += 1;
+    }
+    uvec3 q = uvec3(min(floor(c / denom + 0.5), vec3(511.0)));
+    return q.r | (q.g << 9) | (q.b << 18) | (uint(e) << 27);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.metrics.z) || p.y >= int(pc.metrics.w)) return;
+    vec2 uv = (vec2(p) + 0.5) * pc.metrics.xy;
+    vec3 c;
+    int view = int(pc.more.x);
+    if (view == 1) {
+        c = vec3(texelFetch(edges, p, 0).rg, 0.0);
+    } else if (view == 2) {
+        vec4 w = texelFetch(weights, p, 0);
+        c = vec3(w.r + w.g, w.b + w.a, 0.0);
+    } else {
+        vec4 offset;
+        SMAANeighborhoodBlendingVS(uv, offset);
+        c = SMAANeighborhoodBlendingPS(uv, offset, src, weights).rgb;
+    }
+    imageStore(dst, p, uvec4(pack_rgb9e5(c), 0u, 0u, 0u));
+}

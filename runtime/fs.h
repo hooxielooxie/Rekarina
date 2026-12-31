@@ -47,6 +47,9 @@ uint64_t romfs_file_count(void);                           // files in the index
 const char *romfs_entry(uint64_t i, uint64_t *offset, uint64_t *size);   // path, image offset and size of index row i
 const char *romfs_image_path(void);                        // the romfs.bin path fs_init opened
 uint8_t *romfs_entry_read(uint64_t i, uint64_t *size);     // the whole of index row i, malloc'd (host walks of the index)
+// 1 once fs_init is done. A host thread that reads files of its own waits for it: a file is readable from the moment the
+// index is there, but an overlay that comes in its place a moment later would change it under the reader.
+int romfs_up(void);
 // The whole of RomFS file rel as the game reads it (an overlay first), malloc'd; NULL, logged with keeps, when missing.
 void *romfs_read_whole(const char *rel, size_t *n, const char *keeps);
 int romfs_read_part(const char *rel, uint64_t at, void *buf, uint64_t n, uint64_t *total);   // a piece of it; 1 when all came
@@ -107,3 +110,13 @@ int fs_save_busy(void);                                    // a save is being wr
 const char *fs_save_root(void);                            // <profile>/save/<uid>; empty before the first mount
 void fs_save_flush(void);                                  // wait for a save Commit still running in the background;
                                                            // every exit path calls it before the process ends
+int fs_save_write_refused(void);                           // refused writes or Commits since the saves were last
+                                                           // kept; 0: they are kept
+
+// ---- save_folder.c: the save folder shared with other devices (rekarina.ini save_folder), called by fs_host.c
+void save_folder_open(const char *dir, const char *profile);
+int save_folder_start(const char *root, const char *stage);
+void save_folder_taken(void);
+void save_folder_put(const char *root);
+void save_folder_run(void);
+void save_folder_flush(void);

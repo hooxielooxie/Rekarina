@@ -292,6 +292,9 @@ static void free_images_how(const VkCtx *c, int defer) {
     G.ow = G.oh = 0, G.bytes = 0;
 }
 static void free_images(const VkCtx *c) { free_images_how(c, 0); }
+void vk_fsr3own_images_drop(void) {   // vk_dlaa.c up_drop: another upscaler runs; the pipelines stay
+    if (G.im[0].img) free_images_how(vk_ctx(), 1);
+}
 
 static int make_images(const VkCtx *c, uint32_t ow, uint32_t oh) {
     static int every = -1;   // REKARINA_FSR3_REMAKE_EVERY=<n> (tests): the images made anew on every n-th frame at the

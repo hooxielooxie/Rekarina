@@ -20,6 +20,7 @@ int vk_fsr3own_upscale(VkCommandBuffer cb, VkImageView color, VkImageView depth,
                        float dt_ms, float fov_y, int sharpness);
 uint64_t vk_fsr3own_bytes(void);   // the video memory its own images hold now
 void vk_fsr3own_release(void);     // before the device goes away
+void vk_fsr3own_images_drop(void); // the images alone, through the deferral
 
 #ifdef __cplusplus
 }

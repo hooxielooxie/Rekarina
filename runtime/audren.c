@@ -13,6 +13,10 @@
 #include "audren.h"
 #include "host.h"
 #include "ipc.h"
+#include "pad_speaker.h"
+void kern_self_name(char *name, int n);   // kernel.c
+int kern_self_prio(void);
+__attribute__((weak)) int oot_map_loading(void) { return -1; }   // oot_warp.c: 1 a map loads, 0 not
 #include "platform/platform.h"
 
 static volatile int32_t g_live;
@@ -82,6 +86,7 @@ static void voice_reset(ServerVoice *v) {
     v->offset = 0;
     v->fraction = 0;
     v->played = 0;
+    v->dry_at = 0;
     v->consumed = 0;
     v->loops_done = 0;
     memset(&v->adpcm, 0, sizeof v->adpcm);
@@ -104,6 +109,14 @@ static void update_voice(AudioRenderer *r, const AudrenVoiceIn *in) {
     for (unsigned i = 0; i < 4; i++) {   // a new buffer waits until a render frame finds the voice playing
         const AudrenWaveBuffer *w = &in->wave_buffers[i];
         if (!w->sent) {
+            if (v->dry_at) {   // the stream ran dry before the game queued this one: a gap the player hears
+                uint64_t gap = r->elapsed_frames + 1 - v->dry_at;
+                if (gap < 100) {   // (later than half a second it is a voice used again, not a stream that ran late)
+                    r->voice_gaps++;
+                    if (gap > r->voice_gap_max) r->voice_gap_max = (uint32_t)gap;
+                }
+                v->dry_at = 0;
+            }
             v->buffers[i] = *w;
             v->pending[i] = 1;
         }
@@ -166,6 +179,7 @@ static void voices_prepare(AudioRenderer *r) {
             }
             v->offset = 0;
             v->played = 0;
+            v->dry_at = 0;
             v->fraction = 0;
             v->loops_done = 0;
             v->state = SV_STOPPED;
@@ -196,6 +210,22 @@ static void request_update(AudioRenderer *r, const uint8_t *input, uint64_t in_s
     need(h.total <= in_size, "update total size");
     Reader in = {input + sizeof h, input + h.total};
     plat_mutex_lock(&r->lock);
+    {   // the game's cadence (health_tick); the first 16 late updates say which thread came late and when, for the
+        // core diagnostics (REKARINA_CORE_DIAG) of the same moment
+        uint64_t now = kern_now_ns();
+        if (r->upd_last_ns && r->state == 0) {
+            uint64_t gap = now - r->upd_last_ns;
+            if (gap > r->upd_gap_max_ns) r->upd_gap_max_ns = gap;
+            if (gap > 20000000ull && r->upd_gaps_20++ < 16 && r->upd_logged++ < 16) {
+                char nm[48];
+                kern_self_name(nm, sizeof nm);
+                rt_log("audio: the game's audio update came %.1f ms after the one before (thread \"%s\" p%d, %.3f s, map "
+                       "loading %d, render frame %llu)", gap / 1e6, nm, kern_self_prio(), now / 1e9, oot_map_loading(),
+                       (unsigned long long)r->elapsed_frames);
+            }
+        }
+        r->upd_last_ns = now;
+    }
     r->revision = h.revision;
     const int vc = r->param.voice_count, ec = r->param.effect_count, sc = r->param.sink_count,
               mc = r->param.submix_count + 1;
@@ -345,6 +375,39 @@ static void advance_voice(AudioRenderer *r, ServerVoice *v) {
         }
         skip_empty(r, v);
     }
+    // Out of buffers with samples still to play and no end of stream reached: the stream ran dry (the game's next buffer
+    // came late); update_voice counts it when that buffer comes.
+    if (samples && !v->valid[v->index] && v->played && !v->dry_at) v->dry_at = r->elapsed_frames + 1;
+}
+
+// Once a minute of rendered sound (render thread, lock held): one log line when the sound had a gap or the game or this
+// thread ran late in that minute, and the first minute's always, as the baseline. Underruns: device requests the ring
+// could not fill (heard as a crackle); late ticks: render ticks more than one and a half device periods (15 ms at
+// least) after the one before while the device paced them, past which the ring has less than the target left; gaps: the game's RequestUpdate calls more than 20 ms apart (its audio thread waited: streamed voices run
+// out of samples). The pad's numbers are the controller speaker's stream (pad_speaker.c).
+static void health_tick(AudioRenderer *r) {
+    uint64_t per_min = (uint64_t)r->param.sample_rate * 60 / (r->param.sample_count ? r->param.sample_count : 240);
+    if (r->elapsed_frames < r->health_at_frame + per_min) return;
+    r->health_at_frame = r->elapsed_frames;
+    static uint64_t was_u, was_m, was_s;
+    static unsigned was_pu, was_pt;
+    uint64_t u, mi, sk;
+    unsigned pu, pt;
+    audio_mixer_health(r, &u, &mi, &sk);
+    pad_speaker_health(&pu, &pt);
+    int bad = u != was_u || sk != was_s || pu != was_pu || pt != was_pt || r->tick_late || r->upd_gaps_20 || r->voice_gaps;
+    if (bad || !r->health_logged++)
+        rt_log("audio: last minute: %llu underruns (%.1f ms missing), %.1f ms skipped; render ticks late %llu "
+               "(longest gap %.1f ms, longest lock wait %.2f ms); game updates over 20 ms apart %llu (longest %.1f ms); "
+               "streams that ran dry %u (longest %.1f ms); controller speaker %u dry, %u cut back",
+               (unsigned long long)(u - was_u), (mi - was_m) * 1000.0 / r->param.sample_rate,
+               (sk - was_s) * 1000.0 / r->param.sample_rate, (unsigned long long)r->tick_late, r->tick_gap_max_ns / 1e6,
+               r->tick_lock_max_ns / 1e6, (unsigned long long)r->upd_gaps_20, r->upd_gap_max_ns / 1e6, r->voice_gaps,
+               r->voice_gap_max * 1000.0 * r->param.sample_count / r->param.sample_rate, pu - was_pu, pt - was_pt);
+    was_u = u, was_m = mi, was_s = sk, was_pu = pu, was_pt = pt;
+    r->tick_late = r->tick_gap_max_ns = r->tick_lock_max_ns = 0;
+    r->upd_gaps_20 = r->upd_gap_max_ns = 0;
+    r->voice_gaps = r->voice_gap_max = 0;
 }
 
 static void render_thread(void *p) {
@@ -383,8 +446,17 @@ static void render_thread(void *p) {
             else if (now - next > 100000000ull) next = now;   // fell far behind (debugger, sleep): resynchronise
             next += frame_ns;
         }
-        last = kern_now_ns();
+        uint64_t t0 = kern_now_ns();
+        int paced = pace == 0 && last;
+        uint64_t gap = paced ? t0 - last : 0;
+        last = t0;
         plat_mutex_lock(&r->lock);
+        uint64_t waited = kern_now_ns() - t0;
+        if (waited > r->tick_lock_max_ns) r->tick_lock_max_ns = waited;
+        if (gap > r->tick_gap_max_ns) r->tick_gap_max_ns = gap;
+        uint64_t pns = audio_mixer_period_ns(r), late = pns * 3 / 2 > 15000000ull ? pns * 3 / 2 : 15000000ull;
+        if (gap > late) r->tick_late++;
+        if (r->state == 0) health_tick(r);
         if (r->state == 0) {
             voices_prepare(r);
             audio_mixer_render(r, frame);

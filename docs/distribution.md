@@ -223,6 +223,17 @@ reads it. A file only in the repository is never read, and one inside the zip's 
   and installs none (`installer/update.py` under_recomplauncher), the game's notice asks nothing
   (`runtime/update_note.c`), and the launcher's own files and the setup's timings go to `RECOMPLAUNCHER_DATA`.
 
+Its page of the game shows the README of `main` through a small Markdown reader of its own, some hours behind GitHub (five on 2026-12-22). What
+that reader does decides how the README is written, so that it looks right in both places:
+
+- A linked picture must be Markdown, `[![text](docs/media/x.svg)](https://...)`. The link around an HTML `<img>` is
+  dropped, and so is the picture's `width`: a button is an SVG file with a size of its own (`design/promo/kit.py buttons`,
+  264 pixels, three in a row). Several of them stand on one line of the file.
+- Tables are Markdown tables. An HTML table falls apart into a column.
+- A link to a place in the page (`#install`) is shown as plain text: write the whole address on GitHub.
+- `&nbsp;` appears as those six letters, and `*` inside `**` leaves the stars standing.
+- Badges (shields.io, anything with "badge" in its address) are left out, and a picture at the very top is shown small.
+
 ## Source repository
 
 The sources' home is GitHub, `https://github.com/hooxielooxie/Rekarina` (public since 2026-12-16): the public history

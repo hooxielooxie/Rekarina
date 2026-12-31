@@ -9,6 +9,10 @@
 //   the Controls tab's Disable camera centering): no host half, switched with the row;
 // - damage: the hero takes no, half, twice or four times the game's damage (REKARINA_DAMAGE_TAKEN, the Game tab's Damage
 //   taken);
+// - dofoff: the depth of field is left out (REKARINA_DEPTH_OF_FIELD=0, the Screen tab's Depth of field): no host half,
+//   switched with the row;
+// - treereach: the distances of trees and bushes times a factor (REKARINA_TREE_DISTANCE, 0.6 to 1.5): no host half, the
+//   factor is a word of the patch page and the set is on while it is not 1;
 // - cinematic: story cutscenes skipped through the game's own skip (REKARINA_SKIP_CINEMATICS, the Game tab's Skip
 //   cutscenes);
 // - notekeys: while the instrument waits for notes, the keys of REKARINA_NOTE_KEYS play them and those of
@@ -238,6 +242,52 @@ static void damage_taken(Cpu *c) {
 #define CINE_GRACE_NS 750000000ll   // an event plays this long before it is skipped: the fade into it ends first
 int oot_note_wait(int *kind);   // below, set notekeys
 
+// Story events that move or change a thing of the world: a box pushed into place, a painting emptied, a door, a lift,
+// a rock, a barrier, a prize appearing. The game sets that state inside the event, and its own skip (bit 2) passes over
+// it: the game marks the events it lets be skipped itself (EventTriggerSkipAcceptStart, 9 of 440) and these are none
+// of them. Skipped, the boxes and the ghost of the temple in the woods never reached their places and its puzzle
+// could not be solved (joric, 2.0.12-rc.16). Every Dm_ event whose flow (Event/EventFlow/*.bfevfl) names an Obj_ actor
+// and that the game does not let be skipped: 102 of 440, as FNV-1a hashes of their names, sorted. The others, talk
+// and story, are skipped as before.
+static const uint64_t cine_keep[] = {
+    0x000fcdec7e63e4b9ull, 0x000fd0ec7e63e9d2ull, 0x0019dfec7e6c57d4ull, 0x01c7f3d0d18ad79aull,
+    0x0a69363998d6c81aull, 0x0a820cd0d680a2f2ull, 0x0a8918d0d686d604ull, 0x0a8c99d0d689e70eull,
+    0x0f75a76de8647f2cull, 0x152c088b68295e66ull, 0x15e02a1449e70ae4ull, 0x16bcbd18915f6da1ull,
+    0x19a2c809d0812be1ull, 0x19b3c609d08f9baeull, 0x1c7308ad66c7cdf8ull, 0x1cd0ec372137648bull,
+    0x1e46286cbba30bc7ull, 0x1ec327e66129792eull, 0x1f24499069328d1full, 0x2012249d2166eff8ull,
+    0x2029ae9d217ab957ull, 0x28c440da6b0da4a8ull, 0x2909c99d26915752ull, 0x290d4f9d269470dbull,
+    0x290d529d269475f4ull, 0x291e4d9d26a2e0a8ull, 0x291e4f9d26a2e40eull, 0x291e529d26a2e927ull,
+    0x2921539d26a520b1ull, 0x2921569d26a525caull, 0x2924d69d26a83521ull, 0x2924d99d26a83a3aull,
+    0x2928409d26ab1f16ull, 0x2928429d26ab227cull, 0x2928449d26ab25e2ull, 0x292bc29d26ae31d3ull,
+    0x292bc59d26ae36ecull, 0x292f4b9d26b15075ull, 0x2932519d26b3907eull, 0x2932569d26b398fdull,
+    0x2935d79d26b6aa07ull, 0x2e5dfd2524f0691aull, 0x2e64692524f58c4cull, 0x2e67ef2524f8a5d5ull,
+    0x2f3dbd2953660a60ull, 0x2f47cf29536e7d7bull, 0x368392b314268858ull, 0x3d900ce086b6fe2eull,
+    0x3ee8656c6ae778c0ull, 0x43041e409c8573caull, 0x4d3233a8a24e5f2full, 0x4df6c63bc5ec57e8ull,
+    0x5142c148d0ed7288ull, 0x5149cd48d0f3a59aull, 0x514d3648d0f68ddcull, 0x56077d8be394047bull,
+    0x60ba75d0624dc2fcull, 0x668a81fe1ff0a9d7ull, 0x6c69a45bf12ae6aeull, 0x780151c1abfa1784ull,
+    0x78083dc1ac001436ull, 0x780b43c1ac02543full, 0x7d7923e4e92b8013ull, 0x88121ef33c6d8524ull,
+    0x8815a4f33c709eadull, 0x8a18d7998c88d816ull, 0x94f9e53053a95ca6ull, 0x94f9ea3053a96525ull,
+    0x94f9f13053a9710aull, 0x94fd703053ac7eaeull, 0x9500f63053af9837ull, 0x96db3fec83184f9aull,
+    0x9e3c81670c448017ull, 0x9f76c2e5a09c0db9ull, 0x9f7a4be5a09f2c5bull, 0xa44cc942905149c4ull,
+    0xa453b54290574676ull, 0xa9dcf135b7d882aaull, 0xbb8419ec2be0ab28ull, 0xbb841aec2be0acdbull,
+    0xbb841cec2be0b041ull, 0xbb841dec2be0b1f4ull, 0xbb841eec2be0b3a7ull, 0xbb841fec2be0b55aull,
+    0xbb8420ec2be0b70dull, 0xbb8784ec2be396d0ull, 0xbb8787ec2be39be9ull, 0xbb8a8bec2be5d88cull,
+    0xbb8a8eec2be5dda5ull, 0xc8cf3855996e20dbull, 0xc940fc301fddbc01ull, 0xca5cbcfa01feee50ull,
+    0xca90b53b7c3ee0d7ull, 0xcf3031bee8966902ull, 0xd73f1b687be3a669ull, 0xe1abeb5543f458c7ull,
+    0xe63b47e439d9a86aull, 0xea163757ec8aae47ull, 0xf294d39a565d96c9ull, 0xf634f196b0fcb2adull,
+    0xfd257455077f98e5ull, 0xfdbcc11552b1b996ull,
+};
+static int cine_kept(uint64_t h) {
+    size_t lo = 0, hi = sizeof cine_keep / sizeof cine_keep[0];
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (cine_keep[mid] == h) return 1;
+        if (cine_keep[mid] < h) lo = mid + 1;
+        else hi = mid;
+    }
+    return 0;
+}
+
 // main+0x3b4bf5c, after the load of w8 and before tbnz w8, #2: the event's player in x23, its node's flags in w8. For a story cutscene seen for
 // CINE_GRACE_NS (the same player and name), with the hero there (none on the title, whose demos play), sets bit 2 of
 // w8: the game's own skip. Writes w8.
@@ -264,6 +314,12 @@ static void skip_cinematics(Cpu *c) {
     if (!oot_hero_actor() || !strcmp(prep_map_now(), "-")) return;
     uint64_t h = 0xcbf29ce484222325ull;
     for (const char *s = name; *s; s++) h = (h ^ (uint8_t)*s) * 0x100000001b3ull;
+    if (cine_kept(h)) {
+        static uint64_t kept_said;
+        if (__atomic_exchange_n(&kept_said, h, __ATOMIC_RELAXED) != h)
+            rt_log("options: cutscene %s plays: it moves things of the world", name);
+        return;
+    }
     int64_t now = (int64_t)plat_now_ns();
     int skip = 0, say = 0;
     plat_mutex_lock(&lock);
@@ -374,7 +430,7 @@ static void note_wait(Cpu *c) {
     }
     if (!(c->x[8] & 2)) return;
     uint32_t kind = rd32(c->x[0] + 0x20);
-    if (kind != 1 && kind != 2 && kind != 3 && kind != 7 && kind != 10 && kind != 11) return;
+    if (kind != 1 && kind != 2 && kind != 3 && kind != 7 && kind != 9 && kind != 10 && kind != 11) return;
     static int said;
     if (!said) said = 1, rt_log("options: the instrument waits for notes (kind %u): the note keys play them while it does", kind);
     __atomic_store_n(&note_kind_now, kind, __ATOMIC_RELAXED);
@@ -430,6 +486,26 @@ void oot_options_live(void) {
         __atomic_store_n(&damage_pct, dmg, __ATOMIC_RELAXED);   // before the switch: a site that sees it on reads it
         rt_patch_switch(damage_set, dmg != 100);
         rt_log("options: the hero takes %d%% of the game's damage (set damage %s)", (int)dmg, dmg != 100 ? "on" : "off");
+    }
+    static int dof_set = -2, dof_shown = 1;
+    if (dof_set == -2) dof_set = rt_patch_set("dofoff");
+    int dof = cfg_bool("REKARINA_DEPTH_OF_FIELD");
+    if (dof != dof_shown && dof_set >= 0) {
+        dof_shown = dof;
+        rt_patch_switch(dof_set, !dof);
+        rt_log("options: the depth of field %s (set dofoff %s)", dof ? "the game's" : "left out", dof ? "off" : "on");
+    }
+    static int tree_set = -2;
+    static float tree_shown = 1.0f;
+    if (tree_set == -2) tree_set = rt_patch_set("treereach");
+    const char *tree_e = cfg_get("REKARINA_TREE_DISTANCE");
+    float tree = tree_e && *tree_e ? (float)atof(tree_e) : 1.0f;
+    if (!(tree >= 0.5f && tree <= 1.5f)) tree = 1.0f;
+    if (tree != tree_shown && tree_set >= 0 && rt_patch_page()) {
+        tree_shown = tree;
+        if (tree != 1.0f) memcpy((uint8_t *)rt_patch_page() + 512, &tree, 4);   // before the switch: a site that sees it on reads the word
+        rt_patch_switch(tree_set, tree != 1.0f);
+        rt_log("options: trees and bushes %gx as far (set treereach %s)", (double)tree, tree != 1.0f ? "on" : "off");
     }
     static float text_shown = 1.0f, cam_shown = 1.0f, size_shown = 1.0f;
     if (text_set == -2)

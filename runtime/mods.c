@@ -25,6 +25,7 @@
 #include "cfg.h"
 #include "host.h"
 #include "mods.h"
+#include "nvn_api.h"
 #include "platform/platform.h"
 
 #define TITLE MODS_TITLE
@@ -129,6 +130,8 @@ static const char *problem_name(ModProblem p) {
     case MOD_EXEFS_LATER: return "ExeFS patches wait for a rebuild of the game code; the whole mod stays off";
     case MOD_EXEFS_UNSUPPORTED: return "an ExeFS patch file cannot be applied; its ExeFS patches are left out, its "
                                        "other files are used";
+    case MOD_CODELESS_CRASHED: return "the game stopped while it ran without its ExeFS patch, which cannot be applied; the "
+                                      "whole mod stays off (mods_codeless = 1 loads its other files again)";
     case MOD_EXEFS_OTHER: return "its ExeFS patches are for another game version";
     case MOD_BAD_NAME: return "its folder name holds '|', which the order list uses; rename the folder";
     default: return "ok";
@@ -301,6 +304,48 @@ static int exefs_check(ModInfo *m, const char *path) {
     return w.unsupported || at.unsupported;
 }
 
+// mods-codeless.txt beside the exe: "<version>\t<folder name>" for each mod that was on without its code patch
+// (MOD_EXEFS_UNSUPPORTED) when the game stopped in its first minutes. Most such mods run on their files alone, a
+// translation for one; a randomizer's files need its code, and the game read an address out of nothing at every start
+// until the player found the mod (2.0.11, 2026-12-27). So the crash names the mod, and the starts after it leave it out
+// whole, until another version of the port, which may know its patch. mods_codeless = 1: its files are used all the same.
+static int codeless_path(char *out, size_t cap) {
+    char exe[PLAT_PATH_MAX * 2];
+    char *cut = plat_exe_path(exe, sizeof exe) ? plat_last_sep(exe) : NULL;
+    if (!cut) return 0;
+    *cut = 0;
+    return snprintf(out, cap, "%s/mods-codeless.txt", exe) < (int)cap;
+}
+static int codeless_listed(const char *name) {
+    char path[PLAT_PATH_MAX * 2 + 32], ln[400], want[400];
+    const char *e = cfg_get("REKARINA_MODS_CODELESS");
+    if ((e && *e && strcmp(e, "0")) || !codeless_path(path, sizeof path)) return 0;
+    snprintf(want, sizeof want, "%s\t%s", rt_port_version, name);
+    FILE *f = fopen(path, "rb");
+    int found = 0;
+    while (f && !found && fgets(ln, sizeof ln, f)) ln[strcspn(ln, "\r\n")] = 0, found = !strcmp(ln, want);
+    if (f) fclose(f);
+    return found;
+}
+#define CODELESS_FRAMES 10000   // about three minutes at 60 fps: later than that the crash is hardly the mod's
+int mods_codeless_note(char *out, size_t cap) {
+    if (__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) > CODELESS_FRAMES) return 0;
+    const char *e = cfg_get("REKARINA_MODS_CODELESS");
+    if (e && *e && strcmp(e, "0")) return 0;   // the player's own choice
+    int n = 0;
+    char path[PLAT_PATH_MAX * 2 + 32];
+    FILE *f = codeless_path(path, sizeof path) ? fopen(path, "ab") : NULL;
+    for (int i = 0; i < nmods; i++) {
+        if (!start_enabled[i] || mods[i].problem != MOD_EXEFS_UNSUPPORTED || !(mods[i].kind & MOD_ROMFS)) continue;
+        if (!n++) snprintf(out, cap, "%s", mods[i].name);
+        if (f) fprintf(f, "%s\t%s\n", rt_port_version, mods[i].name);
+        rt_log("mods: %s was on without its ExeFS patch when the game stopped: the next start leaves the mod out "
+               "(mods-codeless.txt; mods_codeless = 1 loads its files all the same)", mods[i].name);
+    }
+    if (f) fclose(f);
+    return n > 0;
+}
+
 // One mod folder of the scan.
 static int scan_cb(const char *name, int kind, uint64_t size, void *ctx) {
     (void)size;
@@ -331,7 +376,8 @@ static int scan_cb(const char *name, int kind, uint64_t size, void *ctx) {
     // that way on 1.2.10 (which applied no ExeFS patch), and 2.0 turned it off whole (a player, 2026-11-29)
     m->problem = strchr(m->name, '|')                                ? MOD_BAD_NAME
                : m->kind & MOD_SUBSDK                                ? MOD_PLUGIN
-               : unsupported                                         ? MOD_EXEFS_UNSUPPORTED
+               : unsupported                                         ? (codeless_listed(m->name) ? MOD_CODELESS_CRASHED
+                                                                                                    : MOD_EXEFS_UNSUPPORTED)
                : m->pending                                          ? MOD_EXEFS_LATER
                : m->nsets || m->kind & (MOD_ROMFS | MOD_CHEATS)     ? MOD_OK
                : m->kind & MOD_EXEFS                                 ? MOD_EXEFS_OTHER

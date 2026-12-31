@@ -28,7 +28,12 @@
 // through a high-pass at 250 Hz and a look-ahead limiter (a peak over 0.89 turns the whole sound down for a moment,
 // the waveform itself is never bent), with the Speaker volume at twice the mixer's level for 100 %. The two clocks
 // (the PC's output paces the mixer, the pad's sound card pulls on its own) are kept together by reading the ring a hair
-// faster or slower, at most 0.4 %, around a 20 ms fill; a stall past 60 ms more is cut back at once.
+// faster or slower, at most 0.4 %, around a fill that covers both ends' blocks (pad_speaker_fill: goal); a stall past
+// 60 ms more is cut back at once.
+//
+// Two kinds can be turned off for the whole game (pad_speaker_muting): the alarm that repeats while the hearts run low
+// (REKARINA_LOW_HEALTH_ALARM=0) and the companion's calls (REKARINA_COMPANION_VOICE=0). Their voices are left out of the
+// game's mix and of the pad's alike, with or without a pad.
 //
 // REKARINA_PAD_SPEAKER (0|1, default 1), REKARINA_PAD_SPEAKER_VOLUME (0..200 %), REKARINA_PAD_SPEAKER_<ROUTE>
 // (off|pad|both), REKARINA_PAD_SPEAKER_GAIN (the preamp, 0..7, default 4, ini only), REKARINA_PAD_SPEAKER_TRACE=1
@@ -274,9 +279,11 @@ static void load_main(void *arg) {
     atomic_store_explicit(&table, t, memory_order_release);
 }
 
+static int mutes_any(void) { return !cfg_bool("REKARINA_LOW_HEALTH_ALARM") || !cfg_bool("REKARINA_COMPANION_VOICE"); }
+
 void pad_speaker_start(void) {
     if (atomic_exchange(&started, 1)) return;
-    if (!cfg_bool("REKARINA_PAD_SPEAKER")) {   // (off at the start: nothing read; turned on later, it reads then)
+    if (!cfg_bool("REKARINA_PAD_SPEAKER") && !mutes_any()) {   // (off at the start: nothing read; turned on later, it reads then)
         atomic_store(&started, 0);
         return;
     }
@@ -285,6 +292,7 @@ void pad_speaker_start(void) {
 
 // ---- the modes (cfg, read again when it changes) ----
 static atomic_int modes[R_COUNT + 1], volume_pct = 100, gain_set = 4, any_on;
+static atomic_int mute_health, mute_voice;   // kinds of sound turned off for the whole game
 static atomic_uint modes_version = ~0u;
 static void modes_read(void) {
     unsigned v = cfg_version();
@@ -300,6 +308,8 @@ static void modes_read(void) {
     atomic_store_explicit(&volume_pct, vol < 0 ? 0 : vol > 200 ? 200 : vol, memory_order_relaxed);
     atomic_store_explicit(&gain_set, g < 0 ? 0 : g > 7 ? 7 : g, memory_order_relaxed);
     atomic_store_explicit(&any_on, any, memory_order_relaxed);
+    atomic_store_explicit(&mute_health, !cfg_bool("REKARINA_LOW_HEALTH_ALARM"), memory_order_relaxed);
+    atomic_store_explicit(&mute_voice, !cfg_bool("REKARINA_COMPANION_VOICE"), memory_order_relaxed);
     atomic_store_explicit(&modes_version, v, memory_order_release);
 }
 
@@ -337,6 +347,18 @@ int pad_speaker_live(void) {
 }
 
 int pad_speaker_playing(void) { return atomic_load_explicit(&carrying, memory_order_acquire); }
+
+int pad_speaker_muting(void) {
+    modes_read();
+    if (!atomic_load_explicit(&mute_health, memory_order_relaxed) && !atomic_load_explicit(&mute_voice, memory_order_relaxed)) return 0;
+    if (!atomic_load(&started)) pad_speaker_start();   // turned off in the running game with the speaker's row off
+    return atomic_load_explicit(&table, memory_order_acquire) != NULL;
+}
+
+int pad_speaker_muted(int route) {
+    return route == R_HEALTH ? atomic_load_explicit(&mute_health, memory_order_relaxed)
+           : route == R_VOICE ? atomic_load_explicit(&mute_voice, memory_order_relaxed) : 0;
+}
 
 // ---- which sound a buffer starts (render thread) ----
 // 1 when [a, a+n) is guest memory the host may read without a fault of its own (memory.c mem_guest_readable)
@@ -414,7 +436,8 @@ int pad_speaker_route_of(uint64_t data, int near) {
     if (!back) return -1;
     known_channels(data, back, crc);
     int route = table_get(t, crc);
-    if (route && trace_on()) rt_log("pad speaker: a voice plays %08x: route %d", crc, route);
+    if (route && trace_on())
+        rt_log("pad speaker: a voice plays %08x: route %d%s", crc, route, pad_speaker_muted(route) ? " (turned off)" : "");
     return route;
 }
 
@@ -478,11 +501,39 @@ void pad_speaker_write(const float *mono, int frames, int rate, float gain) {
     atomic_store_explicit(&ring_w, w, memory_order_release);
 }
 
+void pad_speaker_health(unsigned *u, unsigned *t) {
+    *u = atomic_load_explicit(&underruns, memory_order_relaxed);
+    *t = atomic_load_explicit(&trims, memory_order_relaxed);
+}
+
 // ---- the pad's stream (its sound card thread) ----
+// The fill the reader keeps: the mixer writes in bursts of the PC output's period (the render ticks it pulls at once,
+// audio_mixer.c), the pad takes blocks of its own (a cable's sound card's request, 512 frames before each Bluetooth
+// report), each on its own clock, so the ring must hold one burst and one block at any phase of the two, and the
+// threads' lateness on top. A fixed 20 ms left about 4 ms for that with a 10 ms output and Bluetooth's 10.7 ms blocks,
+// and every hiccup longer than that ran it dry: the speaker crackled. The two sizes come from audio_mixer.c
+// (pad_speaker_writer_block) and from the reads themselves.
+enum { SLACK_MS = 10 };
+static atomic_uint writer_block = PAD_RATE / 100, reader_block;
+void pad_speaker_writer_block(int frames, int rate) {
+    if (frames > 0 && rate > 0) atomic_store_explicit(&writer_block, (unsigned)((uint64_t)frames * PAD_RATE / (unsigned)rate), memory_order_relaxed);
+}
 static double read_frac, fill_avg = -1;
 void pad_speaker_fill(float *out4, int frames) {
     if (!atomic_load_explicit(&carrying, memory_order_acquire)) return;
-    const uint32_t goal = PAD_RATE * 20 / 1000, w = atomic_load_explicit(&ring_w, memory_order_acquire);
+    if ((unsigned)frames > atomic_load_explicit(&reader_block, memory_order_relaxed))
+        atomic_store_explicit(&reader_block, (unsigned)frames, memory_order_relaxed);   // only this thread writes it
+    const uint32_t goal = atomic_load_explicit(&writer_block, memory_order_relaxed) +
+                          atomic_load_explicit(&reader_block, memory_order_relaxed) + PAD_RATE * SLACK_MS / 1000;
+    static uint32_t goal_said;
+    if (goal != goal_said) {
+        goal_said = goal;
+        rt_log("pad speaker: the stream keeps %.1f ms queued (the PC output's %.1f ms bursts, the pad's %.1f ms blocks, "
+               "%d ms for the threads' lateness)", goal * 1000.0 / PAD_RATE,
+               atomic_load_explicit(&writer_block, memory_order_relaxed) * 1000.0 / PAD_RATE,
+               atomic_load_explicit(&reader_block, memory_order_relaxed) * 1000.0 / PAD_RATE, SLACK_MS);
+    }
+    const uint32_t w = atomic_load_explicit(&ring_w, memory_order_acquire);
     uint32_t r = atomic_load_explicit(&ring_r, memory_order_relaxed), fill = w - r;
     if (!atomic_load_explicit(&primed, memory_order_relaxed)) {
         if (fill < goal) return;   // silence until the mixer is ahead by the target
@@ -519,10 +570,14 @@ void pad_speaker_fill(float *out4, int frames) {
 #include "pad_speaker.h"
 void pad_speaker_start(void) {}
 int pad_speaker_live(void) { return 0; }
+int pad_speaker_muting(void) { return 0; }
+int pad_speaker_muted(int route) { (void)route; return 0; }
 int pad_speaker_route_of(uint64_t data, int near) { (void)data, (void)near; return -1; }
 int pad_speaker_mode(int route) { (void)route; return PAD_SPK_OFF; }
 void pad_speaker_write(const float *mono, int frames, int rate, float gain) { (void)mono, (void)frames, (void)rate, (void)gain; }
 void pad_speaker_fill(float *out4, int frames) { (void)out4, (void)frames; }
+void pad_speaker_writer_block(int frames, int rate) { (void)frames, (void)rate; }
+void pad_speaker_health(unsigned *u, unsigned *t) { *u = *t = 0; }
 int pad_speaker_wanted(int *gain) { if (gain) *gain = 0; return 0; }
 void pad_speaker_carry(int on, const char *pad) { (void)on, (void)pad; }
 int pad_speaker_playing(void) { return 0; }

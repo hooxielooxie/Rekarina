@@ -55,6 +55,19 @@ typedef void (*GuestFn)(Cpu *);
 // so that they do not count as the Cpu escaping; the table also holds host functions, which keep GuestFn.
 typedef void (*GuestFnNA)(RT_CPU);
 
+// The slim lift (recomp-rs/src/slim.rs): a function with V registers keeps them in a Cpu of its own, c, and copies one
+// from or to the thread's Cpu, g, only where another function reads it. RT_POISON (gen.py --slim 2) writes a mark into
+// the copies nobody may read: a read of one shows as 0xdead...<register>.
+#define VCOPY(d, s, n) ((d)->v[n] = (s)->v[n])
+#define RT_POISON(c, m) do {                                                                       \
+        for (uint64_t m_ = (m); m_; m_ &= m_ - 1) {                                                \
+            int r_ = __builtin_ctzll(m_);                                                          \
+            uint64_t p_ = 0xdead000000000000ull | (unsigned)r_;                                    \
+            if (r_ < 31) (c)->x[r_] = p_;                                                          \
+            else if (r_ >= 32) (c)->v[r_ - 32] = (__uint128_t)p_ << 64 | p_;                       \
+        }                                                                                          \
+    } while (0)
+
 // ---- runtime services (runtime/*.c)
 void rt_dispatch(RT_CPU c);                 // call function at c->pc
 
@@ -70,6 +83,12 @@ typedef struct __attribute__((aligned(64))) {
 #define RT_LOCAL __attribute__((visibility("hidden")))
 extern RT_LOCAL RtDispatchTable rt_dispatch_table;
 extern RT_LOCAL int rt_dispatch_inline_on;   // 0: every call site goes through rt_dispatch (REKARINA_DISPATCH_INLINE=0)
+
+// The imports whose function the runtime takes over by name: what the loader found for each (loader.c), in the order of recomp/gen.py's
+// imports.h. The lifted code calls them from here, without the stub's slot and the table's lookup; pc is for the host
+// functions that find out by it who they are (hostfn.c hostfn_entry).
+typedef struct { uint64_t pc; GuestFnNA fn; } RtImport;
+extern RT_LOCAL RtImport rt_imports[];
 
 // An indirect CALL of the lifted code (BLR; recomp/gen.py emits it, tail jumps keep rt_dispatch): rt_dispatch's lookup
 // done at the call site, so that each site's indirect call has its own entry in the host's branch predictor instead
@@ -136,8 +155,8 @@ void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0);
 #define LD32(a) (*(const u32u *)(uintptr_t)(a))
 #define LD64(a) (*(const u64u *)(uintptr_t)(a))
 
-// ---- the soft write watch (runtime/memory.c, "soft write watch"). A store to guest memory marks the 4 KiB pages of
-// its first and last byte in a byte table at a fixed host address, one byte per guest page (RT_ADDRESS_LIMIT >> 12 =
+// ---- the soft write watch (runtime/memory.c, "soft write watch"). A store to guest memory marks the 4 KiB page of
+// its first byte in a byte table at a fixed host address, one byte per guest page (RT_ADDRESS_LIMIT >> 12 =
 // 128 MiB of address space, committed over guest memory only), so the index is the address shifted and the mark two
 // instructions with no register of its own. The mark follows the data: the compiler keeps a char store after a
 // may_alias store it cannot tell apart, and x86 keeps stores in order, so whoever takes a mark and then reads the page
@@ -152,7 +171,11 @@ void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0);
 #ifdef RK_NO_WMARK   // a test that runs these helpers on host memory, which no table covers (tests/excl_mt.py)
 #define RK_MARK(a, n) ((void)(a), (void)(n))
 #else
-#define RK_MARK(a, n) ((void)(RK_WMARK(a) = 1), (void)(RK_WMARK((uint64_t)(a) + (n) - 1) = 1))
+// The page of the first byte alone (the store's size is a constant: the second mark folds away up to a page). A store
+// that crosses into the next page writes there unmarked; the reader takes a marked page as marking the next one too
+// (memory.c sww_collect), at the cost of a page read again after a dirty one. The second mark of every store had been
+// four instructions of ~1.4 million store sites, about 7 % of the lifted code.
+#define RK_MARK(a, n) ((void)(RK_WMARK(a) = 1), (n) > 4096 ? (void)(RK_WMARK((uint64_t)(a) + (n) - 1) = 1) : (void)0)
 #endif
 #define RK_STM_(T, a, v, n) ({ uint64_t rk_wa_ = (uint64_t)(a); *(T *)(uintptr_t)rk_wa_ = (v); RK_MARK(rk_wa_, n); })
 #define ST8(a, v)  ({ uint64_t rk_wa_ = (uint64_t)(a); *(u8a *)(uintptr_t)rk_wa_ = (uint8_t)(v); (void)(RK_WMARK(rk_wa_) = 1); })

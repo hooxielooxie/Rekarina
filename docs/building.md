@@ -183,6 +183,12 @@ with it too: hot paths laid out straight, hot calls inlined, code that never ran
 bench ran 12-15% faster per frame and a fight outside the training about 6%. The installer builds with
 `data/pgo-<ver>.profdata` of the release when the update has one, else at -O1.
 
+The blocks a profile never saw run are taken out of the functions that did (`-fsplit-machine-functions`), so that the code
+that runs lies together: 10 MiB of the 25 MiB the hot functions took. The compiler does it for Linux objects only. For Windows
+`tools\coff_split.py` stands before the compiler's call: it has the compiler write the split code as ELF text with Windows'
+calling convention, rewrites the directives and adds the unwind data, and assembles that. A chunk it cannot read is compiled the
+ordinary way, with a line in the build's log. `REKARINA_COFF_SPLIT=0` builds without it.
+
 A profile only fits the generated C it was trained on: functions are matched by name and control-flow hash, so a
 function whose C changes loses its counts without a warning. Retrain after a lifter or generator change, from a clean
 `recomp/`. The instrumented build needs llvm-mingw, as MSYS2's clang has no profile runtime:
@@ -320,6 +326,9 @@ A change to the button prompts (`tools/make_romfs_patches.py --prompts`, `tools/
 files); a change to the settings passes `rekarina.exe --probe-cfg`. A change to what a kind of PC gets by default
 (`runtime/hw_policy.c`: the GPU's vendor and driver) passes `tests/hw_policy_check.c` (the build line is in its header),
 which pins every field on made-up PCs; each start logs the fields this PC got ("hw: policy").
+- After a change to `runtime/spv_mesh_direct.c` or to the walk without a branch in `runtime/spv_gmem_cache.c`:
+  `tests/mesh_direct_check.py <folder>` runs the emulation's kernels before and after it in an interpreter and compares every vertex
+  and triangle. The folder holds the kernels of your own shader cache (the script's header has the layout).
 
 The lifter (`recomp/`) and the CPU headers (`runtime/cpu.h`, `runtime/simd.h`) are checked against Unicorn. Every lifter
 change passes these, all run with `.venv`:
@@ -331,6 +340,7 @@ change passes these, all run with `.venv`:
 | `tests\diff\atomic.py` | exclusive load/store sequences and ARMv8.1 atomics | no |
 | `tests\diff\func.py` | whole functions as the generator emits them, loops, jump tables and calls included (calls go to a stub that checks the registers at the call) | yes |
 | `tests\flags_check.py` | the function-local flag helpers of `runtime\cpu.h` against its packed ones | no |
+| `tests\coff_split_test.py` | `tools/coff_split.py` on a small ELF text: sections, unwind codes, the table of split parts, what it refuses; with a clang given, that the result assembles | no |
 | `tests\excl_mt.py` | the exclusive monitor helpers under contention and ABA, on several threads | no |
 | `tests\jumptables_check.py` | `recomp/jumptables.py` against a Unicorn oracle; must report 0 disagreements, on 1.4.3 too | yes |
 | `tests\build_content_test.py` | `tools/build_game.py`'s content stamps: an output whose source, header, flags or compiler changed is made again whatever the file times say; a build folder without the record makes its runtime objects again | no |

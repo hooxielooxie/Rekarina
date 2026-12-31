@@ -25,7 +25,7 @@ void kern_fiber_current(Cpu *c);
 
 uint64_t kern_threads_created(void);
 
-// The guest frame-pointer chain from c->x[29] to stderr.
+// The return address in c->x[30] and the game's functions on this thread's stack (main.c rt_guest_stack), to stderr.
 void kern_backtrace(const Cpu *c);
 
 // ---- probe support

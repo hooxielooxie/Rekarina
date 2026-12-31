@@ -132,13 +132,46 @@ static int ensure_image(VkCtx *c, uint32_t w, uint32_t h) {
 // the render thread reads it.
 static volatile uint64_t fade_t0;   // plat_now_ns at the fade's start; 0: none
 static uint64_t fade_ns;
+static void fade_start(uint64_t now, unsigned ms) {
+    fade_ns = (uint64_t)ms * 1000000ull;
+    __atomic_store_n(&fade_t0, now | 1, __ATOMIC_RELEASE);
+}
+// The fade to black before a travel of ours (oot_warp.c "The dark of a travel"): the picture goes black over ms from now
+// and stays black until vk_color_fade_back, or until limit_ms from now, when it comes back by itself. keep: an arrival
+// hold's own fade in (vk_color_fade_in) does not end it.
+static volatile uint64_t dark_t0;   // 0: none
+static uint64_t dark_ns, dark_limit;
+static volatile int dark_keep;
+void vk_color_fade_out(unsigned ms, unsigned limit_ms, int keep) {
+    dark_ns = (uint64_t)ms * 1000000ull, dark_limit = (uint64_t)limit_ms * 1000000ull, dark_keep = keep;
+    __atomic_store_n(&dark_t0, plat_now_ns() | 1, __ATOMIC_RELEASE);
+}
+void vk_color_fade_back(unsigned ms) {   // 0: at once (behind a loading screen, which is black itself)
+    if (!__atomic_load_n(&dark_t0, __ATOMIC_ACQUIRE)) return;
+    if (ms) fade_start(plat_now_ns(), ms);
+    __atomic_store_n(&dark_t0, 0, __ATOMIC_RELEASE);
+}
 void vk_color_fade_in(unsigned ms) {
     if (!ms) return;
-    fade_ns = (uint64_t)ms * 1000000ull;
-    __atomic_store_n(&fade_t0, plat_now_ns() | 1, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&dark_t0, __ATOMIC_ACQUIRE)) {
+        if (dark_keep) return;
+        __atomic_store_n(&dark_t0, 0, __ATOMIC_RELEASE);
+    }
+    fade_start(plat_now_ns(), ms);
 }
 static float fade_share(void) {   // 1: no fade under way
-    uint64_t t0 = __atomic_load_n(&fade_t0, __ATOMIC_ACQUIRE), now = plat_now_ns();
+    uint64_t now = plat_now_ns(), d0 = __atomic_load_n(&dark_t0, __ATOMIC_ACQUIRE);
+    if (d0) {
+        uint64_t in = now > d0 ? now - d0 : 0;
+        if (in >= dark_limit) {
+            vk_color_fade_back(400);
+            return 0.0f;
+        }
+        if (in >= dark_ns) return 0.0f;
+        float x = (float)((double)in / (double)dark_ns);
+        return 1.0f - x * x * (3.0f - 2.0f * x);
+    }
+    uint64_t t0 = __atomic_load_n(&fade_t0, __ATOMIC_ACQUIRE);
     if (!t0) return 1.0f;
     if (now < t0) return 0.0f;
     if (now - t0 >= fade_ns) {

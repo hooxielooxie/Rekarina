@@ -24,6 +24,7 @@ the input; a chunk whose text did not change is not rewritten and keeps its mtim
 """
 import argparse
 import bisect
+import hashlib
 import json
 import multiprocessing as mp
 import os
@@ -52,6 +53,13 @@ from module import Module  # noqa: E402
 
 TERMINATORS = ('b', 'br', 'ret', 'trap')
 SETJMP_NAMES = frozenset({'setjmp', '_setjmp', '__setjmp', 'sigsetjmp', '__sigsetjmp'})
+# Imports that never return: what follows a call to one is other code, with another stack frame (recomp-rs/src/slim.rs).
+NORETURN_NAMES = frozenset({'_Unwind_Resume', '_ZN2nn4diag6detail9AbortImplEPKNS_6ResultE',
+                            '_ZN2nn4diag6detail9AbortImplEv', '_ZN2nn6detail21UnexpectedDefaultImplEv',
+                            '_ZNSt3__122__libcpp_verbose_abortEPKcz', '_ZSt9terminatev',
+                            '__assert_fail', '__cxa_pure_virtual', '__cxa_rethrow', '__cxa_throw', 'abort', 'longjmp',
+                            'nndetailDiagAbortNoMessageImpl', 'quick_exit', 'exit', '_exit', '_Exit',
+                            '__stack_chk_fail'})
 MUSTTAIL = '__attribute__((musttail)) return'
 FN_HOOKS = '7000585bd0'   # gen.py --fn-hooks default: runtime/resolution.c SET_RENDER_SIZE
 
@@ -187,22 +195,142 @@ def estimate_sizes(mod, starts):
     return size
 
 
-def write_job(path, mod, mod_path, abs_starts, ends, chunks, moddir, patched, spins, opts):
+HOST_NAMES = Path(__file__).resolve().parent / 'host-names.txt'
+R_JUMP_SLOT = 1026
+
+
+def bind_imports(mods, exefs, host_names):
+    """{module: ([(PLT stub, GOT slot, function)], [(PLT stub, GOT slot)])}, absolute addresses. First the imports whose
+    function is lifted code, found as the runtime's loader finds it (runtime/loader.c resolve): the module's own definition,
+    else the first module in load order that has one. The loader compares every one of them with the slot it filled
+    (imports.h) and stops the game at a difference. Second the others, the functions the runtime takes over by name
+    (host_names): the loader puts what they call into rt_imports. setjmp and what never returns keep their stubs, which the
+    emitter knows by their address."""
+    leave = SETJMP_NAMES | NORETURN_NAMES
+    loaded = [(name, Module(name, exefs / name, base, 'c')) for name, base, _ in mods]
+    defined = []
+    for _, m in loaded:
+        d = {}
+        for sym, info, shndx, value, _ in m.nso.syms:
+            if sym and shndx and (info & 0xF) == 2:
+                d.setdefault(sym, m.base + value)
+        defined.append(d)
+    out = {}
+    for k, (name, m) in enumerate(loaded):
+        slot_fn, loose = {}, set()
+        for off, typ, sym, _ in m.nso.relocs:
+            if typ != R_JUMP_SLOT or sym >= len(m.nso.syms):
+                continue
+            s = m.nso.syms[sym][0]
+            if not s or s in leave:
+                continue
+            a = None if s in host_names else defined[k].get(s) or next((d[s] for d in defined if s in d), None)
+            if a:
+                slot_fn[off] = a
+            else:
+                loose.add(off)
+        out[name] = ([(stub, m.base + slot, slot_fn[slot]) for stub, slot in m.plt_stubs(slot_fn)],
+                     [(stub, m.base + slot) for stub, slot in m.plt_stubs(loose)])
+    return out
+
+
+NATIVE = Path(__file__).resolve().parent / 'native.txt'
+
+
+def native_functions(mod):
+    """[(address, macro of runtime/os_fast.h, the function it hands over to or 0)] of the module's functions that recomp/native.txt
+    names, where their code is the one the macro was written from."""
+    have = {s: (value, size) for s, info, shndx, value, size in mod.nso.syms if s and shndx and (info & 0xF) == 2}
+    out = []
+    for line in NATIVE.read_text(encoding='utf-8').splitlines():
+        if not line or line[0] == '#':
+            continue
+        name, macro, helper, *known = line.split()
+        if name not in have:
+            continue
+        for k in known:
+            s, size, digest = k.split(':')
+            value, got = have.get(s, (0, 0))
+            if got != int(size) or hashlib.sha256(mod.image[value:value + got]).hexdigest()[:16] != digest:
+                print(f'{mod.name}: {s} is other code than {NATIVE.name} knows: {name} is lifted as it is', file=sys.stderr, flush=True)
+                break
+        else:
+            out.append((mod.base + have[name][0], macro, mod.base + have[helper][0] if helper != '-' else 0))
+    return out
+
+
+def bound_words(mod, bound):
+    """The module's words with every B and BL to a bound stub sent to the function itself, and the stub's own BR turned into a
+    B there. All modules lie within a B's reach of each other (layout.py)."""
+    w = mod.words.copy()
+    if not bound:
+        return w
+    to = {stub: fn for stub, _, fn in bound}
+    at = np.flatnonzero((w & 0x7C000000) == 0x14000000)
+    pc = mod.lo + 4 * at.astype(np.int64)
+    imm = (w[at] & 0x3FFFFFF).astype(np.int64)
+    imm -= (imm & 0x2000000) << 1
+    dst = pc + 4 * imm
+    for i, p, d in zip(at.tolist(), pc.tolist(), dst.tolist()):
+        if d in to:
+            w[i] = (int(w[i]) & 0xFC000000) | _branch(p, to[d])
+    for stub, _, fn in bound:
+        w[(stub + 12 - mod.lo) >> 2] = 0x14000000 | _branch(stub + 12, fn)
+    return w
+
+
+def _branch(pc, to):
+    d = (to - pc) >> 2
+    if not -(1 << 25) <= d < 1 << 25:
+        raise SystemExit(f'a branch from {pc:#x} to {to:#x} is out of reach')
+    return d & 0x3FFFFFF
+
+
+def imports_text(bound):
+    """imports.h: the GOT slots of the bound imports and the functions the lifted code calls for them, and the slots of the
+    others in the order of rt_imports (runtime/loader.c)."""
+    rows = [(slot, fn) for b, _ in bound.values() for _, slot, fn in b]
+    loose = [slot for _, x in bound.values() for _, slot in x]
+    return (header('bound imports') + '#pragma once\n#include <stdint.h>\n\n'
+            'static const struct { uint64_t slot, fn; } rt_bound_imports[] = {\n'
+            + ''.join(f'    {{{hx(s)}, {hx(f)}}},\n' for s, f in rows) + '    {0, 0}\n};\n'
+            'static const uint64_t rt_import_slots[] = {\n' + ''.join(f'    {hx(s)},\n' for s in loose) + '    0\n};\n')
+
+
+def write_job(path, mod, mod_path, abs_starts, ends, chunks, moddir, patched, spins, opts, bound, warm, loose, likely):
     """The job file of one module for recomp-rs (recomp-rs/src/job.rs has the format): what the emitter needs beside the
     words, which the Rust side lifts itself. Every br's jump table is resolved here (jumptables.py stays in Python),
     in each function's own bounds, as Emitter.scan resolves it. Returns the path."""
     image = path.with_suffix('.image')
-    image.write_bytes(mod.words.astype('<u4').tobytes())
+    image.write_bytes(bound_words(mod, bound).astype('<u4').tobytes())
     w = mod.words
+    # The system modules hold the context switch, longjmp and the unwinder: of their functions only those that an execution
+    # profile saw run often are slim, and only with the bound imports, which are most of the calls they get.
+    slim = opts['slim'] if mod.name == 'main' or bound and warm is not None else 0
     lines = [f'module {mod.name} {mod.lo:x} {mod.hi:x}', f'image {image}', f'outdir {moddir}',
              f'opts {opts["reg_locals"]} {int(opts["callee_saved"])} {opts["kept_uses"]} '
-             f'{int(opts["temps_unsaved"])} {opts["inline_leaves"]}',
+             f'{int(opts["temps_unsaved"])} {opts["inline_leaves"]}', *([f'slim {slim}'] if slim else []),
              'hooks all' if opts['fn_hooks'] is None else 'hooks ' + ' '.join(f'{a:x}' for a in sorted(opts['fn_hooks']))]
     for k in range(0, len(abs_starts), 4096):
         lines.append('starts ' + ' '.join(f'{a:x}' for a in abs_starts[k:k + 4096].tolist()))
     sj = sorted(mod.import_plts(SETJMP_NAMES))
     if sj:
         lines.append('setjmp ' + ' '.join(f'{a:x}' for a in sj))
+    if slim and mod.name != 'main':
+        old = [a for a in abs_starts.tolist() if a not in warm]
+        for k in range(0, len(old), 4096):
+            lines.append('old ' + ' '.join(f'{a:x}' for a in old[k:k + 4096]))
+    if bound:   # with the bound imports only: a call that goes through the dispatch table gains little by it
+        lines += [f'native {a:x} {macro} {helper:x}' for a, macro, helper in native_functions(mod)]
+    lines += [f'import {stub:x} {k}' for stub, k in loose]
+    known = set(abs_starts.tolist())
+    lines += [f'likely {a:x} {t:x}' for a, t in sorted(likely.items()) if mod.lo <= a < mod.hi and t in known]
+    ext = sorted({fn for _, _, fn in bound if not mod.lo <= fn < mod.hi})
+    for k in range(0, len(ext), 4096):
+        lines.append('ext ' + ' '.join(f'{a:x}' for a in ext[k:k + 4096]))
+    nr = sorted(mod.import_plts(NORETURN_NAMES))
+    if nr and slim:
+        lines.append('noreturn ' + ' '.join(f'{a:x}' for a in nr))
     for b, h in sorted(spins.items()):
         lines.append(f'spin {b:x} {h:x}')
     # branch register (BR, BRAA/BRAB, BRAAZ/BRABZ); the lifter decides which are a 'br'. jumptables.py resolves a
@@ -274,6 +402,16 @@ def read_run_list(path):
     opener = gzip.open if path.suffix == '.gz' else open
     with opener(path, 'rt', encoding='utf-8') as f:
         return {int(w.removeprefix('f_'), 16) for w in (l.split()[0] for l in f if l.strip() and not l.startswith('#'))}
+
+
+def read_call_list(path):
+    """{address of a BLR: the function it nearly always calls}: two hex addresses a line, '#' comments; .gz read through
+    gzip (tools/call_targets.py writes it)."""
+    import gzip
+    opener = gzip.open if path.suffix == '.gz' else open
+    with opener(path, 'rt', encoding='utf-8') as f:
+        rows = (line.split() for line in f if line.strip() and not line.startswith('#'))
+        return {int(r[0], 16): int(r[1], 16) for r in rows}
 
 
 def partition(est, max_fns, max_bytes, big_fn):
@@ -1193,13 +1331,27 @@ def main():
                     help='the functions an execution profile counted often (tools/run_list.py: one hex address a line, '
                          'plain or .gz): the others go into chunks of their own, listed in the manifest as cold_chunks, which '
                          'tools/build_game.py compiles at a cheaper level')
+    ap.add_argument('--call-list', type=Path, metavar='FILE',
+                    help='where indirect calls nearly always go (tools/call_targets.py: the address of the BLR and of the function, '
+                         'hex, one pair a line, plain or .gz): the call asks for that function first and calls it straight (with --rust)')
+    ap.add_argument('--slim', type=int, default=0, choices=(0, 1, 2),
+                    help='registers of main cross function boundaries only where they are read (recomp-rs/src/slim.rs); '
+                         '2: with its checks')
     ap.add_argument('--rust', type=Path, metavar='EXE',
                     help='rekarina-lift (recomp-rs) emits the chunks instead of the Python workers: the same C, from '
                          'a job file per module (write_job)')
+    ap.add_argument('--host-names', type=Path, default=HOST_NAMES, metavar='FILE',
+                    help='the system functions the runtime takes over by name (rekarina --host-names). With it and --rust an '
+                         "import whose function is lifted code is called straight, not through its stub's slot and the "
+                         'dispatch table (bind_imports)')
+    ap.add_argument('--no-bind', action='store_true', help='every import goes through its stub, as before')
     args = ap.parse_args()
     opts = {'reg_locals': args.reg_locals, 'callee_saved': not args.no_callee_saved_trust, 'kept_uses': args.kept_locals,
             'inline_leaves': args.inline_leaves, 'temps_unsaved': not args.temps_saved,
-            'fn_hooks': None if args.fn_hooks == 'all' else {int(a, 16) for a in args.fn_hooks.split(',') if a}}
+            'fn_hooks': None if args.fn_hooks == 'all' else {int(a, 16) for a in args.fn_hooks.split(',') if a},
+            'slim': args.slim}
+    if args.slim and not args.rust:
+        raise SystemExit('--slim needs --rust')
 
     t0 = time.perf_counter()
     mods = layout(args.exefs)
@@ -1210,6 +1362,17 @@ def main():
     unknown = set(want) - {n for n, _, _ in mods}
     if unknown:
         raise SystemExit(f'not in {args.exefs}: {", ".join(sorted(unknown))}')
+
+    bound = {}
+    if args.rust and not args.no_bind and args.host_names.exists():
+        names = {n for n in args.host_names.read_text(encoding='utf-8').split('\n') if n and n[0] != '#'}
+        bound = bind_imports([m for m in mods if m[0] in want], args.exefs, names)
+        print('bound imports: ' + ', '.join(f'{n} {len(b)} (the loader decides {len(x)})' for n, (b, x) in bound.items()),
+              file=sys.stderr, flush=True)
+    write_if_changed(args.out / 'imports.h', imports_text(bound))
+
+    likely = read_call_list(args.call_list) if args.call_list and args.rust else {}
+    order = {stub: k for k, stub in enumerate(stub for _, x in bound.values() for stub, _ in x)}   # as imports_text writes them
 
     run = read_run_list(args.run_list) if args.run_list else None
     if run is not None:
@@ -1256,7 +1419,9 @@ def main():
         if args.rust:   # the job the Rust emitter takes instead of the workers (write_job)
             t = time.perf_counter()
             rust_jobs[name] = write_job(args.out / f'.{name}.job', mod, path, abs_starts, ends, chunks, moddir,
-                                        table.for_module(name, base), table.spins_for(name, base), opts)
+                                        table.for_module(name, base), table.spins_for(name, base), opts,
+                                        bound.get(name, ([], []))[0], run,
+                                        [(stub, order[stub]) for stub, _ in bound.get(name, ([], []))[1]], likely)
             print(f'{name}: job for the Rust emitter in {time.perf_counter() - t:.1f}s', file=sys.stderr, flush=True)
         del mod
 
@@ -1271,11 +1436,13 @@ def main():
     emitted = 0
     if args.rust:   # recomp-rs: the same chunks from one process with a thread a CPU
         threads = args.jobs or os.cpu_count() or 1
+        files = [str(x) for job in rust_jobs.values() for x in (job, job.with_suffix('.results'))]
+        r = subprocess.run([str(args.rust), 'emit', str(threads), *files], capture_output=True, text=True)
+        if r.returncode:
+            raise SystemExit(f'{args.rust} emit: {(r.stdout + r.stderr).strip()[-2000:]}')
+        print((r.stdout + r.stderr).rstrip(), file=sys.stderr, flush=True)
         for name, job in rust_jobs.items():
             out = job.with_suffix('.results')
-            r = subprocess.run([str(args.rust), 'emit', str(job), str(out), str(threads)], capture_output=True, text=True)
-            if r.returncode:
-                raise SystemExit(f'{args.rust} emit {job}: {(r.stdout + r.stderr).strip()[-2000:]}')
             for line in out.read_text(encoding='utf-8').splitlines():
                 res = json.loads(line)
                 results[name].append(res)

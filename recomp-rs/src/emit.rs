@@ -6,6 +6,8 @@ use crate::flags;
 use crate::lifter::{hx, Insn, Kind, Lifter, Target};
 use crate::regs;
 use crate::simd_c::SimdC;
+use crate::slim::{self, End};
+use crate::stack;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub const MUSTTAIL: &str = "__attribute__((musttail)) return";
@@ -63,6 +65,20 @@ pub struct Module {
     pub temps_unsaved: bool,
     /// None: every function calls FN_ENTER
     pub fn_hooks: Option<HashSet<u64>>,
+    pub noreturn_plts: HashSet<u64>, // import stubs of functions that never return
+    /// Functions of other modules that a bound import calls straight. AAPCS64 is all that is known of them, but where the
+    /// modules are emitted together (whole): then slim.rs solves them all at once and knows these like the module's own.
+    pub ext: HashSet<u64>,
+    pub whole: bool,
+    /// Import stubs whose function the loader decides (one the runtime takes over): their place in rt_imports (runtime/cpu.h).
+    pub imports: HashMap<u64, usize>,
+    /// Where an indirect call nearly always goes, by the call's address (gen.py --call-list): asked first, then called straight.
+    pub likely: HashMap<u64, u64>,
+    /// Functions that keep every register in the Cpu across calls though the module is slim (gen.py: what the profile never saw).
+    pub old: HashSet<u64>,
+    /// Functions that begin with a macro of runtime/os_fast.h: its name, and the function it hands over to (0: none).
+    pub native: HashMap<u64, (String, u64)>,
+    pub slim: u8, // slim.rs: 0 off, 1 on, 2 with the checks
 }
 
 impl Module {
@@ -306,6 +322,10 @@ pub struct Emitter<'m> {
     pub uses_setjmp: bool,
     pub stats: Stats,
     pub unsupported: BTreeMap<String, i64>,
+    pub slim: Option<&'m slim::Module>,
+    pub collect: bool,                // function() leaves the function's facts for slim.rs instead of its C
+    pub facts: Option<slim::Facts>,
+    pub no_return: Option<&'m HashSet<u64>>, // with collect: slim::no_return
 }
 
 const TERMINATORS: [Kind; 4] = [Kind::B, Kind::Br, Kind::Ret, Kind::Trap];
@@ -322,7 +342,110 @@ impl<'m> Emitter<'m> {
             uses_setjmp: false,
             stats: Stats::default(),
             unsupported: BTreeMap::new(),
+            slim: None,
+            collect: false,
+            facts: None,
+            no_return: None,
         }
+    }
+
+    /// What slim.rs needs to know of the function whose lifted lines are in texts.
+    #[allow(clippy::too_many_arguments)]
+    fn slim_facts(
+        &self,
+        insns: &[Insn],
+        texts: &[String],
+        entry: u64,
+        end: u64,
+        succ: Option<&[Vec<usize>]>,
+        tables: &HashMap<u64, Table>,
+        falls: bool,
+        old: bool,
+    ) -> Res<slim::Facts> {
+        let starts = &self.m.starts;
+        let n = insns.len();
+        let out = |t: u64| !(entry <= t && t < end);
+        let dead = |t: u64| self.no_return.map_or(false, |s| s.contains(&t));
+        let (ext, whole) = (&self.m.ext, self.m.whole);
+        let host = |t: u64| self.m.imports.contains_key(&t);
+        let tail = |t: u64| {
+            if ext.contains(&t) && !whole || host(t) {
+                End::TailIndirect
+            } else if !starts.contains(&t) && !ext.contains(&t) {
+                End::Full
+            } else if dead(t) {
+                End::TailNoReturn(t)
+            } else {
+                End::Tail(t)
+            }
+        };
+        let mut succ = succ.unwrap_or(&[]).to_vec();
+        let mut targets = Vec::new();
+        let mut ins = Vec::with_capacity(n + 1);
+        for (i, text) in texts.iter().enumerate() {
+            let a = entry + 4 * i as u64;
+            let mut exit = false;
+            let e = if i == n {
+                if !falls {
+                    End::Flow
+                } else if end < self.m.hi {
+                    tail(end)
+                } else {
+                    End::Trap
+                }
+            } else if self.m.patched.contains_key(&a) {
+                if text.contains('\x00') {
+                    exit = text.contains("return");
+                    targets.extend(called(text).into_iter().filter(|t| whole || !ext.contains(t)));
+                    End::Full
+                } else {
+                    End::Flow
+                }
+            } else {
+                let ins = &insns[i];
+                match ins.kind {
+                    Kind::Op if text.contains(regs::RELOAD) => {
+                        if text.contains("rt_svc(") {
+                            End::Svc
+                        } else {
+                            End::Full
+                        }
+                    }
+                    Kind::Op => End::Flow,
+                    Kind::Trap => End::Trap,
+                    Kind::B | Kind::Bcond if out(tgt(ins)) => tail(tgt(ins)),
+                    Kind::B | Kind::Bcond => End::Flow,
+                    Kind::Bl if host(tgt(ins)) => End::Indirect,
+                    Kind::Bl if starts.contains(&tgt(ins)) || whole && ext.contains(&tgt(ins)) => {
+                        if dead(tgt(ins)) && !old {
+                            succ[i].clear();
+                        }
+                        End::Call(tgt(ins))
+                    }
+                    Kind::Bl if ext.contains(&tgt(ins)) => End::Indirect,
+                    Kind::Bl => End::Full,
+                    Kind::Blr => End::Indirect,
+                    Kind::Br => {
+                        if tables.contains_key(&a) {
+                            End::Table
+                        } else {
+                            End::TailIndirect
+                        }
+                    }
+                    Kind::Ret => End::Ret,
+                }
+            };
+            if e == End::Full && !self.m.patched.contains_key(&a) && (i == n || matches!(insns[i].kind, Kind::B | Kind::Bcond)) {
+                exit = true;
+            }
+            if old {
+                targets.extend(called(text).into_iter().filter(|t| whole || !ext.contains(t)));
+            }
+            ins.push(slim::Ins { text, end: e, exit });
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        slim::facts(&ins, &succ, targets, old).map_err(|e| format!("{:#x}: {}", entry, e))
     }
 
     fn lift(&self, a: u64) -> Insn {
@@ -640,7 +763,7 @@ impl<'m> Emitter<'m> {
                         let tg = tgt(ins);
                         if t <= tg && tg < end {
                             v.push(((tg - t) / 4) as usize);
-                        } else if !u.is_empty() && (!self.m.starts.contains(&tg) || self.reads_temps(tg, depth + 1)) {
+                        } else if !u.is_empty() && !self.m.ext.contains(&tg) && (!self.m.starts.contains(&tg) || self.reads_temps(tg, depth + 1)) {
                             read = true;
                             break;
                         }
@@ -660,7 +783,7 @@ impl<'m> Emitter<'m> {
                     if t <= tg && tg < end {
                         nxt = vec![((tg - t) / 4) as usize];
                     } else {
-                        if !u.is_empty() && (!self.m.starts.contains(&tg) || self.reads_temps(tg, depth + 1)) {
+                        if !u.is_empty() && !self.m.ext.contains(&tg) && (!self.m.starts.contains(&tg) || self.reads_temps(tg, depth + 1)) {
                             read = true;
                             break;
                         }
@@ -718,6 +841,19 @@ impl<'m> Emitter<'m> {
     pub fn function(&mut self, entry: u64, end: u64) -> Res<(Vec<String>, BTreeSet<u64>)> {
         let mut insns: Vec<Insn> = (0..(end - entry) / 4).map(|j| self.lift(entry + 4 * j)).collect();
         let (mut labels, tables) = self.scan(&insns, entry, end)?;
+        if self.m.slim > 0 && !tables.values().any(|t| matches!(t, Table::All)) {
+            let succ = self.flow(&insns, entry, end, &tables)?;
+            let words: Vec<u32> = (0..insns.len()).map(|j| self.m.word(entry + 4 * j as u64)).collect();
+            let ins: Vec<(Kind, &str)> = insns.iter().map(|i| (i.kind, i.code.as_str())).collect();
+            let to = stack::unmarked_stores(&words, &ins, &succ, &|i| !self.m.patched.contains_key(&(entry + 4 * i as u64)));
+            self.stats.add("stack_stores", to.len() as i64);
+            for (i, mut code) in to {
+                if self.m.slim == 2 {   // the check: such an address lies near the stack pointer
+                    code = code.replacen(" STS", " if ((uint64_t)(ea - c->sp + 0x800000) > 0x1000000) __builtin_trap(); STS", 1);
+                }
+                insns[i] = Insn::op(code);
+            }
+        }
         share_marks(&mut insns, entry, &self.m.patched, &mut self.stats);
         let insns = insns;
         let mut refs = BTreeSet::new();
@@ -759,7 +895,6 @@ impl<'m> Emitter<'m> {
                 String::new()
             }
         };
-        let starts = &self.m.starts;
 
         let mut out: Vec<String> = Vec::new();
         let redispatch;
@@ -812,7 +947,7 @@ impl<'m> Emitter<'m> {
                 Kind::Trap => body.push((Some(i), format!("    {}{}", spill, fx(i, &ins.code)?))),
                 Kind::B | Kind::Bcond => {
                     let t = tgt(ins);
-                    let mut j = jump(t, i, entry, end, starts, spill, &publish, &mut st);
+                    let mut j = jump(t, i, entry, end, self.m, spill, &publish, &mut st);
                     if self.m.spins.get(&a) == Some(&t) && entry <= t && t < end {
                         j = format!("rt_spin_gate(c, {}); {}", hx(t), j);
                         self.stats.add("spin_gates", 1);
@@ -827,10 +962,20 @@ impl<'m> Emitter<'m> {
                     let c = self.call(tgt(ins), a, entry, spill, reload, reload_call, spill_call, &mut st);
                     body.push((Some(i), format!("    {}", c)));
                 }
-                Kind::Blr => body.push((
-                    Some(i),
-                    format!("    c->pc = {}; c->x[30] = {}; {}rt_dispatch_call(c);{}", reg_target(ins), hx(a + 4), spill_call, reload_call),
-                )),
+                Kind::Blr => {
+                    let go = match self.m.likely.get(&a) {
+                        Some(&t) => {
+                            st.refs.insert(t);
+                            self.stats.add("likely_calls", 1);
+                            format!("if (__builtin_expect(c->pc == {}, 1)) {}(c); else rt_dispatch_call(c);", hx(t), fname(t))
+                        }
+                        None => "rt_dispatch_call(c);".to_string(),
+                    };
+                    body.push((
+                        Some(i),
+                        format!("    c->pc = {}; c->x[30] = {}; {}{}{}", reg_target(ins), hx(a + 4), spill_call, go, reload_call),
+                    ))
+                }
                 Kind::Br => {
                     let tg = reg_target(ins);
                     match tables.get(&a) {
@@ -852,7 +997,7 @@ impl<'m> Emitter<'m> {
         } || self.m.patched.contains_key(&(end - 4));
         if falls {
             if end < self.m.hi {
-                let j = jump(end, n, entry, end, starts, spill, &publish, &mut st);
+                let j = jump(end, n, entry, end, self.m, spill, &publish, &mut st);
                 body.push((Some(n), format!("    {}", j)));
             } else {
                 body.push((Some(n), format!("    {}rt_udf(c, {});", spill, hx(end))));
@@ -861,13 +1006,39 @@ impl<'m> Emitter<'m> {
         self.stats.add("external_branches", st.ext_branches);
         self.stats.add("external_calls", st.ext_calls);
         self.stats.add("setjmp_sites", st.setjmp_sites);
-        if local {
-            let mut texts = vec![String::new(); n + 1];
-            for (i, line) in &body {
-                if let Some(i) = i {
-                    texts[*i].push_str(line);
+        let mut texts = vec![String::new(); if local || self.collect { n + 1 } else { 0 }];
+        for (i, line) in body.iter().filter(|_| local || self.collect) {
+            if let Some(i) = i {
+                texts[*i].push_str(line);
+            }
+        }
+        if self.collect {
+            let old = !local || !setjmps.is_empty() || self.m.old.contains(&entry) || texts.iter().any(|t| t.contains("c->fpcr = "));
+            self.facts = Some(self.slim_facts(&insns, &texts, entry, end, succ.as_deref(), &tables, falls, old)?);
+            return Ok((Vec::new(), refs));
+        }
+        let slim = self.slim.filter(|s| !s.facts[s.index[&entry]].old);
+        if let Some(sm) = slim {
+            let p = sm.plan(sm.index[&entry]);
+            if p.vec {
+                out[0] = format!("void {}(RT_CPU g) {{", fname(entry));
+                for l in out.iter_mut().skip(1) {
+                    *l = l.replace("FN_ENTER(", "Cpu *const c = g; FN_ENTER(").replace("c->nzcv", "g->nzcv");
+                    if l.contains("FN_ENTER(") {
+                        *l = format!("    {{ {} }}", l.trim());
+                    }
                 }
             }
+            out.extend(p.decl());
+            self.stats.add("slim_functions", 1);
+            self.stats.add("slim_dropped_saves", p.drop.count_ones() as i64);
+            for (i, line) in &body {
+                out.push(match i {
+                    None => line.clone(),
+                    Some(i) => p.resolve(*i, line),
+                });
+            }
+        } else if local {
             let clean: BTreeSet<usize> = insns
                 .iter()
                 .enumerate()
@@ -934,10 +1105,19 @@ impl<'m> Emitter<'m> {
                 reload
             );
         }
+        if let Some(k) = self.m.imports.get(&t) {
+            self.stats.add("host_import_calls", 1);
+            return format!("c->pc = rt_imports[{}].pc; c->x[30] = {}; {}rt_imports[{}].fn(c);{}", k, hx(a + 4), spill_call, k, reload_call);
+        }
         if starts.contains(&t) {
             st.refs.insert(t);
             let sp = if spill_call == spill || !self.reads_temps(t, 0) { spill_call } else { spill };
             return format!("c->x[30] = {}; {}{}(c);{}", hx(a + 4), sp, fname(t), reload_call);
+        }
+        if self.m.ext.contains(&t) {
+            st.refs.insert(t);
+            self.stats.add("bound_import_calls", 1);
+            return format!("c->x[30] = {}; {}{}(c);{}", hx(a + 4), spill_call, fname(t), reload_call);
         }
         st.ext_calls += 1;
         format!("c->x[30] = {}; {}c->pc = {}; rt_dispatch(c);{}", hx(a + 4), spill, hx(t), reload_call)
@@ -959,15 +1139,14 @@ impl<'m> Emitter<'m> {
         publish: &dyn Fn(usize) -> String,
         st: &mut EmitState,
     ) -> Res<String> {
-        let starts = &self.m.starts;
         match r.kind {
             Kind::Op => self.op(i, &r.code, spill, reload, fx),
             Kind::Bl => Ok(self.call(tgt(r), a, entry, spill, reload, reload_call, spill_call, st)),
-            Kind::B => Ok(jump(tgt(r), i, entry, end, starts, spill, publish, st)),
+            Kind::B => Ok(jump(tgt(r), i, entry, end, self.m, spill, publish, st)),
             Kind::Bcond => Ok(format!(
                 "if ({}) {{ {} }}",
                 fx(i, r.cond.as_deref().unwrap_or(""))?,
-                jump(tgt(r), i, entry, end, starts, spill, publish, st)
+                jump(tgt(r), i, entry, end, self.m, spill, publish, st)
             )),
             Kind::Ret => Ok(format!("{}return;", spill)),
             _ => Err(format!("{:#x}: patched instruction is a {}", a, r.kind.name())),
@@ -1131,16 +1310,38 @@ pub struct EmitState<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn jump(t: u64, i: usize, entry: u64, end: u64, starts: &HashSet<u64>, spill: &str, publish: &dyn Fn(usize) -> String, st: &mut EmitState) -> String {
+fn jump(t: u64, i: usize, entry: u64, end: u64, m: &Module, spill: &str, publish: &dyn Fn(usize) -> String, st: &mut EmitState) -> String {
     if entry <= t && t < end {
         return format!("goto L_{:x};", t);
     }
-    if starts.contains(&t) {
+    if let Some(k) = m.imports.get(&t) {
+        return format!("{}{}c->pc = rt_imports[{}].pc; {} rt_imports[{}].fn(c);", publish(i), spill, k, MUSTTAIL, k);
+    }
+    if m.starts.contains(&t) || m.ext.contains(&t) {
         st.refs.insert(t);
         return format!("{}{}{} {}(c);", publish(i), spill, MUSTTAIL, fname(t));
     }
     st.ext_branches += 1;
     format!("{}{}c->pc = {}; {} rt_dispatch(c);", publish(i), spill, hx(t), MUSTTAIL)
+}
+
+/// The guest functions a line of lifted C calls or jumps to: every `f_<address>(c)`.
+fn called(text: &str) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(p) = text[at..].find("f_") {
+        let i = at + p;
+        at = i + 2;
+        if i > 0 && (text.as_bytes()[i - 1].is_ascii_alphanumeric() || text.as_bytes()[i - 1] == b'_') {
+            continue;
+        }
+        if let Some(e) = text[at..].find('(') {
+            if let Ok(a) = u64::from_str_radix(&text[at..at + e], 16) {
+                out.push(a);
+            }
+        }
+    }
+    out
 }
 
 /// Targets of a lifted cave's branches that leave it, in order, once each.
@@ -1184,9 +1385,31 @@ pub fn chunk_text(name: &str, number: usize, e: &mut Emitter, fns: &[(u64, u64)]
     e.uses_setjmp = false;
     let mut body = Vec::with_capacity(fns.len());
     let mut refs = BTreeSet::new();
+    let mut native = false;
     for &(entry, end) in fns {
         let (lines, r) = e.function(entry, end)?;
-        body.push(lines.join("\n"));
+        let mut text = lines.join("\n");
+        if let Some((mac, helper)) = e.m.native.get(&entry) {
+            // the lifted code under another name, for what the macro does not settle
+            let own = format!("void {}(RT_CPU ", fname(entry));
+            if text.matches(&own).count() != 1 {
+                return Err(format!("{:#x}: no place for {}", entry, mac));
+            }
+            let low = format!("lifted_{:x}", entry);
+            text = text.replace(&own, &format!("static __attribute__((noinline, unused)) void {}(RT_CPU ", low));
+            text = format!(
+                "static void {low}(RT_CPU c);\nvoid {}(RT_CPU c) {{\n    {}(c, {low}, {});\n}}\n{}",
+                fname(entry),
+                mac,
+                if *helper != 0 { fname(*helper) } else { "0".to_string() },
+                text
+            );
+            if *helper != 0 {
+                refs.insert(*helper);
+            }
+            native = true;
+        }
+        body.push(text);
         refs.extend(r);
     }
     let mut protos = String::new();
@@ -1197,6 +1420,9 @@ pub fn chunk_text(name: &str, number: usize, e: &mut Emitter, fns: &[(u64, u64)]
         protos.push_str("extern RT_LOCAL uint8_t rt_patch_on[];\n");
     }
     let mut inc = String::from("#include \"cpu.h\"\n#include \"simd.h\"\n");
+    if native {
+        inc.push_str("#include \"os_fast.h\"\n");
+    }
     if e.uses_setjmp {
         inc.push_str("#include \"platform/platform.h\"\nvoid rt_setjmp_arm(RT_CPU c, PlatJmp *j);\n");
     }

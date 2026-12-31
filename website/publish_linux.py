@@ -161,6 +161,10 @@ def main():
         return
     page.write_text(new, encoding='utf-8', newline='\n')
     print('publish_linux: the front page has the Linux button')
+    if a.channel == 'stable':   # https://rekarina.dev/download/linux: the newest release's AppImage (README, Discord)
+        redirects = P.PUBLIC / '_redirects'
+        lines = [x for x in redirects.read_text(encoding='utf-8').splitlines() if not x.startswith('/download/linux ')]
+        redirects.write_text('\n'.join(lines + [f'/download/linux {base}/{v}/{image} 302']) + '\n', encoding='utf-8', newline='\n')
     if a.deploy:
         P.wrangler('deploy')
         print('publish_linux: the site is live')

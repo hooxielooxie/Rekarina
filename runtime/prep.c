@@ -99,6 +99,7 @@ void prep_map_open(const char *path) {
     if (changed) {
         __atomic_store_n(&map_frame, frame_now(), __ATOMIC_RELAXED);
         rt_log("prep: frame %llu: map %s", (unsigned long long)frame_now(), name);
+        vk_pipeline_place_enter(name);   // the place's pipelines built while the map loads (vk_pipeline.c place sets)
     }
 }
 
@@ -172,7 +173,8 @@ void prep_progress_end(void) { __atomic_store_n(&G.phase, PREP_PHASE_DONE, __ATO
 
 // The step's parts (PREP_PART_*), for its time left (prep_progress_left): each part's count (what the picture shows),
 // its work (what its pace is taken on: the count, or the texture archives' bytes, which vary a thousandfold between
-// archives where the count would stall and race), the seconds a unit of work takes before its own pace is measured,
+// archives where the count would stall and race), the seconds a unit of work takes on a first start (the measure of its
+// pace, and of the pace of the part after it),
 // and the samples its pace is taken from.
 #define PART_RATE_S 20.0
 #define PART_SAMPLES 64
@@ -210,15 +212,18 @@ void prep_part_step(int part, int64_t n) { prep_part_step_work(part, n, 0); }
 void prep_progress_total(int64_t n) { prep_part_total(PREP_PART_PIPES, n, 0); }
 void prep_progress_step(int64_t n) { prep_part_step(PREP_PART_PIPES, n); }
 
-// Seconds a part has left: its work left at the pace it kept over the last PART_RATE_S seconds, else at its unit
-// time; 0 when it is done. steady 0: no pace is taken (the pipelines' first phase, a few mesh pipelines of up to 22 s
-// each, says nothing of the rest) and the samples start again. Under PL.
-static double part_left(int p, double now, int steady) {
+// Seconds a part has left: its work left at the pace it kept over the last PART_RATE_S seconds; 0 when it is done, -1
+// while it has no pace. steady 0: no pace is taken (the pipelines' first phase, a few mesh pipelines of up to 22 s
+// each, says nothing of the rest) and the samples start again. *pace: the measured time of a unit of work against its
+// assumed one (unit_s), left alone without a measurement; a part without a pace of its own takes the pace found there.
+// (Until 2.0.12-rc.42 the assumed time stood in for a missing pace: 0.15 s a pipeline on four threads, of 34,837 that
+// were nearly all built already, so a tester's every start said "about 87 minutes left" for its first seconds.) Under PL.
+static double part_left(int p, double now, int steady, double *pace) {
     int64_t d = __atomic_load_n(&PT[p].work_done, __ATOMIC_RELAXED), t = __atomic_load_n(&PT[p].work_total, __ATOMIC_RELAXED);
     if (__atomic_load_n(&PT[p].done, __ATOMIC_RELAXED) >= __atomic_load_n(&PT[p].total, __ATOMIC_RELAXED) || d >= t) return 0;
     if (!steady) {
         PT[p].sn = 0;
-        return (double)(t - d) * PT[p].unit_s;
+        return -1;
     }
     int last = (PT[p].sh + PART_SAMPLES - 1) % PART_SAMPLES;
     if (!PT[p].sn || now - PT[p].st[last] >= 0.5) {
@@ -229,8 +234,11 @@ static double part_left(int p, double now, int steady) {
     while (PT[p].sn > 2 && now - PT[p].st[(o + 1) % PART_SAMPLES] >= PART_RATE_S) o = (o + 1) % PART_SAMPLES, PT[p].sn--;
     double dt = now - PT[p].st[o];
     int64_t dd = d - PT[p].sd[o];
-    if (dt >= 8.0 && dd > 0) return (double)(t - d) * dt / (double)dd;   // (to now: a part that stops slows its pace)
-    return (double)(t - d) * PT[p].unit_s;
+    if (dt >= 8.0 && dd > 0) {   // (to now: a part that stops slows its pace)
+        if (PT[p].unit_s > 0) *pace = dt / (double)dd / PT[p].unit_s;
+        return (double)(t - d) * dt / (double)dd;
+    }
+    return *pace > 0 ? (double)(t - d) * PT[p].unit_s * *pace : -1;
 }
 
 void prep_part(int part, int64_t *done, int64_t *total) {
@@ -242,19 +250,23 @@ void prep_part(int part, int64_t *done, int64_t *total) {
 // The step's time left: the parts that run on the processor one after the other (the recorded pipelines, then the
 // prepared variants' stage libraries) summed, or the part beside them on the graphics card (the textures), whichever
 // is longer. The figure moves towards that at a bounded speed (as the setup's estimates do, installer/eta.py SMOOTH):
-// down at most 4 s or 2 % of itself a second, up at most 2 s or 1 %, so a pace that varies does not throw it around.
-// -1 before the step has a count.
+// down at most 4 s or 2 % of itself a second, up at most 2 s or 1 %, so a pace that varies does not throw it around;
+// a target under half of it is taken at once. -1 before the step has a count and a pace.
 double prep_progress_left(void) {
     if (!__atomic_load_n(&G.total, __ATOMIC_RELAXED)) return -1;
     double now = G.t0 ? (double)(plat_now_ns() - G.t0) / 1e9 : 0;
     int phase = __atomic_load_n(&G.phase, __ATOMIC_ACQUIRE);
-    static double shown = -1, shown_at;
+    static double shown = -1, shown_at, pace, tex_pace;
     plat_mutex_lock(&PL);
-    double cpu = part_left(PREP_PART_PIPES, now, phase != PREP_PHASE_MESH && phase != PREP_PHASE_SHADERS) +
-                 part_left(PREP_PART_LIBS, now, 1),
-           gpu = part_left(PREP_PART_TEX, now, 1);
-    double target = cpu > gpu ? cpu : gpu;
-    if (shown >= 0) {
+    double pipes = part_left(PREP_PART_PIPES, now, phase != PREP_PHASE_MESH && phase != PREP_PHASE_SHADERS, &pace),
+           libs = part_left(PREP_PART_LIBS, now, 1, &pace), gpu = part_left(PREP_PART_TEX, now, 1, &tex_pace);
+    double cpu = pipes < 0 || libs < 0 ? -1 : pipes + libs, target = cpu > gpu ? cpu : gpu;
+    if (cpu < 0 || (gpu < 0 && cpu <= 0)) {   // a part no pace is known for: no figure
+        shown = -1;
+        plat_mutex_unlock(&PL);
+        return -1;
+    }
+    if (shown >= 0 && target > shown / 2) {
         double dt = now - shown_at, fall = (shown * 0.02 > 4 ? shown * 0.02 : 4) * dt,
                rise = (shown * 0.01 > 2 ? shown * 0.01 : 2) * dt;
         target = target < shown - fall ? shown - fall : target > shown + rise ? shown + rise : target;

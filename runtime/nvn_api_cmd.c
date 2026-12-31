@@ -85,7 +85,7 @@ static void put_hdr(uint8_t *p, uint32_t op, uint32_t size) {
 // process's new commit requests, so when the system ran short for a moment (a Depths load at render scale 200 on 16 GB)
 // a 1 MiB growth was the allocation that failed. Finalized buffers therefore wait in a small pool for the next
 // recording, and a failed allocation waits for memory instead of ending the game (realloc_wait).
-#define POOL_SLOTS 16
+#define POOL_SLOTS 64   // (16 until recordings of 16 KiB kept their buffer and were called where they lie: ~50 a frame come back)
 #define POOL_MAX_BYTES ((size_t)4 << 20)   // a larger buffer (a recording that inlined a big one) goes back to the heap
 static PlatMutex pool_lock = PLAT_MUTEX_INIT;
 static struct { uint8_t *p; size_t size; } pool[POOL_SLOTS];
@@ -241,6 +241,27 @@ static void copy_view(view_t *dst, uint8_t *has, const NVNtextureView *v) {
     if (v) *dst = *(const view_t *)v;
 }
 
+// REKARINA_CMD_QUICK (1 on, the default; 0 off; ab: by turns): the recording path's bookkeeping kept off the game's
+// threads. Four things, all in the game's own job chain, which is what a frame waits for with the asynchronous replay:
+//  - A called recording is copied into its caller at the call, so no submission ever reads it: a call no longer marks
+//    it as used, and looks at its prefix without the lock in the asynchronous replay too. Before, each of the ~2,900
+//    calls a frame took the lock and the map there, and every small recording became one that "a queued submission still
+//    reads" when its memory was reused.
+//  - The released copies that wait for the replay are looked through only when the replay has finished a submission
+//    since the last look, not at every AddControlMemory (~50 a frame, under the lock the recording threads need).
+//  - EndRecording checks each record once: the body of a called recording without texture pins was checked when that
+//    recording ended, and the caller skips it (rec_front).
+//  - A texture a thread pinned a moment ago is found without the pins' lock (tex_pin).
+static int quick_mode(void) {
+    static int mode = -1;
+    if (__builtin_expect(mode < 0, 0)) {
+        int m = rt_knob("CMD_QUICK", "1");
+        rt_log("nvn: recordings are called and ended the %s way (REKARINA_CMD_QUICK=%d)", m ? "short" : "former", m);
+        __atomic_store_n(&mode, m, __ATOMIC_RELAXED);
+    }
+    return RT_KNOB_ON(mode);
+}
+
 // ---------- texture pins
 // Recordings refer to textures by pointer, but the game may finalize or reuse an NVNtexture after recording and before
 // the submit (NVN itself captured only GPU state). Records therefore point at an immutable host copy per texture
@@ -265,11 +286,12 @@ typedef struct {
 } pin_t;
 _Static_assert(offsetof(pin_t, t) == 0, "ops hold pins as tex_t pointers");
 typedef struct { pin_t *p; uint64_t at; } pin_due;
-static PlatMutex pin_lock = PLAT_MUTEX_INIT;   // lock order: copy_lock, then pin_lock
+static PlatMutex pin_lock = PLAT_MUTEX_INIT;
 static nvn_hmap pins = {.klen = 8};         // serial -> pin_t
 static pin_due *pin_q;                      // pins with no counted copy, oldest first: [pin_qh, pin_qn)
 static size_t pin_qh, pin_qn, pin_qcap;
 static uint64_t pins_live, pins_freed;
+static uint32_t pin_gen;                    // the sweeps that ran ahead of the submits (the back end's self test)
 static uint64_t nsubmits;                   // QueueSubmitCommands calls so far
 
 static void pin_queue(pin_t *p, uint64_t at) {   // pin_lock held
@@ -292,11 +314,23 @@ static const tex_t *tex_pin(const NVNtexture *nt) {
     uint64_t serial = t->serial;
     if (!serial) rt_fatal("nvn: a recording references the uninitialized texture object %p", (const void *)t);
     uint64_t now = __atomic_load_n(&nsubmits, __ATOMIC_RELAXED);
+    // This thread's last pins: a pin it used fewer than half of NVN_PIN_AGE submits ago cannot have been freed (the
+    // sweep takes those not used for that long), so the lock six recording threads share is not needed for it.
+    static _Thread_local struct { uint64_t serial, at; pin_t *p; uint32_t gen; } last[16];
+    int quick = quick_mode(), s = (int)(serial & 15);
+    if (quick && last[s].serial == serial && last[s].gen == __atomic_load_n(&pin_gen, __ATOMIC_ACQUIRE) && now - last[s].at < NVN_PIN_AGE / 2) {
+        __atomic_store_n(&last[s].p->last_use, now, __ATOMIC_RELAXED);
+        last[s].at = now;
+        return &last[s].p->t;
+    }
     plat_mutex_lock_shared(&pin_lock);   // nvn_pins_sweep frees under the exclusive lock
     pin_t *r = nvn_hm_get(&pins, &serial);
     if (r) __atomic_store_n(&r->last_use, now, __ATOMIC_RELAXED);
     plat_mutex_unlock_shared(&pin_lock);
-    if (r) return &r->t;
+    if (r) {
+        last[s].serial = serial, last[s].at = now, last[s].p = r, last[s].gen = pin_gen;
+        return &r->t;
+    }
     plat_mutex_lock(&pin_lock);
     r = nvn_hm_get(&pins, &serial);
     if (!r) {
@@ -358,8 +392,14 @@ static void pin_ref(const tex_t *t, int delta, uint64_t now) {
 }
 
 // Counts (delta 1) or uncounts (-1) the pins named by the copy at handle, OP_BEGIN to OP_END; returns how many.
+static const tex_t *const *copy_pins(const uint8_t *copy, uint64_t *n);
 static uint32_t pin_refs(const uint8_t *copy, int delta) {
-    uint64_t now = __atomic_load_n(&nsubmits, __ATOMIC_RELAXED);
+    uint64_t now = __atomic_load_n(&nsubmits, __ATOMIC_RELAXED), np = 0;
+    const tex_t *const *listed = copy_pins(copy, &np);
+    if (listed) {
+        for (uint64_t i = 0; i < np; i++) pin_ref(listed[i], delta, now);
+        return (uint32_t)np;
+    }
     uint32_t n = 0;
     for (const op_hdr *h = nvn_op_first((uintptr_t)copy); h->op != OP_END; h = nvn_op_next(h)) {
         const tex_t *p[9];
@@ -381,6 +421,7 @@ void nvn_pins_sweep(uint64_t now, const tex_t *const *keep, int nkeep) {
     if (!on) return;
     static uint64_t logged;
     plat_mutex_lock(&pin_lock);
+    if (now > __atomic_load_n(&nsubmits, __ATOMIC_RELAXED)) __atomic_add_fetch(&pin_gen, 1, __ATOMIC_RELEASE);
     for (int budget = 1024; pin_qh < pin_qn && budget; budget--) {
         pin_due d = pin_q[pin_qh];
         if (d.at > now - NVN_PIN_AGE) break;
@@ -420,9 +461,21 @@ void nvn_pins_stats(uint64_t *live, uint64_t *freed) {
 // copies per page), and the recording threads waited on it.
 // deferred: 0 unknown, 1 none, 2 some; pins: texture pins its ops name, counted in their refs (pin_refs); ho: the size of
 // the recording buffer the copy is (REKARINA_CMD_HANDOVER), which goes back to the buffer pool with it; 0 for a copy of
-// its own; cls: the size class of a copy from the copy pool (cp_alloc) plus 1, 0 for one from the heap
-typedef struct { uint64_t magic, bytes, made_at, used_at, deferred, pins, ho, cls; } copy_prefix;
-_Static_assert(sizeof(copy_prefix) % 8 == 0, "records stay 8-byte aligned");
+// its own; cls: the size class of a copy from the copy pool (cp_alloc) plus 1, 0 for one from the heap; notes: how many
+// notes follow OP_END, plus 1 (0: none were kept), and behind them the pins, one pointer each (tail_bytes); refs: who holds the copy: the game's handle while it lives, and each list
+// of pieces that names it; pieces: the list, for a recording that calls large ones (REKARINA_CMD_PIECES, below)
+// In two parts: what a call reads comes last, so that in a block on a 64-byte boundary (cp_alloc) one line of the cache
+// holds it with OP_BEGIN and the first record.
+typedef struct piece_list { uint32_t n, cap; uint64_t h[]; } piece_list;
+typedef struct {
+    uint64_t made_at, used_at, deferred, ho, cls, refs, room_[2];
+    piece_list *pieces;
+    uint64_t notes, pins, bytes, magic;
+} copy_prefix;
+_Static_assert(sizeof(copy_prefix) == 104, "records stay 8-byte aligned, their first line starts at pieces");
+// A handle's lowest bit: a recording without records (1,050 of the 2,350 a frame that the game calls at the Market), which a
+// call passes over without a look at its memory. Copies lie on 8-byte boundaries and the game only hands the value on.
+#define HANDLE_EMPTY 1ull
 
 // ---- REKARINA_CMD_COPY_POOL (1 on, the default; 0 off): the copies of recordings under 128 KiB from free lists by size
 // The game's recording threads copy ~210 recordings a frame at EndRecording (the Market, 2026-12-15: 112 under 1 KiB, 46
@@ -437,8 +490,9 @@ _Static_assert(sizeof(copy_prefix) % 8 == 0, "records stay 8-byte aligned");
 #define CP_CLASSES 10   // 256 B .. 128 KiB
 #define CP_KEEP ((size_t)8 << 20)
 static PlatMutex cp_lock = PLAT_MUTEX_INIT;
-static void *cp_head[CP_CLASSES];   // cp_lock: each free block's first word links the next
-static size_t cp_kept[CP_CLASSES];
+// cp_lock: the free blocks of each class, the last one put back first out. In an array: linked through the blocks
+// themselves, each take and each return waited for a block's first line from memory with the lock held.
+static struct { void **v; uint32_t n, cap; } cp_free[CP_CLASSES];
 static int cp_on(void) {
     static int on = -1;
     if (on < 0) {
@@ -451,128 +505,242 @@ static void *realloc_wait(void *old, size_t n, const char *what);
 // A block of at least sz bytes; *cls is its class plus 1, or 0 for a heap block (pool off, or too large). wait: a heap
 // allocation may wait out a commit shortage (realloc_wait); 0 under a lock, where a plain malloc's NULL is the answer.
 static void *cp_heap(size_t sz, int wait) { return wait ? realloc_wait(NULL, sz, "command copy") : malloc(sz); }
+// The pool's blocks lie on 64-byte boundaries: the heap's own block starts in front, its address in the word before ours.
+static void *cp_block(size_t size, int wait) {
+    uint8_t *m = cp_heap(size + 72, wait);
+    if (!m) return NULL;
+    uint8_t *p = (uint8_t *)(((uintptr_t)m + 8 + 63) & ~(uintptr_t)63);
+    memcpy(p - 8, &m, sizeof m);
+    return p;
+}
+static void cp_unblock(void *p) {
+    void *m = NULL;
+    if (p) memcpy(&m, (uint8_t *)p - 8, sizeof m);
+    free(m);
+}
 static void *cp_alloc(size_t sz, uint64_t *cls, int wait) {
     *cls = 0;
     if (sz > ((size_t)1 << (CP_MIN_SHIFT + CP_CLASSES - 1)) || !cp_on()) return cp_heap(sz, wait);
     int k = 0;
     while (((size_t)1 << (CP_MIN_SHIFT + k)) < sz) k++;
     plat_mutex_lock(&cp_lock);
-    void *p = cp_head[k];
-    if (p) {
-        cp_head[k] = *(void **)p;
-        cp_kept[k] -= (size_t)1 << (CP_MIN_SHIFT + k);
-    }
+    void *p = cp_free[k].n ? cp_free[k].v[--cp_free[k].n] : NULL;
     plat_mutex_unlock(&cp_lock);
-    if (!p) p = cp_heap((size_t)1 << (CP_MIN_SHIFT + k), wait);
+    if (!p) p = cp_block((size_t)1 << (CP_MIN_SHIFT + k), wait);
     if (p) *cls = (uint64_t)k + 1;
     return p;
 }
 static void cp_put(void *p, uint64_t cls) {
     int k = (int)cls - 1;
-    size_t size = (size_t)1 << (CP_MIN_SHIFT + k);
+    const uint32_t keep = (uint32_t)(CP_KEEP >> (CP_MIN_SHIFT + k));
     plat_mutex_lock(&cp_lock);
-    if (cp_kept[k] + size <= CP_KEEP) {
-        *(void **)p = cp_head[k];
-        cp_head[k] = p;
-        cp_kept[k] += size;
-        p = NULL;
-    }
+    if (!cp_free[k].v && (cp_free[k].v = malloc(sizeof(void *) * keep))) cp_free[k].cap = keep;
+    if (cp_free[k].n < cp_free[k].cap) cp_free[k].v[cp_free[k].n++] = p, p = NULL;
     plat_mutex_unlock(&cp_lock);
-    free(p);
+    cp_unblock(p);
 }
 static void cp_drain(void) {
     plat_mutex_lock(&cp_lock);
     for (int k = 0; k < CP_CLASSES; k++)
-        while (cp_head[k]) {
-            void *p = cp_head[k];
-            cp_head[k] = *(void **)p;
-            free(p);
-        }
-    memset(cp_kept, 0, sizeof cp_kept);
+        while (cp_free[k].n) cp_unblock(cp_free[k].v[--cp_free[k].n]);
     plat_mutex_unlock(&cp_lock);
 }
+
+// ---- the copies by the control memory they were recorded in
+// A bucket for each 64 KiB block of control memory, found without a lock and there for the rest of the run: the game adds the
+// same blocks again every frame, each from the thread that records with it, so a bucket's own lock is hardly ever waited
+// for. One lock over all of them (until 2026-12-28) was 0.45 ms a frame of waits at the Market, summed over the six
+// threads that end and give back 130 recordings a frame there.
 typedef struct { uintptr_t lo, hi; uint8_t *copy; } cmd_copy;
-typedef struct { cmd_copy *v; uint32_t n, cap; } copy_bucket;
-static PlatMutex copy_lock = PLAT_MUTEX_INIT;    // guards the two maps, the counters and every prefix
-static nvn_hmap copy_pages = {.klen = 8};   // page -> copy_bucket
-static nvn_hmap copy_live = {.klen = 8};    // handle -> copy_prefix of a live copy
+typedef struct { uintptr_t page; PlatMutex lock; cmd_copy *v; uint32_t n, cap; } copy_bucket;
+#define BUCKET_BITS 16   // 4 GiB of control memory
+#define BUCKETS (1u << BUCKET_BITS)
+static copy_bucket *bucket_tab[BUCKETS];
+static PlatMutex bucket_lock = PLAT_MUTEX_INIT;   // a bucket is made
+static copy_bucket *bucket_of(uintptr_t page, int make) {
+    uint32_t i = (uint32_t)((uint64_t)page * 0x9E3779B97F4A7C15ull >> (64 - BUCKET_BITS));
+    for (uint32_t k = 0; k < BUCKETS; k++, i = (i + 1) & (BUCKETS - 1)) {
+        copy_bucket *b = __atomic_load_n(&bucket_tab[i], __ATOMIC_ACQUIRE);
+        if (!b) {
+            if (!make) return NULL;
+            plat_mutex_lock(&bucket_lock);
+            if (!(b = bucket_tab[i])) {
+                uint8_t *m = calloc(1, 128);   // on a cache line of its own
+                if (!m) rt_fatal("nvn: command copy index");
+                b = (copy_bucket *)(void *)(m + (64 - ((uintptr_t)m & 63)));
+                b->page = page;
+                __atomic_store_n(&bucket_tab[i], b, __ATOMIC_RELEASE);
+            }
+            plat_mutex_unlock(&bucket_lock);
+        }
+        if (b->page == page) return b;
+    }
+    rt_fatal("nvn: the command copy index is full");
+}
+_Static_assert(sizeof(copy_bucket) <= 64, "a bucket is one cache line");
 static uint64_t ncopies, copy_bytes, copies_made;
 // Asynchronous replay: copies released by the game, and per-submission clones, that a queued submission still reads.
-// Freed once gfx_replayed_submits() reaches their used_at. Empty with synchronous replay.
-static copy_prefix **zombies;
+// Freed once gfx_replayed_submits() reaches their used_at (at: it does not change any more). Empty with synchronous replay.
+static PlatMutex zombie_lock = PLAT_MUTEX_INIT;
+static struct { copy_prefix *p; uint64_t at; } *zombies;
 static uint32_t nzombies, cap_zombies;
 
-static void zombie_add(copy_prefix *pf) {   // copy_lock held
+static void zombie_add(copy_prefix *pf) {
+    plat_mutex_lock(&zombie_lock);
     if (nzombies == cap_zombies) {
         cap_zombies = cap_zombies ? cap_zombies * 2 : 64;
         zombies = realloc(zombies, sizeof *zombies * cap_zombies);
         if (!zombies) rt_fatal("nvn: out of memory (released recording copies)");
     }
-    zombies[nzombies++] = pf;
+    zombies[nzombies].p = pf, zombies[nzombies].at = pf->used_at;
+    __atomic_store_n(&nzombies, nzombies + 1, __ATOMIC_RELAXED);
+    plat_mutex_unlock(&zombie_lock);
 }
 
-static void copy_free(copy_prefix *pf) {   // copy_lock held, or the copy is out of every index
+static void copy_free(copy_prefix *pf) {   // no one holds the copy any more
     if (pf->pins) pin_refs((const uint8_t *)(pf + 1), -1);
     if (pf->ho) pool_put((uint8_t *)pf, (size_t)pf->ho);   // a handed-over recording buffer: back to the pool
     else if (pf->cls) cp_put(pf, pf->cls);   // a block of the copy pool: back to its list
     else free(pf);
 }
 
-static void zombie_sweep(uint64_t replayed) {   // copy_lock held
-    for (uint32_t i = 0; i < nzombies;) {
-        if (zombies[i]->used_at <= replayed) {
-            copy_free(zombies[i]);
-            zombies[i] = zombies[--nzombies];
-        } else {
-            i++;
-        }
+// Copies to free, with no lock held.
+#define LATE_MAX 512
+typedef struct { copy_prefix *v[LATE_MAX]; int n; } late_frees;
+static void late_free(late_frees *l) {
+    for (int i = 0; i < l->n; i++) copy_free(l->v[i]);
+    l->n = 0;
+}
+
+static uint64_t zombie_seen;   // gfx_replayed_submits at the last look
+static void zombies_look(uint64_t replayed, late_frees *late) {   // those the replay is done with go to late
+    if (!__atomic_load_n(&nzombies, __ATOMIC_RELAXED) ||
+        (replayed == __atomic_load_n(&zombie_seen, __ATOMIC_RELAXED) && quick_mode()))
+        return;
+    if (!plat_mutex_trylock(&zombie_lock)) return;   // another thread looks, or adds one
+    uint32_t n = nzombies, i = 0;
+    while (i < n && late->n < LATE_MAX) {
+        if (zombies[i].at > replayed) { i++; continue; }
+        late->v[late->n++] = zombies[i].p;
+        zombies[i] = zombies[--n];
     }
+    __atomic_store_n(&nzombies, n, __ATOMIC_RELAXED);
+    if (i == n) __atomic_store_n(&zombie_seen, replayed, __ATOMIC_RELAXED);   // else the rest at the next look
+    plat_mutex_unlock(&zombie_lock);
 }
 
-static copy_prefix *copy_find(uint64_t handle) {   // copy_lock held
-    return nvn_hm_get(&copy_live, &handle);
-}
-
-int nvn_handle_live(uint64_t handle) {
-    plat_mutex_lock_shared(&copy_lock);
-    int live = copy_find(handle) != NULL;
-    plat_mutex_unlock_shared(&copy_lock);
+int nvn_handle_live(uint64_t handle) {   // for the probes: it looks through every bucket
+    int live = 0;
+    handle &= ~HANDLE_EMPTY;
+    for (uint32_t i = 0; i < BUCKETS && !live; i++) {
+        copy_bucket *b = __atomic_load_n(&bucket_tab[i], __ATOMIC_ACQUIRE);
+        if (!b) continue;
+        plat_mutex_lock_shared(&b->lock);
+        for (uint32_t k = 0; k < b->n; k++) live |= (uintptr_t)b->v[k].copy == handle;
+        plat_mutex_unlock_shared(&b->lock);
+    }
     return live;
 }
 
-uint64_t nvn_handle_bytes(uint64_t handle) {
-    plat_mutex_lock_shared(&copy_lock);
-    const copy_prefix *pf = copy_find(handle);
-    uint64_t n = pf ? pf->bytes : 0;
-    plat_mutex_unlock_shared(&copy_lock);
-    return n;
+// Of a live recording or a piece of a submission (nvn_submit_pieces).
+uint64_t nvn_handle_bytes(uint64_t handle) { return handle ? ((const copy_prefix *)(uintptr_t)handle - 1)->bytes : 0; }
+
+// The size of a live recording, OP_BEGIN to OP_END. Its prefix says that it lives (magic, set at EndRecording and cleared
+// as the game gives its control memory away): the game calls ~2,300 recordings a frame into others at the Market's square, most
+// of a few hundred bytes, from six threads at once, and a lock and a look into a table for each were most of
+// CallCommands' time. It calls none whose memory it is giving away, or its own console would run it.
+static uint64_t copy_size(uint64_t handle, const char *what) {
+    const copy_prefix *pf = (const copy_prefix *)(uintptr_t)handle - 1;
+    if (!handle || __atomic_load_n(&pf->magic, __ATOMIC_ACQUIRE) != COPY_MAGIC)
+        rt_fatal("nvn: %s: command handle %#llx is not a live recording (released or never recorded)", what,
+                 (unsigned long long)handle);
+    return pf->bytes;
 }
 
-// Marks a live copy used by submission now; its size from OP_BEGIN to OP_END inclusive.
-// The game calls ~2,900 recordings a frame into others at the Market's square (CallCommands), most of a few hundred
-// bytes, from six threads at once; the shared lock and the map lookup per call, on a lock that EndRecording and
-// AddControlMemory take exclusively, were most of CallCommands' time. A live copy's prefix says so itself (magic, set
-// at EndRecording, cleared under copy_lock before the copy goes), so with the synchronous replay a call reads it
-// directly (REKARINA_CMD_CALL_FAST, on by default; 0: the locked lookup always). A handle whose prefix is not live goes
-// the locked way, which stops the game as before. The asynchronous replay keeps the lock: it frees copies by used_at.
-static uint64_t copy_touch(uint64_t handle, uint64_t now, const char *what) {
-    static int fast = -1;
-    if (fast < 0) fast = rt_knob("CMD_CALL_FAST", "1") != 0;
-    if (fast && handle && !gfx_replay_async()) {
-        copy_prefix *q = (copy_prefix *)(uintptr_t)handle - 1;
-        if (__atomic_load_n(&q->magic, __ATOMIC_ACQUIRE) == COPY_MAGIC) {
-            __atomic_store_n(&q->used_at, now, __ATOMIC_RELAXED);
-            return q->bytes;
-        }
+// ---- notes: the few records of a recording that are looked at again after it ended
+// A frame's recordings are ~1.5 MiB of records, and the game's thread that submits them read every one of them three
+// times (the CPU's signals to wait for, the deferred binds, the uniform ranges to copy), a fourth time when it gave their
+// memory back (the texture pins) and a fifth at EndRecording: all on the way the frame waits for, and the first time in
+// memory another processor had written. EndRecording's check now notes where those records are, a caller takes over the
+// notes of the recordings it calls, and the submission goes through the notes.
+// In front of the records of a recording with room for a copy prefix (REC_HEAP_HO) while it is recorded: up to where its
+// records are checked already, the texture pins those name, counted, and their notes.
+// pieces: what the recording was before the last large one it called (REKARINA_CMD_PIECES).
+typedef struct {
+    size_t checked;
+    uint64_t pins;   // so many in pin
+    uint32_t *note;
+    uint32_t n, cap;
+    piece_list *pieces;
+    const tex_t **pin;
+    uint64_t pcap;
+} rec_front;
+_Static_assert(sizeof(rec_front) <= sizeof(copy_prefix), "the front of a recording buffer holds it");
+#define NOTES_KEEP 8
+static _Thread_local struct { uint32_t *note; uint32_t cap; const tex_t **pin; uint64_t pcap; } notes_free[NOTES_KEEP];   // arrays for the next recordings
+static _Thread_local int nnotes_free;
+
+static void notes_take(rec_front *rf) {   // a recording's first note or pin
+    if (rf->note || rf->pin || !nnotes_free) return;
+    nnotes_free--;
+    rf->note = notes_free[nnotes_free].note, rf->cap = notes_free[nnotes_free].cap;
+    rf->pin = notes_free[nnotes_free].pin, rf->pcap = notes_free[nnotes_free].pcap;
+}
+static void pins_room(rec_front *rf, uint64_t more) {
+    if (rf->pins + more <= rf->pcap) return;
+    notes_take(rf);
+    if (rf->pins + more <= rf->pcap) return;
+    uint64_t cap = rf->pcap ? rf->pcap : 32;
+    while (cap < rf->pins + more) cap *= 2;
+    if (!(rf->pin = realloc(rf->pin, sizeof *rf->pin * cap))) rt_fatal("nvn: out of memory (a recording's textures)");
+    rf->pcap = cap;
+}
+static void notes_room(rec_front *rf, uint32_t more) {
+    if (rf->n + more <= rf->cap) return;
+    notes_take(rf);
+    if (rf->n + more <= rf->cap) return;
+    uint32_t cap = rf->cap ? rf->cap : 256;
+    while (cap < rf->n + more) cap *= 2;
+    if (!(rf->note = realloc(rf->note, sizeof *rf->note * cap))) rt_fatal("nvn: out of memory (a recording's notes)");
+    rf->cap = cap;
+}
+static void notes_done(rec_front *rf) {
+    if (!rf->note && !rf->pin) return;
+    if (nnotes_free < NOTES_KEEP) {
+        notes_free[nnotes_free].note = rf->note, notes_free[nnotes_free].cap = rf->cap;
+        notes_free[nnotes_free].pin = rf->pin, notes_free[nnotes_free++].pcap = rf->pcap;
+    } else free(rf->note), free(rf->pin);
+    rf->note = NULL, rf->pin = NULL;
+}
+// Behind OP_END of a copy with notes: nn of them, then its np pins.
+static size_t tail_notes(uint64_t nn) { return (4 * (size_t)nn + 7) & ~(size_t)7; }
+static size_t tail_bytes(uint64_t nn, uint64_t np) { return tail_notes(nn) + sizeof(const tex_t *) * (size_t)np; }
+static const tex_t *const *copy_pins(const uint8_t *copy, uint64_t *n) {
+    const copy_prefix *pf = (const copy_prefix *)copy - 1;
+    if (!pf->notes) return NULL;
+    *n = pf->pins;
+    return (const tex_t *const *)(const void *)(copy + pf->bytes + tail_notes(pf->notes - 1));
+}
+
+const uint32_t *nvn_recording_notes(uint64_t handle, uint32_t *n) {
+    const copy_prefix *pf = (const copy_prefix *)(uintptr_t)handle - 1;
+    if (!pf->notes || !quick_mode()) return NULL;
+    *n = (uint32_t)(pf->notes - 1);
+    return (const uint32_t *)(uintptr_t)(handle + pf->bytes);
+}
+
+// The note a checked record gets, or -1.
+static int note_kind(uint32_t op, const void *a, int pins) {
+    if (pins) return NVN_NOTE_PIN;
+    switch (op) {
+    case OP_BIND_UBO: return NVN_NOTE_UBO;
+    case OP_WAIT_EVENT: return NVN_NOTE_WAIT;
+    case OP_BIND_TEX: case OP_BIND_IMG: case OP_BIND_SAMP: return ((const p_bind_handles *)a)->src ? NVN_NOTE_DEFERRED : -1;
+#ifdef GAME_NS2
+    case OP_PUSH_CONST: return ((const p_push_const *)a)->src ? NVN_NOTE_DEFERRED : -1;
+#endif
+    default: return -1;
     }
-    plat_mutex_lock_shared(&copy_lock);
-    copy_prefix *pf = copy_find(handle);
-    uint64_t bytes = 0;
-    if (pf) __atomic_store_n(&pf->used_at, now, __ATOMIC_RELAXED), bytes = pf->bytes;
-    plat_mutex_unlock_shared(&copy_lock);
-    if (!pf) rt_fatal("nvn: %s: command handle %#llx is not a live recording (released or never recorded)", what,
-                      (unsigned long long)handle);
-    return bytes;
 }
 
 // The recording [p, p + n), OP_BEGIN to OP_END (the recording buffer is one block: recording emits no OP_JUMP), copied
@@ -580,18 +748,32 @@ static uint64_t copy_touch(uint64_t handle, uint64_t now, const char *what) {
 // game's main thread about 1 ms a frame in reallocations and small copies (1.4.3, field).
 // The records of a finished recording [p, p + n) checked (a corrupt one stops here, not in the replay) and the texture
 // pins their payloads name counted; returns how many.
-static uint64_t scan_recording(const uint8_t *p, size_t n) {
-    uint64_t pins_named = 0;
-    for (size_t at = 0;;) {
+// first: the piece begins with OP_BEGIN; last: it ends with OP_END. A piece in between holds neither.
+// rf: where their notes go (NULL: none), pos: p's offset from OP_BEGIN.
+static uint64_t scan_records(const uint8_t *p, size_t n, int first, int last, rec_front *rf, size_t pos) {
+    uint64_t pins_named = 0;   // rf: they are counted and listed there
+    for (size_t at = 0; last || at < n;) {
         op_hdr h;
         memcpy(&h, p + at, sizeof h);
         if (h.size < 8 || (h.size & 7) || h.op >= OP_COUNT_ || h.op == OP_JUMP || h.op == OP_CALL || at + h.size > n ||
-            (!at && h.op != OP_BEGIN))
+            (!at && first && h.op != OP_BEGIN) || (h.op == OP_END && !last))
             rt_fatal("nvn: corrupt recording at %p (op %u size %u)", (const void *)(p + at), h.op, h.size);
         const tex_t *pinned[9];
         int k = op_pins(h.op, p + at + 8, pinned);
         for (int i = 0; i < k; i++) pin_ref(pinned[i], 1, 0);
-        pins_named += (uint64_t)k;
+        if (!rf) pins_named += (uint64_t)k;
+        else {
+            if (k) {
+                pins_room(rf, (uint64_t)k);
+                for (int i = 0; i < k; i++) rf->pin[rf->pins++] = pinned[i];
+            }
+            int kind = note_kind(h.op, p + at + 8, k);
+            if (kind >= 0) {
+                if (pos + at > 0xfffffffu) rt_fatal("nvn: a recording of over 256 MiB");
+                notes_room(rf, 1);
+                rf->note[rf->n++] = (uint32_t)kind << 28 | (uint32_t)(pos + at);
+            }
+        }
         at += h.size;
         if (h.op == OP_END) {
             if (at != n) rt_fatal("nvn: recording at %p ends at %zu of %zu bytes", (const void *)p, at, n);
@@ -601,26 +783,32 @@ static uint64_t scan_recording(const uint8_t *p, size_t n) {
     return pins_named;
 }
 
-static uint8_t *flatten_recording(const uint8_t *p, size_t n) {
+
+// The recording [p, p + n) as a copy of its own, with the nn notes and the pins that follow it;
+// checked: its records are checked and name pins textures.
+static uint8_t *flatten_recording(const uint8_t *p, size_t n, int checked, uint64_t pins, uint32_t nn) {
     uint64_t cls;
-    uint8_t *out = cp_alloc(sizeof(copy_prefix) + n, &cls, 1);
+    size_t all = n + (checked ? tail_bytes(nn, pins) : 0);
+    uint8_t *out = cp_alloc(sizeof(copy_prefix) + all, &cls, 1);
     if (!out) rt_fatal("nvn: command copy allocation");
-    memcpy(out + sizeof(copy_prefix), p, n);
-    uint64_t pins_named = scan_recording(out + sizeof(copy_prefix), n);
-    *(copy_prefix *)out = (copy_prefix){.magic = COPY_MAGIC, .bytes = n, .pins = pins_named, .cls = cls};
+    memcpy(out + sizeof(copy_prefix), p, all);
+    if (!checked) pins = scan_records(out + sizeof(copy_prefix), n, 1, 1, NULL, 0);
+    *(copy_prefix *)out = (copy_prefix){.magic = COPY_MAGIC, .bytes = n, .pins = pins, .cls = cls,
+                                        .notes = checked ? (uint64_t)nn + 1 : 0};
     return out + sizeof(copy_prefix);
 }
 
 // ---- REKARINA_CMD_HANDOVER (1 on, the default; 0 off): a large recording's buffer becomes its copy
 // A recording starts behind room for a copy prefix in its command buffer's heap buffer (cmd_t.recording REC_HEAP_HO),
 // and one of HO_MIN bytes or more is not copied at EndRecording: the buffer itself, its records checked and pins
-// counted (scan_recording), becomes the copy, and the command buffer takes another from the buffer pool at its next
+// counted (scan_records), becomes the copy, and the command buffer takes another from the buffer pool at its next
 // record. The copy gives the buffer back to the pool when it is freed, so the large buffers circulate without the
 // heap's allocations and frees. At the Market's square 92 % of the main thread's 1.5 MiB of recordings a frame were in
 // 1.8 recordings of 64 KiB or more, 46-75 % of each module worker's; with the hand-over the game's threads spent 2.3 ms
 // a frame less (summed) in EndRecording, CallCommands and AddControlMemory, and the square ran 4-5 fps faster
 // (2026-11-18). Small recordings are copied as before (most copies are a few hundred bytes and live long).
-#define HO_MIN ((size_t)64 << 10)
+// From 16 KiB since 2026-12-28 (64 before): the 29 recordings of 16 to 64 KiB a frame were 0.9 of the 1 MiB still copied here.
+#define HO_MIN ((size_t)16 << 10)
 #define REC_HEAP_HO 2   // cmd_t.recording of a recording with room for a copy prefix in front
 static int ho_knob(void) {
     static int on = -1;
@@ -633,74 +821,100 @@ static int ho_knob(void) {
 
 static void copy_add(uintptr_t lo, uintptr_t hi, uint8_t *copy) {
     copy_prefix *pf = (copy_prefix *)copy - 1;
-    uint64_t handle = (uintptr_t)copy;
-    uintptr_t page = lo >> COPY_PAGE_SHIFT;
-    plat_mutex_lock(&copy_lock);
-    pf->made_at = nsubmits;
-    copy_bucket *b = nvn_hm_get(&copy_pages, &page);
-    if (!b) {
-        b = calloc(1, sizeof *b);
-        if (!b) rt_fatal("nvn: command copy index");
-        nvn_hm_put(&copy_pages, &page, b);
-    }
+    pf->made_at = __atomic_load_n(&nsubmits, __ATOMIC_RELAXED), pf->refs = 1;
+    copy_bucket *b = bucket_of(lo >> COPY_PAGE_SHIFT, 1);
+    plat_mutex_lock(&b->lock);
     if (b->n == b->cap) {
         b->cap = b->cap ? b->cap * 2 : 8;
         b->v = realloc(b->v, b->cap * sizeof *b->v);
         if (!b->v) rt_fatal("nvn: command copy index");
     }
-    b->v[b->n++] = (cmd_copy){lo, hi, copy};
-    nvn_hm_put(&copy_live, &handle, pf);
-    ncopies++;
-    copy_bytes += pf->bytes;
-    if (++copies_made % 20000 == 0)
-        NVN_LOG("recording copies: %llu made, %llu live, %.1f MiB, submit %llu", (unsigned long long)copies_made,
-                (unsigned long long)ncopies, copy_bytes / 1048576.0, (unsigned long long)nsubmits);
-    plat_mutex_unlock(&copy_lock);
+    b->v[b->n] = (cmd_copy){lo, hi, copy};
+    __atomic_store_n(&b->n, b->n + 1, __ATOMIC_RELEASE);
+    plat_mutex_unlock(&b->lock);
+    const uint64_t live = __atomic_add_fetch(&ncopies, 1, __ATOMIC_RELAXED), made = __atomic_add_fetch(&copies_made, 1, __ATOMIC_RELAXED);
+    const uint64_t bytes = __atomic_add_fetch(&copy_bytes, pf->bytes, __ATOMIC_RELAXED);
+    if (made % 20000 == 0)
+        NVN_LOG("recording copies: %llu made, %llu live, %.1f MiB, submit %llu", (unsigned long long)made, (unsigned long long)live,
+                bytes / 1048576.0, (unsigned long long)pf->made_at);
+}
+
+// ---- REKARINA_CMD_PIECES (1 on, the default; 0 off; ab: by turns): a large recording is called where it lies
+// The game records its passes on its job threads, and one thread calls them into the frame's command buffer: 21
+// recordings of 16 KiB and more a frame at the Market, 2 MiB together, against 0.5 MiB of the 2,300 small ones. Each was
+// copied into the caller and its records checked again when that one ended, in the chain of work the frame waits for,
+// and the copies went through the caches of every processor on the way: a Steam Deck has 4 MiB for its four cores.
+// A recording that calls one of PIECE_MIN bytes or more is a list of pieces now: its own records up to the call, the called
+// recording as it is, its own records from there on. Each piece is a recording like any other, OP_BEGIN to OP_END, two records the
+// replay passes over; the submission names the pieces one after the other in the place of the handle (nvn_submit_pieces),
+// so what is behind it sees a submission of more recordings and nothing else. The handle's own copy holds no records.
+// A called recording stays while a list names it, also when the game gives its control memory away meanwhile (refs).
+#define PIECE_MIN ((uint64_t)16 << 10)
+static int pieces_on(void) {
+    static int mode = -1;
+    if (__builtin_expect(mode < 0, 0)) {
+        int m = rt_knob("CMD_PIECES", "1");
+        rt_log("nvn: recordings of %llu KiB and more are %s (REKARINA_CMD_PIECES=%d)", (unsigned long long)(PIECE_MIN >> 10),
+               m ? "called where they lie" : "copied into their caller", m);
+        __atomic_store_n(&mode, m, __ATOMIC_RELAXED);
+    }
+    return RT_KNOB_ON(mode);
+}
+static void piece_put(piece_list **l, uint64_t handle) {
+    piece_list *p = *l;
+    if (!p || p->n == p->cap) {
+        const uint32_t cap = p ? p->cap * 2 : 64;
+        piece_list *q = realloc_wait(p, sizeof *q + sizeof q->h[0] * cap, "list of command pieces");
+        if (!q) rt_fatal("nvn: out of memory (a recording's pieces)");
+        if (!p) q->n = 0;
+        q->cap = cap, *l = p = q;
+    }
+    p->h[p->n++] = handle;
+}
+// One holder of the copy less. The last one out frees it, after the replay where a queued submission still reads it.
+static void copy_drop(copy_prefix *pf, uint64_t replayed) {
+    if (__atomic_sub_fetch(&pf->refs, 1, __ATOMIC_ACQ_REL)) return;
+    if (__atomic_load_n(&pf->used_at, __ATOMIC_RELAXED) > replayed) zombie_add(pf);
+    else copy_free(pf);
 }
 
 // Adding control memory again retires every recording copy made in it (the driver's handle lived there).
-// The copies leaving every index are freed after copy_lock (their pins and the buffer pool have locks of their own), so
-// the threads waiting for copy_lock in CallCommands and EndRecording do not wait behind the frees (REKARINA_CMD_LATE_FREE,
-// on by default; 0: freed under the lock as before). At the Market's square with the buffer hand-over this took the
-// game's threads' summed time in AddControlMemory from ~1.1 to ~0.75 ms a frame and in CallCommands by ~0.3 ms
-// (2026-11-18).
 static void release_copies(uintptr_t lo, uintptr_t hi) {
     if (hi <= lo) return;
-    uint64_t replayed = gfx_replayed_submits();
-    static int late_on = -1;
-    if (late_on < 0) late_on = rt_knob("CMD_LATE_FREE", "1") != 0;
-    copy_prefix *late[256];
-    int nlate = 0;
-    plat_mutex_lock(&copy_lock);
-    if (nzombies) zombie_sweep(replayed);
+    const uint64_t replayed = gfx_replayed_submits();
+    late_frees late;
+    late.n = 0;
+    zombies_look(replayed, &late);
+    late_free(&late);
     for (uintptr_t pg = lo >> COPY_PAGE_SHIFT; pg <= (hi - 1) >> COPY_PAGE_SHIFT; pg++) {
-        copy_bucket *b = nvn_hm_get(&copy_pages, &pg);
-        if (!b) continue;
-        for (uint32_t i = 0; i < b->n;) {
-            cmd_copy *k = &b->v[i];
-            if (!(k->lo < hi && lo < k->hi)) { i++; continue; }
-            uint64_t handle = (uintptr_t)k->copy;
-            copy_prefix *pf = (copy_prefix *)k->copy - 1;
-            nvn_hm_del(&copy_live, &handle);
-            ncopies--;
-            copy_bytes -= pf->bytes;
-            pf->magic = 0;
-            if (pf->used_at > replayed) zombie_add(pf);   // a queued submission still reads it
-            else if (late_on && nlate < 256) late[nlate++] = pf;
-            else copy_free(pf);
-            b->v[i] = b->v[--b->n];
-        }
-        // An emptied bucket stays for the next recordings in its 64 KiB of control memory (the game adds the same
-        // control memory again every frame): freeing it and allocating it again took the heap's lock under copy_lock.
-        // The buckets are bounded by the control memory the game ever used. REKARINA_CMD_COPY_POOL=0 frees them as before.
-        if (!b->n && !cp_on()) {
-            nvn_hm_del(&copy_pages, &pg);
-            free(b->v);
-            free(b);
+        copy_bucket *b = bucket_of(pg, 0);
+        if (!b || !__atomic_load_n(&b->n, __ATOMIC_ACQUIRE)) continue;
+        for (int full = 1; full;) {
+            plat_mutex_lock(&b->lock);
+            uint32_t n = b->n;
+            for (uint32_t i = 0; i < n && late.n < LATE_MAX;) {
+                const cmd_copy *k = &b->v[i];
+                if (!(k->lo < hi && lo < k->hi)) { i++; continue; }
+                late.v[late.n++] = (copy_prefix *)k->copy - 1;
+                b->v[i] = b->v[--n];
+            }
+            __atomic_store_n(&b->n, n, __ATOMIC_RELEASE);
+            plat_mutex_unlock(&b->lock);
+            full = late.n == LATE_MAX;
+            for (int i = 0; i < late.n; i++) {
+                copy_prefix *pf = late.v[i];
+                __atomic_store_n(&pf->magic, 0, __ATOMIC_RELEASE);
+                __atomic_sub_fetch(&ncopies, 1, __ATOMIC_RELAXED), __atomic_sub_fetch(&copy_bytes, pf->bytes, __ATOMIC_RELAXED);
+                if (pf->pieces) {   // a submission has its own list of them (nvn_submit_pieces)
+                    for (uint32_t j = 0; j < pf->pieces->n; j++) copy_drop((copy_prefix *)(uintptr_t)pf->pieces->h[j] - 1, replayed);
+                    free(pf->pieces);
+                    pf->pieces = NULL;
+                }
+                copy_drop(pf, replayed);
+            }
+            late.n = 0;
         }
     }
-    plat_mutex_unlock(&copy_lock);
-    for (int i = 0; i < nlate; i++) copy_free(late[i]);
 }
 
 // ---------- CommandBuffer: object and memory
@@ -774,6 +988,13 @@ NVN_API(nvnCommandBufferGetCommandMemoryUsed) { const cmd_t *o = cmd_of(c); ret_
 NVN_API(nvnCommandBufferGetCommandMemoryFree) { const cmd_t *o = cmd_of(c); ret_x(c, o->game_size - min_size(o->hw_used, o->game_size)); }
 
 // ---------- CommandBuffer: recording
+// The recording buffer from its start, with room for the copy prefix in front of the records (REC_HEAP_HO).
+static void front_begin(cmd_t *o, piece_list *l) {
+    o->cur = o->seg;
+    cmd_reserve(o, sizeof(copy_prefix) + 8);
+    o->cur = o->seg + sizeof(copy_prefix);
+    *(rec_front *)o->seg = (rec_front){.checked = sizeof(copy_prefix), .pieces = l};
+}
 // void nvnCommandBufferBeginRecording(NVNcommandBuffer *cmd)
 NVN_API(nvnCommandBufferBeginRecording) {
     cmd_t *o = cmd_of(c);
@@ -782,8 +1003,7 @@ NVN_API(nvnCommandBufferBeginRecording) {
     FT(FT_NOTE, 40, (uintptr_t)o, 0);   // DEBUG-FTRACE: a recording begins (which thread, when)
     o->cur = o->seg;   // the previous recording was copied at EndRecording
     if (ho_knob()) {   // REKARINA_CMD_HANDOVER: room for the copy prefix in front of the records
-        cmd_reserve(o, sizeof(copy_prefix) + 8);
-        o->cur = o->seg + sizeof(copy_prefix);
+        front_begin(o, NULL);
         o->recording = REC_HEAP_HO;
     }
     o->rec_start = o->cmd_used;
@@ -792,32 +1012,70 @@ NVN_API(nvnCommandBufferBeginRecording) {
     o->hw_start = o->hw_used;
     if (!o->game_size) memory_event(c, o, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, MIN_COMMAND_SIZE);
 }
+// The records up to OP_END, which stands, as a copy of its own (REC_HEAP_HO): the buffer itself where they are many.
+static uint8_t *front_done(cmd_t *o) {
+    const size_t front = sizeof(copy_prefix), n = (size_t)(o->cur - o->seg) - front;
+    rec_front *rf = (rec_front *)o->seg;
+    scan_records(o->seg + rf->checked, n + front - rf->checked, rf->checked == front, 1, rf, rf->checked - front);
+    uint32_t nn = rf->n;
+    cmd_reserve(o, tail_bytes(nn, rf->pins));   // the notes and the pins go behind OP_END (the buffer may move)
+    rec_front was = *(rec_front *)o->seg;
+    if (nn) memcpy(o->cur, was.note, 4 * (size_t)nn);
+    if (was.pins) memcpy(o->cur + tail_notes(nn), was.pin, sizeof *was.pin * (size_t)was.pins);
+    notes_done(&was);
+    uint8_t *copy = o->seg + front;
+    if (n < HO_MIN) return flatten_recording(copy, n, 1, was.pins, nn);
+    // the buffer itself becomes the copy; the next record takes one from the pool
+    *(copy_prefix *)o->seg = (copy_prefix){.magic = COPY_MAGIC, .bytes = n, .pins = was.pins, .notes = (uint64_t)nn + 1,
+                                           .ho = (uint64_t)(o->end - o->seg)};
+    o->seg = o->cur = o->end = NULL;
+    return copy;
+}
+
+// REKARINA_CMD_PIECES: the records since the last large call as a piece (none: no piece), and the list so far taken out of the buffer.
+static piece_list *piece_end(cmd_t *o) {
+    piece_list *l = ((rec_front *)o->seg)->pieces;
+    ((rec_front *)o->seg)->pieces = NULL;
+    if ((size_t)(o->cur - o->seg) == sizeof(copy_prefix) + 8) {   // OP_BEGIN alone
+        notes_done((rec_front *)o->seg);
+        return l;
+    }
+    const size_t used = o->cmd_used, hw = o->hw_used;
+    put_hdr(cmd_alloc(o, 8), OP_END, 8);
+    o->cmd_used = used, o->hw_used = hw;
+    uint8_t *copy = front_done(o);
+    ((copy_prefix *)copy - 1)->refs = 1;   // the list's
+    piece_put(&l, (uintptr_t)copy);
+    return l;
+}
+
 // NVNcommandHandle nvnCommandBufferEndRecording(NVNcommandBuffer *cmd)
 NVN_API(nvnCommandBufferEndRecording) {
     cmd_t *o = cmd_of(c);
     if (!o->recording || !o->seg) rt_fatal("nvn: EndRecording on command buffer %p, which does not record", (void *)o);
     if (!o->ctl_size) memory_event(c, o, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_CONTROL_MEMORY, MIN_CONTROL_SIZE);
-    put_hdr(cmd_alloc(o, 8), OP_END, 8);
-    o->hw_used -= 8;
-    size_t front = o->recording == REC_HEAP_HO ? sizeof(copy_prefix) : 0;   // REKARINA_CMD_HANDOVER's prefix room
-    o->recording = 0;
-    FT(FT_NOTE, 41, (uintptr_t)o, (uint64_t)(o->cur - o->seg));   // DEBUG-FTRACE: it ends, with its bytes
+    FT(FT_NOTE, 41, (uintptr_t)o, (uint64_t)(o->cur - o->seg) + 8);   // DEBUG-FTRACE: it ends, with its bytes
     uint8_t *copy;
-    size_t n = (size_t)(o->cur - o->seg) - front;
-    if (front && n >= HO_MIN) {   // the buffer itself becomes the copy; the next record takes one from the pool
-        copy = o->seg + front;
-        uint64_t pins = scan_recording(copy, n);
-        *(copy_prefix *)o->seg = (copy_prefix){.magic = COPY_MAGIC, .bytes = n, .pins = pins,
-                                               .ho = (uint64_t)(o->end - o->seg)};
-        o->seg = o->cur = o->end = NULL;
-    } else
-        copy = flatten_recording(o->seg + front, n);
+    if (o->recording == REC_HEAP_HO && ((rec_front *)o->seg)->pieces) {
+        static const op_hdr none[2] = {{OP_BEGIN, sizeof(op_hdr)}, {OP_END, sizeof(op_hdr)}};
+        piece_list *l = piece_end(o);
+        o->cmd_used += 8;
+        copy = flatten_recording((const uint8_t *)none, sizeof none, 1, 0, 0);
+        ((copy_prefix *)copy - 1)->pieces = l;
+    } else {
+        put_hdr(cmd_alloc(o, 8), OP_END, 8);
+        o->hw_used -= 8;
+        copy = o->recording == REC_HEAP_HO ? front_done(o) : flatten_recording(o->seg, (size_t)(o->cur - o->seg), 0, 0, 0);
+    }
+    o->recording = 0;
     // Finalizing the recorder does not retire its handle; only reusing the control memory it was recorded in does.
     uintptr_t lo = (uintptr_t)o->ctl + (o->ctl_used < o->ctl_size ? o->ctl_used : 0);
     uintptr_t hi = o->ctl ? lo + 1 : 0;
     o->ctl_used += CTL_PER_RECORDING;
+    const copy_prefix *pf = (const copy_prefix *)copy - 1;
+    const int empty = pf->bytes <= 2 * sizeof(op_hdr) && !pf->pieces;
     copy_add(lo, hi, copy);
-    ret_x(c, (uintptr_t)copy);
+    ret_x(c, (uintptr_t)copy | (empty ? HANDLE_EMPTY : 0));
 }
 // NVNboolean nvnCommandBufferIsRecording(const NVNcommandBuffer *cmd)
 NVN_API(nvnCommandBufferIsRecording) { ret_x(c, cmd_of(c)->recording != 0); }
@@ -825,25 +1083,70 @@ NVN_API(nvnCommandBufferIsRecording) { ret_x(c, cmd_of(c)->recording != 0); }
 // The called recording is copied into the caller at the call position: the game recycles command memory in small steps,
 // so a handle may be gone by the time the caller is submitted. Deferred binds stay deferred. A copy is OP_BEGIN, its
 // records and OP_END (flatten_recording checked them), so the records go over as one block; usage grows by the same
-// bytes as record by record.
-static void inline_recording(cmd_t *o, uint64_t handle, const char *what) {
-    if (!handle) rt_fatal("nvn: %s with a null handle", what);
-    uint64_t bytes = copy_touch(handle, __atomic_load_n(&nsubmits, __ATOMIC_RELAXED), what);
+// bytes as record by record. A large one stays where it is (REKARINA_CMD_PIECES, above).
+static void inline_body(cmd_t *o, uint64_t handle, uint64_t bytes) {
     if (bytes <= 16) return;
     size_t body = (size_t)bytes - 16;
+    copy_prefix *pf = (copy_prefix *)(uintptr_t)handle - 1;
+    if (bytes >= PIECE_MIN && o->recording == REC_HEAP_HO && pieces_on()) {
+        piece_list *l = piece_end(o);
+        __atomic_add_fetch(&pf->refs, 1, __ATOMIC_ACQ_REL);
+        piece_put(&l, handle);
+        front_begin(o, l);
+        const size_t used = o->cmd_used, hw = o->hw_used;
+        put_hdr(cmd_alloc(o, 8), OP_BEGIN, 8);
+        o->cmd_used = used + body, o->hw_used = hw + body;
+        o->last_rec = 0;
+        return;
+    }
     cmd_reserve(o, body);
+    if (o->recording == REC_HEAP_HO && pf->notes && quick_mode()) {
+        const size_t front = sizeof(copy_prefix);
+        rec_front *rf = (rec_front *)o->seg;   // the records before the call, then past the body
+        size_t at = (size_t)(o->cur - o->seg);
+        scan_records(o->seg + rf->checked, at - rf->checked, rf->checked == front, 0, rf, rf->checked - front);
+        rf->checked = at + body;
+        if (pf->pins) {
+            uint64_t np = 0;
+            const tex_t *const *pins = copy_pins((const uint8_t *)(uintptr_t)handle, &np);
+            pins_room(rf, np);
+            for (uint64_t i = 0; i < np; i++) pin_ref(rf->pin[rf->pins++] = pins[i], 1, 0);
+        }
+        uint32_t nn = (uint32_t)(pf->notes - 1);
+        const uint32_t *v = (const uint32_t *)(uintptr_t)(handle + bytes);
+        if (at - front + body > 0xfffffffu) rt_fatal("nvn: a recording of over 256 MiB");
+        if (nn) {
+            notes_room(rf, nn);
+            for (uint32_t i = 0; i < nn; i++) rf->note[rf->n + i] = v[i] + (uint32_t)(at - front - 8);   // the body starts past OP_BEGIN
+            rf->n += nn;
+        }
+    }
     memcpy(o->cur, (const uint8_t *)(uintptr_t)handle + 8, body);
     o->cur += body;
     o->cmd_used += body;
     o->hw_used += body;
     o->last_rec = 0;
 }
+static void inline_recording(cmd_t *o, uint64_t handle, const char *what) {
+    if (handle & HANDLE_EMPTY) return;
+    if (!handle) rt_fatal("nvn: %s with a null handle", what);
+    uint64_t bytes = copy_size(handle, what);
+    const piece_list *l = ((const copy_prefix *)(uintptr_t)handle - 1)->pieces;
+    if (!l) inline_body(o, handle, bytes);
+    else for (uint32_t i = 0; i < l->n; i++) inline_body(o, l->h[i], nvn_handle_bytes(l->h[i]));
+}
 // void nvnCommandBuffer{Call,Copy}Commands(NVNcommandBuffer *cmd, int n, const NVNcommandHandle *handles)
 NVN_API(nvnCommandBufferCallCommands) {
     cmd_t *o = cmd_of(c);
     int n = (int)arg_x(c, 1);
     const uint64_t *h = arg_p(c, 2);
-    for (int i = 0; i < n; i++) inline_recording(o, h[i], "CallCommands");
+    // A recording made by another thread comes from its cache: the heads of the next two asked for ahead (the wait for them
+    // was a third of this function's time).
+    for (int i = 0; i < n; i++) {
+        if (i + 2 < n) __builtin_prefetch((const void *)(uintptr_t)(h[i + 2] - 8));
+        if (i + 1 < n) __builtin_prefetch((const void *)(uintptr_t)(h[i + 1] + 64));
+        inline_recording(o, h[i], "CallCommands");
+    }
 }
 NVN_API(nvnCommandBufferCopyCommands) {
     cmd_t *o = cmd_of(c);
@@ -919,24 +1222,31 @@ NVN_API(nvnCommandBufferSetRenderTargets) {
     }
     r->depth = tex_pin(dt);
     copy_view(&r->dview, &r->has_dview, dv);
-    {   // DEBUG-RTWHO: REKARINA_RTWHO=<w>x<h>: SetRenderTargets with no colour target and a depth target of that size (OoT's
-        // four 640x360 depth passes of its 42/44-clear frames): the game's return address and its frame-pointer chain,
-        // 8 levels, the first 40 calls; for finding the code that decides those passes
+    {   // DEBUG-RTWHO: REKARINA_RTWHO=<w>x<h>[c]: SetRenderTargets with no colour target (with c: with one) and a depth target
+        // of that size (OoT's four 640x360 depth passes of its 42/44-clear frames): the game's return address and its
+        // frame-pointer chain, 8 levels, the first 40 calls from frame REKARINA_RTWHO_AT on; for finding the code that
+        // decides those passes
         static int on = -1, n;
         static unsigned ww, hh;
-        if (on < 0) { const char *e = cfg_get("REKARINA_RTWHO"); on = e && sscanf(e, "%ux%u", &ww, &hh) == 2; }
-        if (on && n < 40 && !r->n && r->depth && r->depth->d.width == ww && r->depth->d.height == hh) {
+        static unsigned long long at;
+        if (on < 0) {
+            char with = 0;
+            const char *e = cfg_get("REKARINA_RTWHO"), *f = cfg_get("REKARINA_RTWHO_AT");
+            at = f ? strtoull(f, NULL, 10) : 0;
+            int k = e ? sscanf(e, "%ux%u%c", &ww, &hh, &with) : 0;
+            on = k < 2 ? 0 : k == 3 && with == 'c' ? 2 : 1;
+        }
+        if (on && n < 40 && !r->n == (on == 1) && r->depth && r->depth->d.width == ww && r->depth->d.height == hh &&
+            __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) >= at) {
             char line[512];
-            int o = snprintf(line, sizeof line, "RTWHO frame %llu lr %#llx chain",
+            int o = snprintf(line, sizeof line, "RTWHO frame %llu layer %d lr %#llx chain",
                              (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED),
+                             r->n && r->has_cview[0] ? (int)r->cview[0].min_layer : -1,
                              (unsigned long long)c->x[30]);
-            uint64_t fp = c->x[29];
-            for (int k = 0; k < 8 && fp >= 0x10000 && fp < 0x8000000000ull && !(fp & 7) && o < (int)sizeof line - 24; k++) {
-                const uint64_t *f = (const uint64_t *)(uintptr_t)fp;
-                o += snprintf(line + o, sizeof line - (size_t)o, " %#llx", (unsigned long long)f[1]);
-                if (f[0] <= fp) break;
-                fp = f[0];
-            }
+            uint64_t fn[8];
+            const int nf = rt_guest_stack((uint64_t)(uintptr_t)__builtin_frame_address(0), fn, 8);
+            for (int k = 0; k < nf && o < (int)sizeof line - 24; k++)
+                o += snprintf(line + o, sizeof line - (size_t)o, " %#llx", (unsigned long long)fn[k]);
             n++;
             rt_log("%s", line);
         }
@@ -1249,19 +1559,15 @@ NVN_API(nvnCommandBufferDrawElementsIndirect) {
 }
 // void nvnCommandBufferDispatchCompute(NVNcommandBuffer *cmd, int x, int y, int z): caller = the game's return address
 NVN_API(nvnCommandBufferDispatchCompute) {
-    {   // DEBUG-DISPLR: REKARINA_DISPLR=<x>: the guest call chain (frame pointers) of dispatches of that width, each new chain once
+    {   // DEBUG-DISPLR: REKARINA_DISPLR=<x>: the game's functions on the stack at dispatches of that width, each new chain once
         static int want = -2;
         static uint64_t seen[32];
         static int ns;
         if (want == -2) { const char *e = cfg_get("REKARINA_DISPLR"); want = e && *e ? atoi(e) : -1; }
         if (want >= 0 && (int)arg_x(c, 1) == want && ns < 32) {
-            uint64_t ch[10], h = 0, fp = c->x[29];
-            int k = 0;
-            ch[k++] = c->x[30];
-            while (k < 10 && fp >= 0x1000 && !(fp & 7) && fp < (1ull << 40)) {
-                const uint64_t *f = (const uint64_t *)(uintptr_t)fp;
-                ch[k++] = f[1] & 0xffffffffffffull, fp = f[0];
-            }
+            uint64_t ch[10], h = 0;
+            ch[0] = c->x[30];
+            const int k = 1 + rt_guest_stack((uint64_t)(uintptr_t)__builtin_frame_address(0), ch + 1, 9);
             for (int i = 0; i < k; i++) h = h * 31 + ch[i];
             int dup = 0;
             for (int i = 0; i < ns; i++) dup |= seen[i] == h;
@@ -1359,12 +1665,9 @@ NVN_API(nvnCommandBufferCopyTextureToTexture) {
         {
             char chain[256];
             int o2 = 0;
-            uint64_t fp = c->x[29];
-            for (int i = 0; i < 10 && fp && !(fp & 7) && o2 < 220; i++) {   // the guest's frame records: [fp] fp, [fp+8] lr
-                const uint64_t *fr = (const uint64_t *)(uintptr_t)fp;
-                o2 += snprintf(chain + o2, sizeof chain - (size_t)o2, " %#llx", (unsigned long long)fr[1]);
-                fp = fr[0];
-            }
+            uint64_t fn[10];
+            const int nf = rt_guest_stack((uint64_t)(uintptr_t)__builtin_frame_address(0), fn, 10);
+            for (int i = 0; i < nf && o2 < 220; i++) o2 += snprintf(chain + o2, sizeof chain - (size_t)o2, " %#llx", (unsigned long long)fn[i]);
             chain[o2] = 0;
             rt_log("LUMLOG copy#%d 1x1 %p -> %p lr %#llx frame %llu chain%s", n, o->src ? (const void *)o->src->mem : NULL,
                    (const void *)o->dst->mem, (unsigned long long)c->x[30],
@@ -1412,6 +1715,30 @@ NVN_API(nvnCommandBufferSetPatchSize) { (void)c; }
 // as the submit returns). The result is written into the recording copy.
 static uint64_t def_reads, def_changed, n_clones;
 
+static int resolve_record(uint32_t op, uint8_t *a) {   // 1: a deferred bind or push
+#ifdef GAME_NS2
+    if (op == OP_PUSH_CONST) {   // a *Deferred push reads its bytes when the command buffer is submitted
+        p_push_const *b = (p_push_const *)a;
+        if (!b->src) return 0;
+        memcpy(b->data, (const void *)(uintptr_t)b->src, b->size);
+        return 1;
+    }
+#endif
+    if (op != OP_BIND_TEX && op != OP_BIND_IMG && op != OP_BIND_SAMP) return 0;
+    p_bind_handles *b = (p_bind_handles *)a;
+    if (!b->src || b->n <= 0 || b->n > 32) return 0;
+    uint64_t cur[32];
+    memcpy(cur, (const void *)(uintptr_t)b->src, 8 * (size_t)b->n);
+    __atomic_fetch_add(&def_reads, 1, __ATOMIC_RELAXED);
+    if (rk_neq(cur, b->h, 8 * (size_t)b->n)) {
+        if (__atomic_fetch_add(&def_changed, 1, __ATOMIC_RELAXED) < 6)
+            NVN_LOG("deferred bind read new handles at submit: stage %d slot %d, %#llx at record -> %#llx",
+                    b->stage, b->first, (unsigned long long)b->h[0], (unsigned long long)cur[0]);
+        memcpy(b->h, cur, 8 * (size_t)b->n);
+    }
+    return 1;
+}
+
 static int resolve_deferred(const uint8_t *p, int depth) {   // returns the number of deferred binds
     int nd = 0;
     for (;;) {
@@ -1430,37 +1757,97 @@ static int resolve_deferred(const uint8_t *p, int depth) {   // returns the numb
             memcpy(&t, p + 8, 8);
             if (depth >= 16) rt_fatal("nvn: deferred bind resolution: call depth over 16");
             nd += resolve_deferred((const uint8_t *)(uintptr_t)t, depth + 1);
-#ifdef GAME_NS2
-        } else if (h.op == OP_PUSH_CONST) {   // a *Deferred push reads its bytes when the command buffer is submitted
-            p_push_const *b = (p_push_const *)(uintptr_t)(p + 8);
-            if (b->src) {
-                nd++;
-                memcpy(b->data, (const void *)(uintptr_t)b->src, b->size);
-            }
-#endif
-        } else if (h.op == OP_BIND_TEX || h.op == OP_BIND_IMG || h.op == OP_BIND_SAMP) {
-            p_bind_handles *b = (p_bind_handles *)(uintptr_t)(p + 8);
-            if (b->src && b->n > 0 && b->n <= 32) {
-                nd++;
-                uint64_t cur[32];
-                memcpy(cur, (const void *)(uintptr_t)b->src, 8 * (size_t)b->n);
-                __atomic_fetch_add(&def_reads, 1, __ATOMIC_RELAXED);
-                if (rk_neq(cur, b->h, 8 * (size_t)b->n)) {
-                    if (__atomic_fetch_add(&def_changed, 1, __ATOMIC_RELAXED) < 6)
-                        NVN_LOG("deferred bind read new handles at submit: stage %d slot %d, %#llx at record -> %#llx",
-                                b->stage, b->first, (unsigned long long)b->h[0], (unsigned long long)cur[0]);
-                    memcpy(b->h, cur, 8 * (size_t)b->n);
-                }
-            }
+        } else {
+            nd += resolve_record(h.op, (uint8_t *)(uintptr_t)(p + 8));
         }
         p += h.size;
     }
 }
 
+// REKARINA_CMD_NOTES_CHECK=1 (test runs): every submitted recording's notes against a walk over all its records.
+static void notes_check(uint64_t handle, const uint32_t *note, uint32_t n) {
+    static uint64_t recordings, records, kinds[4];
+    uint32_t i = 0;
+    const uint8_t *p = (const uint8_t *)(uintptr_t)handle;
+    for (const op_hdr *h = nvn_op_first(handle); h->op != OP_END; h = nvn_op_next(h)) {
+        const tex_t *pinned[9];
+        int kind = note_kind(h->op, nvn_op_payload(h), op_pins(h->op, nvn_op_payload(h), pinned));
+        __atomic_fetch_add(&records, 1, __ATOMIC_RELAXED);
+        if (kind < 0) continue;
+        uint32_t want = (uint32_t)kind << 28 | (uint32_t)((const uint8_t *)h - p);
+        if (i >= n || note[i] != want)
+            rt_fatal("nvn: recording %#llx: note %u of %u is %#x, its records say %#x (op %u)", (unsigned long long)handle, i,
+                     n, i < n ? note[i] : 0, want, h->op);
+        i++, __atomic_fetch_add(&kinds[kind], 1, __ATOMIC_RELAXED);
+    }
+    if (i != n) rt_fatal("nvn: recording %#llx has %u notes, its records %u", (unsigned long long)handle, n, i);
+    if (!(__atomic_add_fetch(&recordings, 1, __ATOMIC_RELAXED) % 3600))
+        rt_log("nvn: the notes of %llu recordings agree with their %llu records: %llu uniform binds, %llu deferred, %llu waits, "
+               "%llu with textures", (unsigned long long)recordings, (unsigned long long)records, (unsigned long long)kinds[0],
+               (unsigned long long)kinds[1], (unsigned long long)kinds[2], (unsigned long long)kinds[3]);
+}
+
+static int resolve_handle(uint64_t handle) {   // a whole recording, by its notes when it has them
+    uint32_t n = 0;
+    const uint32_t *note = nvn_recording_notes(handle, &n);
+    static int check = -1;
+    if (__builtin_expect(check < 0, 0)) check = rt_knob("CMD_NOTES_CHECK", "0") != 0;
+    if (check && note) notes_check(handle, note, n);
+    if (!note) return resolve_deferred((const uint8_t *)(uintptr_t)handle, 0);
+    // ~1,500 of them a frame at the Market: the records in memory the recording threads wrote, what they name in the
+    // game's arrays, two waits for memory each on the submitting thread. Taken 32 at a time, the waits overlap.
+    int nd = 0;
+    for (uint32_t i = 0; i < n;) {
+        uint8_t *r[32];
+        int k = 0;
+        for (; i < n && k < 32; i++) {
+            if (NVN_NOTE_KIND(note[i]) != NVN_NOTE_DEFERRED) continue;
+            r[k] = (uint8_t *)(uintptr_t)handle + NVN_NOTE_AT(note[i]);
+            __builtin_prefetch(r[k++], 1);
+        }
+        for (int j = 0; j < k; j++) {
+#ifdef GAME_NS2
+            if (((const op_hdr *)r[j])->op == OP_PUSH_CONST) {
+                __builtin_prefetch((const void *)(uintptr_t)((const p_push_const *)(r[j] + 8))->src);
+                continue;
+            }
+#endif
+            __builtin_prefetch((const void *)(uintptr_t)((const p_bind_handles *)(r[j] + 8))->src);
+        }
+        for (int j = 0; j < k; j++) nd += resolve_record(((const op_hdr *)r[j])->op, r[j] + 8);
+    }
+    return nd;
+}
+
+// The recordings a submission replays: h, each checked, and where one is a list of pieces (REKARINA_CMD_PIECES) the pieces in its place.
+// Returns how many; *out: a list for the caller to free, or NULL where h itself is it.
+int nvn_submit_pieces(const uint64_t *h, int n, uint64_t **out) {
+    int m = 0, any = 0;
+    *out = NULL;
+    for (int i = 0; i < n; i++) {
+        copy_size(h[i] & ~HANDLE_EMPTY, "QueueSubmitCommands");
+        const piece_list *l = ((const copy_prefix *)(uintptr_t)(h[i] & ~HANDLE_EMPTY) - 1)->pieces;
+        m += l ? (int)l->n : 1, any |= l || (h[i] & HANDLE_EMPTY);
+    }
+    if (!any) return n;
+    uint64_t *v = realloc_wait(NULL, sizeof *v * (size_t)(m ? m : 1), "submission's list of pieces");
+    if (!v) rt_fatal("nvn: out of memory (a submission of %d pieces)", m);
+    m = 0;
+    for (int i = 0; i < n; i++) {
+        const uint64_t r = h[i] & ~HANDLE_EMPTY;
+        const piece_list *l = ((const copy_prefix *)(uintptr_t)r - 1)->pieces;
+        for (uint32_t k = 0; l && k < l->n; k++) v[m++] = l->h[k];
+        if (!l) v[m++] = r;
+    }
+    *out = v;
+    return m;
+}
+
+// handles, here and below: as nvn_submit_pieces checked and laid them out
 void nvn_submit_prepare(const uint64_t *handles, int n) {
     uint64_t now = __atomic_add_fetch(&nsubmits, 1, __ATOMIC_RELAXED);
-    for (int i = 0; i < n; i++) copy_touch(handles[i], now, "QueueSubmitCommands");
-    for (int i = 0; i < n; i++) resolve_deferred((const uint8_t *)(uintptr_t)handles[i], 0);
+    for (int i = 0; i < n; i++) __atomic_store_n(&((copy_prefix *)(uintptr_t)handles[i] - 1)->used_at, now, __ATOMIC_RELAXED);
+    for (int i = 0; i < n; i++) resolve_handle(handles[i]);
 }
 
 // Asynchronous replay. A copy a queued submission still reads keeps that submission's deferred binds: when it holds
@@ -1468,23 +1855,19 @@ void nvn_submit_prepare(const uint64_t *handles, int n) {
 void nvn_submit_prepare_async(const uint64_t *handles, uint64_t *out, int n) {
     uint64_t now = __atomic_add_fetch(&nsubmits, 1, __ATOMIC_RELAXED);
     uint64_t replayed = gfx_replayed_submits();
-    plat_mutex_lock(&copy_lock);
-    if (nzombies) zombie_sweep(replayed);
+    late_frees late;
+    late.n = 0;
+    zombies_look(replayed, &late);
     for (int i = 0; i < n; i++) {
-        copy_prefix *pf = copy_find(handles[i]);
-        if (!pf) {
-            plat_mutex_unlock(&copy_lock);
-            rt_fatal("nvn: QueueSubmitCommands: command handle %#llx is not a live recording (released or never recorded)",
-                     (unsigned long long)handles[i]);
-        }
+        copy_prefix *pf = (copy_prefix *)(uintptr_t)handles[i] - 1;
         out[i] = handles[i];
         if (pf->used_at > replayed && pf->used_at != now && pf->deferred != 1) {
-            size_t sz = sizeof *pf + pf->bytes;
+            size_t sz = sizeof *pf + pf->bytes + (pf->notes ? tail_bytes(pf->notes - 1, pf->pins) : 0);
             uint64_t cls;
-            copy_prefix *cl = cp_alloc(sz, &cls, 0);   // under copy_lock: no wait
+            copy_prefix *cl = cp_alloc(sz, &cls, 1);
             if (!cl) rt_fatal("nvn: out of memory (recording clone, %zu bytes)", sz);
             memcpy(cl, pf, sz);
-            cl->ho = 0, cl->cls = cls;   // a clone of its own, from the copy pool or the heap
+            cl->ho = 0, cl->cls = cls, cl->refs = 0;   // a clone of its own, from the copy pool or the heap
             if (cl->pins) pin_refs((const uint8_t *)(cl + 1), 1);
             cl->magic = 0;   // not a live handle: the game never sees it
             cl->used_at = now;
@@ -1492,12 +1875,12 @@ void nvn_submit_prepare_async(const uint64_t *handles, uint64_t *out, int n) {
             out[i] = (uintptr_t)(cl + 1);
             __atomic_fetch_add(&n_clones, 1, __ATOMIC_RELAXED);
         } else {
-            pf->used_at = now;
+            __atomic_store_n(&pf->used_at, now, __ATOMIC_RELAXED);
         }
     }
-    plat_mutex_unlock(&copy_lock);
+    late_free(&late);
     for (int i = 0; i < n; i++) {
-        int nd = resolve_deferred((const uint8_t *)(uintptr_t)out[i], 0);
+        int nd = resolve_handle(out[i]);
         if (out[i] == handles[i]) ((copy_prefix *)(uintptr_t)out[i] - 1)->deferred = nd ? 2 : 1;
     }
     if (now % 7200 == 0)

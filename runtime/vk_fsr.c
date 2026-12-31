@@ -24,6 +24,7 @@
 #include "fsr_rcas_spv.h"
 #include "host.h"
 #include "gfx.h"
+#include "platform/platform.h"
 
 #define SLOTS 8
 
@@ -338,6 +339,10 @@ int vk_fsr_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, 
 // FSR above on the present thread.
 #include "fsr_scene_spv.h"
 #include "fxaa_spv.h"
+#include "smaa_blend_spv.h"
+#include "smaa_edge_spv.h"
+#include "smaa_lut.h"
+#include "smaa_weight_spv.h"
 
 static struct {
     int tried, ok;
@@ -375,14 +380,20 @@ static int scene_init(VkCtx *c) {
         rt_log("vk: FSR 1 on the scene off: no VK_KHR_push_descriptor");
         return 0;
     }
-    VkDescriptorSetLayoutBinding b[2] = {
+    // bindings 2 and 3: two more sampled images, SMAA's (vk_fsr_smaa); the other passes push 0 and 1 only and their
+    // shaders declare no more
+    VkDescriptorSetLayoutBinding b[4] = {
         {.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1,
          .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
         {.binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
+        {.binding = 2, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
+        {.binding = 3, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1,
          .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT}};
     VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                                            .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
-                                           .bindingCount = 2, .pBindings = b};
+                                           .bindingCount = 4, .pBindings = b};
     VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 32};
     VkPipelineLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
                                      .pSetLayouts = &S.dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pr};
@@ -402,6 +413,17 @@ static int scene_init(VkCtx *c) {
         return 0;
     }
     return S.ok = 1;
+}
+
+// The passes over the scene, made at their first use (0: they could not be). The edge smoothing's thread makes them too
+// (fx_build), so the first use waits for it where both come at once.
+static PlatMutex scene_lock = PLAT_MUTEX_INIT;
+static int scene_ready(VkCtx *c) {
+    plat_mutex_lock(&scene_lock);
+    if (!S.tried) scene_init(c);
+    int ok = S.ok;
+    plat_mutex_unlock(&scene_lock);
+    return ok;
 }
 
 static void scene_free(VkCtx *c, int i) {
@@ -469,8 +491,7 @@ static void compute_after_compute(VkCommandBuffer cb) {
 
 int vk_fsr_scene(VkCommandBuffer cb, VkImageView src, uint32_t w, uint32_t h, VkImageView out, uint32_t ow, uint32_t oh) {
     VkCtx *c = vk_ctx();
-    if (!S.tried) scene_init(c);
-    if (!S.ok || !w || !h || !ow || !oh) return 0;
+    if (!scene_ready(c) || !w || !h || !ow || !oh) return 0;
     int sharp = vk_dlaa_up_sharpness();   // the upscalers' own sharpness; at auto, the Sharpness row's
     if (sharp < 0) sharp = cfg_int("REKARINA_SHARPNESS");
     if (sharp < 0) sharp = 0;
@@ -505,8 +526,7 @@ int vk_fsr_scene(VkCommandBuffer cb, VkImageView src, uint32_t w, uint32_t h, Vk
 // 100 the strongest, each 50 below halves it). 0: nothing recorded.
 int vk_fsr_sharpen(VkCommandBuffer cb, VkImageView src, VkImageView dst, uint32_t w, uint32_t h, int sharp) {
     VkCtx *c = vk_ctx();
-    if (!S.tried) scene_init(c);
-    if (!S.ok || !w || !h || sharp <= 0) return 0;
+    if (!scene_ready(c) || !w || !h || sharp <= 0) return 0;
     if (sharp > 100) sharp = 100;
     float rcas[8] = {(float)w, (float)h, (float)(100 - sharp) / 50.0f, 0, 0, 0, 0, 0};
     scene_pass(cb, S.rcas, src, dst, rcas);
@@ -561,8 +581,7 @@ static int plain_easu(VkCtx *c, VkCommandBuffer cb, VkImageView src, uint32_t sw
 int vk_fsr_plain(VkCommandBuffer cb, VkImageView src, uint32_t sw, uint32_t sh, VkImage dst, uint32_t dw, uint32_t dh,
                  int sharp) {
     VkCtx *c = vk_ctx();
-    if (!S.tried) scene_init(c);
-    if (S.ok && !S.sq_tried) {
+    if (scene_ready(c) && !S.sq_tried) {
         S.sq_tried = 1;
         S.sq = scene_pipeline(c, fsr_scene_square_spv, sizeof fsr_scene_square_spv);
         if (!S.sq) rt_log("vk: the plain scaler's square pass could not be created: the game's scaler stays");
@@ -598,87 +617,359 @@ int vk_fsr_plain(VkCommandBuffer cb, VkImageView src, uint32_t sw, uint32_t sh, 
 }
 
 // Edge smoothing (runtime/shaders/fxaa.comp) over the game's scaler's input, before the scaler or the plain scaling reads
-// it: one compute pass at the input's size into an R32UI work image of RGB9E5 words, then a copy back over the input
-// (the formats are both 32-bit, which vkCmdCopyImage allows). The scene FSR's layout and sampler (a linear one: the
-// walk along an edge samples between texels). On the replay thread.
+// it: one compute pass at the input's size into an R32UI work image of RGB9E5 words. The plain scaling samples that image
+// through a view of its words as the input's format (FX.read); for the game's scaler, which has the input bound, it is
+// copied back over the input (the formats are both 32-bit, which vkCmdCopyImage allows). The scene FSR's layout and
+// sampler (a linear one: the walk along an edge samples between texels). On the replay thread.
 static struct {
-    int tried;
     VkPipeline p;
     VkImage img;
     VmaAllocation alloc;
-    VkImageView view;
+    VkImageView view, read;   // read: the words as E5B9G9R9, sampled (null: no such view, the copy back stays)
     uint32_t w, h;
 } FX;
 
 static void fxaa_free(VkCtx *c) {
     if (FX.view) vkDestroyImageView(c->device, FX.view, NULL);
+    if (FX.read) vkDestroyImageView(c->device, FX.read, NULL);
     if (FX.img) vmaDestroyImage(c->vma, FX.img, FX.alloc);
-    FX.view = VK_NULL_HANDLE, FX.img = VK_NULL_HANDLE, FX.w = FX.h = 0;
+    FX.view = FX.read = VK_NULL_HANDLE, FX.img = VK_NULL_HANDLE, FX.w = FX.h = 0;
 }
 
-int vk_fsr_fxaa(VkCommandBuffer cb, VkImageView src, VkImage img, uint32_t w, uint32_t h) {
-    VkCtx *c = vk_ctx();
-    if (!S.tried) scene_init(c);
-    if (!S.ok || !src || !img || !w || !h) return 0;
-    if (!FX.tried) {
-        FX.tried = 1;
-        FX.p = scene_pipeline(c, fxaa_spv, sizeof fxaa_spv);
-        if (!FX.p) rt_log("vk: edge smoothing (FXAA) off: its pipeline could not be created");
+// the work image goes back once the GPU is past what is recorded now (vk_memory.c vk_defer_image)
+static void fx_retire(void) {
+    vk_defer_view(FX.view);
+    if (FX.read) vk_defer_view(FX.read);
+    vk_defer_image(FX.img, FX.alloc);
+    FX.view = FX.read = VK_NULL_HANDLE, FX.img = VK_NULL_HANDLE, FX.alloc = NULL, FX.w = FX.h = 0;
+}
+
+// The work image of both edge passes: R32UI words at the input's size, in GENERAL. At another size the old one is
+// retired: earlier frames may still read it.
+static int fx_work(VkCtx *c, VkCommandBuffer cb, uint32_t w, uint32_t h) {
+    if (FX.img && FX.w == w && FX.h == h) return 1;
+    if (FX.img) fx_retire();
+    const VkFormat both[2] = {VK_FORMAT_R32_UINT, VK_FORMAT_E5B9G9R9_UFLOAT_PACK32};
+    VkImageFormatListCreateInfo fl = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, .viewFormatCount = 2,
+                                      .pViewFormats = both};
+    VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &fl,
+                            .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, .imageType = VK_IMAGE_TYPE_2D,
+                            .format = VK_FORMAT_R32_UINT, .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1,
+                            .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                            .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
+    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, .priority = VK_PRIO_FRAME};
+    if (vmaCreateImage(c->vma, &ci, &ai, &FX.img, &FX.alloc, NULL) != VK_SUCCESS) {
+        FX.img = VK_NULL_HANDLE;
+        return 0;
     }
-    if (!FX.p) return 0;
-    if (!FX.img || FX.w != w || FX.h != h) {   // another size: earlier frames may still read the old one
-        if (FX.img) {
-            vk_queue_lock();
-            vkDeviceWaitIdle(c->device);
-            vk_queue_unlock();
-            fxaa_free(c);
-        }
-        VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
-                                .format = VK_FORMAT_R32_UINT, .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1,
-                                .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
-                                .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
-        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, .priority = VK_PRIO_FRAME};
-        if (vmaCreateImage(c->vma, &ci, &ai, &FX.img, &FX.alloc, NULL) != VK_SUCCESS) {
-            FX.img = VK_NULL_HANDLE;
-            return 0;
-        }
-        VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = FX.img,
-                                    .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_R32_UINT,
-                                    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-        if (vkCreateImageView(c->device, &vi, NULL, &FX.view) != VK_SUCCESS) {
-            FX.view = VK_NULL_HANDLE;
-            fxaa_free(c);
-            return 0;
-        }
-        barrier(cb, FX.img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        FX.w = w, FX.h = h;
+    VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = FX.img,
+                                .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_R32_UINT,
+                                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    if (vkCreateImageView(c->device, &vi, NULL, &FX.view) != VK_SUCCESS) {
+        FX.view = VK_NULL_HANDLE;
+        fxaa_free(c);
+        return 0;
     }
-    // the previous frame's copy out of the work image is done before this frame's pass writes it (one queue)
-    barrier(cb, FX.img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COPY_BIT,
-            VK_ACCESS_2_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-    float pc[8] = {(float)w, (float)h, 0, 0, 0, 0, 0, 0};
-    scene_pass(cb, FX.p, src, FX.view, pc);
-    vkCmdDispatch(cb, (w + 7) / 8, (h + 7) / 8, 1);
+    // the view of the words as the shared-exponent format is sampled only (the format has no storage use)
+    VkImageViewUsageCreateInfo vu = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, .usage = VK_IMAGE_USAGE_SAMPLED_BIT};
+    vi.pNext = &vu, vi.format = VK_FORMAT_E5B9G9R9_UFLOAT_PACK32;
+    if (vkCreateImageView(c->device, &vi, NULL, &FX.read) != VK_SUCCESS) FX.read = VK_NULL_HANDLE;
+    barrier(cb, FX.img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    FX.w = w, FX.h = h;
+    return 1;
+}
+
+// the previous frame's read of the work image (the copy back, or the plain scaling's samples) is done before this
+// frame's pass writes it (one queue)
+static void fx_before(VkCommandBuffer cb) {
+    barrier(cb, FX.img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+            VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+}
+
+// The smoothed picture to its reader, once the last pass has written it: the work image copied over the input. With
+// REKARINA_FX_COPY=0 and read, the work image itself (*read its view as the input's format: the plain scaling samples it,
+// and the input keeps the unsmoothed picture nothing reads any more). That saves the copy, but it was slower: an RTX 5070
+// at 1440p in play, ABBA (2026-12-22): 109.4 / 108.8 fps against 113.8 / 113.2 with the copy, 6.90 against 6.72 ms of
+// the GPU a frame.
+static void fx_copy_back(VkCommandBuffer cb, VkImage img, uint32_t w, uint32_t h);
+static void fx_out(VkCommandBuffer cb, VkImage img, uint32_t w, uint32_t h, VkImageView *read) {
+    static int copy = -1;
+    if (copy < 0) copy = rt_knob("FX_COPY", "1");
+    if (!read || !FX.read || copy) { fx_copy_back(cb, img, w, h); return; }
+    barrier(cb, FX.img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    *read = FX.read;
+}
+
+// the work image over the input, once the last pass has written it and the passes have read the input
+static void fx_copy_back(VkCommandBuffer cb, VkImage img, uint32_t w, uint32_t h) {
     barrier(cb, FX.img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-    // the input was read by the pass above: the copy over it waits for those reads
     barrier(cb, img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
     VkImageCopy whole = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                          .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .extent = {w, h, 1}};
     vkCmdCopyImage(cb, FX.img, VK_IMAGE_LAYOUT_GENERAL, img, VK_IMAGE_LAYOUT_GENERAL, 1, &whole);
+}
+
+// The edge smoothing's pipelines are built on a thread of its own at the first frame that wants them, and the smoothing
+// starts once they are there. Built where the frame is recorded, the menu's row held the picture for 0.27 s at the first
+// switch (an RTX 5070, 2026-12-22).
+enum { FX_FXAA, FX_SMAA, FX_N };
+static struct { volatile int32_t state; PlatThread *t; } fx_made[FX_N];   // state: 0 not asked for, 1 being built, 2 done
+static void smaa_pipelines(VkCtx *c);
+
+static void fx_build(void *arg) {
+    int k = (int)(intptr_t)arg;
+    VkCtx *c = vk_ctx();
+    if (scene_ready(c)) {
+        if (k == FX_SMAA) {
+            smaa_pipelines(c);
+        } else {
+            FX.p = scene_pipeline(c, fxaa_spv, sizeof fxaa_spv);
+            if (!FX.p) rt_log("vk: edge smoothing (FXAA) off: its pipeline could not be created");
+        }
+    }
+    __atomic_store_n(&fx_made[k].state, 2, __ATOMIC_RELEASE);
+}
+
+// 1 once the pipelines of kind k are built, or were tried and failed
+static int fx_ready(int k) {
+    int s = __atomic_load_n(&fx_made[k].state, __ATOMIC_ACQUIRE);
+    if (s) return s == 2;
+    fx_made[k].state = 1;
+    fx_made[k].t = plat_thread_new(fx_build, (void *)(intptr_t)k, "edge smoothing");
+    if (fx_made[k].t) return 0;
+    fx_build((void *)(intptr_t)k);
+    return 1;
+}
+
+int vk_fsr_fxaa(VkCommandBuffer cb, VkImageView src, VkImage img, uint32_t w, uint32_t h, VkImageView *read) {
+    VkCtx *c = vk_ctx();
+    if (!src || !img || !w || !h || !fx_ready(FX_FXAA) || !FX.p || !fx_work(c, cb, w, h)) return 0;
+    fx_before(cb);
+    float pc[8] = {(float)w, (float)h, 0, 0, 0, 0, 0, 0};
+    scene_pass(cb, FX.p, src, FX.view, pc);
+    vkCmdDispatch(cb, (w + 7) / 8, (h + 7) / 8, 1);
+    fx_out(cb, img, w, h, read);
     static int told;
     if (!told++) rt_log("vk: edge smoothing (FXAA) on the game's scaler's input, %ux%u", w, h);
     return 1;
 }
 
+// SMAA 1x (edge_aa = smaa) at the same place as the FXAA above, in three passes (runtime/shaders/smaa_edge.comp,
+// smaa_weight.comp, smaa_blend.comp): the edges into an RGBA8 image, each pixel's four blending weights into another
+// (both at the input's size, made at the first SMAA frame and at another size), the blend into the FXAA's work image,
+// read there by the plain scaling or copied back over the input (fx_out). The area and search tables (runtime/smaa_lut.h) go to two small images at the first
+// SMAA frame, through a host-visible buffer kept until vk_fsr_release (180 KiB); nothing of it exists while the option
+// is off. The edges and the area table are read with the scene layout's linear sampler, the search table with a
+// nearest one of its own. REKARINA_SMAA_DEBUG = edges or weights (a development aid) shows that image instead.
+enum { SM_EDGES, SM_WEIGHTS, SM_AREA, SM_SEARCH, SM_N };
+static struct {
+    int ok, tables;
+    VkPipeline edge, weight, blend;
+    VkSampler nearest;
+    VkImage img[SM_N];
+    VmaAllocation alloc[SM_N];
+    VkImageView view[SM_N];
+    VkBuffer stage;
+    VmaAllocation stage_alloc;
+    uint32_t w, h;
+} SM;
+
+static void smaa_free(VkCtx *c, int i) {
+    if (SM.view[i]) vkDestroyImageView(c->device, SM.view[i], NULL);
+    if (SM.img[i]) vmaDestroyImage(c->vma, SM.img[i], SM.alloc[i]);
+    SM.view[i] = VK_NULL_HANDLE, SM.img[i] = VK_NULL_HANDLE;
+}
+
+// the edges and weights images go back once the GPU is past what is recorded now
+static void smaa_retire(void) {
+    for (int i = SM_EDGES; i <= SM_WEIGHTS; i++) {
+        vk_defer_view(SM.view[i]);
+        vk_defer_image(SM.img[i], SM.alloc[i]);
+        SM.view[i] = VK_NULL_HANDLE, SM.img[i] = VK_NULL_HANDLE, SM.alloc[i] = NULL;
+    }
+    SM.w = SM.h = 0;
+}
+
+static int smaa_image(VkCtx *c, int i, VkFormat f, uint32_t w, uint32_t h, VkImageUsageFlags usage) {
+    VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = f,
+                            .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+                            .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = usage | VK_IMAGE_USAGE_SAMPLED_BIT};
+    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, .priority = VK_PRIO_FRAME};
+    if (vmaCreateImage(c->vma, &ci, &ai, &SM.img[i], &SM.alloc[i], NULL) != VK_SUCCESS) {
+        SM.img[i] = VK_NULL_HANDLE;
+        return 0;
+    }
+    VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = SM.img[i],
+                                .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = f,
+                                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    if (vkCreateImageView(c->device, &vi, NULL, &SM.view[i]) != VK_SUCCESS) {
+        SM.view[i] = VK_NULL_HANDLE;
+        smaa_free(c, i);
+        return 0;
+    }
+    return 1;
+}
+
+// the tables into their images, recorded into cb (once; a failure turns SMAA off for the session)
+static int smaa_tables(VkCtx *c, VkCommandBuffer cb) {
+    if (SM.tables) return SM.tables > 0;
+    SM.tables = -1;
+    VkDeviceSize asz = sizeof smaa_area_bytes, ssz = sizeof smaa_search_bytes;
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = asz + ssz,
+                             .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
+    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                                  .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                                           VMA_ALLOCATION_CREATE_MAPPED_BIT};
+    VmaAllocationInfo info;
+    if (vmaCreateBuffer(c->vma, &bi, &ai, &SM.stage, &SM.stage_alloc, &info) != VK_SUCCESS || !info.pMappedData) {
+        if (SM.stage) vmaDestroyBuffer(c->vma, SM.stage, SM.stage_alloc);
+        SM.stage = VK_NULL_HANDLE;
+        return 0;
+    }
+    memcpy(info.pMappedData, smaa_area_bytes, asz);
+    memcpy((uint8_t *)info.pMappedData + asz, smaa_search_bytes, ssz);
+    vmaFlushAllocation(c->vma, SM.stage_alloc, 0, VK_WHOLE_SIZE);
+    if (!smaa_image(c, SM_AREA, VK_FORMAT_R8G8_UNORM, SMAA_AREA_W, SMAA_AREA_H, VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
+        !smaa_image(c, SM_SEARCH, VK_FORMAT_R8_UNORM, SMAA_SEARCH_W, SMAA_SEARCH_H, VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+        return 0;
+    for (int i = SM_AREA; i <= SM_SEARCH; i++)
+        barrier(cb, SM.img[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0,
+                VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    VkBufferImageCopy r = {.bufferOffset = 0, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                           .imageExtent = {SMAA_AREA_W, SMAA_AREA_H, 1}};
+    vkCmdCopyBufferToImage(cb, SM.stage, SM.img[SM_AREA], VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+    r.bufferOffset = asz, r.imageExtent = (VkExtent3D){SMAA_SEARCH_W, SMAA_SEARCH_H, 1};
+    vkCmdCopyBufferToImage(cb, SM.stage, SM.img[SM_SEARCH], VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+    for (int i = SM_AREA; i <= SM_SEARCH; i++)
+        barrier(cb, SM.img[i], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    return SM.tables = 1;
+}
+
+// scene_pass with up to two more sampled images at bindings 2 and 3 (a null view: no write for it)
+static void scene_pass_aux(VkCommandBuffer cb, VkPipeline p, VkImageView in, VkImageView out, VkImageView a2,
+                           VkSampler s2, VkImageView a3, VkSampler s3, const float pc[8]) {
+    VkDescriptorImageInfo ii[4] = {{S.sampler, in, VK_IMAGE_LAYOUT_GENERAL}, {VK_NULL_HANDLE, out, VK_IMAGE_LAYOUT_GENERAL},
+                                   {s2, a2, VK_IMAGE_LAYOUT_GENERAL}, {s3, a3, VK_IMAGE_LAYOUT_GENERAL}};
+    VkWriteDescriptorSet w[4];
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < 4; i++) {
+        if (!ii[i].imageView) continue;
+        w[n++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = i,
+                                        .descriptorCount = 1,
+                                        .descriptorType = i == 1 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                                                                 : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                        .pImageInfo = &ii[i]};
+    }
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);
+    rec_push(S.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, S.layout, 0, n, w);
+    vkCmdPushConstants(cb, S.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, pc);
+}
+
+// the sampler and the three pipelines, on the edge smoothing's thread (fx_build)
+static void smaa_pipelines(VkCtx *c) {
+    VkSamplerCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_NEAREST,
+                              .minFilter = VK_FILTER_NEAREST, .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                              .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                              .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                              .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = 0};
+    SM.ok = vkCreateSampler(c->device, &si, NULL, &SM.nearest) == VK_SUCCESS &&
+            (SM.edge = scene_pipeline(c, smaa_edge_spv, sizeof smaa_edge_spv)) &&
+            (SM.weight = scene_pipeline(c, smaa_weight_spv, sizeof smaa_weight_spv)) &&
+            (SM.blend = scene_pipeline(c, smaa_blend_spv, sizeof smaa_blend_spv));
+    if (!SM.ok) rt_log("vk: edge smoothing (SMAA) off: its pipelines could not be created");
+}
+
+int vk_fsr_smaa(VkCommandBuffer cb, VkImageView src, VkImage img, uint32_t w, uint32_t h, VkImageView *read) {
+    VkCtx *c = vk_ctx();
+    if (!src || !img || !w || !h || !fx_ready(FX_SMAA) || !SM.ok || !fx_work(c, cb, w, h)) return 0;
+    if (!smaa_tables(c, cb)) {
+        if (!SM.ok++) rt_log("vk: edge smoothing (SMAA) off: its lookup tables could not be made");
+        SM.ok = 0;
+        return 0;
+    }
+    if (!SM.img[SM_EDGES] || SM.w != w || SM.h != h) {   // another size: earlier frames may still read the old ones
+        if (SM.img[SM_EDGES]) smaa_retire();
+        if (!smaa_image(c, SM_EDGES, VK_FORMAT_R8G8B8A8_UNORM, w, h, VK_IMAGE_USAGE_STORAGE_BIT) ||
+            !smaa_image(c, SM_WEIGHTS, VK_FORMAT_R8G8B8A8_UNORM, w, h, VK_IMAGE_USAGE_STORAGE_BIT)) {
+            smaa_free(c, SM_EDGES), smaa_free(c, SM_WEIGHTS);
+            return 0;
+        }
+        for (int i = SM_EDGES; i <= SM_WEIGHTS; i++)
+            barrier(cb, SM.img[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                    0, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        SM.w = w, SM.h = h;
+    }
+    static int view = -1;
+    if (view < 0) {
+        const char *e = cfg_get("REKARINA_SMAA_DEBUG");
+        view = !e ? 0 : !strcmp(e, "edges") ? 1 : !strcmp(e, "weights") ? 2 : 0;
+    }
+    float pc[8] = {1.0f / (float)w, 1.0f / (float)h, (float)w, (float)h, (float)view, 0, 0, 0};
+    uint32_t gx = (w + 7) / 8, gy = (h + 7) / 8;
+    fx_before(cb);
+    compute_after_compute(cb);   // the previous frame's reads of the edges and weights before this frame's writes
+    scene_pass_aux(cb, SM.edge, src, SM.view[SM_EDGES], VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, pc);
+    vkCmdDispatch(cb, gx, gy, 1);
+    compute_after_compute(cb);
+    scene_pass_aux(cb, SM.weight, SM.view[SM_EDGES], SM.view[SM_WEIGHTS], SM.view[SM_AREA], S.sampler,
+                   SM.view[SM_SEARCH], SM.nearest, pc);
+    vkCmdDispatch(cb, gx, gy, 1);
+    compute_after_compute(cb);
+    scene_pass_aux(cb, SM.blend, src, FX.view, SM.view[SM_WEIGHTS], S.sampler, SM.view[SM_EDGES], SM.nearest, pc);
+    vkCmdDispatch(cb, gx, gy, 1);
+    fx_out(cb, img, w, h, read);
+    static uint32_t told_w;
+    if (told_w != w && (told_w = w))
+        rt_log("vk: edge smoothing (SMAA, high preset) on the game's scaler's input, %ux%u: edges and weights images "
+               "%.1f MiB, the work image it shares with FXAA %.1f MiB, tables 0.2 MiB%s", w, h, (double)w * h * 8 / (1 << 20),
+               (double)w * h * 4 / (1 << 20), view ? (view == 1 ? ", showing its edges (REKARINA_SMAA_DEBUG)"
+                                                         : ", showing its weights (REKARINA_SMAA_DEBUG)") : "");
+    return 1;
+}
+
+// Once a frame with the edge smoothing wanted (vk_dlaa.c vk_dlaa_frame, on the thread that records the passes): 0 none,
+// 1 FXAA, 2 SMAA. The work images of a mode no longer on go back once the GPU is past the frames that used them: SMAA's
+// edges and weights when it is not SMAA, the shared work image when there is no edge smoothing at all. The pipelines,
+// the samplers and the 180 KiB of SMAA's tables stay until vk_fsr_release.
+void vk_fsr_edge_mode(int mode) {
+    if (mode != 2 && SM.img[SM_EDGES]) {
+        double mib = (double)SM.w * SM.h * 8 / (1 << 20);
+        smaa_retire();
+        rt_log("vk: edge smoothing (SMAA) off: its edges and weights images (%.1f MiB) go back", mib);
+    }
+    if (!mode && FX.img) {
+        double mib = (double)FX.w * FX.h * 4 / (1 << 20);
+        fx_retire();
+        rt_log("vk: edge smoothing off: its work image (%.1f MiB) goes back", mib);
+    }
+}
+
 void vk_fsr_release(void) {
     VkCtx *c = vk_ctx();
-    if (c && FX.tried) {
+    for (int k = 0; k < FX_N; k++) {   // the edge smoothing's threads are done before what they made goes
+        if (fx_made[k].t) plat_thread_join(fx_made[k].t);
+        fx_made[k].t = NULL, fx_made[k].state = 0;
+    }
+    if (c) {
         fxaa_free(c);
         if (FX.p) vkDestroyPipeline(c->device, FX.p, NULL);
         memset(&FX, 0, sizeof FX);
+    }
+    if (c) {
+        for (int i = 0; i < SM_N; i++) smaa_free(c, i);
+        VkPipeline ps[3] = {SM.edge, SM.weight, SM.blend};
+        for (int i = 0; i < 3; i++)
+            if (ps[i]) vkDestroyPipeline(c->device, ps[i], NULL);
+        if (SM.nearest) vkDestroySampler(c->device, SM.nearest, NULL);
+        if (SM.stage) vmaDestroyBuffer(c->vma, SM.stage, SM.stage_alloc);
+        memset(&SM, 0, sizeof SM);
     }
     if (c && S.tried) {
         for (int i = 0; i < 2; i++) scene_free(c, i);

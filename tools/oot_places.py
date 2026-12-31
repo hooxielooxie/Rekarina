@@ -104,7 +104,14 @@ def main():
             else:
                 print('%-32s %3d points, %3d reached by entrances' % (m, len(pts), sum(1 for r in pts if r[7])))
         return 0
-    dst = Path(a.out) / OUT_NAME
+    write_rows(rows, Path(a.out))
+    return 0
+
+
+def write_rows(rows, out):
+    """warp-places.txt into the folder out, in place of the one there (a temporary file, then a rename)."""
+    maps = {r[0] for r in rows}
+    dst = Path(out) / OUT_NAME
     tmp = dst.with_suffix('.tmp')
     with open(tmp, 'w', encoding='utf-8', newline='\n') as f:
         f.write('# warp places from the player\'s dump (tools/oot_places.py): %d maps, %d points\n' % (len(maps), len(rows)))
@@ -114,7 +121,11 @@ def main():
     os.replace(tmp, dst)
     print('warp places: %d maps, %d points (%d reached by entrances) -> %s' %
           (len(maps), len(rows), sum(1 for r in rows if r[7]), dst), flush=True)
-    return 0
+
+
+def write(nup, out):
+    """The place list of the dump nup into the game folder out (tools/package_oot.py: the menu's Tools)."""
+    write_rows(places(RomFS(nup)), out)
 
 
 if __name__ == '__main__':

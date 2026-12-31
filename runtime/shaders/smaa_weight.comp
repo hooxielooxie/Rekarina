@@ -1,0 +1,37 @@
+// SMAA, pass 2 of 3 (runtime/vk_fsr.c vk_fsr_smaa): each pixel's blending weights from the edges of pass 1, with the
+// area and search tables (runtime/smaa_lut.h), by the SMAA reference's SMAABlendingWeightCalculationVS and PS
+// (runtime/shaders/smaa.glsl, MIT, unchanged; included whole: tools/build_shaders.py hashes this file only, so a change
+// there needs a change here too), high preset. Its pixel-shader functions run here one invocation a pixel with the
+// texture coordinate of the pixel's centre; "discard" (only in the reference's edge passes, which are not used) is
+// defined away, as compute shaders have none. The edges and the area table are read with linear filtering, the search
+// table with nearest, as the reference asks.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D edges;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D weights;
+layout(set = 0, binding = 2) uniform sampler2D area;
+layout(set = 0, binding = 3) uniform sampler2D search;
+
+layout(push_constant) uniform Params {
+    vec4 metrics;   // 1 / width, 1 / height, width, height
+    vec4 more;
+} pc;
+
+#define SMAA_RT_METRICS pc.metrics
+#define SMAA_GLSL_4 1
+#define SMAA_PRESET_HIGH 1
+#define discard
+#include "smaa.glsl"
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.metrics.z) || p.y >= int(pc.metrics.w)) return;
+    vec2 uv = (vec2(p) + 0.5) * pc.metrics.xy;
+    vec2 pix;
+    vec4 offset[3];
+    SMAABlendingWeightCalculationVS(uv, pix, offset);
+    imageStore(weights, p, SMAABlendingWeightCalculationPS(uv, pix, offset, edges, area, search, vec4(0.0)));
+}

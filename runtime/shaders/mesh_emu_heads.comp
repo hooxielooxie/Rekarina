@@ -1,0 +1,28 @@
+#version 450
+// The heads of a batch's slots put to zero ahead of its kernels (vk_exec_draw.c chunk_batch_open): the indexed draw's
+// arguments, since a draw whose kernel runs no workgroup has to draw nothing, and the count of the meshlets taken under a
+// task. The task kernels write other words, so they may run beside it; the mesh kernels wait for both. A fill and a copy
+// of the driver's did this before, and RADV waits for all fragment work behind any copy.
+// One workgroup a window of slots, one invocation a slot.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 32) in;      // vk_exec_draw.c CEB_WINDOW_SLOTS
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+
+layout(push_constant) uniform Push {
+    uvec2 base;     // the first window's address
+    uint slot;      // bytes from one slot to the next
+    uint window;    // and from one window to the next
+} pc;
+
+const uint TAKEN = 48u / 4u;       // vk.h VK_MESH_EMU_COUNTER_OFFSET: the slots taken
+
+void main() {
+    uint off = gl_WorkGroupID.x * pc.window + gl_LocalInvocationID.x * pc.slot;
+    uint lo = pc.base.x + off;
+    Words b = Words(uvec2(lo, pc.base.y + (lo < off ? 1u : 0u)));
+    for (uint i = 0u; i < 5u; i++) b.w[i] = 0u;   // VkDrawIndexedIndirectCommand
+    b.w[TAKEN] = 0u;
+}

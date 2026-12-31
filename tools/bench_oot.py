@@ -1,4 +1,4 @@
-"""Frame-rate runs of Rekarina for the README's charts and docs/performance.md.
+"""Frame-rate runs of Rekarina in the places of a plan file, for comparing builds and settings on one PC.
 
     python tools/bench_oot.py --game <game folder> --plan <plan.json> --out <results.json> [--only <location>]
 
@@ -15,7 +15,7 @@ A location with "warp" is reached from its save by a map change 25 s into the ru
 forest, field, market, village), so one save serves several places.
 
 Each run starts the game in its own folder on a fresh copy of the profile (the player's save is never opened), with
-the frame limit at 240 and the overlay off, for 125 s: the game logs a frame-time summary per minute of play, the
+no frame limit and the overlay off, for 125 s: the game logs a frame-time summary per minute of play, the
 first of which holds the loading, so the second is the result (mean fps, 1 % low, frames over 25 ms). A mode marked
 "generated" shows two frames for each the game renders; the result keeps the rendered rate and doubles it for
 "shown". A run is refused while another program keeps the GPU busy, and thrown away when the log has a FATAL line.
@@ -72,7 +72,7 @@ def run(game, exe, location, mode, resolution, keep_log):
         profile = Path(tmp) / 'profile'
         shutil.copytree(location['profile'], profile)
         env = dict(os.environ)
-        env.update({'REKARINA_PROFILE_DIR': str(profile), 'REKARINA_INPUT_SCRIPT': location['script'], 'REKARINA_FPS_LIMIT': '240',
+        env.update({'REKARINA_PROFILE_DIR': str(profile), 'REKARINA_INPUT_SCRIPT': location['script'], 'REKARINA_FPS_LIMIT': 'none',
                     'REKARINA_REALTIME': '1', 'REKARINA_PERF_OVERLAY': 'off', 'REKARINA_FULLSCREEN': '1', 'REKARINA_AUDIO': 'none',
                     'REKARINA_OUTPUT_RES': resolution, 'REKARINA_WINDOW_SIZE': resolution, 'REKARINA_UPDATE_CHECK': '0'})
         if location.get('warp'):

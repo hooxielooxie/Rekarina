@@ -38,7 +38,7 @@ int main(void) {
         CHECK(pc, mesh_noopt, 0); CHECK(pc, mesh_gpl, 1); CHECK(pc, cache_fresh, 1); CHECK(pc, warm_no_app_cache, 1);
         CHECK(pc, cache_reset_mb, 0); CHECK(pc, pred_wait, 0); CHECK(pc, foliage_shadow_off, 1); CHECK(pc, shadow_noclamp, 0);
         CHECK(pc, mesh_task_cond, 1); CHECK(pc, color_tail_refused, 0); CHECK(pc, mirror_sparse, 1); CHECK(pc, import_grace_s, 0);
-        CHECK(pc, mesh_task_emu, 0); CHECK(pc, gmem_cache_off, 0);
+        CHECK(pc, mesh_task_emu, 0); CHECK(pc, gmem_cache_off, 0); CHECK(pc, keep_l2, 0);
     }
     {   // RTX 30: DLSS, and DLSS frame generation offered (from the RTX 20 series on since 2.0.0-rc.25; Streamline decides)
         const char *pc = "RTX 3060";
@@ -109,6 +109,7 @@ int main(void) {
         CHECK(pc, color_tail_refused, 0); CHECK(pc, import_grace_s, 0); CHECK(pc, mirror_sparse, 0); CHECK(pc, fsr4_exts, 1);
         CHECK(pc, feedback_layout, 1); CHECK(pc, mesh_whole, 1); CHECK(pc, pred_wait, 0); CHECK(pc, cache_reset_mb, 768);
         CHECK(pc, mesh_task_emu, 1);   // RADV below RDNA 4 (the handheld profile emulates all)
+        CHECK(pc, keep_l2, 1);         // RADV on RDNA 1 to 3
     }
     {   // Navi 21 under RADV: its native mesh path hung at the foliage's indirect mesh draws too (2.0.2, an RX 6800)
         const char *pc = "RX 6800 (RADV)";
@@ -116,6 +117,7 @@ int main(void) {
                                        .driver_id = HW_DRV_MESA_RADV, .name = "AMD Radeon RX 6800 (RADV NAVI21)",
                                        .driver_info = "Mesa 26.3.1", .subtexel_bits = 8});
         CHECK(pc, amd_prop, 0); CHECK(pc, mesa, 1); CHECK(pc, mesh_task_emu, 1); CHECK(pc, mesh_task_cond, 1);
+        CHECK(pc, keep_l2, 1);
     }
     {   // RDNA 3 under RADV: the light tile pass's mesh draw hung a Steam Machine and a Phoenix APU (2026-12-02)
         const char *pc = "Steam Machine (RADV)";

@@ -44,7 +44,7 @@ BUILD = ROOT / "build" / "xlate"
 WIN = os.name == "nt"
 EXE = "totk_xlate.exe" if WIN else "totk_xlate"
 VSWHERE_DIR = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft Visual Studio" / "Installer"
-PATCH_COUNT = 48   # tools/xlate/patches/*.patch: a missing or stray file stops the build
+PATCH_COUNT = 50   # tools/xlate/patches/*.patch: a missing or stray file stops the build
 
 
 def find_dotnet() -> str | None:
@@ -201,6 +201,24 @@ SAME_AS = {
     # (2d67c14c). Without this entry every Linux cache would go stale; the shaders with the table translate again
     # through their missing mark as on Windows.
     "2375a855b3f6b8792c9ee4ea1fb46b3ce59c3d0639184fa64c3a931edcf82178":
+        "2d67c14c1eb1b2955c9e8203adbee3db9d87b6695bbf174cd7986e41a9e0d00e",
+    # Patch 0050 (points in the mesh emulation kernels) and Program.cs's acceptance of them change only the kernels of mesh
+    # shaders of points, which the translator refused before ("only triangles"), so no cache holds one: a kernel of
+    # triangles is the same words (vec4s, the index counts and the index loop come out as before), and every other shader
+    # never reaches that code. Windows, then Linux (the same sources in the other order).
+    "86536e7268e7c88f541c7f85560de5e8a808d8999e3a083c6c69593af4946231":
+        "b9d1309569a87e96595514e3e1eccb56e907a0b67a1bac3577ae00acd9c8e726",
+    "ae2dea54c8610771127c9072c1df72f63e506cb7a83325029e0ed1512afe1389":
+        "2d67c14c1eb1b2955c9e8203adbee3db9d87b6695bbf174cd7986e41a9e0d00e",
+    # Patch 0051 (a float add every lane makes to one word summed over the subgroup) and Program.cs's "fadd_rev" mark act only
+    # where the job says "subgroup_arith", which runtime/gfx_shader.c sends only without float atomics; a cached translation
+    # with a compare-and-swap is translated again there by its missing mark (gfx_shader.c fadd_rev_stale). A corpus of 51,381
+    # OoT shaders translated with the 0050 build and this one (2026-12-21, scratch kcorp2.py): as kept (float atomics on) and
+    # with float atomics off, every file the same to the byte; with "subgroup_arith", 12 compute shaders summed, 1,303 with
+    # the same words and the mark added, nothing else. Windows, then Linux.
+    "39a5448ac5407bef68b9e6c00276d37da5a2998821995ac215e2dcd05602f55c":
+        "b9d1309569a87e96595514e3e1eccb56e907a0b67a1bac3577ae00acd9c8e726",
+    "ed403a8e2722d15c4b30ecf35247d5fb8dd03fee8ed0af68edf9e3ba6d9aec0b":
         "2d67c14c1eb1b2955c9e8203adbee3db9d87b6695bbf174cd7986e41a9e0d00e",
 }   # same-as-end
 

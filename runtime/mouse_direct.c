@@ -16,6 +16,7 @@
 #include "host.h"
 #include "input.h"
 #include "input_wsys.h"
+#include "oot_freecam.h"
 #include "platform/platform.h"
 
 #if __has_include("patches.h")
@@ -379,12 +380,47 @@ static struct { uint64_t object, when; int64_t seen[2]; float turned[2]; } oot_s
 // the stick's top speed everywhere ("the mouse is slow indoors, in the water"). Here the counts become that input: the
 // angle the mouse asks for in this update (0.08 degrees a count times the sensitivity, as the direct path) over the
 // update's time and the camera's rate, added to the stick's own input, without the curve or a cap. The rate is learnt
-// from the view the game made of it (the yaw's copy +0x52c; the pitch takes the same rate): every 8 updates, the
-// view's turn over the input given times its time, half way to it, kept within 20..600; a new spell (no call for 200 ms) starts from the land
-// camera's 107 and settles in about half a second. A camera that does not answer (input given, the view still for 4
-// such windows in a row) is left to the stick path for the rest of the spell. REKARINA_MOUSE_INJECT=0 leaves every such
+// from the view the game made of it (the yaw's copy +0x52c; the pitch takes the same rate): every 8 updates, over the last
+// 22, half way to the rate that explains the view's turns best (oot_rate_fit), kept within 20..600; a new spell (no call
+// for 200 ms) starts from the land camera's 107. A camera that never answered (input given, the view still for 4 such
+// windows in a row) is left to the stick path for the rest of the spell. One that did answer and stands still is at the
+// edge of its range (aiming with an item locked on): it keeps the mouse. Until 2.0.12-rc.28 it was given up after half a
+// second there, and the aim stood still or crawled until the mouse rested (joric's clip, 2026-12-21). Also until then
+// the rate was the sum of the turns over the sum of the input in 8 updates: a hand that sweeps to and fro, with the
+// view an update or two behind, learnt anything from 53 to 314 for a camera of 107 (simulated), a mouse half as fast one
+// moment and twice the next. REKARINA_MOUSE_INJECT=0 leaves every such
 // camera to the stick path as before; a number fixes the rate (degrees a second per unit) instead of learning it.
 // Returns 1 when it took the update's mouse (the caller then reports the mouse as taken). Every register stays but s0.
+//
+// The rate that fits the last updates: in[k] is the input times its time given k + 1 updates ago, turn[k] the view's turn seen
+// k updates ago. The view follows by 1 to 3 updates, so each lag is tried and the one that matches best counts, from a match
+// of 0.97 (1: the turns are the input times one number). Both less their means when the input varies, so a view that also
+// turns by itself (it follows a target that moves) does not count as the mouse's doing. 0: nothing to learn, or the
+// view stood still under input (the edge of its range).
+#define OOT_FIT 22
+static double oot_rate_fit(const double *in, const double *turn) {
+    double best = 0, rate = 0;
+    for (int lag = 0; lag < 3; lag++) {
+        double xs = 0, ys = 0, raw = 0;
+        int still = 0;
+        for (int k = 0; k < OOT_FIT; k++) {
+            xs += in[k + lag], ys += turn[k], raw += in[k + lag] * in[k + lag];
+            still += fabs(in[k + lag]) > 0.002 && fabs(turn[k]) < 0.003;
+        }
+        if (raw < 5e-5 || still > 2 + lag) continue;
+        xs /= OOT_FIT, ys /= OOT_FIT;
+        if (raw - OOT_FIT * xs * xs < 0.0225 * raw) xs = ys = 0;   // a steady hand: nothing varies, the plain ratio
+        double xx = 0, yy = 0, xy = 0;
+        for (int k = 0; k < OOT_FIT; k++) {
+            double x = in[k + lag] - xs, y = ys - turn[k];   // the stick's +x turns the view right: the yaw goes down
+            xx += x * x, yy += y * y, xy += x * y;
+        }
+        if (!(xx > 0) || !(yy > 0)) continue;
+        double m = xy / sqrt(xx * yy);
+        if (m > best) best = m, rate = xy / xx;
+    }
+    return best > 0.97 ? rate : 0;
+}
 static int oot_inject(Cpu *c, uint64_t self, uint32_t flags, uint32_t sx, uint64_t now) {
     static int mode = -1;   // 0 off, 1 learnt, 2 fixed
     static double fixed_rate;
@@ -396,12 +432,13 @@ static int oot_inject(Cpu *c, uint64_t self, uint32_t flags, uint32_t sx, uint64
     if (!mode) return 0;
     static uint64_t prev_now;
     static float prev_view, prev_in[2];
-    static double prev_dt, acc_in, acc_view, rate;
-    static int acc_n, dead, refused;
+    static double prev_dt, acc_in, acc_view, rate, fit_in[OOT_FIT + 2], fit_turn[OOT_FIT];
+    static int acc_n, dead, refused, answered;
     double dt = prev_now && now > prev_now ? (now - prev_now) / 1e9 : 1.0 / 60;
     float view = guest_float(self + 0x52c), pitch = guest_float(self + 0x528);
     if (!prev_now || now - prev_now > 200000000ull) {   // a new spell
-        rate = mode == 2 ? fixed_rate : 107, acc_in = acc_view = 0, acc_n = dead = refused = 0;
+        rate = mode == 2 ? fixed_rate : 107, acc_in = acc_view = 0, acc_n = dead = refused = answered = 0;
+        memset(fit_in, 0, sizeof fit_in), memset(fit_turn, 0, sizeof fit_turn);
         prev_in[0] = prev_in[1] = 0, prev_view = view;
     }
     prev_now = now;
@@ -409,14 +446,18 @@ static int oot_inject(Cpu *c, uint64_t self, uint32_t flags, uint32_t sx, uint64
     dt = dt < 0.001 ? 0.001 : dt > 0.05 ? 0.05 : dt;
     float turned = remainderf(view - prev_view, 360.0f);
     if (fabsf(turned) < 45) {   // a cut to another view is no turn
+        memmove(fit_in + 1, fit_in, sizeof fit_in - sizeof fit_in[0]);
+        memmove(fit_turn + 1, fit_turn, sizeof fit_turn - sizeof fit_turn[0]);
+        fit_in[0] = prev_in[0] * prev_dt, fit_turn[0] = turned;
         acc_in += prev_in[0] * prev_dt;
         acc_view += turned;
         if (++acc_n >= 8) {
+            double r = mode == 1 ? oot_rate_fit(fit_in, fit_turn) : 0;
+            if (r >= 20 && r <= 600) rate = 0.5 * rate + 0.5 * r;
             if (fabs(acc_in) > 0.02) {
-                double r = -acc_view / acc_in;   // the stick's +x turns the view right: the yaw goes down
-                if (mode == 1 && r >= 20 && r <= 600) rate = 0.5 * rate + 0.5 * r;
-                dead = fabs(acc_view) < 0.2 ? dead + 1 : 0;
-                if (dead >= 4) {
+                if (fabs(acc_view) >= 0.2) answered = 1, dead = 0;
+                else dead++;
+                if (dead >= 4 && !answered) {
                     refused = 1;
                     rt_log("mouse: a camera did not turn by the mouse given as its stick input: the stick path turns it");
                     return 0;
@@ -461,7 +502,7 @@ static void oot_camera_input(Cpu *c) {
     uint32_t sx = (uint32_t)c->v[1];
     rk_gmemcpy((self + 0x538), &sx, sizeof sx);
     uint32_t flags = (uint32_t)c->x[21];
-    int accept = !(flags & 1) && !(guest_float(self + 0x5e0) > 0) && !input_direct_mouse_selector_active();
+    int accept = !(flags & 1) && !(guest_float(self + 0x5e0) > 0) && !input_direct_mouse_selector_active() && !oot_freecam_on();
     uint64_t now = plat_now_ns();
     // The angle the camera keeps is not this object's +0x52c, a copy the game makes each frame, but +0xdb4 of the camera
     // its +0xa80 points to. The copy trails the angle by a frame: it lacks the turn this hook added last time, and the

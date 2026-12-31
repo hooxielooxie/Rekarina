@@ -38,6 +38,12 @@ folder of profile/playthroughs/ holding the same three and its playthrough.json 
     restore_game_backup(dest, path)          one of them comes back as import_save brings a save in
     recover(dest)                            finishes or undoes a switch a launcher left halfway
 
+The shared folder: rekarina.ini save_folder names a folder that keeps this save equal with another device's (a cloud
+drive's folder). The game does the work (runtime/save_folder.c); here it is only chosen.
+
+    shared_folder(dest)                      -> the folder, '' when the save is not shared
+    share(dest, folder)                      shares it through folder from the game's next start; None: no longer
+
 A place is only a place to look: whatever is found there must be this game's save by its files (is_save) before it is
 offered. Nothing here needs the game's files or a window; installer/saves_test.py runs it on made-up folders.
 """
@@ -59,6 +65,8 @@ GAME_BACKUPS_DEFAULT, GAME_BACKUPS_MAX = 3, 50   # rekarina.ini save_backups (ru
 META = 'playthrough.json'                    # a playthrough's name: {"name": ..., "created": <unix time>}
 PLAYS, DELETED = 'playthroughs', 'playthroughs-deleted'
 JOURNAL = 'playthrough-switch.json'          # a switch in progress (section "playthroughs")
+SHARED_NAME = 'Rekarina save'                # the folder made for it inside one that holds other things
+SHARED = 'save-folder.txt'                   # runtime/save_folder.c's record of the last save both sides held
 NAME_MAX = 60
 SLOT = re.compile(r'^slot_\d\d$')
 FILES = ('progress.sav', 'caption.sav')
@@ -227,12 +235,66 @@ def _paths_in(value, depth=0):
     return [p for k in kids for p in _paths_in(k, depth + 1)]
 
 
+def own_folders(env=None, home=None):
+    """Other game folders of Rekarina this machine knows of: the one each launcher.json names (the launcher's state
+    folder: the usual one and, under RecompLauncher, its data folder) and RecompLauncher's own (its data folder's game).
+    A player whose update built the game into a new folder found an empty save while the save was in the old one
+    (RecompLauncher, 2026-12-16)."""
+    env = os.environ if env is None else env
+    home = Path(home) if home else Path.home()
+    data = env.get('RECOMPLAUNCHER_DATA')
+    states = [Path(base) / 'Rekarina' for base in (env.get('APPDATA'), env.get('XDG_CONFIG_HOME') or home / '.config')
+              if base] + ([Path(data)] if data else [])
+    folders = [Path(data) / 'game'] if data else []
+    for state in states:
+        try:
+            dest = json.loads((state / 'launcher.json').read_text(encoding='utf-8')).get('dest')
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(dest, str) and dest.strip():
+            folders.append(Path(dest.strip()))
+    out, seen = [], set()
+    for d in folders:
+        key = os.path.normcase(os.path.realpath(d))
+        if key not in seen:
+            seen.add(key)
+            out.append(d)
+    return out
+
+
+def _own_saves(env, home):
+    found = []
+    for folder in own_folders(env, home):
+        try:
+            d = save_dir(folder)
+        except SaveError:
+            continue
+        if d and is_save(d):
+            found.append(('Rekarina', d))
+    return found
+
+
+def adopt_earlier_save(dest, env=None, home=None):
+    """A game folder with no save gets a copy of the newest save of another Rekarina folder (own_folders): the setup
+    under RecompLauncher, whose update may build into a new folder. The source is not changed. Its folder, or None."""
+    if current(dest) or game_running(dest):
+        return None
+    mine = os.path.normcase(os.path.realpath(profile_dir(dest)))
+    found = [describe(p, PORT, n) for n, p in _own_saves(os.environ if env is None else env, Path(home) if home else Path.home())
+             if not os.path.normcase(os.path.realpath(p)).startswith(mine)]
+    if not found:
+        return None
+    best = max(found, key=lambda s: s.modified)
+    import_save(dest, best.path)
+    return best.path
+
+
 def candidates(env=None, home=None):
     """The saves found on this machine, newest first; one entry per folder."""
     env = os.environ if env is None else env
     home = Path(home) if home else Path.home()
     out, seen = [], set()
-    pairs = [(PORT, n, p) for n, p in _port_saves(env, home)]
+    pairs = [(PORT, n, p) for n, p in _own_saves(env, home)] + [(PORT, n, p) for n, p in _port_saves(env, home)]
     for name, root in _roots(env, home):
         pairs += [(EMULATOR, n, p) for n, p in _emulator_saves(name, root)]
     for source, name, path in pairs:
@@ -260,26 +322,73 @@ def profile_dir(dest):
     return Path(dest) / value
 
 
+HEX32 = re.compile(r'^[0-9a-fA-F]{32}$')
+
+
+def _full(path):
+    try:
+        return any(Path(path).iterdir())
+    except OSError:
+        return False
+
+
+def adoptable(profile, own=None):
+    """The save folder the game takes in place of its account's (runtime/ov_system.c save_folder_to_adopt, the same
+    rule): with no account (own None) the save/<uid> folder that holds files and was written last; with an account
+    whose folder is missing or empty, the one other folder that holds files, while save-tx holds nothing but the
+    working copy and playthroughs are not in use. Its name, or None."""
+    profile = Path(profile)
+    if own:
+        if _full(profile / SAVE / own) or (profile / META).exists():
+            return None
+        try:
+            if any(p.name != 'work' for p in (profile / TX).iterdir()):
+                return None
+        except OSError:
+            pass
+    found = []
+    try:
+        for d in (profile / SAVE).iterdir():
+            if d.is_dir() and HEX32.match(d.name) and int(d.name, 16) and _full(d):
+                found.append((d.stat().st_mtime, d.name.lower()))
+    except OSError:
+        return None
+    if not found or (own and len(found) != 1):
+        return None
+    name = max(found)[1]
+    return None if own and name == own.lower() else name
+
+
+def _uid_bytes(name):
+    """A save folder's name as account.uid's 16 bytes (the low half first, each half little-endian)."""
+    return bytes.fromhex(name[16:])[::-1] + bytes.fromhex(name[:16])[::-1]
+
+
 def account(dest, create=False):
     """The save folder's name: the local account's 16 bytes as the game prints them (high half first). None when the
-    game folder has no account yet; with create a new one is made, as the game would at its first start."""
+    game folder has no account yet; with create a new one is made, as the game would at its first start. A save folder
+    the game would take in its account's place (adoptable) is the answer, and with create it is written as the game
+    writes it."""
     f = profile_dir(dest) / UID
     try:
         raw = f.read_bytes()
     except OSError:
         raw = b''
-    if len(raw) != 16 or not any(raw):
-        if raw or not create:
-            if raw:
-                raise SaveError('bad_account', path=str(f))
-            return None
+    if raw and (len(raw) != 16 or not any(raw)):
+        raise SaveError('bad_account', path=str(f))
+    own = raw[8:][::-1].hex() + raw[:8][::-1].hex() if raw else None
+    other = adoptable(f.parent, own)
+    if not create or (own and not other):
+        return other or own
+    if own:   # the account it had, beside it (the game does the same)
+        f.with_name(UID + '.before').write_bytes(raw)
+    raw = _uid_bytes(other) if other else os.urandom(16)
+    while not any(raw):
         raw = os.urandom(16)
-        while not any(raw):
-            raw = os.urandom(16)
-        f.parent.mkdir(parents=True, exist_ok=True)
-        tmp = f.with_name(f.name + '.new')
-        tmp.write_bytes(raw)
-        os.replace(tmp, f)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_name(f.name + '.new')
+    tmp.write_bytes(raw)
+    os.replace(tmp, f)
     return raw[8:][::-1].hex() + raw[:8][::-1].hex()
 
 
@@ -849,6 +958,25 @@ def _ini_value(dest, name):
         if eq and key == name:
             value = rest.strip().strip('"').strip()
     return value
+
+
+def shared_folder(dest):
+    """The folder the save is shared through (rekarina.ini save_folder), '' when it is not."""
+    return _ini_value(dest, 'SAVE_FOLDER')
+
+
+def share(dest, folder):
+    """The game shares its save through `folder` from its next start: one that holds a save gives it, else the game's
+    goes there, into a folder of its own when `folder` holds other things (a cloud drive's top folder): the save's files
+    do not lie among them, and find_root finds them there from the other device. Returns the folder. None ends it; the folder keeps its files. What the game knows of an earlier sharing goes, so the start
+    does what the launcher said."""
+    from . import ini, settings
+    if folder and not is_save(folder) and _full(folder):
+        folder = Path(folder) / SHARED_NAME
+        folder.mkdir(exist_ok=True)
+    ini.update_file(settings.ini_file(dest), {'save_folder': str(folder) if folder else None}, {'save_folder': 'files'})
+    (profile_dir(dest) / SHARED).unlink(missing_ok=True)
+    return folder
 
 
 def backup_count(dest):

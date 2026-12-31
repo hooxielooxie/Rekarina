@@ -129,6 +129,7 @@ static void cb_module_finis(Cpu *c) {
 
 // ---- checkpoints (host.h)
 static void stats_line(void) {
+    if (rt_trace & RT_TRACE_HOSTCALL) hostfn_report();
     RtStats s = rt_stats();
     rt_logf("boot: passed (%llu SVCs, %llu threads, %llu host calls)\n", (unsigned long long)s.svcs,
            (unsigned long long)s.threads, (unsigned long long)s.host_calls);
@@ -149,7 +150,6 @@ void rt_boot_event(const char *what, Cpu *c, const char *detail) {
     if (!strcmp(what, "nvn")) {
         rt_logf("boot: first NVN call nvnBootstrapLoader(\"%s\") from %s\n", detail, at);
         if (rt_config()->seconds) return;
-        if (rt_trace & RT_TRACE_HOSTCALL) hostfn_report();
         stats_line();
         fflush(stdout);
         fflush(stderr);
@@ -180,7 +180,6 @@ void rt_boot_event(const char *what, Cpu *c, const char *detail) {
         rt_logf("boot: first NVN call nvnBootstrapLoader(\"%s\") from main+%#llx\n", detail,
                (unsigned long long)(ret - main_mod->base));
         if (rt_config()->seconds) return;   // --seconds: the run goes on into the world
-        if (rt_trace & RT_TRACE_HOSTCALL) hostfn_report();
         stats_line();
         fflush(stdout);
         fflush(stderr);

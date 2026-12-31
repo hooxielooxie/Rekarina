@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -889,9 +890,11 @@ class LauncherShortcutTest(unittest.TestCase):
         ctx = SimpleNamespace(layout=SimpleNamespace(root=self.setup), dest=self.dest, reporter=Reporter(out=io.StringIO()),
                               options=SimpleNamespace(no_desktop_shortcut=not desktop))
         calls = []
+        self.args = {}
 
-        def fake(link, target, workdir, description):
+        def fake(link, target, workdir, description, args=''):
             calls.append((Path(link), Path(target), Path(workdir)))
+            self.args[Path(link)] = args
             Path(link).write_bytes(b'lnk')
             return True, ''
         from installer import uninstall
@@ -919,6 +922,13 @@ class LauncherShortcutTest(unittest.TestCase):
         self.assertEqual(calls, [(link, launcher, self.setup) for link in links])
         self.assertEqual(made, links)
 
+    def test_the_game_folders_shortcut_opens_that_folder(self):
+        self.run_it()
+        self.assertEqual(self.args[self.dest / 'Rekarina Launcher.lnk'], self.oot.folder_args(self.dest))
+        self.assertIn('--dest', self.oot.folder_args(self.dest))
+        self.assertEqual(self.args[self.base / 'start' / 'Rekarina.lnk'], '')   # the folder used last
+        self.assertEqual(self.args[self.base / 'desktop' / 'Rekarina Launcher.lnk'], '')
+
     def test_no_desktop_when_the_form_says_no(self):
         _, calls = self.run_it(desktop=False)
         self.assertEqual([link.parent for link, _, _ in calls], [self.dest, self.base / 'start'])
@@ -938,13 +948,15 @@ class LauncherShortcutTest(unittest.TestCase):
         import subprocess
         target = Path(sys.executable)
         link = self.base / 'Rekarina Launcher.lnk'
-        ok, said = self.oot.write_shortcut(link, target, target.parent, 'test')
+        args = self.oot.folder_args(self.base / 'a game folder')
+        ok, said = self.oot.write_shortcut(link, target, target.parent, 'test', args=args)
         self.assertTrue(ok, said)
         read = subprocess.run(['powershell', '-NoProfile', '-NonInteractive', '-Command',
                                '$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:L); '
                                '$s.TargetPath; $s.WorkingDirectory'], env=dict(__import__('os').environ, L=str(link)),
                               capture_output=True, text=True, timeout=60)
         self.assertEqual([Path(p) for p in read.stdout.split('\n') if p.strip()], [target, target.parent])
+        self.assertEqual(self.oot.shortcut_args(link), args)   # the folder's name with its space, quoted
 
 
 class EnsureShortcutsTest(unittest.TestCase):
@@ -964,6 +976,7 @@ class EnsureShortcutsTest(unittest.TestCase):
         self.old = self.setup('1.2.3')
         self.new = self.setup('1.2.5')
         self.targets = {}   # link -> the launcher it points at (the stand-in's "disk")
+        self.args = {}      # link -> its arguments
         (base / 'start').mkdir()
         (base / 'desktop').mkdir()
 
@@ -977,20 +990,23 @@ class EnsureShortcutsTest(unittest.TestCase):
         (root / self.oot.LAUNCHER_EXE).write_bytes(b'launcher')
         return root
 
-    def link(self, path, target):
+    def link(self, path, target, args=None):
         path.write_bytes(b'lnk')
         self.targets[path] = target
+        # the game folder's own shortcut opens that folder unless a test says otherwise
+        self.args[path] = args if args is not None else self.oot.folder_args(self.dest) if path.parent == self.dest else ''
 
     def run_it(self, root, release):
         written, installed = [], []
 
-        def fake_write(link, target, workdir, description):
-            self.link(Path(link), Path(target))
+        def fake_write(link, target, workdir, description, args=''):
+            self.link(Path(link), Path(target), args)
             written.append(Path(link))
             return True, ''
         layout = SimpleNamespace(root=root, release=release)
         with mock.patch.object(self.oot, 'WIN', True), mock.patch.object(self.oot, 'write_shortcut', fake_write), \
                 mock.patch.object(self.oot, 'shortcut_target', lambda link: self.targets.get(Path(link))), \
+                mock.patch.object(self.oot, 'shortcut_args', lambda link: self.args.get(Path(link))), \
                 mock.patch.object(self.oot, 'start_menu_folder', lambda: self.base / 'start'), \
                 mock.patch.object(self.oot, 'desktop_folder', lambda: self.base / 'desktop'), \
                 mock.patch.object(self.uninstall, 'install', lambda *a, **k: installed.append(a) or []):
@@ -1032,6 +1048,26 @@ class EnsureShortcutsTest(unittest.TestCase):
         made, _, _ = self.run_it(self.old, '1.2.5')
         self.assertEqual(made, [])
 
+    def test_a_game_folder_shortcut_without_the_folder_is_written_again(self):
+        """Written by an older launcher, without --dest: it opened the folder used last. The same launcher stays its
+        target, now with the folder."""
+        self.link(self.dest / 'Rekarina Launcher.lnk', self.new / self.oot.LAUNCHER_EXE, args='')
+        self.link(self.base / 'start' / 'Rekarina.lnk', self.new / self.oot.LAUNCHER_EXE)
+        made, _, _ = self.run_it(self.new, '1.2.5')
+        self.assertEqual(made, [self.dest / 'Rekarina Launcher.lnk'])
+        self.assertEqual(self.args[self.dest / 'Rekarina Launcher.lnk'], self.oot.folder_args(self.dest))
+        self.assertEqual(self.targets[self.dest / 'Rekarina Launcher.lnk'], self.new / self.oot.LAUNCHER_EXE)
+
+    def test_a_copied_game_folder_gets_its_own_shortcut(self):
+        """A tester copied his game folder for test builds: the copy's shortcut still opened the first folder."""
+        first = self.base / 'first game'
+        self.link(self.dest / 'Rekarina Launcher.lnk', self.new / self.oot.LAUNCHER_EXE, args=self.oot.folder_args(first))
+        self.link(self.base / 'start' / 'Rekarina.lnk', self.new / self.oot.LAUNCHER_EXE)
+        made, _, _ = self.run_it(self.old, '1.2.3')   # even an older launcher keeps the newer target, on this folder
+        self.assertEqual(made, [self.dest / 'Rekarina Launcher.lnk'])
+        self.assertEqual(self.targets[self.dest / 'Rekarina Launcher.lnk'], self.new / self.oot.LAUNCHER_EXE)
+        self.assertEqual(self.args[self.dest / 'Rekarina Launcher.lnk'], self.oot.folder_args(self.dest))
+
     def test_no_game_no_shortcut(self):
         (self.dest / self.oot.GAME_EXE).unlink()
         self.assertEqual(self.run_it(self.new, '1.2.5'), ([], [], []))
@@ -1067,12 +1103,12 @@ class OotComponentsShimTest(unittest.TestCase):
     @unittest.skipUnless(sys.platform == 'win32', 'the libraries are Windows ones (components.groups_for)')
     def test_the_shim_is_in_the_key_and_the_record_of_a_card_that_runs_it(self):
         rtx40 = self.components.Gpu('NVIDIA GeForce RTX 4070 SUPER', 'nvidia', 12 << 30)
-        rtx30 = self.components.Gpu('NVIDIA GeForce RTX 3080', 'nvidia', 10 << 30)
+        gtx = self.components.Gpu('NVIDIA GeForce GTX 1660 SUPER', 'nvidia', 6 << 30)   # (RTX 20 and 30 get it: the mod)
         step = self.oot.Components()
-        without = {g.name: step.key(self.ctx(g)) for g in (rtx40, rtx30)}
+        without = {g.name: step.key(self.ctx(g)) for g in (rtx40, gtx)}
         self.shim.write_bytes(b'our library')
         self.assertNotEqual(step.key(self.ctx(rtx40)), without[rtx40.name])   # a release that carries it: once more
-        self.assertEqual(step.key(self.ctx(rtx30)), without[rtx30.name])      # a card without it: nothing to do
+        self.assertEqual(step.key(self.ctx(gtx)), without[gtx.name])          # a card without it: nothing to do
         (self.dest / 'nvngx_dlssg.dll').write_bytes(b'NVIDIA')
         installed = {'installed': [], 'present': ['nvngx_dlssg.dll'], 'kept': [], 'failed': {}}
         with mock.patch.object(self.components, 'install', return_value=installed):
@@ -1460,6 +1496,45 @@ e(type='end', result='ok')
                  40: (1, 'rekarina.exe')}
         self.assertEqual(shaderjob.games_running('Rekarina.exe', 30, table), [40])   # 31 is the job's own warm-up
         self.assertEqual(shaderjob.games_running('Rekarina.exe', None, table), [31, 40])
+
+    def test_another_windows_preparation_is_no_game(self):
+        # two launcher windows: 31 is this window's warm-up, 41 the other window's, 40 a game someone plays
+        from installer import shaderjob
+        table = {20: (1, 'launcher.exe'), 30: (20, 'python.exe'), 31: (30, 'Rekarina.exe'), 21: (1, 'launcher.exe'),
+                 32: (21, 'python.exe'), 41: (32, 'Rekarina.exe'), 40: (1, 'Rekarina.exe')}
+        args = {31: 'Rekarina.exe --warm-libraries', 41: '"E:\\g\\Rekarina.exe" --warm-libraries', 40: 'Rekarina.exe'}
+        with mock.patch.object(shaderjob, '_process_path_and_args', lambda pid: ('', args.get(pid, ''))):
+            self.assertEqual(shaderjob.games_played('Rekarina.exe', 30, table), [40])
+            del table[40]
+            self.assertEqual(shaderjob.games_played('Rekarina.exe', 30, table), [])
+            self.assertEqual(shaderjob.games_played('Rekarina.exe', None, table), [])
+
+    def test_a_busy_child_leaves_the_job_waiting_not_failed(self):
+        # installer/oot.py background_main when another run holds the folder's lock: 'end' busy and exit code 4
+        from installer import shaderjob
+        (self.dir / 'setup.py').write_text("import json, sys; print(json.dumps({'type': 'end', 'result': 'busy'}), "
+                                           "flush=True); sys.exit(4)")
+        now = [100.0]
+        job = shaderjob.ShaderJob([sys.executable, str(self.dir / 'setup.py')], str(self.dir), clock=lambda: now[0])
+        self.assertTrue(job.start())
+        self.assertTrue(self.until(job, lambda: job.state != 'running'))
+        self.assertEqual(job.state, 'idle')
+        self.assertFalse(job.start())   # not within BUSY_WAIT
+        now[0] += shaderjob.BUSY_WAIT + 1
+        self.assertTrue(job.start())
+        self.assertTrue(self.until(job, lambda: job.state != 'running'))
+        self.assertEqual(job.state, 'idle')
+
+    def test_the_background_lock_is_one_runs(self):
+        from installer import oot
+        dest = self.dir / 'game'
+        first = oot.background_lock(dest)
+        self.assertTrue(first not in (None, True))
+        self.assertIsNone(oot.background_lock(dest))   # a second run of the folder (another window's)
+        first.close()
+        again = oot.background_lock(dest)
+        self.assertTrue(again not in (None, True))
+        again.close()
 
 
 class LooseShaderFilesTest(unittest.TestCase):
@@ -2014,6 +2089,28 @@ class CancelTreeTest(unittest.TestCase):
         while child in shaderjob.process_table() and time.monotonic() < deadline:
             time.sleep(0.1)
         self.assertNotIn(child, shaderjob.process_table())
+
+    @unittest.skipUnless(os.name == 'nt', 'thread priorities of Windows')
+    def test_a_kill_wakes_the_idle_threads(self):
+        """An idle-priority thread gets no time on a busy PC, and its killed process would stay in the list."""
+        code = ('import ctypes, sys, threading, time\n'
+                'k = ctypes.WinDLL("kernel32"); k.GetCurrentThread.restype = ctypes.c_void_p\n'
+                'k.SetThreadPriority.argtypes = [ctypes.c_void_p, ctypes.c_int]\n'
+                'def idle():\n'
+                '    k.SetThreadPriority(k.GetCurrentThread(), -15); print("low", flush=True); time.sleep(60)\n'
+                'threading.Thread(target=idle).start()\n')
+        from installer import oot
+        python = getattr(sys, '_base_executable', '') or sys.executable   # (a venv's own python.exe only starts it)
+        p = subprocess.Popen([python, '-c', code], stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(p.stdout.readline().strip(), 'low')
+            self.assertEqual(oot.wake_threads(p.pid), 1)
+            self.assertEqual(oot.wake_threads(p.pid), 0)
+            oot.kill_tree(p)
+            p.wait(timeout=10)
+        finally:
+            p.stdout.close()
+            p.kill()
 
     def test_a_cancel_not_heard_is_followed_by_the_kill(self):
         from installer import guilogic

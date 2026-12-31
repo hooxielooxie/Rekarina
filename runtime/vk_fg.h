@@ -3,7 +3,9 @@
 #include <stdint.h>
 #include <vulkan/vulkan.h>
 
-int vk_fg_wanted(void);                      // REKARINA_FRAMEGEN = fsr3 with DLSS or FSR 3.1 upscaling on (read once)
+int vk_fg_wanted(void);                      // REKARINA_FRAMEGEN = fsr3 with DLSS or FSR 3.1 upscaling on (read again after a settings change)
+void vk_fg_poll(void);     // once a present: frame generation turned on or off in the menu remakes the swapchain
+int vk_fg_live_change(const char *from, const char *to);   // the menu's row: that change applies without a restart
 uint32_t vk_fg_queue_count(void);            // graphics-family queues the device creates: 3 with frame generation, else 1
 void vk_fg_queues(VkQueue present, uint32_t present_family, VkQueue acquire, uint32_t acquire_family, VkQueue async,
                   uint32_t async_family);   // vk_device.c

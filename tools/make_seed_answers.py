@@ -1,6 +1,6 @@
 """Write tools/data/shader-answers-oot.bin.gz: the shader variants play needs, which a release prepares at install.
 
-    python tools/make_seed_answers.py <game folder> [<game folder> ...]
+    python tools/make_seed_answers.py [--min-sources N] <game folder> [<game folder> ...]
 
 A translated shader's key holds the answers the draw's state gave (texture types, formats, the mesh output kind:
 runtime/gfx_shader.c "answers met in play"), so the default variants the setup prepares from the dump
@@ -16,6 +16,12 @@ key files and the release's key seeds (tools/data) name, once per (stage, progra
 it) and the priority byte set to 1 (warm-up); the seed there already is is kept. Nothing of the game is in a record:
 the stage, the hash of the program and the answers, which are what the runtime knew of the draw. The setup's
 tools/oot_prepare_shaders.py takes the records whose program the dump holds into the variants it prepares.
+
+--min-sources N (one folder per player) adds only the records N or more of the folders met. Every variant the seed
+holds is translated at every install and its stage libraries built into the driver's cache, so a variant one PC met for
+its own settings or card costs every player that: eight game folders (seven players' reports and a dev PC's) held 53,715
+new records, 38,419 of them met in one folder alone; all of them would have taken the prepared variants from 72,621 to
+125,988, the 15,296 met in two folders or more take them to 87,729 (2026-12-16).
 """
 import gzip
 import struct
@@ -67,7 +73,11 @@ def named_ids(folder, keys=None, mesh=None, cu=None):
 
 
 def main():
-    if len(sys.argv) < 2:
+    args = sys.argv[1:]
+    min_sources = 1
+    if args[:1] == ['--min-sources'] and len(args) > 1:
+        min_sources, args = int(args[1]), args[2:]
+    if not args:
         sys.exit(__doc__)
     seen, out = set(), []
     if OUT.is_file():
@@ -80,7 +90,8 @@ def main():
     data = ROOT / 'tools' / 'data'   # the release's key seeds name shaders too
     seeded = named_ids(data, data / 'pipeline-keys-oot.bin.gz', data / 'pipeline-keys-mesh-oot.bin.gz',
                        data / 'compute-used-oot.bin.gz')
-    for folder in map(Path, sys.argv[1:]):
+    votes, first = {}, {}   # key -> how many folders met it; key -> its record (--min-sources)
+    for folder in map(Path, args):
         ids = named_ids(folder) | seeded
         b, shape = read(folder / 'shader-answers.bin', b'TOTKSANS')
         if not b or shape != (1, REC):
@@ -98,10 +109,20 @@ def main():
             if key in seen:
                 continue
             seen.add(key)
-            out.append(r[:36] + bytes(32) + r[68:REC - 1] + bytes([1]))
+            votes[key] = votes.get(key, 0) + 1
+            first.setdefault(key, r[:36] + bytes(32) + r[68:REC - 1] + bytes([1]))
             new += 1
+        seen -= set(first)   # met in this folder: the next folder votes for it again
         print(f'{folder}: {len(ids)} input ids named by the key files, {len(hit)} of them in {n} answers records; '
               f'{found} records taken, {new} new')
+    added = [first[k] for k in first if votes[k] >= min_sources]
+    seen |= set(first)
+    out += added
+    if min_sources > 1:
+        print(f'{len(added)} of {len(first)} new records met in {min_sources} folders or more')
+    # sorted: a program's variants side by side, which gzip packs from 1,200 KB to 780 KB (check_content.py's limit is
+    # 1 MiB); their order carries nothing, tools/oot_prepare_shaders.py puts them all ahead of the default variants
+    out.sort()
     OUT.write_bytes(gzip.compress(b'TOTKSANS' + struct.pack('<II', 1, REC) + b''.join(out), 9, mtime=0))
     print(f'{OUT}: {len(out)} records, {OUT.stat().st_size / 1e3:.0f} KB')
 

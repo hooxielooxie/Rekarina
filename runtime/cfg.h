@@ -36,6 +36,11 @@ const char *cfg_device_profile(void);
 // when missing), comments and every other line stay byte for byte. 1 on success or with nothing to write.
 int cfg_save(void);
 int cfg_save_to(const char *path);
+// cfg_save on a thread of its own, for a thread that must not wait for the drive (a frame's, the window's). The outcome:
+// cfg_last_save_ok.
+void cfg_save_soon(void);
+// Returns once a save that cfg_save_soon started has ended (the process is about to end).
+void cfg_save_settle(void);
 
 // Reset (the menu's "Reset all settings to defaults"). Removes the active line of each key (names without REKARINA_, any
 // case) from rekarina.ini at the next cfg_save and its value from memory, so the consumer's own default applies again; the

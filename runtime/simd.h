@@ -245,7 +245,11 @@ SI void simd_rm_leave(unsigned old) {
 #ifndef RT_FP_NATIVE
 #define RT_FP_NATIVE 1
 #endif
-SI int simd_directed(const Cpu *c) { return __builtin_expect((c->fpcr & FPCR_RM) != 0, 0); }
+// What the FP helpers take of the Cpu: the value of FPCR. Handed the Cpu itself, their out-of-line slow paths (NaN repair,
+// directed rounding), which almost never run, made the compiler store every changed V register before each operation.
+typedef struct { uint64_t fpcr; } SimdFp;
+#define SIMD_FP(c) ((SimdFp){(c)->fpcr})
+SI int simd_directed(SimdFp c) { return __builtin_expect((c.fpcr & FPCR_RM) != 0, 0); }
 
 #define F s
 #define T float
@@ -290,6 +294,34 @@ SI int simd_directed(const Cpu *c) { return __builtin_expect((c->fpcr & FPCR_RM)
 #undef VTS
 #undef NL
 
+// The helpers as the lifted code calls them, with the Cpu.
+#define fz_s(c, ...) (fz_s)(SIMD_FP(c), __VA_ARGS__)
+#define fz_d(c, ...) (fz_d)(SIMD_FP(c), __VA_ARGS__)
+#define op_s(c, ...) (op_s)(SIMD_FP(c), __VA_ARGS__)
+#define op_d(c, ...) (op_d)(SIMD_FP(c), __VA_ARGS__)
+#define vop_s(c, ...) (vop_s)(SIMD_FP(c), __VA_ARGS__)
+#define vop_d(c, ...) (vop_d)(SIMD_FP(c), __VA_ARGS__)
+#define vfz_s(c, ...) (vfz_s)(SIMD_FP(c), __VA_ARGS__)
+#define vfz_d(c, ...) (vfz_d)(SIMD_FP(c), __VA_ARGS__)
+#define cmp_s(c, ...) (cmp_s)(SIMD_FP(c), __VA_ARGS__)
+#define cmp_d(c, ...) (cmp_d)(SIMD_FP(c), __VA_ARGS__)
+#define vcmp_s(c, ...) (vcmp_s)(SIMD_FP(c), __VA_ARGS__)
+#define vcmp_d(c, ...) (vcmp_d)(SIMD_FP(c), __VA_ARGS__)
+#define frint_s(c, ...) (frint_s)(SIMD_FP(c), __VA_ARGS__)
+#define frint_d(c, ...) (frint_d)(SIMD_FP(c), __VA_ARGS__)
+#define vfrint_s(c, ...) (vfrint_s)(SIMD_FP(c), __VA_ARGS__)
+#define vfrint_d(c, ...) (vfrint_d)(SIMD_FP(c), __VA_ARGS__)
+#define toint_s(c, ...) (toint_s)(SIMD_FP(c), __VA_ARGS__)
+#define toint_d(c, ...) (toint_d)(SIMD_FP(c), __VA_ARGS__)
+#define fromint_s(c, ...) (fromint_s)(SIMD_FP(c), __VA_ARGS__)
+#define fromint_d(c, ...) (fromint_d)(SIMD_FP(c), __VA_ARGS__)
+#define recpe_s(c, ...) (recpe_s)(SIMD_FP(c), __VA_ARGS__)
+#define recpe_d(c, ...) (recpe_d)(SIMD_FP(c), __VA_ARGS__)
+#define rsqrte_s(c, ...) (rsqrte_s)(SIMD_FP(c), __VA_ARGS__)
+#define rsqrte_d(c, ...) (rsqrte_d)(SIMD_FP(c), __VA_ARGS__)
+#define recpx_s(c, ...) (recpx_s)(SIMD_FP(c), __VA_ARGS__)
+#define recpx_d(c, ...) (recpx_d)(SIMD_FP(c), __VA_ARGS__)
+
 // ---- precision conversions (FCVT, FCVTL/N, FCVTXN); FZ flushes single/double inputs, never halves
 SI double simd_s2d(RT_CPU c, float x) {
     uint32_t u = fb_s(fz_s(c, x));
@@ -299,9 +331,9 @@ SI double simd_s2d(RT_CPU c, float x) {
     }
     return (double)fv_s(u);
 }
-SN float simd_d2s_slow(RT_CPU c, double x) {
+SN float simd_d2s_slow(uint64_t fpcr, double x) {
 #pragma STDC FENV_ACCESS ON
-    unsigned old = simd_rm_enter(c->fpcr);
+    unsigned old = simd_rm_enter(fpcr);
     volatile double vx = x;
     volatile float r = (float)vx;
     simd_rm_leave(old);
@@ -316,7 +348,7 @@ SI float simd_d2s(RT_CPU c, double x) {
     x = fv_d(u);
     // FZ: tiny before rounding (host FTZ would keep a result rounded up to the smallest normal)
     if ((c->fpcr & FPCR_FZ) && __builtin_fabs(x) < 0x1p-126 && x != 0) return fv_s((uint32_t)(u >> 63) << 31);
-    if (__builtin_expect(c->fpcr & FPCR_RM, 0)) return simd_d2s_slow(c, x);
+    if (__builtin_expect(c->fpcr & FPCR_RM, 0)) return simd_d2s_slow(c->fpcr, x);
     return (float)x;
 }
 // round to odd (FCVTXN)

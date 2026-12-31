@@ -16,6 +16,7 @@
 #include "prep.h"
 #include "prof.h"
 #include "platform/platform.h"
+#include "platform/threads.h"
 
 volatile uint32_t prof_render_tid, prof_main_tid, prof_replay_tid;
 
@@ -43,16 +44,25 @@ void perf_set_overlay(int mode) {
 }
 
 int vk_movienet_timing(void);   // vk_movienet.c: a movie measured for its network
+static int timing_asked;
+void perf_gpu_timing_ask(int on) { __atomic_store_n(&timing_asked, on, __ATOMIC_RELAXED); }   // vk_gpu_tune.c: while it looks
 int perf_gpu_timing(void) {
-    return (rt_trace & RT_TRACE_PERF) || __atomic_load_n(&overlay, __ATOMIC_RELAXED) == 2 || vk_movienet_timing();
+    return (rt_trace & RT_TRACE_PERF) || __atomic_load_n(&timing_asked, __ATOMIC_RELAXED) || __atomic_load_n(&overlay, __ATOMIC_RELAXED) == 2 || vk_movienet_timing() ||
+           res_dynamic_floor();   // the scene's size follows the card's time (frame_rate.c dyn_present)
 }
 
 // Whether something reads the frame clock's GPU timestamps now (gfx_present.c bt_write takes them only then): the
-// performance overlay in either mode (its frame rate, lows and graph), REKARINA_FRAMETIMES, the pacing log. With all of
-// them off a player pays nothing for the clock, and the minute's "frametime:" lines count the present calls.
+// performance overlay in either mode (its frame rate, lows and graph), REKARINA_FRAMETIMES, the pacing log, the
+// benchmark, and the held present, which is on for everyone but with frame generation (one query a frame). The benchmark
+// took the clock only with the overlay on, and a Steam Deck's tour with it off counted the present calls, whose times
+// wander with the replay thread's waits while the blits stay even: the same 2.0.12-rc.15
+// gave the field 43 frames over 50 ms and a 16.8 fps 1 % low with the overlay off, 0 and 26.3 with it on (unclenuggets,
+// 2026-12-19), and the runs looked like a regression from rc.10, whose tour had the overlay on.
 static int ftl_wanted(void);
+int oot_bench_running(void);   // oot_warp.c (frame_rate.c's weak one elsewhere)
+int nvn_hold_reads_clock(void);   // nvn_api_obj.c: the held present measures when a frame is ready with it
 int perf_frame_clock_wanted(void) {
-    return __atomic_load_n(&overlay, __ATOMIC_RELAXED) || ftl_wanted() || pacelog_on();
+    return nvn_hold_reads_clock() || __atomic_load_n(&overlay, __ATOMIC_RELAXED) || ftl_wanted() || pacelog_on() || oot_bench_running();
 }
 
 static volatile int64_t gpu_busy_total;
@@ -245,6 +255,43 @@ static struct { volatile uint32_t n[2], slow[2]; int on, placed[2]; } PC = {.on 
 // builds, texture readers, the translator's process) stay where the system puts them. The idea and the measurement
 // are the Longshot project's (b3c09823, read for behaviour): a 9950X3D with SMT off at the Market, 57.0 -> 59.7 fps,
 // the replay 12.2 -> 10.7 ms a frame.
+// ---- the threads that draw on cores of their own (REKARINA_DRAW_CORES: 0 off, the default; 1 on; ab by turns; Linux)
+// The replay thread and its chunk threads run the same functions of the runtime and of the driver, and wait for code more than for
+// data: on a Steam Deck 12.6 of 1000 instructions of the replay thread and 8.5 of a chunk thread's missed the level 2 cache for
+// their own code, 0.68 instructions a cycle (a tester's profile, 2.0.12-rc.50). That cache is a core's, 512 KiB for its two threads, and
+// the scheduler gives the replay thread a neighbour from the game, whose busy code is 10 MiB. On the same cores the drawing threads would
+// keep each other's code there. DRAW_CORES_N cores of the last ones: they are above the game's threads in priority, which
+// keep every core.
+#define DRAW_CORES_N 2
+void rt_draw_cores(void) {
+    static int on = -1;
+    static uint64_t cores, all;
+    static _Thread_local int have;
+    if (__builtin_expect(on == 0, 1)) return;
+    if (on < 0) {
+        static PlatMutex lk = PLAT_MUTEX_INIT;
+        plat_mutex_lock(&lk);
+        if (on < 0) {
+            uint64_t first;
+            int v = rt_knob("DRAW_CORES", "0");
+            if (v) {
+                plat_cpu_cores(&all, &first);
+                cores = plat_cpu_last_cores(DRAW_CORES_N);
+                rt_log("cpu: the threads that draw keep to the processors %#llx of %#llx%s (REKARINA_DRAW_CORES)", (unsigned long long)cores,
+                       (unsigned long long)all, !cores ? ": not known or too few, left to the system" : v == 2 ? ", by turns" : "");
+                if (!cores) v = 0;
+            }
+            __atomic_store_n(&on, v, __ATOMIC_RELEASE);
+        }
+        plat_mutex_unlock(&lk);
+        if (!on) return;
+    }
+    const int want = RT_KNOB_ON(on) ? 1 : 0;
+    if (want == have) return;
+    have = want;
+    plat_thread_affinity(NULL, want ? cores : all);
+}
+
 int rt_cache_cores(int who) {
     static volatile int on = -1;
     static int n;
@@ -349,6 +396,9 @@ void perf_replay(uint64_t t0) {
     if (__atomic_load_n(&perf_on, __ATOMIC_RELAXED)) plat_add64(&replay_ns, d);
 }
 
+static volatile int64_t copies_wait_ns;    // perf_replay_wait: summed, any thread (the benchmark's windows take it)
+void perf_replay_wait(uint64_t ns) { plat_add64(&copies_wait_ns, (int64_t)ns); }
+
 static volatile int64_t counts[PERF_CNT_N];   // running totals: the perf log and the flight recorder take differences
 
 void perf_count(int kind) {   // always: the long-frame report takes each frame's counts (an atomic add per event)
@@ -399,6 +449,153 @@ static void ft_cpu_probe(void) {
            100.0 * first_us / best, best, first_us);
 }
 
+// The processors over the last minute: how busy they were, and how much of it was the game's. Two threads on one core
+// each run a third slower, so a burst of another program's lengthens every part of a frame at once, and a log without
+// this line could not tell that from a slow frame of ours (2026-12-22: 8 of 16 processors the game's, 5 to 6 others').
+// And whether Windows' Game Mode keeps the others off (win32.c plat_game_mode).
+static void ft_processors(void) {
+    static uint64_t idle0, proc0, tsc0;
+    uint64_t idle, proc, tsc;
+    int n;
+    if (!plat_cpu_cycles(&idle, &proc, &tsc, &n) || n <= 0) return;
+    if (tsc0 && tsc > tsc0) {
+        double all = (double)(tsc - tsc0) * n, busy = 100.0 - 100.0 * (double)(idle - idle0) / all;
+        double ours = 100.0 * (double)(proc - proc0) / all;
+        uint32_t kept;
+        int mode = plat_game_mode(&kept);
+        char gm[96] = "";
+        if (mode == 1) snprintf(gm, sizeof gm, "; Windows' Game Mode keeps %u of them for the game", kept);
+        else if (mode == 0) snprintf(gm, sizeof gm, "; Windows' Game Mode is off for this program (it would keep %u for it)", kept);
+        rt_log("frametime: %d processors %.0f %% busy, %.0f %% the game's and %.0f %% other programs'%s", n, busy, ours,
+               busy > ours ? busy - ours : 0.0, gm);
+    }
+    idle0 = idle, proc0 = proc, tsc0 = tsc;
+}
+
+// The system's paging over the last minute, said when there was some (4 MiB): what a PC short of memory does all the time.
+static void ft_paging_file(const char *name, uint64_t mib, uint64_t used, void *ctx) {
+    char *s = ctx;
+    const size_t n = strlen(s);
+    if (n < 200) snprintf(s + n, 256 - n, "; %s %llu of %llu MiB in use", name, (unsigned long long)used, (unsigned long long)mib);
+}
+static void ft_paging(void) {
+    static uint32_t in0, rd0, out0;
+    static int known;
+    static float ws0, free0;
+    uint32_t in, rd, out;
+    float pu, pt, ws;
+    plat_mem_info(&pu, &pt, &ws);
+    // Windows does this when memory runs short, and any program can ask for it, for one process or for all of them: the
+    // memory cleaners do. Six players' logs have such a fall. Four of them had their memory nearly full by then; two never had,
+    // with 5 and 12 GB free (one of the two in four sessions of a day, from 6.4 to 7.8 GB down to 0.6 to 1.4, twice with the
+    // game in front all the time).
+    if (ws0 > 1024 && ws >= 0 && ws < ws0 * 0.6f)
+        rt_log("mem: the game's memory was taken out of the PC's: %.0f MiB of it are left there, a minute ago %.0f; what the game "
+               "needs of the rest is read back from the disk, long frames until it has it. %s (%.0f MiB were free a minute ago)",
+               ws, ws0, free0 > 2048 ? "The PC was not short of memory: a program that cleans up memory does this"
+                                     : "The PC was short of memory", free0);
+    ws0 = ws, free0 = pt > pu ? pt - pu : 0;
+    if (!plat_paging(&in, &rd, &out)) return;
+    const uint32_t di = in - in0, dr = rd - rd0, d_out = out - out0;
+    if (known && (di >= 1024 || d_out >= 1024)) {
+        float used, total, proc;
+        char files[256] = "";
+        plat_mem_info(&used, &total, &proc);
+        plat_page_files(ft_paging_file, files);
+        rt_log("frametime: the PC's paging: %.0f MiB read back from the disk in %u reads, %.0f MiB written out; %.0f of %.0f "
+               "MiB of memory in use, the game's %.0f%s", di / 256.0, dr, d_out / 256.0, used, total, proc, files);
+    }
+    in0 = in, rd0 = rd, out0 = out, known = 1;
+}
+
+// Which threads that time went to, since the report before. On a handheld the processor and the graphics chip share one
+// power limit: a player's Z2 Go ran its cores at about 2.4 of 4.3 GHz through the benchmark, with 8 processors 71 % busy
+// at 44 fps (2026-12-23), so there every thread's work costs the frame, not only that of the longest chain. Threads
+// whose names differ in their number alone are one entry. The list takes milliseconds on Windows: a thread of its own
+// makes it, but at the exit, where nothing waits any more.
+typedef struct { char name[40]; uint64_t ns; int n; } FtThr;
+static int ft_thr_order(const void *a, const void *b) {
+    uint64_t x = ((const FtThr *)a)->ns, y = ((const FtThr *)b)->ns;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+static void ft_threads(void *arg) {
+    enum { N = 256 };
+    static volatile int32_t busy;
+    static struct { uint32_t tid; uint64_t ns; } was[N];
+    static int nwas;
+    static uint64_t t0;
+    (void)arg;
+    if (plat_inc32(&busy) != 1) { plat_dec32(&busy); return; }
+    static PlatThreadName v[N];
+    static FtThr g[N];
+    int n = plat_thread_list(v, N), ng = 0;
+    uint64_t now = plat_now_ns(), sum = 0;
+    static uint64_t ns[N];
+    for (int i = 0; i < n; i++) {
+        ns[i] = plat_thread_cpu_ns(v[i].tid);
+        uint64_t before = 0;
+        for (int k = 0; k < nwas; k++)
+            if (was[k].tid == v[i].tid) before = was[k].ns;
+        uint64_t d = ns[i] > before ? ns[i] - before : 0;
+        char nm[40];
+        if (!kern_thread_name(v[i].tid, nm, sizeof nm)) snprintf(nm, sizeof nm, "%s", v[i].name[0] ? v[i].name : "unnamed");
+        size_t l = strlen(nm);
+        while (l > 1 && ((nm[l - 1] >= '0' && nm[l - 1] <= '9') || nm[l - 1] == ' ' || nm[l - 1] == '-' || nm[l - 1] == '_')) nm[--l] = 0;
+        int k = 0;
+        while (k < ng && strcmp(g[k].name, nm)) k++;
+        if (k == ng) memset(&g[ng++], 0, sizeof *g), memcpy(g[k].name, nm, sizeof nm);
+        g[k].ns += d, g[k].n++, sum += d;
+    }
+    if (t0 && now > t0 && sum) {
+        qsort(g, (size_t)ng, sizeof *g, ft_thr_order);
+        char line[900];
+        size_t o = 0;
+        for (int k = 0; k < ng && k < 18 && o < sizeof line - 80; k++) {
+            double pc = 100.0 * (double)g[k].ns / (double)(now - t0);
+            if (pc < 0.5) break;
+            char many[16] = "";
+            if (g[k].n > 1) snprintf(many, sizeof many, " x%d", g[k].n);
+            o += (size_t)snprintf(line + o, sizeof line - o, "%s%s%s %.0f", k ? ", " : "", g[k].name, many, pc);
+        }
+        rt_log("frametime: threads, %% of one processor over %.0f s (%.0f in all): %s", (now - t0) / 1e9,
+               100.0 * (double)sum / (double)(now - t0), o ? line : "none");
+    }
+    for (int i = 0; i < n; i++) was[i].tid = v[i].tid, was[i].ns = ns[i];
+    nwas = n, t0 = now;
+    disk_report();
+    plat_dec32(&busy);
+}
+
+// The rhythm of the frames: pairs of neighbouring intervals of which one is more than four times the other. Two frames
+// close together and then a long gap look like half the frame rate whatever the mean says: in a player's log from a
+// Z2 Go handheld every second interval was twice the mean (47 fps, 1 % low 21), while the same machine ran the
+// benchmark evenly at 44 (2026-12-23). Three clocks, to tell where it starts: the game's present calls, the frames
+// handed to the screen's queue (the replay's thread, when it has one), and the frames as shown. One caller a clock.
+enum { RH_CALL, RH_HANDED, RH_SHOWN, RH_N };
+static struct { uint64_t prev, uneven, n; } rh[RH_N];
+static void rh_note(int k, uint64_t d) {
+    uint64_t p = rh[k].prev, sum = d + p, dif = d > p ? d - p : p - d;
+    rh[k].prev = d;
+    if (!p || !d || sum < 8000000ull || sum > 200000000ull) return;   // over 250 fps nobody sees it; a stop is no rhythm
+    __atomic_fetch_add(&rh[k].n, 1, __ATOMIC_RELAXED);
+    if (dif * 10 > sum * 6) __atomic_fetch_add(&rh[k].uneven, 1, __ATOMIC_RELAXED);
+}
+void perf_handed(void) {
+    static uint64_t last;
+    uint64_t now = kern_now_ns();
+    if (last) rh_note(RH_HANDED, now - last);
+    last = now;
+}
+static void rh_report(void) {
+    uint64_t v[RH_N], n[RH_N];
+    for (int k = 0; k < RH_N; k++)
+        v[k] = __atomic_exchange_n(&rh[k].uneven, 0, __ATOMIC_RELAXED), n[k] = __atomic_exchange_n(&rh[k].n, 0, __ATOMIC_RELAXED);
+    double pc[RH_N];
+    for (int k = 0; k < RH_N; k++) pc[k] = n[k] ? 100.0 * (double)v[k] / (double)n[k] : 0.0;
+    rt_log("frametime: rhythm: one interval over four times its neighbour in %.0f %% of the frames as shown, %.0f %% as handed "
+           "to the screen, %.0f %% as the game made them", pc[RH_SHOWN], pc[RH_HANDED], pc[RH_CALL]);
+}
+
 static void ft_report(uint64_t now, const char *tag) {
     if (ft.frames && ft.sum) {
         uint64_t cut = (ft.frames + 99) / 100, acc = 0, low = 0;   // the slowest 1% of frames
@@ -410,6 +607,14 @@ static void ft_report(uint64_t now, const char *tag) {
                tag, (unsigned long long)ft.frames, (now - ft.t0) / 1e9, ft.frames * 1e9 / ft.sum, low ? 1e9 / low : 0.0,
                (unsigned long long)ft.over25, (unsigned long long)ft.over50, (unsigned long long)ft.over100, ft_clock_note());
         ft_cpu_probe();
+        ft_processors();
+        ft_paging();
+        rh_report();
+        if (!strcmp(tag, "exit")) {
+            ft_threads(NULL);
+        } else {
+            plat_thread_spawn(ft_threads, NULL, "thread times", 256 << 10);
+        }
         for (int i = 0; i < ft.nworst; i++) {
             const FtWorst *w = &ft.worst[i];
             rt_log("frametime:   worst frame %llu: %.1f ms; shader translation %.1f, pipeline build %.1f, texture upload %.1f (astc %.1f), replay %.1f, fence/present wait %.1f, pacing %.1f",
@@ -426,7 +631,8 @@ static void ft_report(uint64_t now, const char *tag) {
 // "frame shown_us call_us" lines: the interval to the frame before as shown (the clock below) and between the two
 // present calls (what the file held alone before 2026-11-17: take the third field for old comparisons). shown_us is
 // 0 where the frame's showing was not seen. The frame-time picture of a run without any other instrument (stores per
-// present; the buffer is reserved once and holds about 80 minutes at 120 fps, later frames are not kept).
+// present; the buffer is reserved once and holds about 80 minutes at 120 fps, later frames are not kept). With
+// REKARINA_AB a fourth field: 1 in the B blocks.
 static struct { uint32_t *v; size_t n, cap; int on; } ftl = {.on = -1};
 static int ftl_wanted(void) {
     static int on = -1;
@@ -438,7 +644,11 @@ static void ftl_write(void) {
     if (ftl.on <= 0 || !ftl.n) return;
     FILE *f = fopen(cfg_get("REKARINA_FRAMETIMES"), "w");
     if (!f) { rt_log("frametime: could not write %s", cfg_get("REKARINA_FRAMETIMES")); return; }
-    for (size_t i = 0; i + 2 < ftl.n; i += 3) fprintf(f, "%u %u %u\n", ftl.v[i], ftl.v[i + 1], ftl.v[i + 2]);
+    int ab = cfg_get("REKARINA_AB") != NULL;
+    for (size_t i = 0; i + 2 < ftl.n; i += 3) {
+        fprintf(f, "%u %u %u", ftl.v[i] & 0x7fffffffu, ftl.v[i + 1], ftl.v[i + 2]);
+        fprintf(f, ab ? " %u\n" : "\n", ftl.v[i] >> 31);
+    }
     fclose(f);
     rt_log("frametime: %zu frame times written to %s", ftl.n / 3, cfg_get("REKARINA_FRAMETIMES"));
 }
@@ -461,7 +671,7 @@ void perf_summary_flush(void) {   // at exit (prof_write)
 // summary's clock, in a histogram of their own beside the 60 s summary. The tour asks from the game's main thread; the
 // present thread takes each step at its next frame (bw_state: 0 idle, 1 start asked, 2 counting, 3 stop asked, 4 the
 // window is in bw until perf_bench_result takes it).
-static struct { uint64_t t0, t1, frames, sum, over25, over50; uint32_t hist[FT_BINS]; } bw;
+static struct { uint64_t t0, t1, frames, sum, over25, over50, replay, copies, ab_n[2], ab_ns[2]; uint32_t hist[FT_BINS]; } bw;
 static volatile int32_t bw_state;
 
 void perf_bench_begin(void) { __atomic_store_n(&bw_state, 1, __ATOMIC_RELEASE); }
@@ -489,14 +699,18 @@ int perf_bench_result(PerfBench *out) {
     if (bw.frames && bw.sum) {
         uint64_t l1 = bw_low(0.01), l01 = bw_low(0.001);
         out->mean_fps = bw.frames * 1e9 / bw.sum;
+        out->replay_ms = bw.replay / 1e6 / bw.frames, out->copies_ms = bw.copies / 1e6 / bw.frames;
         out->low1_fps = l1 ? 1e9 / l1 : 0;
         out->low01_fps = l01 ? 1e9 / l01 : 0;
+        if (bw.ab_n[0] && bw.ab_n[1])
+            for (int i = 0; i < 2; i++) out->ab_ms[i] = bw.ab_ns[i] / 1e6 / bw.ab_n[i];
     }
     __atomic_store_n(&bw_state, 0, __ATOMIC_RELEASE);
     return 1;
 }
 
-static void bw_frame(uint64_t now, uint64_t d) {
+static void bw_frame(uint64_t now, uint64_t d, int64_t rep) {
+    int64_t copies = plat_xchg64(&copies_wait_ns, 0);
     switch (__atomic_load_n(&bw_state, __ATOMIC_ACQUIRE)) {
     case 1:
         memset(&bw, 0, sizeof bw);
@@ -505,8 +719,10 @@ static void bw_frame(uint64_t now, uint64_t d) {
         return;
     case 2: {
         uint64_t b = d / 250000ull;
-        bw.frames++, bw.sum += d;
+        bw.frames++, bw.sum += d, bw.replay += (uint64_t)rep, bw.copies += (uint64_t)copies;
         bw.hist[b < FT_BINS ? b : FT_BINS - 1]++;
+        int arm = rt_ab();
+        bw.ab_n[arm]++, bw.ab_ns[arm] += d;
         bw.over25 += d > 25000000ull, bw.over50 += d > 50000000ull;
         return;
     }
@@ -530,16 +746,18 @@ static void ft_frame(uint64_t frame, uint64_t now, uint64_t d, uint64_t d_call, 
             ftl.on = e && *e && (ftl.v = malloc(ftl.cap * sizeof *ftl.v)) != NULL;
         }
         if (ftl.on && d && ftl.n + 3 <= ftl.cap)
-            ftl.v[ftl.n++] = (uint32_t)frame, ftl.v[ftl.n++] = (uint32_t)(shown / 1000), ftl.v[ftl.n++] = (uint32_t)(d_call / 1000);
+            ftl.v[ftl.n++] = (uint32_t)frame | (uint32_t)rt_ab() << 31, ftl.v[ftl.n++] = (uint32_t)(shown / 1000), ftl.v[ftl.n++] = (uint32_t)(d_call / 1000);
     }
     if (!summary_t0) {   // the first frame starts the period; there is no interval yet
         summary_t0 = now;
         ft.t0 = now;
         return;
     }
-    if (__builtin_expect(__atomic_load_n(&bw_state, __ATOMIC_RELAXED) != 0, 0)) bw_frame(now, d);
+    if (__builtin_expect(__atomic_load_n(&bw_state, __ATOMIC_RELAXED) != 0, 0)) bw_frame(now, d, rep);
     ft.frames++;
     ft.sum += d;
+    if (shown) rh_note(RH_SHOWN, shown);
+    rh_note(RH_CALL, d_call);
     uint64_t b = d / 250000ull;
     ft.hist[b < FT_BINS ? b : FT_BINS - 1]++;
     if (d > 25000000ull) ft.over25++;
@@ -595,16 +813,50 @@ static void perf_gpu_line(uint64_t frame, double interval_ms, double pace_share,
                (double)g.idle_gaps / n, g.max_gap_ns / 1e6, g.gpu_parts ? g.queued_ns / 1e6 / g.gpu_parts : 0.0);
 }
 
+// DEBUG-DRAG (host.h)
+void rt_drag(int who) {
+    static int on = -1, us;
+    if (__builtin_expect(on < 0, 0)) {
+        const char *e = cfg_get("REKARINA_DRAG");
+        us = e && *e && e[1] == ':' ? atoi(e + 2) : 0;
+        on = us > 0 ? *e : 0;
+        if (on) rt_log("perf: DRAG: %d us of work a frame added to thread %c, by turns (REKARINA_DRAG)", us, on);
+    }
+    if (__builtin_expect(on != who, 1) || !rt_ab()) return;
+    static uint64_t last;   // the frame it last ran in; the replay and submitter threads take a share at each call
+    const uint64_t f = gfx_stats().frames;
+    const int share = who == DRAG_REPLAY || who == DRAG_SUBMIT;
+    if (!share && __atomic_exchange_n(&last, f, __ATOMIC_RELAXED) == f) return;
+    const uint64_t end = plat_now_ns() + (uint64_t)us * 1000 / (share ? 6 : 1);
+    while (plat_now_ns() < end) plat_pause();
+}
+
 int rt_ab(void) {
     static int64_t period = -1;   // us of world clock; 0: off
     if (period < 0) {
         const char *e = cfg_get("REKARINA_AB");
         period = e && *e ? (int64_t)(atof(e) * 1e6) : 0;
     }
-    int64_t w = period ? frame_step_world_us() : -1;
+    if (!period) return 0;
+#ifdef GAME_OOT
+    // This game never starts the world clock (frame_rate.c world_clock waits for a player actor it does not find here),
+    // so every block was an A block: the blocks run on the host's clock, from the first question on.
+    static uint64_t t0;
+    uint64_t now = plat_now_ns(), first = 0;
+    if (__atomic_compare_exchange_n(&t0, &first, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) first = now;
+    int64_t w = now > first ? (int64_t)((now - first) / 1000) : 0;
+#else
+    int64_t w = frame_step_world_us();
+#endif
     if (w < 0) return 0;   // before the world clock: A
     int64_t k = w / period % 4;
     return k == 1 || k == 2;
+}
+
+int rt_cpu_save(void) {
+    static int mode = -1;
+    if (mode < 0) mode = rt_knob("CPU_SAVE", "1");
+    return RT_KNOB_ON(mode);
 }
 
 int rt_knob(const char *name, const char *def) {
@@ -737,6 +989,12 @@ static void heap_check(uint64_t frame) {
 // LF_LINES a minute, then a count; a line every minute with long frames sums them by cause. perf_last_long hands the
 // last one to the performance overlay (perfmon.h).
 #define LF_NS 25000000ull
+// The least length that counts as long now: with a frame limit whose own frames are near it (30 fps: 33 ms) every frame
+// would be one, and the lines would be used up within seconds, so there a long frame is a quarter longer than the limit's.
+static uint64_t lf_least(void) {
+    uint64_t cap = frame_step_cap_ns() * 5 / 4;
+    return cap > LF_NS ? cap : LF_NS;
+}
 #define LF_SHARE 0.4
 #define LF_LINES 20
 #define LF_QUIET_NS 1000000000ull
@@ -888,7 +1146,33 @@ static struct {
     uint64_t frame, now, rep, w[PERF_N];
     int64_t dc[PERF_CNT_N], dl[LF_N], at, asz, ticks[SEC_N], cnts[SEC_N];
     int scene;
+    int8_t cpu_own, cpu_others;   // percent of the machine's processor time over the last LF_CPU_NS or the frame, -1 unknown
 } lfr[LF_RING];
+// Whose the processors were: a frame that got long because other programs held them (an antivirus scan, an update, a
+// build) cannot be told from one of ours by its own times, only that its threads stood waiting. Looked at every
+// LF_CPU_NS and at the end of every long frame.
+#define LF_CPU_NS 50000000ull
+static struct { uint64_t total, busy, own; } lf_min_cpu, lf_now_cpu;   // at the minute's start and at the last look
+static void lf_cpu(uint64_t now, int8_t *own, int8_t *others) {
+    static uint64_t seen, call;
+    static int8_t o = -1, x = -1;
+    uint64_t d = now - call;
+    call = now;
+    if (now - seen >= LF_CPU_NS || d >= lf_least()) {
+        uint64_t t, b, p;
+        seen = now;
+        if (plat_cpu_split(&t, &b, &p)) {
+            uint64_t dt = t - lf_now_cpu.total, db = b - lf_now_cpu.busy, dp = p - lf_now_cpu.own;
+            if (lf_now_cpu.total && dt) {
+                if (dp > dt) dp = dt;
+                o = (int8_t)(100 * dp / dt), x = (int8_t)(db > dp ? 100 * (db > dt ? dt - dp : db - dp) / dt : 0);
+            }
+            lf_now_cpu.total = t, lf_now_cpu.busy = b, lf_now_cpu.own = p;
+            if (!lf_min_cpu.total) lf_min_cpu.total = t, lf_min_cpu.busy = b, lf_min_cpu.own = p;
+        }
+    }
+    *own = o, *others = x;
+}
 static void lf_capture(uint64_t frame, uint64_t now, uint64_t rep, const uint64_t *w) {
     static int64_t prev_c[PERF_CNT_N], prev_l[LF_N];
     typeof(lfr[0]) *e = &lfr[frame % LF_RING];
@@ -902,9 +1186,19 @@ static void lf_capture(uint64_t frame, uint64_t now, uint64_t rep, const uint64_
         int64_t l = __atomic_load_n(&lf_cnt[i], __ATOMIC_RELAXED);
         e->dl[i] = l - prev_l[i], prev_l[i] = l;
     }
+    {   // the system's paging since the frame before
+        static uint32_t in0, rd0, out0;
+        static int known;
+        uint32_t in, rd, out;
+        if (plat_paging(&in, &rd, &out)) {
+            if (known) e->dl[LF_PAGES_IN] = (uint32_t)(in - in0), e->dl[LF_PAGE_READS] = (uint32_t)(rd - rd0), e->dl[LF_PAGES_OUT] = (uint32_t)(out - out0);
+            in0 = in, rd0 = rd, out0 = out, known = 1;
+        }
+    }
     e->at = plat_xchg64(&lf_alloc_ticks, 0), e->asz = plat_xchg64(&lf_alloc_size, 0);
     memcpy(e->ticks, fr_ticks, sizeof e->ticks), memcpy(e->cnts, fr_counts, sizeof e->cnts);
     e->scene = perf_scene_frames_ago() <= 2 && !vk_arrive_held(frame);   // a held frame counts as the loading screen
+    lf_cpu(now, &e->cpu_own, &e->cpu_others);
 }
 
 static void lf_frame(uint64_t frame, uint64_t d) {
@@ -925,15 +1219,18 @@ static void lf_frame(uint64_t frame, uint64_t d) {
             int o = 0;
             for (int k = 0; k < PERF_LONG_N; k++)
                 if (n_cause[k]) o += snprintf(by + o, sizeof by - (size_t)o, "%s%s %llu", o ? ", " : "", lf_cause_name[k], (unsigned long long)n_cause[k]);
+            double cpu_t = (double)(lf_now_cpu.total - lf_min_cpu.total), cpu_b = (double)(lf_now_cpu.busy - lf_min_cpu.busy),
+                   cpu_o = (double)(lf_now_cpu.own - lf_min_cpu.own);
             int top = -1;
             for (int i = 0; i < SEC_N; i++)
                 if (n_top[i] && (top < 0 || n_top[i] > n_top[top])) top = i;
             rt_log("longframe: the last minute: %llu frames of %llu ms or more in play (%llu of 50 ms or more); by cause: %s%s%s; "
-                   "%llu lines left out",
-                   (unsigned long long)n_long, LF_NS / 1000000ull, (unsigned long long)n_50, by,
+                   "%llu lines left out; the processors: the game %.0f %%, other programs %.0f %%",
+                   (unsigned long long)n_long, lf_least() / 1000000ull, (unsigned long long)n_50, by,
                    top >= 0 ? "; the replay's most frequent top section " : "", top >= 0 ? sec_names[top] : "",
-                   (unsigned long long)left_out);
+                   (unsigned long long)left_out, cpu_t ? 100.0 * cpu_o / cpu_t : -1.0, cpu_t && cpu_b > cpu_o ? 100.0 * (cpu_b - cpu_o) / cpu_t : 0.0);
         }
+        lf_min_cpu = lf_now_cpu;
         if (!(minutes++ % 10) && sec_frames)
             rt_log("longframe: %.0f sections timed a frame, about %.3f ms a frame at %.1f ns each", (double)sec_n / sec_frames,
                    (double)sec_n / sec_frames * sec_cost_ns / 1e6, sec_cost_ns);
@@ -947,7 +1244,7 @@ static void lf_frame(uint64_t frame, uint64_t d) {
         quiet_until = now + LF_QUIET_NS;
         return;
     }
-    if (d < LF_NS || now < quiet_until || !d) return;
+    if (d < lf_least() || now < quiet_until || !d) return;
     // the dominant cause
     uint64_t ws[PERF_LONG_N] = {0};
     ws[PERF_LONG_PIPELINE] = w[PERF_PIPE], ws[PERF_LONG_SHADER] = w[PERF_XLATE];
@@ -958,6 +1255,16 @@ static void lf_frame(uint64_t frame, uint64_t d) {
     for (int k = PERF_LONG_GPU; k < PERF_LONG_N; k++)
         if (ws[k] > best) best = ws[k], cause = k;
     if ((double)best < LF_SHARE * (double)d) cause = (double)rep >= LF_SHARE * (double)d ? PERF_LONG_REPLAY : PERF_LONG_GAME;
+    // A frame the card finished late: its own waits show nothing, the frames behind it wait for the card. Without this
+    // look a 507 ms frame with 6 ms of work and 498 ms of the second frame after it waiting at the fence was the
+    // game's (2026-12-23, another program computing on the same card).
+    uint64_t behind = 0;
+    for (uint64_t k = 1; k <= 3; k++) {
+        const typeof(lfr[0]) *b = &lfr[(frame + k) % LF_RING];
+        if (b->frame == frame + k && b->w[PERF_FENCE] + b->w[PERF_DRAIN] > behind) behind = b->w[PERF_FENCE] + b->w[PERF_DRAIN];
+    }
+    if ((double)behind < LF_SHARE * (double)d) behind = 0;
+    else if (cause == PERF_LONG_GAME) cause = PERF_LONG_GPU;
     // the frame's three most expensive sections (SUB_TOTAL is the sum of the SUB_ partition: left out)
     int top[3] = {-1, -1, -1};
     for (int i = 0; i < SEC_N; i++) {
@@ -981,16 +1288,35 @@ static void lf_frame(uint64_t frame, uint64_t d) {
     for (int j = 0; j < 3 && top[j] >= 0; j++)
         o += snprintf(secs + o, sizeof secs - (size_t)o, "%s%s %.1f ms (%lld)", j ? ", " : "", sec_names[top[j]],
                       sec_ticks_ms((uint64_t)fr_ticks[top[j]]), (long long)fr_counts[top[j]]);
+    char late[80] = "";
+    if (behind) snprintf(late, sizeof late, "; a frame behind it waited %.1f ms for the card", behind / 1e6);
+    char off[120] = "";
+    if (dl[LF_READ_IN] || dl[LF_TAKEN_OFF])
+        snprintf(off, sizeof off, "; the replay thread: %lld pages read in from the disk or swap, %lld times its processor taken",
+                 (long long)dl[LF_READ_IN], (long long)dl[LF_TAKEN_OFF]);
+    // A thread that touches memory Windows moved to the page file stands until it is back, with the processors and the card
+    // idle: on 16 GB PCs whole seconds of the game (2.0.12-rc.45), and nothing in this line told it from any other wait.
+    // On a disk that answers after a second one read is enough: any of them counts in a frame of 100 ms and more.
+    char paged[128] = "";
+    if (dl[LF_PAGE_READS] >= (d >= 100000000ull ? 1 : 16) || dl[LF_PAGES_OUT] >= 256)
+        snprintf(paged, sizeof paged, "; the PC's paging: %.1f MiB read back from the disk in %lld reads, %.1f MiB written out",
+                 dl[LF_PAGES_IN] / 256.0, (long long)dl[LF_PAGE_READS], dl[LF_PAGES_OUT] / 256.0);
+    // A desktop shows a window it does not draw (the screen is locked, another program covers all of it) once a second,
+    // and the wait for the present looks like a card that stopped: the window's place tells the two apart.
+    const char *wsys_place(void);   // gfx_wsys.h
+    char place[96] = "";
+    if (d >= 400000000ull) snprintf(place, sizeof place, "; the window: %s", wsys_place());
     rt_log("longframe: frame %llu: %.1f ms, cause %s; waits: pipeline %.1f, shader %.1f, texture %.1f (decode %.1f), gpu %.1f, "
            "pacing %.1f; replay %.1f ms, top sections: %s; images made %lld, textures uploaded %lld (%.1f MiB), adopted %lld, "
            "dropped %lld, evicted %lld (%.1f MiB), pool slots resolved %lld / on the stand-in %lld, pipelines built %lld, "
-           "slowest vkAllocateMemory %.1f ms (%.0f MiB)",
+           "slowest vkAllocateMemory %.1f ms (%.0f MiB); the processors: the game %d %%, other programs %d %%%s%s%s%s",
            (unsigned long long)frame, d / 1e6, lf_cause_name[cause], w[PERF_PIPE] / 1e6, w[PERF_XLATE] / 1e6, w[PERF_TEX] / 1e6,
            w[PERF_ASTC] / 1e6, (w[PERF_FENCE] + w[PERF_DRAIN]) / 1e6, w[PERF_PACE] / 1e6, rep / 1e6, o ? secs : "none",
            (long long)dc[PERF_CNT_TEX_NEW], (long long)(dc[PERF_CNT_TEX_UP] + dc[PERF_CNT_TEX_REUP]), dl[LF_UP_BYTES] / 1048576.0,
            (long long)dl[LF_ADOPT], (long long)dl[LF_DROP], (long long)dl[LF_EVICT], dl[LF_EVICT_BYTES] / 1048576.0,
            (long long)dl[LF_POOL_RES], (long long)dl[LF_POOL_STANDIN], (long long)dc[PERF_CNT_PIPE_BUILT],
-           at ? sec_ticks_ms((uint64_t)at) : 0.0, asz / 1048576.0);
+           at ? sec_ticks_ms((uint64_t)at) : 0.0, asz / 1048576.0, e->cpu_own, e->cpu_others, late, off, paged, place);
+    who_cpu_long(frame);
 }
 
 // ---- the frame clock (REKARINA_FRAME_CLOCK: shown, the default, or call)
@@ -1042,7 +1368,71 @@ static int frame_clock_shown(void) {
     return sh_mode;
 }
 
+// The picture stands still in play: no present for STOP_NS after a frame with the scene on screen. A line then says what
+// the game's main thread and the thread that presents wait for, whom they wait for in turn, and what the replay does
+// (kernel.c kern_wait_story, vk_backend.c vk_replay_state), and a second one at STOP2_NS whether that still stands.
+// Seven players' logs since rc.11 hold stops of one to two seconds with nothing timed but "game" (2026-12-23): by the
+// next frame everything has gone on, so it has to be asked while it lasts. A thread of its own, awake 10 times a second.
+#define STOP_NS 400000000ull
+#define STOP2_NS 900000000ull
+#define STOP_LINES 12
+static struct { volatile uint64_t at, frame, tlr; volatile int scene; } sw;
+static void stop_watch(void *arg) {
+    (void)arg;
+    uint64_t seen = 0;
+    int part = 0, stops = 0;
+    for (;;) {
+        plat_sleep_ns(100000000ull);
+        uint64_t at = __atomic_load_n(&sw.at, __ATOMIC_ACQUIRE), now = kern_now_ns();
+        if (at != seen) seen = at, part = 0;
+        if (part > 1 || !__atomic_load_n(&sw.scene, __ATOMIC_RELAXED) || now < at + (part ? STOP2_NS : STOP_NS)) continue;
+        if (!part++ && ++stops > STOP_LINES) part = 2;
+        if (stops > STOP_LINES) continue;
+        static char s[2][900];
+        char st[384];
+        void vk_replay_state(char *buf, size_t n);
+        uint64_t m = kern_main_tlr(), p = __atomic_load_n(&sw.tlr, __ATOMIC_RELAXED);
+        s[0][0] = s[1][0] = st[0] = 0;
+        if (m) kern_wait_story(m, s[0], sizeof s[0], 1);
+        if (p && p != m) kern_wait_story(p, s[1], sizeof s[1], 0);
+        vk_replay_state(st, sizeof st);
+        rt_log("stop: no new picture for %.0f ms after frame %llu; the main thread:%s%s%s; %s", (now - at) / 1e6,
+               (unsigned long long)__atomic_load_n(&sw.frame, __ATOMIC_RELAXED), s[0], *s[1] ? " | the thread that presents:" : "", s[1], st);
+    }
+}
+static void stop_note(uint64_t frame, uint64_t now) {
+    static int on = -1;
+    int scene = perf_scene_frames_ago() <= 2 && !vk_arrive_held(frame);
+    if (on < 0 && scene) {
+        const char *e = cfg_get("REKARINA_STOP_WATCH");
+        on = !(e && *e == '0');
+        if (on) plat_thread_spawn(stop_watch, NULL, "stop watch", 256 << 10);
+    }
+    __atomic_store_n(&sw.scene, scene, __ATOMIC_RELAXED);
+    __atomic_store_n(&sw.frame, frame, __ATOMIC_RELAXED);
+    __atomic_store_n(&sw.tlr, kern_guest_tlr(), __ATOMIC_RELAXED);
+    __atomic_store_n(&sw.at, now, __ATOMIC_RELEASE);
+}
+
+// With REKARINA_AB, the whole process's processor cycles a frame in each run of blocks of one arm: what a switch costs or
+// saves in work at a frame rate the limit holds, where the frame times cannot show it (scratch/n78/abcyc.py reads them).
+static void ab_cycles(void) {
+    static int on = -1, arm = -1;
+    static uint64_t c0, n;
+    if (on < 0) on = cfg_get("REKARINA_AB") != NULL;
+    if (!on) return;
+    int now = rt_ab();
+    n++;
+    if (now == arm) return;
+    uint64_t idle, proc, tsc;
+    int cpus;
+    if (!plat_cpu_cycles(&idle, &proc, &tsc, &cpus)) { on = 0; return; }
+    if (arm >= 0) rt_log("perf: ABCYC %d %llu frames %.3f Mcycles a frame", arm, (unsigned long long)n, (double)(proc - c0) / 1e6 / (double)n);
+    arm = now, c0 = proc, n = 0;
+}
+
 void perf_present(uint64_t frame) {
+    ab_cycles();
     heap_check(frame);   // DEBUG-HEAPCHECK
     static uint64_t last, sum, max, n, win_start, ab_b;
     static int64_t win_prev[PERF_CNT_N];
@@ -1050,6 +1440,7 @@ void perf_present(uint64_t frame) {
     if (rt_trace & RT_TRACE_SCHED) kern_sched_report(frame);
     uint64_t now = kern_now_ns(), d = last ? now - last : 0;
     prof_sampler_frame(frame, now, last ? d : 0);
+    stop_note(frame, now);
     int64_t rep = plat_xchg64(&frame_replay_ns, 0);
     {   // the frame clock: this call is kept, the frame three presents back is counted (two missed 5-13 % of the frames'
         // shown times in the forest and the tour once the present is held after its call, nvn_api_obj.c hold_until)

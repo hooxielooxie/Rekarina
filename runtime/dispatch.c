@@ -13,6 +13,7 @@
 #include "report.h"
 #include "dispatch.h"
 #include "host.h"
+#include "nvn_api.h"
 #include "platform/platform.h"
 
 #include <stdarg.h>
@@ -22,6 +23,7 @@
 
 
 #define TABLE_SPAN_LIMIT (1ull << 30)   // guest bytes covered by the table, and its size in bytes
+#define HOST_WINDOW_NEAR (32ull << 20)  // so far above the modules the host functions' window is taken into the table
 #define HOST_CAP 8192                   // host function registry, power of two
 #define MAX_MODULES 16
 
@@ -31,6 +33,8 @@
 RtDispatchTable rt_dispatch_table;
 #define D rt_dispatch_table
 int rt_dispatch_inline_on;
+static const char *site_file;   // REKARINA_DISPATCH_SITES, below
+static void site_main(void *arg);
 
 static const RtModule *g_mods[MAX_MODULES];   // sorted by base
 static int g_nmods;
@@ -43,6 +47,7 @@ static uint64_t g_nhost;
 void rt_fatal(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
+    rt_log_direct();   // the lines from here on do not depend on another thread
     rt_log_raw("FATAL: ", 7);
     rt_vlogf(fmt, ap);
     rt_log_raw("\n", 1);
@@ -162,10 +167,23 @@ void rt_dispatch_init(const RtModule *mods, int count) {
         if (f > host_hi) host_hi = f;
     }
     if (hi <= lo) rt_fatal("dispatch: no functions in any module");
+    // The host functions' addresses lie right above the modules (memory.c mem_init): the table covers them too, so a call of
+    // one goes there from the call site itself, as any other. A window elsewhere is left to dispatch_slow.
+    const uint64_t mods_hi = hi;
+    for (uint64_t h = 0; h < HOST_CAP; h++) {
+        const uint64_t a = g_host[h].addr;
+        if (a < mods_hi || a - mods_hi > HOST_WINDOW_NEAR) continue;
+        if (a + 4 > hi) hi = a + 4;
+        const uintptr_t f = (uintptr_t)g_host[h].fn;
+        if (f < host_lo) host_lo = f;
+        if (f > host_hi) host_hi = f;
+    }
     if (hi - lo > TABLE_SPAN_LIMIT)
         rt_fatal("dispatch: modules span %#llx guest bytes, over the %#llx the flat table allows",
                  (unsigned long long)(hi - lo), TABLE_SPAN_LIMIT);
     uintptr_t anchor = (host_lo & ~(uintptr_t)15) - 16;
+    const uintptr_t exe = (uintptr_t)plat_exe_base();   // from the program's start, any function of it can be bound later
+    if (exe && exe < anchor && host_hi - exe <= UINT32_MAX) anchor = exe;
     if (host_hi - anchor > UINT32_MAX)
         rt_fatal("dispatch: lifted code spans %#llx host bytes; slots hold 32-bit offsets (4 GiB)",
                  (unsigned long long)(host_hi - anchor));
@@ -190,6 +208,10 @@ void rt_dispatch_init(const RtModule *mods, int count) {
             rt_fatal("dispatch: no lifted function starts at %#llx to replace", (unsigned long long)a);
         slot[(a - lo) >> 2] = (uint32_t)((uintptr_t)g_repl[i].fn - anchor);
     }
+    for (uint64_t h = 0; h < HOST_CAP; h++) {
+        const uint64_t a = g_host[h].addr;
+        if (a >= mods_hi && a < hi) slot[(a - lo) >> 2] = (uint32_t)((uintptr_t)g_host[h].fn - anchor);
+    }
     table_seal(slot, bytes);
 
     g_table_bytes = bytes;
@@ -198,10 +220,29 @@ void rt_dispatch_init(const RtModule *mods, int count) {
     D.lo = lo;
     {   // REKARINA_DISPATCH_INLINE=0: the call sites' inlined dispatch is off (A/B)
         const char *e = getenv("REKARINA_DISPATCH_INLINE");
-        rt_dispatch_inline_on = !(e && *e == '0');
+        site_file = getenv("REKARINA_DISPATCH_SITES");
+        if (site_file && !*site_file) site_file = NULL;
+        rt_dispatch_inline_on = !(e && *e == '0') && !site_file;
+        if (site_file) plat_thread_spawn(site_main, NULL, "dispatch sites", 0);
     }
     D.slots = slots;
     __atomic_store_n(&g_ready, true, __ATOMIC_RELEASE);
+}
+
+// Another function for a host address the table covers, while the game runs (hostfn.c hostfn_go_direct): a caller finds
+// the one or the other. 0 where it cannot be.
+int rt_dispatch_rebind(const uint64_t *addrs, const GuestFn *fns, int n) {
+    if (!g_ready || !plat_mem_protect((uint64_t)(uintptr_t)D.slot, g_table_bytes, PLAT_PROT_RW)) return 0;
+    int done = 0;
+    for (int k = 0; k < n; k++) {
+        const uint64_t i = (addrs[k] - D.lo) >> 2;
+        const uintptr_t off = (uintptr_t)fns[k] - D.anchor;
+        if (addrs[k] < D.lo || i >= D.slots || !D.slot[i] || (uintptr_t)fns[k] <= D.anchor || off > UINT32_MAX) continue;
+        __atomic_store_n((uint32_t *)(uintptr_t)&D.slot[i], (uint32_t)off, __ATOMIC_RELEASE);
+        done++;
+    }
+    table_seal((void *)(uintptr_t)D.slot, g_table_bytes);
+    return done;
 }
 
 GuestFn rt_dispatch_lookup(uint64_t pc) {
@@ -262,7 +303,13 @@ __attribute__((noinline, noreturn, cold)) static void dispatch_fail(Cpu *c) {
 }
 
 // Host functions, and the fatal error. A separate tail call keeps the fast path below free of a stack frame.
+// The game calls thousands of them a frame. Those of the loader's window lie 16 bytes apart (hostfn.c slot_addr) and share
+// one entry, which finds the function by the address itself: no search through the table, whose lines were 1 % of the
+// time in which the game's threads hold the frame up.
+extern uint64_t hostfn_span;   // hostfn.c: the window's bytes in use, 0 until it is complete
+void hostfn_entry(Cpu *c);
 __attribute__((noinline)) static void dispatch_slow(Cpu *c) {
+    if (__builtin_expect(c->pc - RT_HOSTFN_BASE < hostfn_span, 1)) __attribute__((musttail)) return hostfn_entry(c);
     GuestFn f = g_ready ? host_lookup(c->pc) : NULL;
     if (!f) dispatch_fail(c);
     __attribute__((musttail)) return f(c);
@@ -275,9 +322,57 @@ static __attribute__((noinline)) void dispatch_preempt(Cpu *c) {
     __attribute__((musttail)) return rt_dispatch(c);
 }
 
+// REKARINA_DISPATCH_SITES=<file>: how often each indirect call of the game went where, by its return address and its
+// target, to find the calls that nearly always go to one function (tools/call_targets.py reads it). Every site goes through
+// rt_dispatch then. <file>.<n> is written every 20 s: the counts so far, after a line with the frame.
+#define SITE_BITS 17
+typedef struct { uint64_t from, to, n; } SiteCount;
+typedef struct SiteTable { SiteCount e[1 << SITE_BITS]; struct SiteTable *next; uint64_t lost; } SiteTable;
+static SiteTable *site_tables;
+static _Thread_local SiteTable *site_table;
+static __attribute__((noinline)) void site_note(const Cpu *c) {
+    SiteTable *t = site_table;
+    if (!t) {
+        t = calloc(1, sizeof *t);
+        if (!t) return;
+        site_table = t;
+        t->next = __atomic_load_n(&site_tables, __ATOMIC_ACQUIRE);
+        while (!__atomic_compare_exchange_n(&site_tables, &t->next, t, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+    }
+    const uint64_t from = c->x[30], to = c->pc;
+    uint32_t h = (uint32_t)((from * 0x9E3779B97F4A7C15ull ^ to * 0xC2B2AE3D27D4EB4Full) >> (64 - SITE_BITS));
+    for (int k = 0; k < 256; k++, h = (h + 1) & ((1u << SITE_BITS) - 1)) {
+        SiteCount *e = &t->e[h];
+        if (!e->n) e->from = from, e->to = to;
+        if (e->from == from && e->to == to) {
+            e->n++;
+            return;
+        }
+    }
+    t->lost++;
+}
+static void site_main(void *arg) {
+    (void)arg;
+    for (int k = 0;; k++) {
+        plat_sleep_ms(20000);
+        char path[1024];
+        snprintf(path, sizeof path, "%s.%02d", site_file, k);
+        FILE *f = fopen(path, "wb");
+        if (!f) return;
+        uint64_t lost = 0;
+        fprintf(f, "frame %llu\n", (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED));
+        for (const SiteTable *t = __atomic_load_n(&site_tables, __ATOMIC_ACQUIRE); t; lost += t->lost, t = t->next)
+            for (uint32_t i = 0; i < 1u << SITE_BITS; i++)
+                if (t->e[i].n) fprintf(f, "%llx %llx %llu\n", (unsigned long long)t->e[i].from, (unsigned long long)t->e[i].to, (unsigned long long)t->e[i].n);
+        fprintf(f, "lost %llu\n", (unsigned long long)lost);
+        fclose(f);
+    }
+}
+
 // Jump to the guest address in c->pc. Always a tail call, so chains of indirect jumps keep the host stack flat. A
 // pending preempt request costs two loads and a branch to check.
 void rt_dispatch(Cpu *c) {
+    if (__builtin_expect(site_file != NULL, 0)) site_note(c);
     if (__builtin_expect(c->thread && kern_preempt_pending(c->thread), 0))
         __attribute__((musttail)) return dispatch_preempt(c);
     uint64_t i = __builtin_rotateright64(c->pc - D.lo, 2);

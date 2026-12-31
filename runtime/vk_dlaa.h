@@ -28,6 +28,7 @@ int vk_dlaa_fg_views(VkImageView *depth, VkImageView *mv);
 extern int vk_dlaa_hudless_wanted;
 // The game picture's size at the present, which a HUD-less copy must have (gfx_present.c hudless_record sets it).
 extern uint32_t vk_dlaa_hl_want_w, vk_dlaa_hl_want_h;
+extern uint32_t vk_dlaa_hl_win_w, vk_dlaa_hl_win_h;   // the window texture's size, where the picture is only a part of it; else 0
 int vk_dlaa_fg_hudless(VkImage *img, VkImageView *view, uint32_t *w, uint32_t *h, VkFormat *fmt);
 int vk_dlaa_fg_camera(VkDlaaCamera *c);     // ... and its temporal upscaler is AMD FSR 3.1 (REKARINA_TAA = fsr3) instead of DLSS
 // vk_device.c: NGX's instance and device extensions join the lists (room for max names); vk_dlaa_init after the
@@ -37,12 +38,14 @@ void vk_dlaa_device_exts(const VkExtensionProperties *have, uint32_t nhave, cons
 void vk_dlaa_init(void);
 // 1 when dlaa is on and NGX came up with DLSS (after vk_dlaa_init): a DLSS mode's smaller scene is scaled up by DLSS.
 int vk_dlaa_available(void);
+int vk_dlaa_applies_live(void);   // the upscaler's switch and its kind apply in the running game (up_live)
 // The menu: 1 when NVIDIA DLSS can run on this device (NGX's answer at start, else an RTX card with the model file);
 // where it cannot, taa = dlss or unset runs AMD FSR.
 int vk_dlaa_dlss_offered(void);
 // DLSS 5 (vk_dlss5.inc): offered where NVIDIA's model file is beside the executable, NGX runs it and DLSS is the
 // upscaler; the menu's line for it (why it is not offered or stopped, or what it does), NULL for none; the exit.
 int vk_dlss5_offered(void);
+int vk_dlss5_missing(void);   // an RTX 40 or 50 card without NVIDIA's DLSS 5 file (the menu's greyed row)
 const char *vk_dlss5_note(void);
 void vk_dlss5_close(void);
 void vk_dlaa_warm(void);          // boot: the first DLSS feature, before the guest starts
@@ -68,9 +71,15 @@ void vk_dlaa_pjitter(VkExec *ex, int stage);   // the scene camera block's proje
 // (REKARINA_DLAA_PJITTER=2), before the uniform and mirror copies are taken
 void vk_dlaa_scene_jitter(VkExec *ex, const uint64_t *handles, int n);
 int vk_dlaa_scene_jitter_live(void);   // 1 while vk_dlaa_scene_jitter may change the game's camera blocks
+uint32_t vk_dlaa_jitter_lines(void);   // the height the scene is drawn at while its camera is jittered, else 0 (any thread)
 int vk_dlaa_pathlog(void);   // DEBUG-PATHLOG
 // vk_exec_draw.c, a compute dispatch about to be recorded: 1 when it is the game's scaling dispatch and DLSS took its place
 int vk_dlaa_dispatch(VkExec *ex, const GfxShader *cs);
+void vk_dlaa_late_copy(VkExec *ex, const VkTexImage *a, const VkTexImage *b);   // while vk_dlaa_swap_all: a copy between them comes next
+// The scaler network's dispatch (gfx_shader_scaler_net) that vk_dlaa_dispatch left to the game: 1 when the plain scaling
+// took its place, where the settings ask for that or its pipeline is still being built (pending).
+int vk_dlaa_net_plain(VkExec *ex, const GfxShader *cs, int pending);
+int vk_dlaa_movie_scale(VkExec *ex, const GfxShader *cs, int gx, int gy);   // 1: the movies' upscaler's dispatch (gx x gy groups) is done
 void vk_dlaa_ubodump(VkExec *ex, const GfxShader *vs, const GfxShader *ms, const GfxShader *fs, int mesh);   // DEBUG-UBODUMP
 void vk_dlaa_viewport(VkExec *ex, VkViewport *v);
 // vk_mvsurvey.c (REKARINA_MV_SURVEY): notes the uniform blocks of each scene draw, beside vk_dlaa_draw; each present

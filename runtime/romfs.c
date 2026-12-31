@@ -69,6 +69,23 @@ static PlatFile *image;
 static const uint8_t *image_map;
 static char image_file[2048];
 static char index_dir[2048];         // the directory of romfs-index.bin: the proof file's default place
+static void index_path(char *out, size_t cap);
+// out = the overlay folder (index_dir) + "/" + name; 0 when it does not fit. Before RomFS is up, index_dir is still
+// empty, so it is worked out the same way (load_index): the menu is built while the game still starts and reads the
+// keyboard keys' and the prompt sets' pictures then. Read from an empty index_dir, "/prompts-keys.bin" was not found,
+// the loader did not try again, and the keyboard prompts kept the default keys after a remap for the whole session
+// (flinterwood, GitHub #13, 2.0.11; the menu's key pictures on the bindings page stayed blank too).
+static int overlay_path(char *out, size_t cap, const char *name) {
+    char dir[2100];
+    if (__atomic_load_n(&index_dir[0], __ATOMIC_ACQUIRE)) snprintf(dir, sizeof dir, "%s", index_dir);
+    else {
+        index_path(dir, sizeof dir);
+        char *sep = plat_last_sep(dir);
+        if (sep) *sep = 0;
+        else strcpy(dir, ".");
+    }
+    return snprintf(out, cap, "%s/%s", dir, name) < (int)cap;
+}
 // The names the RomFS is mounted under. One image, several names: OoT mounts it as "content" and its
 // online library (NPLN) again as "_npln"; TotK mounts it once.
 static char mount_names[8][32];
@@ -112,6 +129,64 @@ static int64_t read_at(PlatFile *f, void *buf, uint32_t n, uint64_t off) {
 }
 
 static PlatFile *open_read(const char *path) { return plat_file_open(path); }
+
+// ---- a game file the drive does not give
+// The game reads its data from the player's own file while it plays, often from another drive than the port's. A drive
+// that was asleep or whose cable was touched refuses a read for a few seconds, a failing one refuses one spot of the
+// file for good. A read that fails is tried again for READ_PATIENCE_S, from half of it on through a newly opened handle
+// (one opened before a drive went away stays dead when it is back). Then the player is told which file it is and what
+// to do, and the game ends: it would wait for its data without end. Another port of the game stood on a black screen
+// there (Longshot #4227, #4411).
+// REKARINA_TEST_READ_FAIL=<start>:<seconds> (a test): these reads fail from <start> s after the first, for <seconds> s.
+#define READ_PATIENCE_S 12.0
+static PlatFile *volatile image_again;   // the container opened again after its first handle died
+
+static int read_fail_test(void) {
+    static double from = -1, until;
+    static uint64_t t0;
+    if (from < 0) {
+        const char *e = cfg_env("REKARINA_TEST_READ_FAIL"), *c = e ? strchr(e, ':') : NULL;
+        until = c ? atof(e) + atof(c + 1) : 0;
+        t0 = plat_now_ns();
+        from = c ? atof(e) : 0;
+    }
+    double t = (double)(plat_now_ns() - t0) / 1e9;
+    return until > 0 && t >= from && t < until;
+}
+
+int64_t romfs_container_read(PlatFile *f, void *buf, uint32_t n, uint64_t off) {
+    double t0 = 0;
+    int tries = 0;
+    for (;;) {
+        PlatFile *again = __atomic_load_n(&image_again, __ATOMIC_ACQUIRE);
+        int64_t r = read_fail_test() ? -1 : read_at(again ? again : f, buf, n, off);
+        if (r > 0) {
+            if (tries) rt_log("RomFS: the game file could be read again after %.1f s", now_s() - t0);
+            return r;
+        }
+        int err = plat_last_os_error();
+        if (!tries++) {
+            t0 = now_s();
+            rt_log("RomFS: the drive did not give %u bytes of the game file at %#llx (OS error %d): trying again for %.0f s",
+                   n, (unsigned long long)off, err, READ_PATIENCE_S);
+        }
+        double t = now_s() - t0;
+        if (t > READ_PATIENCE_S) {
+            static char text[4096];
+            snprintf(text, sizeof text, menu_text(UI_ROMFS_UNREADABLE), image_file, err);
+            report_fatal_box(text);
+            rt_fatal("RomFS: %s cannot be read at %#llx (OS error %d, %d tries in %.0f s)", image_file,
+                     (unsigned long long)off, err, tries, t);
+        }
+        if (t > READ_PATIENCE_S / 2 && !again) {   // (the old handle stays open: other threads may read through it)
+            PlatFile *fresh = open_read(image_file);
+            PlatFile *none = NULL;
+            if (fresh && !__atomic_compare_exchange_n(&image_again, &none, fresh, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                plat_file_close(fresh);
+        }
+        plat_sleep_ms(250);
+    }
+}
 
 static Identity identity_of(PlatFile *f) {
     PlatFileId i;
@@ -712,6 +787,21 @@ static int game_read(uint64_t i, Entry e, void *buf, uint64_t n) {
     return n <= UINT32_MAX && read_at(image, buf, (uint32_t)n, e.offset) == (int64_t)n;
 }
 
+// n bytes at off of RomFS file i, for mem_source.c: any thread, no lock of this file. 1 when all were read. (A file the
+// container stores packed is served from its unpacked bytes, which are not kept: romfs_read notes no read of one.)
+int romfs_row_read(uint64_t i, uint64_t off, void *buf, uint64_t n) {
+    if (i >= file_count || (nup_mode && nup_compressed(i))) return 0;
+    const Entry e = entry(i);
+    if (off > e.size || n > e.size - off) return 0;
+    for (uint64_t done = 0; done < n;) {
+        const uint32_t chunk = n - done > READ_CHUNK ? READ_CHUNK : (uint32_t)(n - done);
+        const int64_t r = romfs_container_read(image, (uint8_t *)buf + done, chunk, e.offset + off + done);
+        if (r <= 0) return 0;
+        done += (uint64_t)r;
+    }
+    return 1;
+}
+
 // content_size of RomFS file i itself.
 static uint64_t game_content_size(uint64_t i, Entry e, const char *rel) {
     if (!ends_with(rel, ".zs")) return e.size;
@@ -1044,7 +1134,15 @@ static uint64_t title_graph_row = UINT64_MAX;   // the graph's index row while i
 static void title_skip_overlay(void) {
     const char *oot_bench_value(void);   // oot_warp.c
     const char *bench = oot_bench_value();   // the benchmark (oot_warp.c) skips it too
-    if (!(cfg_bool("REKARINA_SKIP_TITLE") || (bench && *bench)) || oot_title_skip_arm() < 0) return;
+    // "Restart now" in the menu during play (ui/menu.cpp restart_confirm): this start goes back into the save. Taken off,
+    // so that a later restart of this process decides for itself.
+    const char *re = cfg_env("REKARINA_RESUME");
+    int resume = re && *re == '1';
+    if (resume) {
+        plat_setenv("REKARINA_RESUME", NULL);
+        rt_log("title skip: started again from the menu: back into the newest save");
+    }
+    if (!(resume || cfg_bool("REKARINA_SKIP_TITLE") || (bench && *bench)) || oot_title_skip_arm() < 0) return;
     static const char keeps[] = "the title screen shows";
     Overlay *base;
     size_t n = 0;
@@ -1091,30 +1189,31 @@ static void scene_overlay(void) {
     else if (set < 0) rt_log("RomFS: %s of a mod: %s", BOOTUP, keeps);
 }
 
-// The game over screen at a picture of another shape than 16:9 (widescreen.c). The UI is drawn into the middle 16:9 of
-// the picture (wide_hud squeezes its full-screen projection across, or from top and bottom for a narrower picture).
-// The game over screen darkens and blurs the scene behind it with two panes of its layout (GameOver_00) as large as
-// the layout, 3840x2160: they covered the middle 16:9 only, the scene going on bright at the sides (a player's report
-// at 32:9). The screen kept whole as the menus' backgrounds are (the wide_hud list), the cover reached the edges but
-// the text was stretched with it. The layout is served with the two panes and its root as many times wider (or
-// taller) as the squeeze takes off (wide_ui_cover), so the cover reaches the picture's edges and the text keeps its
-// shape. The common UI archive holds each layout four times under one name, and the game may read any of them: all
-// four change. Built at start, for the picture of the start, as widescreen.c reads its shape then.
+// Full-screen backgrounds at a picture of another shape than 16:9 (widescreen.c). The UI is drawn into the middle 16:9
+// of the picture (wide_hud squeezes its full-screen projection across, or from top and bottom for a narrower picture).
+// The game over screen darkens and blurs the scene behind it with panes of its layout (GameOver_00) as large as the
+// layout, 3840x2160: they covered the middle 16:9 only, the scene going on bright at the sides (a player's report at
+// 32:9). The item list's dark band (ShortCut_01) stopped as far above the bottom edge of a 16:10 screen (a player's
+// report from a Steam Deck). A screen kept whole as the menus' backgrounds are (the wide_hud list) reaches the edges,
+// but its text and icons are stretched with it. So these layouts are served with the panes that cover the screen (the
+// table covers[]) as many times wider or taller as the squeeze takes off (wide_ui_cover), and everything else in them
+// keeps its shape. The common UI archive holds each layout four times under one name, and the game may read any of
+// them: all four change. Built at start, for the picture of the start, as widescreen.c reads its shape then.
 //
 // The same pass moves the HUD to the picture's edges (oot_hud_edges.c, REKARINA_HUD_EDGES): one archive is served
-// with both changes.
+// with both changes. Layouts of its list (the mini-games' finish) grow their backgrounds there.
 #define COMMON_UI "UI/Layout2Archive/Common.Product.100.Nin_Ounce_NVN2.blarc.zs"
 uint8_t *oot_unzs(const uint8_t *in, size_t n, size_t *out_n, const char *keeps);   // oot_place_names.c
 int hud_edges_build(const uint8_t *orig, uint8_t *d, size_t n, double fx, double fy, int *moves, int *keys);
 static uint32_t le32_at(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
-static int gameover_cover(uint8_t *d, size_t n, double fx, double fy, int *others);
+static int cover_layouts(uint8_t *d, size_t n, double fx, double fy, int *others);
 static void common_ui_overlay(void) {
     double fx, fy;
     if (!wide_ui_cover(&fx, &fy)) return;
     uint64_t gi = lower(COMMON_UI);
     if (gi >= file_count || strcmp(entry_name(entry(gi)), COMMON_UI)) return;
     int edges = cfg_bool("REKARINA_HUD_EDGES");
-    static const char keeps[] = "the game over screen covers only the middle 16:9 of the picture and the HUD stays there";
+    static const char keeps[] = "full-screen backgrounds cover only the middle 16:9 of the picture and the HUD stays there";
     double t0 = now_s();
     Overlay *base;
     size_t zn = 0, n = 0;
@@ -1125,10 +1224,10 @@ static void common_ui_overlay(void) {
         if (z) rt_log("RomFS: cannot unpack %s; %s", COMMON_UI, keeps);
         return;
     }
-    int others = 0, copies = gameover_cover(d, n, fx, fy, &others), hud = 0, moves = 0, keys = 0;
+    int others = 0, copies = cover_layouts(d, n, fx, fy, &others), hud = 0, moves = 0, keys = 0;
     if (!copies)
-        rt_log("RomFS: %s has no game over layout of the known shape (%d of another); the game over screen covers "
-               "only the middle 16:9 of the picture", COMMON_UI, others);
+        rt_log("RomFS: %s has no full-screen layouts of the known shape (%d of another); their backgrounds cover only "
+               "the middle 16:9 of the picture", COMMON_UI, others);
     uint8_t *orig = edges ? malloc(n) : NULL;   // the layouts as they came, read while d is written
     if (orig) {
         memcpy(orig, d, n);
@@ -1150,46 +1249,79 @@ static void common_ui_overlay(void) {
         return;
     }
     char what[240];
-    snprintf(what, sizeof what, "the game over screen's cover %.3f times as wide and %.3f times as tall, %d copies; "
+    snprintf(what, sizeof what, "full-screen backgrounds %.3f times as wide and %.3f times as tall, %d layouts; "
              "the HUD at the picture's edges: %d layouts, %d moves, %d animation keys", fx, fy, copies, hud, moves, keys);
     if (serve_generated(COMMON_UI, base, out, out_n, "wide", what, keeps))
-        rt_log("RomFS: the game over screen covers the whole %s picture%s (%.0f ms%s)", fx > 1.0 ? "wide" : "tall",
+        rt_log("RomFS: full-screen backgrounds cover the whole %s picture%s (%.0f ms%s)", fx > 1.0 ? "wide" : "tall",
                hud ? " and the HUD is at its edges" : edges ? "" : "; the HUD stays in the middle 16:9 (hud_edges = 0)",
-               (now_s() - t0) * 1000, others ? "; a layout of that name in another shape left as it is" : "");
+               (now_s() - t0) * 1000, others ? "; a layout of another shape left as it is" : "");
 }
 
-// GameOver_00's cover in each copy of the decompressed archive d: the copies changed; *others: those of another shape.
-static int gameover_cover(uint8_t *d, size_t n, double fx, double fy, int *others) {
-    // the root (pane 0) and the full-screen panes 7 and 9: their width and height (pane records of 0x44 bytes from
-    // 0x59c, the size at +0x3c), each checked to be 3840x2160 first
-    static const uint32_t pane_size[3] = {0x5d8, 0x7b4, 0x83c};
+// The panes that cover the screen, with the size each is known to have. bottom: a band that hangs from the frame's
+// bottom edge (its place is that edge), so its place goes out with a taller picture; the item window's fade
+// (MessageDialog_00) reaches far below the edge already and only grows across.
+static const struct { const char *layout, *pane; float w, h; int bottom, across; } covers[] = {
+    {"GameOver_00", "C_CaptureBG_00", 3840, 2160, 0, 0}, {"GameOver_00", "P_CaptureBG_00", 3840, 2160, 0, 0},
+    {"GameOver_00", "P_BlackBG_00", 3840, 2160, 0, 0},
+    {"ShortCut_01", "P_Bg_00", 3840, 1362, 1, 0},
+    {"MessageDialog_00", "P_Fade_00", 3840, 1200, 0, 1},
+    {"MessageLog_01", "C_Capture_00", 3840, 2160, 0, 0}, {"MessageLog_01", "P_Capture_00", 3840, 2160, 0, 0},
+    {"MessageLog_01", "P_Noise_00", 3840, 2160, 0, 0},
+    {"StaffRollEnd_00", "C_Capture_00", 3840, 2160, 0, 0}, {"StaffRollEnd_00", "C_Capture_01", 3840, 2160, 0, 0},
+    {"StaffRollEnd_00", "P_Capture_01", 3840, 2160, 0, 0}, {"StaffRollEnd_00", "P_Capture_02", 3840, 2160, 0, 0},
+    {"StaffRollEnd_00", "P_Fade_00", 3840, 2160, 0, 0}, {"StaffRollEnd_00", "P_Fade_01", 3840, 2160, 0, 0},
+};
+#define N_COVERS (int)(sizeof covers / sizeof *covers)
+
+static uint64_t le64_at(const uint8_t *p) { return le32_at(p) | (uint64_t)le32_at(p + 4) << 32; }
+
+// The pane's record in the layout l of n bytes (the layout format is described in oot_hud_edges.c), NULL when it has none.
+static uint8_t *layout_pane(uint8_t *l, size_t n, const char *name) {
+    if (n < 0x138) return NULL;
+    uint64_t names = le64_at(l + 0x118), recs = le64_at(l + 0x120), count = le32_at(l + 0x130);
+    size_t len = strlen(name) + 1;
+    if (count > 4096 || names > n || recs > n || n - names < count * 8 || n - recs < count * 8) return NULL;
+    for (uint64_t i = 0; i < count; i++) {
+        uint64_t s = le64_at(l + names + i * 8), r = le64_at(l + recs + i * 8);
+        if (s < n && n - s >= len && !memcmp(l + s, name, len)) return r < n && n - r >= 0x44 ? l + r : NULL;
+    }
+    return NULL;
+}
+
+// The full-screen panes in each copy of the layouts of the decompressed archive d: the layouts changed; *others: those
+// of another shape, left whole.
+static int cover_layouts(uint8_t *d, size_t n, double fx, double fy, int *others) {
     int copies = 0;
     *others = 0;
-    if (n > 0x14 && !memcmp(d, "SARC", 4)) {
-        uint32_t hdr = (uint32_t)(d[4] | d[5] << 8), data = le32_at(d + 0xc);
-        uint32_t count = hdr + 8 <= n ? (uint32_t)(d[hdr + 6] | d[hdr + 7] << 8) : 0;
-        size_t sfnt = (size_t)hdr + 0xc + 0x10 * (size_t)count;
-        for (uint32_t k = 0; k < count && sfnt + 8 <= n; k++) {
-            const uint8_t *node = d + hdr + 0xc + 0x10 * (size_t)k;
-            uint32_t attr = le32_at(node + 4), start = le32_at(node + 8), end = le32_at(node + 12);
-            size_t name_at = sfnt + 8 + (size_t)(attr & 0xffffff) * 4;
-            static const char want[] = "GameOver_00.buil";
-            if (name_at + sizeof want > n || memcmp(d + name_at, want, sizeof want)) continue;
-            uint8_t *l = d + data + start;
-            if ((size_t)data + end > n || end < start || end - start < 0x848) { (*others)++; continue; }
-            int fits = 1;
-            for (int p = 0; p < 3; p++) {
-                float w, h;
-                memcpy(&w, l + pane_size[p], 4), memcpy(&h, l + pane_size[p] + 4, 4);
-                fits &= w == 3840.0f && h == 2160.0f;
-            }
-            if (!fits) { (*others)++; continue; }
-            for (int p = 0; p < 3; p++) {
-                float w = (float)(3840.0 * fx), h = (float)(2160.0 * fy);
-                memcpy(l + pane_size[p], &w, 4), memcpy(l + pane_size[p] + 4, &h, 4);
-            }
-            copies++;
+    if (n < 0x14 || memcmp(d, "SARC", 4)) return 0;
+    uint32_t hdr = (uint32_t)(d[4] | d[5] << 8), data = le32_at(d + 0xc);
+    uint32_t count = hdr + 8 <= n ? (uint32_t)(d[hdr + 6] | d[hdr + 7] << 8) : 0;
+    size_t sfnt = (size_t)hdr + 0xc + 0x10 * (size_t)count;
+    for (uint32_t k = 0; k < count && sfnt + 8 <= n; k++) {
+        const uint8_t *node = d + hdr + 0xc + 0x10 * (size_t)k;
+        uint32_t attr = le32_at(node + 4), start = le32_at(node + 8), end = le32_at(node + 12);
+        size_t name_at = sfnt + 8 + (size_t)(attr & 0xffffff) * 4;
+        uint8_t *at[N_COVERS] = {0};
+        int panes = 0, bad = 0;
+        for (int c = 0; c < N_COVERS; c++) {
+            char want[48];
+            size_t len = (size_t)snprintf(want, sizeof want, "%s.buil", covers[c].layout) + 1;
+            if (name_at > n || n - name_at < len || memcmp(d + name_at, want, len)) continue;
+            panes++;
+            float w = 0, h = 0;
+            if (end >= start && (size_t)data + end <= n) at[c] = layout_pane(d + data + start, end - start, covers[c].pane);
+            if (at[c]) memcpy(&w, at[c] + 0x2c, 4), memcpy(&h, at[c] + 0x30, 4);
+            bad |= w != covers[c].w || h != covers[c].h;
         }
+        if (!panes) continue;
+        if (bad) { (*others)++; continue; }
+        for (int c = 0; c < N_COVERS; c++) {
+            if (!at[c]) continue;
+            float w = (float)(covers[c].w * fx), h = (float)(covers[c].h * (covers[c].across ? 1.0 : fy)), y;
+            memcpy(at[c] + 0x2c, &w, 4), memcpy(at[c] + 0x30, &h, 4);
+            if (covers[c].bottom) memcpy(&y, at[c] + 0x20, 4), y = (float)(y * fy), memcpy(at[c] + 0x20, &y, 4);
+        }
+        copies++;
     }
     return copies;
 }
@@ -1221,7 +1353,7 @@ static int hint_places_known;                   // hint_places_load ran
 #ifdef GAME_OOT
 static int hint_pad_seen(void) {   // the pad layout an earlier run ended with, -1 when none was written
     char path[2200], word[16] = "";
-    if (snprintf(path, sizeof path, "%s/hint-pad.txt", index_dir) >= (int)sizeof path) return -1;
+    if (!overlay_path(path, sizeof path, "hint-pad.txt")) return -1;
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
     if (!fgets(word, sizeof word, f)) word[0] = 0;
@@ -1233,7 +1365,7 @@ static void hint_places_load(void) {
     int layout = input_pad_layout_pick(cfg_value("REKARINA_PAD_LAYOUT"), hint_pad_seen() == PAD_LAYOUT_NINTENDO);
     char path[2200];
     if (layout == PAD_LAYOUT_XBOX &&
-        snprintf(path, sizeof path, "%s/romfs-patches-hint-label/manifest.tsv", index_dir) < (int)sizeof path) {
+        overlay_path(path, sizeof path, "romfs-patches-hint-label/manifest.tsv")) {
         // A folder from a setup before 1.2.1 has none: the hint's diamond then keeps the console's places (A on the
         // right) under every prompt set, which reads as the Switch's buttons on a pad whose A is at the bottom.
         if (!plat_file_exists(path)) {
@@ -1261,7 +1393,7 @@ void romfs_hint_pad_layout(int layout) {
     if (!hint_places_known || layout == told || (layout != PAD_LAYOUT_NINTENDO && layout != PAD_LAYOUT_XBOX)) return;
     told = layout;
     char path[2200];
-    if (snprintf(path, sizeof path, "%s/hint-pad.txt", index_dir) < (int)sizeof path) {
+    if (overlay_path(path, sizeof path, "hint-pad.txt")) {
         FILE *f = fopen(path, "wb");
         if (f) {
             fputs(layout == PAD_LAYOUT_NINTENDO ? "nintendo\n" : "xbox\n", f);
@@ -1315,7 +1447,7 @@ static struct {
 static void keys_load(void) {
     KP.tried = 1;
     char path[2200];
-    snprintf(path, sizeof path, "%s/prompts-keys.bin", index_dir);
+    overlay_path(path, sizeof path, "prompts-keys.bin");
     FILE *f = fopen(path, "rb");
     if (!f) return;
     uint32_t h[5];
@@ -1465,7 +1597,7 @@ uint32_t romfs_prompt_glyph(uint32_t cp, uint32_t glyph) {
 static void live_load(void) {
     LV.tried = 1;
     char path[2200];
-    snprintf(path, sizeof path, "%s/prompts-live.bin", index_dir);
+    overlay_path(path, sizeof path, "prompts-live.bin");
     FILE *f = fopen(path, "rb");
     if (!f) return;
     uint32_t h[4];
@@ -1579,7 +1711,7 @@ static struct {
 static void keyimg_load(void) {
     KI.tried = 1;
     char path[2200];
-    snprintf(path, sizeof path, "%s/prompts-keyimages.bin", index_dir);
+    overlay_path(path, sizeof path, "prompts-keyimages.bin");
     FILE *f = fopen(path, "rb");
     if (!f) {   // prompt files made before it
         rt_log("RomFS overlay: no prompts-keyimages.bin next to the game: the keyboard set's action hint and song screen "
@@ -1623,22 +1755,41 @@ static void hint_compose(HintTable *T, int t, uint8_t *out) {
     memcpy(out, T->img[t], (size_t)T->nimg * n);
     if (strcmp(T->name[t], "pc")) return;
     if (!KI.tried) keyimg_load();
+    // Every button's picture first, then the ones alike: compared with the default pictures still in out, two buttons
+    // whose keys were swapped (A on Shift and B on E) each found the other's default and both kept their own, so the
+    // song screen showed E for the note on Shift (flinterwood, GitHub #13, 2.0.12-rc.20). A button goes back to its
+    // default picture only where its picture is another button's final one (two buttons on one key), until none are
+    // alike: each round only takes pictures back, so nimg rounds and one that finds none are enough.
+    const uint8_t *want[HINT_IMAGES_MAX] = {0};
     for (int k = 0; k < T->nimg; k++) {
         int key = input_prompt_key(T->action[k]), kind = T->kind[k];
         const uint8_t *pic = NULL;
         for (int i = 0; i < KI.n && !pic && key != KEY_NONE; i++)
             if (KI.k[i].key == key) pic = KI.k[i].img[kind];
-        if (!pic || KI.size[kind] != n) continue;
-        int alike = 0;
-        for (int j = 0; j < T->nimg && !alike; j++) alike = j != k && !memcmp(out + (size_t)j * n, pic, n);
-        if (!alike) memcpy(out + (size_t)k * n, pic, n);
+        if (pic && KI.size[kind] == n) want[k] = pic;
     }
+    for (int round = 0; round <= T->nimg; round++) {
+        int back = 0;
+        for (int k = 0; k < T->nimg; k++) {
+            if (!want[k]) continue;
+            for (int j = 0; j < T->nimg; j++) {
+                const uint8_t *other = want[j] ? want[j] : out + (size_t)j * n;
+                if (j != k && !memcmp(other, want[k], n)) {
+                    want[k] = NULL, back = 1;
+                    break;
+                }
+            }
+        }
+        if (!back) break;
+    }
+    for (int k = 0; k < T->nimg; k++)
+        if (want[k]) memcpy(out + (size_t)k * n, want[k], n);
 }
 
 static void hint_load(HintTable *T) {
     T->tried = 1;
     char path[2200];
-    snprintf(path, sizeof path, "%s/%s", index_dir, T->file);
+    overlay_path(path, sizeof path, T->file);
     FILE *f = fopen(path, "rb");
     if (!f) {   // a folder whose prompt files are older than the table: the images stay the start's set's
         rt_log("RomFS overlay: no %s next to the game: %s keeps the buttons of the set it started with (run the setup "
@@ -1953,7 +2104,7 @@ static void pads_load(void) {
     PD.tried = 1;
     const char *alt = cfg_get("REKARINA_PADS_FILE");   // a test switch: the file from elsewhere
     if (alt && *alt) snprintf(PD.path, sizeof PD.path, "%s", alt);
-    else snprintf(PD.path, sizeof PD.path, "%s/prompts-pads.bin", index_dir);
+    else overlay_path(PD.path, sizeof PD.path, "prompts-pads.bin");
     FILE *f = fopen(PD.path, "rb");
     if (!f) {   // a folder whose setup is older than the pictures: the game's own stays
         rt_log("RomFS overlay: no prompts-pads.bin next to the game: the System page shows the game's own controller "
@@ -2312,7 +2463,7 @@ static struct {
 static void preview_load(void) {
     PV.tried = 1;
     char path[2200];
-    snprintf(path, sizeof path, "%s/prompt-previews.bin", index_dir);
+    overlay_path(path, sizeof path, "prompt-previews.bin");
     FILE *f = fopen(path, "rb");
     if (!f) return;
     uint32_t h[5];
@@ -2723,6 +2874,233 @@ static void dump_missing(const char *path, int os_error) {
              "REKARINA_ROMFS or --romfs names the .nup)", path, os_error);
 }
 
+// ---- the game file read ahead on a hard disk (GitHub #20)
+// On a hard disk the first read of each game file in a session waits for the disk's head: a player's log (2.0.12-rc.19,
+// the .nup and the game folder on one) had single reads of 100-900 KiB textures and models take 50 to 430 ms, each a
+// stutter the first time something new showed up. The game's reads mark 1 MiB granules of the .nup with the session
+// that last read them (game-reads.bin beside the exe, written every minute while it changed). At the next start, once
+// the first scene is up, a thread in background mode (Windows: the lowest I/O and memory priority) reads the granules of
+// the latest sessions into the system's file cache, the most recent session first and each in file order, so the disk
+// reads them in a few sweeps before the game asks. Its pages are standby pages of the lowest memory priority: when the
+// machine runs short the system takes them before any of the game's. At most a quarter of the installed memory and
+// 4 GiB. DEBUG-READAHEAD: REKARINA_GAME_READAHEAD=0 off, =1 on any disk (default: a hard disk only).
+#define RA_SHIFT 20
+#define RA_MAGIC 0x31415252u   // "RRA1"
+#define RA_SESSIONS 8          // the sessions read ahead, the latest first
+typedef struct { uint32_t magic, session; uint64_t granules, size, write_time; } RaHead;
+static uint16_t *ra_seen;      // per granule: the session that last read it (0: none)
+static uint16_t *ra_old;       // the same as the file had it at the start
+static uint64_t ra_n;
+static uint16_t ra_session;    // this one
+static volatile int ra_dirty;
+static char ra_path[2200];
+static RaHead ra_head;
+
+void romfs_ahead_note(uint64_t off, uint64_t len) {
+    uint16_t *s = __atomic_load_n(&ra_seen, __ATOMIC_ACQUIRE);
+    if (!s || !len) return;
+    for (uint64_t g = off >> RA_SHIFT, e = (off + len - 1) >> RA_SHIFT; g <= e && g < ra_n; g++)
+        if (__atomic_load_n(&s[g], __ATOMIC_RELAXED) != ra_session) {
+            __atomic_store_n(&s[g], ra_session, __ATOMIC_RELAXED);
+            ra_dirty = 1;
+        }
+}
+
+static void ra_save(void) {
+    size_t bytes = sizeof ra_head + ra_n * 2;
+    uint8_t *b = malloc(bytes);
+    if (!b) return;
+    ra_dirty = 0;
+    memcpy(b, &ra_head, sizeof ra_head);
+    for (uint64_t g = 0; g < ra_n; g++) {
+        uint16_t v = __atomic_load_n(&ra_seen[g], __ATOMIC_RELAXED);
+        memcpy(b + sizeof ra_head + g * 2, &v, 2);
+    }
+    if (!plat_file_write_atomic(ra_path, b, bytes)) {
+        static int said;
+        if (!said++) rt_log("RomFS: cannot write %s (the game file's read ahead keeps no note of this session)", ra_path);
+    }
+    free(b);
+}
+
+int vk_arrive_first_shown(void);   // vk_arrive.c
+static void ra_thread(void *arg) {
+    int ahead = (int)(intptr_t)arg;
+    if (ahead) {
+        uint64_t t0 = plat_now_ns();
+        while (!vk_arrive_first_shown() && plat_now_ns() - t0 < 45000000000ull) plat_sleep_ms(200);
+#ifdef _WIN32
+        plat_thread_priority(0x00010000);   // THREAD_MODE_BACKGROUND_BEGIN: the lowest I/O and memory priority
+#else
+        plat_thread_priority(PLAT_PRIO_IDLE);
+#endif
+        float used = 0, total = 0, proc = 0;
+        plat_mem_info(&used, &total, &proc);
+        uint64_t budget = total > 0 ? (uint64_t)(total / 4) << 20 : 2ull << 30, done = 0, want = 0;
+        if (budget > (4ull << 30)) budget = 4ull << 30;
+        PlatFile *f = open_read(image_file);
+        uint8_t *buf = malloc(8u << 20);
+        t0 = plat_now_ns();
+        int sessions = 0;
+        for (int age = 0; f && buf && age < RA_SESSIONS && done < budget; age++) {
+            uint16_t s = (uint16_t)(ra_session - 1 - age);
+            if (!s || s >= ra_session) break;
+            sessions++;
+            for (uint64_t g = 0; g < ra_n && done < budget;) {
+                if (ra_old[g] != s) { g++; continue; }
+                uint64_t a = g;
+                while (g < ra_n && ra_old[g] == s && g - a < 8) g++;
+                uint64_t off = a << RA_SHIFT, n = (g - a) << RA_SHIFT;
+                want += n;
+                for (uint64_t k = 0; k < n;) {
+                    int64_t r = plat_file_pread(f, buf, (uint32_t)(n - k), off + k);
+                    if (r <= 0) break;
+                    k += (uint64_t)r, done += (uint64_t)r;
+                }
+            }
+        }
+        free(buf);
+        if (f) plat_file_close(f);
+        rt_log("RomFS: read ahead: %.0f MiB of the game file that the last %d sessions read went into the system's file "
+               "cache in %.1f s, in the background (at most %.0f MiB; game-reads.bin)", done / 1048576.0, sessions,
+               (plat_now_ns() - t0) / 1e9, budget / 1048576.0);
+        (void)want;
+    }
+    for (;;) {   // the note of this session, every minute while it changed
+        plat_sleep_ms(60000);
+        if (ra_dirty) ra_save();
+    }
+}
+
+// After the RomFS is up (init_nup): the note and, on a hard disk, the read ahead.
+static void ra_init(void) {
+    const char *e = cfg_env("REKARINA_GAME_READAHEAD");
+    int mode = e && *e ? atoi(e) : -1;
+    int hdd = plat_disk_seek_penalty(image_file);
+    if (!mode || (mode < 0 && hdd != 1)) return;
+    PlatFileId id;
+    if (!plat_file_id(image, &id) || !id.size) return;
+    ra_n = (id.size + (1u << RA_SHIFT) - 1) >> RA_SHIFT;
+    snprintf(ra_path, sizeof ra_path, "%s/game-reads.bin", index_dir);
+    uint16_t *seen = calloc(ra_n, 2), *old = calloc(ra_n, 2);
+    if (!seen || !old) { free(seen), free(old), ra_n = 0; return; }
+    uint64_t size = 0;
+    uint8_t *f = plat_file_read(ra_path, &size);
+    RaHead h;
+    uint32_t last = 0;
+    if (f && size == sizeof h + ra_n * 2 && (memcpy(&h, f, sizeof h), h.magic == RA_MAGIC) && h.granules == ra_n &&
+        h.size == id.size && h.write_time == id.write_time) {
+        memcpy(old, f + sizeof h, ra_n * 2);
+        last = h.session;
+    }
+    free(f);
+    if (last >= 65000) {   // renumbered: the latest sessions keep their order
+        for (uint64_t g = 0; g < ra_n; g++) old[g] = old[g] > last - 64 ? (uint16_t)(old[g] - (last - 64)) : 0;
+        last = 64;
+    }
+    memcpy(seen, old, ra_n * 2);
+    ra_session = (uint16_t)(last + 1);
+    ra_head = (RaHead){RA_MAGIC, ra_session, ra_n, id.size, id.write_time};
+    ra_old = old;
+    __atomic_store_n(&ra_seen, seen, __ATOMIC_RELEASE);
+    uint64_t marked = 0;
+    for (uint64_t g = 0; g < ra_n; g++) marked += old[g] != 0;
+    rt_log("RomFS: the game file is on %s: its reads are noted (%s, session %u, %llu MiB read before)%s",
+           hdd == 1 ? "a hard disk" : hdd == 0 ? "a solid-state disk" : "a disk of unknown kind", ra_path, ra_session,
+           (unsigned long long)marked, last ? "; read ahead once the first scene is up" : "");
+    if (!plat_thread_spawn(ra_thread, (void *)(intptr_t)(last != 0), "game file read ahead", 0))
+        rt_log("RomFS: the read ahead thread could not start");
+}
+
+// ---- movies and sound streams read ahead (REKARINA_STREAM_AHEAD)
+// The game reads a movie 64 KiB at a time, some 2.4 MB a second, and a sound stream in pieces of 48 to 128 KiB, each when it
+// is due. A disk that answers nothing for a second (an SSD without memory of its own with writes to do, a hard disk with other
+// reads before this one) then holds the picture up or leaves the sound without data: in 711 players' logs 92 reads of movies
+// and 246 of sound streams took 0.2 s and more, the longest 2.7 s, and one PC had 153 streams run dry within a minute.
+// Reads of such a file that follow each other are noted here, and a thread reads on from them into the system's file cache,
+// SA_MOVIE or SA_SOUND ahead: the game's own read finds its bytes there. The disk reads nothing twice.
+#define SA_MOVIE (6u << 20)      // about 2.5 s
+#define SA_SOUND (512u << 10)    // 5 to 10 s
+#define SA_PIECE (256u << 10)    // what the thread reads at a time, and the least worth a job
+#define SA_SLOTS 64
+#define SA_JOBS 64
+typedef struct { uint64_t h, row, next, asked; } SaSlot;   // a handle's file, where its last read ended, how far is asked for
+static struct {
+    PlatMutex m;
+    PlatEvent ev;
+    int on;                      // 0: no thread yet, 1: it runs, -1: off
+    SaSlot s[SA_SLOTS];
+    struct { uint64_t at, n; } q[SA_JOBS];
+    uint32_t qr, qw;
+    uint64_t left_out;           // jobs the full queue did not take
+} SA = {.m = PLAT_MUTEX_INIT};
+
+static void sa_main(void *arg) {
+    (void)arg;
+    uint8_t *b = malloc(SA_PIECE);
+    uint64_t total = 0, say_at = 16ull << 20, worst = 0;
+    int slow = 0;
+    while (b) {
+        plat_event_wait(&SA.ev);
+        for (;;) {
+            plat_mutex_lock(&SA.m);
+            const int any = SA.qr != SA.qw;
+            const uint64_t at = any ? SA.q[SA.qr % SA_JOBS].at : 0, n = any ? SA.q[SA.qr % SA_JOBS].n : 0;
+            SA.qr += (uint32_t)any;
+            const uint64_t out = SA.left_out;
+            plat_mutex_unlock(&SA.m);
+            if (!any) break;
+            for (uint64_t k = 0; k < n;) {
+                const uint32_t c = n - k < SA_PIECE ? (uint32_t)(n - k) : SA_PIECE;
+                const uint64_t t0 = plat_now_ns();
+                const int64_t r = read_at(image, b, c, at + k);
+                const uint64_t took = plat_now_ns() - t0;
+                if (r <= 0) break;   // (the game's own read of it says what is wrong)
+                k += (uint64_t)r, total += (uint64_t)r;
+                if (took > worst) worst = took;
+                if (took >= 200000000ull && slow++ < 40)
+                    rt_log("RomFS: read ahead: the disk took %.0f ms for %u KiB of a movie or a sound stream", took / 1e6, c >> 10);
+            }
+            if (total >= say_at) {
+                rt_log("RomFS: movies and sound streams read ahead: %llu MiB so far, the slowest piece %.1f ms, %llu jobs left out "
+                       "(REKARINA_STREAM_AHEAD)", (unsigned long long)(total >> 20), worst / 1e6, (unsigned long long)out);
+                say_at = total + (256ull << 20);
+            }
+        }
+    }
+}
+
+// The game is about to read n bytes at off of handle h, a file of fsize bytes at base in the game file.
+static void sa_note(uint64_t h, uint64_t base, uint64_t off, uint64_t n, uint64_t fsize) {
+    if (n < (16u << 10) || fsize < (512u << 10) || __atomic_load_n(&SA.on, __ATOMIC_RELAXED) < 0) return;
+    const uint64_t row = handles[h - ROMFS_HANDLE_BASE] - 1;
+    const char *dot = strrchr(entry_name(entry(row)), '.');
+    const uint64_t reach = !dot ? 0 : !strcmp(dot, ".webm") ? SA_MOVIE : !strcmp(dot, ".bwav") ? SA_SOUND : 0;
+    if (!reach) return;
+    const uint64_t end = off + n, want = end + reach < fsize ? end + reach : fsize;
+    int wake = 0;
+    plat_mutex_lock(&SA.m);
+    SaSlot *s = &SA.s[(h - ROMFS_HANDLE_BASE) % SA_SLOTS];
+    const int goes_on = s->h == h && s->row == row && s->next == off;
+    if (!goes_on) s->h = h, s->row = row, s->asked = end;
+    s->next = end;
+    if (s->asked < end) s->asked = end;
+    // a movie from its first read on; a sound from its second: many are short, or stopped soon
+    if ((goes_on || reach == SA_MOVIE) && (want >= s->asked + SA_PIECE || (want == fsize && want > s->asked))) {
+        if (!SA.on) {
+            int on = rt_knob("STREAM_AHEAD", "1") != 0;
+            if (on) plat_event_init(&SA.ev, 0, 0), on = plat_thread_spawn(sa_main, NULL, "stream read ahead", 0) != 0;
+            __atomic_store_n(&SA.on, on ? 1 : -1, __ATOMIC_RELAXED);
+        }
+        if (SA.on > 0 && SA.qw - SA.qr < SA_JOBS) {
+            SA.q[SA.qw % SA_JOBS].at = base + s->asked, SA.q[SA.qw % SA_JOBS].n = want - s->asked;
+            SA.qw++, s->asked = want, wake = 1;
+        } else SA.left_out++;
+    }
+    plat_mutex_unlock(&SA.m);
+    if (wake) plat_event_set(&SA.ev);
+}
+
 // The RomFS from a .nup file (REKARINA_ROMFS / --romfs naming the container itself).
 static int init_nup(void) {
     const char *nup = rt_config()->romfs;
@@ -2742,6 +3120,7 @@ static int init_nup(void) {
     overlay_init();
     rt_log("RomFS ready from %s: %llu files, %zu overlays, %zu added, %.2f s", image_file,
            (unsigned long long)file_count, noverlay, nadded, now_s() - t0);
+    ra_init();
     return 1;
 }
 
@@ -2782,10 +3161,13 @@ static void init_once(void *param) {
     return;
 }
 
+static int fs_up;   // the start is done: the index, the image and every overlay in their places
 void fs_init(void) {
     static PlatOnce once = PLAT_ONCE_INIT;
     plat_once(&once, init_once, NULL);
+    if (!__atomic_load_n(&fs_up, __ATOMIC_RELAXED)) __atomic_store_n(&fs_up, 1, __ATOMIC_RELEASE);
 }
+int romfs_up(void) { return __atomic_load_n(&fs_up, __ATOMIC_ACQUIRE); }
 
 // ---- the RomFS interface (fs.h)
 void fs_trace(const char *what, const char *path) {
@@ -3104,6 +3486,10 @@ uint32_t romfs_read(uint64_t *out, uint64_t h, int64_t offset, void *buffer, uin
             return 0;
         }
     }
+    if (src_mode() == 3) src_new((uintptr_t)buffer, n);
+    mem_renew((uintptr_t)buffer, n);
+    if (f == image) romfs_ahead_note(base + (uint64_t)offset, n);   // the read ahead's note (ra_init)
+    if (f == image) sa_note(h, base, (uint64_t)offset, n, fsize);
     if (f == image && image_map) {
         memcpy(buffer, image_map + base + (uint64_t)offset, (size_t)n);
         mem_wrote((uintptr_t)buffer, n);
@@ -3111,11 +3497,14 @@ uint32_t romfs_read(uint64_t *out, uint64_t h, int64_t offset, void *buffer, uin
     }
     while (done < n) {
         uint32_t chunk = n - done > READ_CHUNK ? READ_CHUNK : (uint32_t)(n - done);
-        int64_t r = read_at(f, (uint8_t *)buffer + done, chunk, base + (uint64_t)offset + done);
+        uint64_t at = base + (uint64_t)offset + done;
+        int64_t r = f == image ? romfs_container_read(f, (uint8_t *)buffer + done, chunk, at)
+                               : read_at(f, (uint8_t *)buffer + done, chunk, at);
         if (r <= 0) rt_fatal("RomFS read failure at %#llx", (unsigned long long)(base + offset + done));
         done += (uint64_t)r;
     }
     *out = done;
+    if (f == image && src_mode()) src_read((uintptr_t)buffer, done, handles[h - ROMFS_HANDLE_BASE] - 1, (uint64_t)offset);
     fs_slow_read(h, offset, done, fs_stat(fs_t0, done, 0), on0, ob0);
     read_end(h, (uint64_t)offset + done, fsize);
     return 0;

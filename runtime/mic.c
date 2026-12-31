@@ -108,17 +108,45 @@ void mic_capture_clear(int h) {
     if (h >= 0 && h < MIC_MAX && cap[h].s) SDL_ClearAudioStream(cap[h].s);
 }
 
-int mic_device_names(const char **names, int max) {
-    static char keep[16][256];
-    if (!audio_up() || max <= 0) return 0;
+// The names for the menu, asked on a thread of their own: the first question starts SDL's audio, and the menu's frame
+// that asked it itself stood for 17 ms.
+enum { NAMES_MAX = 16 };
+static struct {
+    char name[NAMES_MAX][256];
+    int n, asking;
+    uint64_t asked;   // plat_now_ns of the last question
+} known;
+
+static void names_main(void *arg) {
+    (void)arg;
+    char got[NAMES_MAX][256];
     int n = 0, k = 0;
-    SDL_AudioDeviceID *ids = SDL_GetAudioRecordingDevices(&n);
-    for (int i = 0; ids && i < n && k < max && k < 16; i++) {
+    SDL_AudioDeviceID *ids = audio_up() ? SDL_GetAudioRecordingDevices(&n) : NULL;
+    for (int i = 0; ids && i < n && k < NAMES_MAX; i++) {
         const char *name = SDL_GetAudioDeviceName(ids[i]);
-        if (!name || !*name) continue;
-        snprintf(keep[k], sizeof keep[k], "%s", name);
-        names[k] = keep[k], k++;
+        if (name && *name) snprintf(got[k++], sizeof got[0], "%s", name);
     }
     SDL_free(ids);
-    return k;
+    plat_mutex_lock(&lk);
+    memcpy(known.name, got, sizeof got[0] * (size_t)k);
+    known.n = k, known.asking = 0;
+    plat_mutex_unlock(&lk);
+}
+
+int mic_device_names(const char **names, int max) {
+    static char keep[NAMES_MAX][256];
+    uint64_t now = plat_now_ns();
+    plat_mutex_lock(&lk);
+    int ask = !known.asking && (!known.asked || now - known.asked > 1000000000ull);
+    if (ask) known.asking = 1, known.asked = now;
+    int k = known.n < max ? known.n : max;
+    memcpy(keep, known.name, sizeof keep[0] * (size_t)(k > 0 ? k : 0));
+    plat_mutex_unlock(&lk);
+    if (ask && !plat_thread_spawn(names_main, NULL, "microphones", 256 * 1024)) {
+        plat_mutex_lock(&lk);
+        known.asking = 0;
+        plat_mutex_unlock(&lk);
+    }
+    for (int i = 0; i < k; i++) names[i] = keep[i];
+    return k > 0 ? k : 0;
 }

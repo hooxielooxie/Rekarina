@@ -36,7 +36,7 @@ static long long frames, rounds; // the log's counts
 static PlatMutex lock = PLAT_MUTEX_INIT;
 
 static int64_t read_gap(void) {
-    const char *e = cfg_env("REKARINA_TEX_COMPACT_MS");
+    const char *e = cfg_get("REKARINA_TEX_COMPACT_MS");
     long ms = 1000;
     if (e && *e) {
         char *end;

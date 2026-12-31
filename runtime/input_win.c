@@ -77,9 +77,34 @@ static int key_vk(int key) {
     return 0;
 }
 
+// The keyboard layout of the window's thread (WM_INPUTLANGCHANGE; a player may switch between two). Before the window is
+// there, the layout of the thread that asks, which is the one the window's thread starts with.
+static volatile LONG_PTR key_hkl;
+static HKL key_layout(void) {
+    LONG_PTR h = key_hkl;
+    return h ? (HKL)h : GetKeyboardLayout(0);
+}
+unsigned input_key_layout(void) { return (unsigned)((ULONG_PTR)key_layout() & 0xffffffffu); }
+
+// The key at the place a US keyboard has key, for the letters and the punctuation keys: a scan code names a place, and
+// the layout turns it into the virtual key Windows reports for it. A place whose key has no id here keeps the US key.
+int input_key_placed(int key) {
+    static const uint8_t letters[26] = {0x1e, 0x30, 0x2e, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
+                                        0x31, 0x18, 0x19, 0x10, 0x13, 0x1f, 0x14, 0x16, 0x2f, 0x11, 0x2d, 0x15, 0x2c};
+    static const uint8_t marks[] = {0x0c, 0x0d, 0x1a, 0x1b, 0x27, 0x28, 0x33, 0x34, 0x35, 0x2b, 0x29};   // KEY_MINUS on
+    _Static_assert(sizeof marks == KEY_GRAVE - KEY_MINUS + 1, "a scan code for each punctuation key");
+    UINT sc = key >= KEY_A && key <= KEY_Z ? letters[key - KEY_A] : key >= KEY_MINUS && key <= KEY_GRAVE ? marks[key - KEY_MINUS] : 0;
+    UINT vk = sc ? MapVirtualKeyExW(sc, MAPVK_VSC_TO_VK, key_layout()) : 0;
+    for (int k = KEY_A; vk && k <= KEY_Z; k++)
+        if ((UINT)key_vk(k) == vk) return k;
+    for (int k = KEY_MINUS; vk && k <= KEY_GRAVE; k++)
+        if ((UINT)key_vk(k) == vk) return k;
+    return key;
+}
+
 uint32_t input_key_char(int key) {
     if (key < KEY_MINUS || key > KEY_GRAVE) return 0;
-    return MapVirtualKeyW((UINT)key_vk(key), MAPVK_VK_TO_CHAR) & 0x7fffffffu;   // the top bit marks a dead key
+    return MapVirtualKeyExW((UINT)key_vk(key), MAPVK_VK_TO_CHAR, key_layout()) & 0x7fffffffu;   // the top bit marks a dead key
 }
 
 // ---- mouse camera: raw motion accumulated by the window thread, one stick sample per presented frame
@@ -362,7 +387,12 @@ int input_window_msg(HWND h, UINT m, WPARAM w, LPARAM l, LRESULT *res) {
         InterlockedExchange(&cur_active, w != 0);
         cursor_update(h);
         break;
+    case WM_INPUTLANGCHANGE:
+        InterlockedExchangePointer((PVOID volatile *)&key_hkl, (PVOID)l);
+        if (key_src > 0) keys_seed();   // the held keys' names changed with it
+        break;
     case WM_SETFOCUS: case WM_KILLFOCUS:
+        if (m == WM_SETFOCUS) InterlockedExchangePointer((PVOID volatile *)&key_hkl, (PVOID)GetKeyboardLayout(0));
         if (key_src > 0) { if (m == WM_SETFOCUS) keys_seed(); else keys_clear(); }
         cursor_update(h);
         break;

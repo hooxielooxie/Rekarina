@@ -28,6 +28,8 @@ void input_direct_mouse_radial(int32_t dx, int32_t dy, float sensitivity, float 
 typedef struct { float distance; uint64_t pulse_until, neutral_until; int direction; } InputMouseRow;
 void input_direct_mouse_row(int32_t dx, float sensitivity, uint64_t now, InputMouseRow *row, int32_t out[2]);
 int input_direct_mouse_selector_active(void);
+int input_direct_mouse_selector(void);   // 0 none, 1 the radial wheel, 2..4 the horizontal quick lists
+void input_wheel_spare(int notches);     // oot_menu_mouse.c: the wheel's notches no menu took (input.c mouse_camera)
 // OoT: the camera update runs but the direct mouse cannot turn its camera (swimming): the HID stick takes the mouse
 // through the game's curve at the direct mouse's speed (input_mouse_stick_curved). deg_per_count: the direct turn.
 int input_direct_mouse_stick_curve(double *deg_per_count, double *full_deg_s);

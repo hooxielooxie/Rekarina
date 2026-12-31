@@ -36,6 +36,7 @@ void opt_select_frame(ImDrawList *dl, ImVec2 a, ImVec2 b, float scale);
 // The menu's headings font (ui/menu.cpp): Alegreya SC, or the text font where the menu's language is not written in
 // its letters (Japanese, Korean, Chinese).
 ImFont *menu_title_font(void);
+void menu_limit_text(char *out, size_t n, double own_fps);   // menu_pictures.cpp: the frame limit in words
 // A frame rate as "120 FPS": the leading number in Alegreya Sans Bold at num_px, the rest in the text font at txt_px,
 // both on the baseline `base`, from x. Returns the width; draws nothing when dl is NULL. With edge_px > 0 a dark edge
 // round the letters first (text over the game's picture). (ui/menu.cpp)
@@ -95,6 +96,14 @@ void opt_restart_track(const char *key);   // a change of key about to be made (
 // Ctrl+Down, the drawn arrows; movable rows only) or 0.
 int opt_text_row(const char *id, const char *label, const char *value, const char *note, const char *desc,
                  bool movable);
+// A stepper of the caller's own: < value > with note beside the label (NULL none); returns -1 / +1 (left / right, or a
+// click on an arrow), 2 (A, Enter or a click on the row) or 0. The caller keeps the value (the Tools' place to travel to).
+int opt_step_text(const char *id, const char *label, const char *value, const char *note, const char *desc);
+// opt_step_text whose click, Enter or A shows names to pick from in the frame of the menu's lists (the Tools' travel
+// row: 42 places): the index picked there this frame, else -1. *step: left or right on the row (-1, 1), else 0. cur:
+// the name the list starts on.
+int opt_step_list(const char *id, const char *label, const char *value, const char *note, const char *desc,
+                  const char *const *names, int n, int cur, int *step);
 // Rows and text that are not settings of the cfg table: a label and description of the caller's own (the cheats of
 // the cheat files). opt_toggle_text shows on / off (value: shown instead, NULL for On / Off) and returns true on A, a
 // click, left or right; the caller changes its state. id: unique on the page, the environment check uses it.
@@ -128,8 +137,8 @@ int opt_bind_row(const char *key, const char *label, UiTextId desc, const char *
                  const char *note = nullptr);
 
 // rekarina.ini is written a moment after the last change (a held slider would rewrite it every frame) and when the menu
-// closes. opt_save_tick: on every frame the menu lays out; force: write now if anything is pending. 1 while a write is
-// pending.
+// closes, on a thread of its own (cfg_save_soon). opt_save_tick: on every frame the menu lays out; force 1: write now if
+// anything is pending; 2: the same and wait for it (the window closes). 1 while a write is pending.
 int opt_save_tick(int force);
 // 1 while a changed setting waits for its write (any thread).
 int opt_save_pending(void);

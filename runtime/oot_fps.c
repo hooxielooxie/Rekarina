@@ -54,6 +54,10 @@
 #define HOST_STEER_RATE (RT_PATCH_PAGE + 0xc90)   // (0xca0 is oot_boxlight.c's, 0xcb0 oot_texheap.c's)
 #define HOST_COMPANION_TURN (RT_PATCH_PAGE + 0xc80)
 #define HOST_BARRIER_PASS (RT_PATCH_PAGE + 0xc70)
+#define HOST_WAKE_COUNT0 (RT_PATCH_PAGE + 0xb90)
+#define HOST_WAKE_COUNT1 (RT_PATCH_PAGE + 0xb80)
+#define HOST_WAKE_WAIT (RT_PATCH_PAGE + 0xb70)
+#define OS_WAIT_EVENT (MOD_MAIN_BASE + 0x3c42cb0)   // main's stub of the event wait both job pools' workers sleep in
 #define HOST_BARRIER_OR (RT_PATCH_PAGE + 0xc60)
 #define HOST_BARRIER_SLEEP (RT_PATCH_PAGE + 0xc50)
 #define HOST_SOUND_MODULE0 (RT_PATCH_PAGE + 0xc20)   // (0xc40 and 0xc30 are oot_options.c's)
@@ -138,7 +142,11 @@ static struct { int seen; uint64_t next, last_ns; long long calls, game, cut, wa
 
 // A game-data bool by its name's hash, written in place (the manager main+0x4c7e180 -> holder -> manager; its hash
 // table +0x20 of {hash, index} pairs, +0x2c slots, probed from hash % slots on; the values +0x18, 0x18 bytes each,
-// +0x10 of them, the bool at +0x16), as main+0x345c450 reads it. 1 written, 0 not there.
+// +0x10 of them, the bool at +0x16), as main+0x345c450 reads it. 1 written, 0 not there. Also the menu's Tools
+// (oot_warp.c set_flag: the hero's age, which the next map's load reads before the game applies its queued write).
+static int game_bool_set(uint32_t hash, int value);
+int oot_game_bool_write(uint32_t hash, int value);
+int oot_game_bool_write(uint32_t hash, int value) { return game_bool_set(hash, value); }
 static int game_bool_set(uint32_t hash, int value) {
     uint64_t holder = 0, mgr = 0, keys = 0, vals = 0;
     if (!plat_mem_read(MOD_MAIN_BASE + 0x4c7e180, &holder, 8) || !holder || !plat_mem_read(holder, &mgr, 8) || !mgr ||
@@ -596,6 +604,78 @@ static void camera_follow(Cpu *c) {
                take(&follow.calls), step);
 }
 
+// ---- set wakecount
+
+// The game has two job pools of the same make (worker loops main+0x2ab40, main+0x5fe40). A worker W has a state (+8:
+// 1 asleep or about to be, 0 awake or woken), an event (+0xb0) and stands in its pool's list. One that finds the queues
+// empty sets its state to 1, looks once more and waits for its event. One that takes an item counts the items still
+// queued and wakes that many sleepers: state 1 to 0, event signalled. The count leaves out the sleepers woken a moment ago
+// that have not come to the queue yet (5 to 60 us on a PC, longer than most items take), so every item taken meanwhile
+// woke helpers for the same items again. Standing in the field at 60 fps the workers of both pools waited 348 times a
+// frame, 142 of them right after a wake-up that had found nothing to do. A wake-up costs two threads a trip through the
+// system each, and on a handheld, whose processor and graphics chip share a few watts, work saved on any thread is
+// clock speed for all of them.
+// With the set (and rt_cpu_save) the waits note which events have a thread in them, and a worker wakes a helper only when
+// none is on its way: in its wait with state 0. The helper takes an item, counts for itself and wakes the next, so a long
+// queue still gets every worker, one after the other: 215 waits a frame, 53 of them after an empty wake-up; the whole
+// game's processor cycles at 60 fps 2.3 % fewer, the frame times without a limit the same (2026-12-24, eight logical
+// processors, scratch/n78/cyc.sh and hsa.sh).
+// No item is left lying: a worker counted here has not come out of its wait yet, so its look at the queues follows this
+// count and finds every item that was in it, unless another worker took it. It then counts and wakes as any other.
+// The in flag is read before the state: a worker seen in its wait and then with state 0 was woken after it went in.
+#define WK_N 64
+typedef struct { uint64_t ev; uint32_t in; } WkSlot;
+static WkSlot wk_slot[WK_N];   // by event; workers stay for the whole program, so no slot is given back
+static struct { int seen; uint64_t next; long long waits, looks, held; } wk;
+
+static WkSlot *wk_find(uint64_t ev, int add) {
+    uint32_t h = (uint32_t)(ev >> 4 ^ ev >> 12) % WK_N;
+    for (int k = 0; k < WK_N; k++, h = (h + 1) % WK_N) {
+        uint64_t have = __atomic_load_n(&wk_slot[h].ev, __ATOMIC_ACQUIRE);
+        if (have == ev) return &wk_slot[h];
+        if (have) continue;
+        if (!add) return NULL;
+        if (__atomic_compare_exchange_n(&wk_slot[h].ev, &have, ev, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) || have == ev) return &wk_slot[h];
+    }
+    return NULL;   // full: this worker is never seen on its way, its pool wakes as the game does
+}
+
+// In place of bl of the event wait's stub: the wait, noted while it lasts.
+static void wake_wait(Cpu *c) {
+    first_run(&wk.seen, "the job workers wake one helper at a time (set wakecount)");
+    uint64_t ev = c->x[0];
+    WkSlot *s = wk_find(ev, 1);
+    if (s) __atomic_store_n(&s->in, 1, __ATOMIC_SEQ_CST);
+    rt_call(c, OS_WAIT_EVENT, 1, ev);
+    if (s) __atomic_store_n(&s->in, 0, __ATOMIC_SEQ_CST);
+    count(&wk.waits, 1);
+    if (log_due(&wk.next))
+        rt_log("oot fps: job pools: in 20 s %lld waits; %lld looks for a helper, %lld with one on its way already",
+               take(&wk.waits), take(&wk.looks), take(&wk.held));
+}
+
+// In place of the load of the pool's worker count into x8 (at list, the array's address behind it): the load, or 0 when a
+// helper is on its way (the game's loop over the workers then ends at once); else one helper in x[r], the count to wake.
+static void wake_count(Cpu *c, uint64_t list, int r) {
+    int32_t n = (int32_t)g32(list);
+    c->x[8] = (uint64_t)(int64_t)n;
+    if ((int32_t)c->x[r] <= 0 || !rt_cpu_save()) return;
+    uint64_t at = g64(list + 8);
+    count(&wk.looks, 1);
+    for (int i = 0; i < n; i++) {
+        uint64_t w = g64(at + 8 * (uint64_t)i);
+        const WkSlot *s = wk_find(w + 0xb0, 0);
+        if (s && __atomic_load_n(&s->in, __ATOMIC_SEQ_CST) && !__atomic_load_n((uint64_t *)(uintptr_t)(w + 8), __ATOMIC_SEQ_CST)) {
+            count(&wk.held, 1);
+            c->x[8] = 0;
+            return;
+        }
+    }
+    c->x[r] = 1;
+}
+static void wake_count0(Cpu *c) { wake_count(c, c->x[20] + 0x30, 22); }
+static void wake_count1(Cpu *c) { wake_count(c, c->x[20] + 0x38, 21); }
+
 // ---- set barrierwait
 
 // The game's parallel-for job (main+0x798a0, run by the main thread and the job workers over one job block P) takes its
@@ -666,7 +746,11 @@ static void barrier_or(Cpu *c) {
     uint32_t *g = bw_gen(addr - bw_ors[i].off);
     __atomic_add_fetch(g, 1, __ATOMIC_SEQ_CST);
     count(&bw.ors, 1);
-    if (__atomic_load_n(&bw_waiters, __ATOMIC_SEQ_CST)) plat_addr_wake_all(g), count(&bw.wakes, 1);
+    if (__atomic_load_n(&bw_waiters, __ATOMIC_SEQ_CST)) {
+        extern void kern_word_moved(const uint32_t *w);
+        kern_word_moved(g);
+        plat_addr_wake_all(g), count(&bw.wakes, 1);
+    }
 }
 
 // main+0x7a474 in place of bl SleepThread (x0 the time, 20 us; x24 P): the wait, or the game's sleep. The wait is for
@@ -1971,6 +2055,9 @@ __attribute__((constructor)) static void oot_fps_register(void) {
     rt_register_host(HOST_STEER_RATE, steer_rate);
     rt_register_host(HOST_COMPANION_TURN, companion_turn);
     rt_register_host(HOST_CAMERA_FOLLOW, camera_follow);
+    rt_register_host(HOST_WAKE_COUNT0, wake_count0);
+    rt_register_host(HOST_WAKE_COUNT1, wake_count1);
+    rt_register_host(HOST_WAKE_WAIT, wake_wait);
     rt_register_host(HOST_BARRIER_PASS, barrier_pass);
     rt_register_host(HOST_BARRIER_OR, barrier_or);
     rt_register_host(HOST_BARRIER_SLEEP, barrier_sleep);

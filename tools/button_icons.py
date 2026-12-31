@@ -642,8 +642,10 @@ def pc_icons(g, adv, binds=PC_BINDS):
                                                       (0xE044, 'L'), (0xE045, 'R'), (0xE046, 'ZL'), (0xE047, 'ZR'),
                                                       (0xE04B, 'PLUS'), (0xE04C, 'MINUS'), (0xE056, 'LCLICK'),
                                                       (0xE057, 'RCLICK'))},
-        # the d-pad: its four keys as a cross (up on top), or the keys of the directions the prompt means
-        0xE049: grid([(du, 1, 0), (dl, 0, 1), (dd, 1, 1), (dr, 2, 1)], adv[0xE049]),
+        # the d-pad: its four keys as a cross, each on its own side as the d-pad's arrows (its digits stood as the arrow
+        # keys do on a keyboard, down between left and right: the owner read 1 4 3 as a row, 2026-12-28), or the keys of
+        # the directions the prompt means
+        0xE049: grid([(du, 1, 0), (dl, 0, 1), (dr, 2, 1), (dd, 1, 2)], adv[0xE049]),
         0xE060: one(du, adv[0xE060]), 0xE061: one(dd, adv[0xE061]), 0xE062: one(dl, adv[0xE062]),
         0xE063: one(dr, adv[0xE063]), 0xE064: grid([(du, 0, 0), (dd, 0, 1)], adv[0xE064]),
         0xE065: grid([(dl, 0, 0), (dr, 1, 0)], adv[0xE065]),

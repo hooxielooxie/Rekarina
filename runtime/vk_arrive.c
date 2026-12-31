@@ -46,6 +46,11 @@
 #include "platform/platform.h"
 
 #define COLD_LOAD 30        // frames without a scene that make a loading screen (vk_texture.c COLD_LOAD)
+// ... or this long without a scene, or the game saying it loads a map: a slow PC passes a short loading screen in fewer
+// than COLD_LOAD frames. A GTX 1650 SUPER's way from the field into the Market (2.0.12-rc.4, 2026-12-16) went at about
+// 10 frames a second, the hold never began, and the Market's gate showed its walls and doors black for the first
+// four or five frames, twice; its arrivals in the field, with longer loading screens, were all held.
+#define COLD_LOAD_NS 500000000ull
 #define CALM_FRAMES 4
 #define GAPS_N 16          // calm_by_cost: the held frames whose median a frame is held against
 #define GAPS_MIN 8         // and how many of them it takes before a frame can be calm
@@ -64,6 +69,7 @@ uint64_t vk_texture_made_total(void);                        // vk_texture.c: en
 int oot_map_loading(void);   // oot_warp.c: 1 the game loads a map, 0 it does not, -1 not known (vk_texture.c: weak -1)
 extern volatile uint64_t vk_exec_draws_building;              // vk_exec_draw.c: scene draws left out while built
 void frame_step_hold(int on);                                // frame_rate.c
+void boot_shots_window(uint64_t first, uint64_t count, uint64_t step);   // boot.c
 
 // REKARINA_UPFRONT=0: the texture work of a start and an arrival as before 2026-11-17, every part at once: no arrival
 // hold, no texture stream (vk_texture.c), the pool's budget looked at every sixteenth slot (vk_texpool.c), the start's
@@ -227,6 +233,7 @@ static struct {
     int unres0, jobs0, peak_unres;
     int stall, last_unres;               // frames in a row that moved nothing; the fewest slots waiting in this hold
     int game_loaded, game_known;         // while no scene was drawn: the game said it loads a map / said anything
+    uint64_t noscene_ns;                 // when the frames without a scene began
     uint64_t pages;                      // returns from a page of the game that needed no hold
     int base_unres, base_hold;           // slots waiting when the last scene frame was shown; those of them this hold keeps
     uint64_t prev_ns;                    // the previous present's call: the gap to this one is the frame just made
@@ -264,6 +271,15 @@ int vk_arrive_holding(void) { return H.holding; }
 // A hold is under way: nothing on screen reads the scene's textures, so the texture stream's pool slots wait for their
 // jobs however long they take (vk_texture.c vk_texture_stream_defer).
 int vk_arrive_unshown(void) { return H.holding; }
+
+// A frame that is likely not shown: the hold's, or one made while no scene was drawn for a while (a loading screen, or
+// the first scene frame after one, which the hold usually takes; it is judged after it is made). A dispatch there waits
+// for its compute pipeline instead of being left out (vk_pipeline.c cs_wait_until). Not while a movie plays: the movie
+// is the picture, and its network's dispatches go on as they come (vk_movienet.c). Off with the hold
+// (REKARINA_ARRIVE_HOLD=0), where neither count goes up.
+int vk_arrive_unshown_likely(void) { return H.holding || (H.loading > COLD_LOAD && !movie_live()); }
+// A movie plays: the place being loaded behind it is not on screen (vk_pipeline.c cs_wait_until).
+int vk_arrive_movie_behind(void) { return movie_live(); }
 
 // The first scene was shown (its hold ended, or it needed none): the start's cache warm read waits for it (vk_texture.c).
 static volatile int first_shown;
@@ -305,14 +321,23 @@ void vk_arrive_hole(uint64_t frame) {
     hole_ring[frame % HELD_RING] = frame;
     hole_frames++;
     if (hole_run == 1 && ++hole_holds <= 20)
-        rt_log("hole hold: frame %llu skipped a draw over a depth prepass (its pipeline still building): not shown, the "
-               "last picture stays (REKARINA_HOLE_HOLD, at most %d frames in a row)", (unsigned long long)frame, max);
+        rt_log("hole hold: frame %llu skipped a draw over a depth prepass or a dispatch (its pipeline still building): "
+               "not shown, the last picture stays (REKARINA_HOLE_HOLD, at most %d frames in a row)", (unsigned long long)frame, max);
 }
 int vk_arrive_hole_held(uint64_t frame) { return frame && hole_ring[frame % HELD_RING] == frame; }
+// The first frame at a new scene size is not shown either (vk_exec.c resize_note).
+static uint64_t resized_frames;
+void vk_arrive_resized(uint64_t frame) {
+    if (!frame || hole_ring[frame % HELD_RING] == frame) return;
+    hole_ring[frame % HELD_RING] = frame;
+    if (++resized_frames <= 10)
+        rt_log("hole hold: frame %llu is the first at a new scene size: not shown, the last picture stays "
+               "(REKARINA_RESIZE_HOLD=0 shows it)", (unsigned long long)frame);
+}
 void vk_arrive_hole_report(void) {
     if (hole_holds || hole_over)
-        rt_log("hole hold: at exit: %llu frames not shown in %llu holds for draws over a depth prepass skipped while their "
-               "pipeline built; %llu such frames shown past the limit", (unsigned long long)hole_frames,
+        rt_log("hole hold: at exit: %llu frames not shown in %llu holds for draws over a depth prepass or dispatches skipped "
+               "while their pipeline built; %llu such frames shown past the limit", (unsigned long long)hole_frames,
                (unsigned long long)hole_holds, (unsigned long long)hole_over);
 }
 
@@ -349,6 +374,13 @@ static void release(uint64_t frame, uint64_t now, int unres, int jobs, uint64_t 
            (unsigned long long)(H.building_prev - H.building0));
     if (fade) rt_log("arrival hold: the picture fades in from black over %d ms (REKARINA_ARRIVE_FADE_MS)", fade);
     if (shown && !H.kind) {
+        // DEBUG-HOLDSHOTS: REKARINA_HOLD_SHOTS=<count>:<step>[:<map>]: pictures from the first frame shown after a
+        // loading screen (of that map only), one every step presents, into REKARINA_SHOTS_DIR (boot.c boot_shots_window)
+        unsigned long long cnt = 0, every = 1;
+        char on[64] = "";
+        const char *hs = cfg_get("REKARINA_HOLD_SHOTS");
+        if (hs && sscanf(hs, "%llu:%llu:%63s", &cnt, &every, on) >= 1 && cnt && strstr(prep_map_now(), on))
+            boot_shots_window(frame, cnt, every);
         if (PH.until) post_tick(PH.until, 0);   // the last window's line first
         PH.until = now + POST_NS, PH.frames = PH.draws = PH.shown = 0;
         snprintf(PH.map, sizeof PH.map, "%s", prep_map_now());
@@ -414,9 +446,11 @@ int gfx_arrive_hold_next(void) {
         int reg, unres, jobs = vk_texture_stream_live();
         if (!scene) {
             if (++H.loading > COLD_LOAD) H.loading = COLD_LOAD + 1;
-            if (H.loading == 1) note_base(-1), H.game_loaded = H.game_known = 0;
+            if (H.loading == 1) note_base(-1), H.game_loaded = H.game_known = 0, H.noscene_ns = now;
             int gl = oot_map_loading();
             H.game_loaded |= gl == 1, H.game_known |= gl >= 0;
+            if (H.loading <= COLD_LOAD && (H.game_loaded || (H.noscene_ns && now - H.noscene_ns >= COLD_LOAD_NS)))
+                H.loading = COLD_LOAD + 1;   // a loading screen by its time or the game's word (COLD_LOAD_NS)
             // a burst of textures while no scene is drawn: the game's opening after its logos starts so, a loading
             // screen too (its picture is black or still): held the same way, so the first frames shown after it find
             // the textures made. A smaller burst is the pool's and the stream's business, frame by frame.
