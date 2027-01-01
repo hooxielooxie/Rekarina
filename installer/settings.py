@@ -213,8 +213,6 @@ def machine(dest, gpus, known, screen=()):
     from . import fgmod
     dest = Path(dest)
     have = frozenset(components.usable(dest))
-    if os.name == 'nt' and (dest / 'libxess.dll').is_file():   # Intel's, put there by the player (runtime/vk_xess.c)
-        have |= {'xess'}
     if os.name == 'nt':
         fsr_fg = any((dest / f).is_file() for f in ('amd_fidelityfx_framegeneration_vk.dll', 'amd_fidelityfx_vk.dll'))
     else:

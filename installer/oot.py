@@ -69,8 +69,8 @@ RENHDRUM = 'renhdrum.dll' if WIN else 'renhdrum.so'   # RenHDrum's controller ha
 FFX_FG = 'libamd_fidelityfx_vk.so'
 STYLES = (('switch', 'switch'), ('xbox', 'xbox'), ('xbox-label', 'xbox-label'))   # shared-fonts-<folder>, --style
 # Libraries the game loads when they lie beside it (DLSS, FSR 3.1, frame generation, XeSS). They are not ours to ship: the
-# components step downloads them from their vendors, all but Intel's libxess.dll, which the player puts there; --dlls
-# names a folder with the player's own copies, which then take the place of the downloaded ones.
+# components step downloads them from their vendors; --dlls names a folder with the player's own copies, which then
+# take the place of the downloaded ones.
 OPTIONAL_DLLS = ('nvngx_dlss.dll', 'amd_fidelityfx_vk.dll', 'amd_fidelityfx_loader_vk.dll', 'amd_fidelityfx_upscaler_vk.dll',
                  'amd_fidelityfx_framegeneration_vk.dll', SHIM, 'totk_dlssg.dll', 'sl.interposer.dll', 'sl.common.dll',
                  'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'nvngx_dlssg.dll', 'NvLowLatencyVk.dll', 'libxess.dll')
@@ -1049,7 +1049,7 @@ def components_failure(failed, untrusted=()):
 # --vendor-library: which publishers' libraries the components step may download. RecompLauncher's setup screen shows
 # each as a tick with its license (recomplauncher.json, prepare.options), and its setup step passes "none" first and
 # then one argument per ticked publisher. Without the option (the launcher's own setup) every group the card can use.
-VENDOR_GROUPS = {'fsr': ('fsr',), 'nvidia': ('dlss', 'dlssg')}
+VENDOR_GROUPS = {'fsr': ('fsr',), 'nvidia': ('dlss', 'dlssg'), 'intel': ('xess',)}
 
 
 def vendor_groups(ctx):
@@ -2287,7 +2287,7 @@ def main(argv=None):
     ap.add_argument('--progress-lines', action='store_true',
                     help='"progress <0-1> <text>" lines on stdout in place of the JSON events, the reason of a failure '
                          "last (RecompLauncher's setup step; progress_lines.py)")
-    ap.add_argument('--vendor-library', action='append', choices=('none', 'fsr', 'nvidia'),
+    ap.add_argument('--vendor-library', action='append', choices=('none', 'fsr', 'nvidia', 'intel'),
                     help="the publishers whose libraries the components step may download, once per publisher; 'none' "
                          'alone: none (default: every one the graphics card can use)')
     ap.add_argument('--background', action='store_true',
