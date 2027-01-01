@@ -18,6 +18,16 @@
 // resolved again in the forest). Making a texture resident costs an upload (and an ASTC decode), so each submission
 // resolves slots for at most REKARINA_TPOOL_MS milliseconds (default 2); a lightmap appears a few frames after its area
 // loads.
+//
+// The set has copies (REKARINA_TPOOL_COPIES, default 4). Every submission binds the pool, and earlier ones are often still
+// on the GPU when the next one's update writes the slots the game registered again: the binding's
+// UPDATE_UNUSED_WHILE_PENDING allows a write only to entries that no pending submission reads, and a slot rewritten under
+// a frame still on the GPU showed that frame the next frame's texture (a render target not drawn yet, an upload not made
+// yet, a texture the compaction moved before its copy ran): one-frame white specks on 4 GB cards, the pond's water a few
+// percent darker for some frames after the game switched its pass layout at more than 60 fps (2026-11-26). An update now
+// writes its changes into a copy no pending submission binds (each copy remembers the newest submission that bound it
+// and how far it is in the change log), and the binds that follow use that copy; with every copy still on the GPU it
+// waits for the one bound longest ago. REKARINA_TPOOL_COPIES=1: one set written in place, as before.
 #include <stdlib.h>
 #include <string.h>
 
@@ -30,11 +40,23 @@
 #include "vk_exec.h"
 #include "platform/platform.h"
 
+#define TP_COPIES 8                     // copies of the set at most (REKARINA_TPOOL_COPIES)
+#define CLOG_N (1u << 18)               // change log entries (a power of two)
+
 static struct {
     int state;                          // 0 not set up, 1 usable, -1 not available
     VkDescriptorSetLayout layout, empty;
     VkDescriptorPool pool;
-    VkDescriptorSet set;
+    VkDescriptorSet set;                // the copy the binds use now (sets[cur])
+    VkDescriptorSet sets[TP_COPIES];    // the set's copies
+    int ncopies, cur;
+    uint64_t copy_fence[TP_COPIES];     // per copy: the newest submission value that bound it
+    uint64_t copy_pos[TP_COPIES];       // per copy: the change log position it holds every change up to
+    uint32_t *clog;                     // the change log, CLOG_N entries in a ring: binding index << 16 | element
+    uint64_t clog_pos;                  // entries written to the log so far
+    uint64_t *seen[3];                  // per binding, a bit per element: written in this sync already
+    VkDescriptorSet wset;               // the copy flush() writes
+    uint64_t copy_switches, copy_waits, copy_full;
     VkImageView dummy2d, dummy2da;
     VkSampler dummys;
     uint32_t *reg;                      // per texture id: the registration serial its entries were written for (0: none)
@@ -52,11 +74,189 @@ static struct {
     int dirty_any;                      // vk_tpool_slot_dirty since the last complete look
     uint64_t *regbits;                  // per texture id, a bit: registered again or marked dirty since it was looked at
     uint64_t upd_fence;                 // DEBUG-LIVECHECK: the submission the last update was made in
+    // the read marks (REKARINA_POOL_FEEDBACK; below, "The read marks")
+    int fb_on;
+    VkBuffer fb_buf, fb_rd;             // the marks the shaders write (device memory), their copy the CPU reads
+    VmaAllocation fb_alloc, fb_rd_alloc;
+    const uint32_t *fb_map;
+    uint64_t fb_seq, fb_next, fb_round; // the upload batch with the pending copy; the frame of the next; copies read
+    uint32_t *fb_last;                  // per texture id: the copy (fb_round) that last found it read, 0 never
+    uint32_t *fb_kib;                   // per texture id: its image's memory in KiB when resolved
+    uint8_t *fb_cls;                    // per texture id: vk_texture_pool_class when resolved
+    uint64_t fb_said_ns;
+    int fb_vertex;                      // the vertex stages mark too (the device's vertex pipeline stores)
 } T;
 
 #define SWEEP 128   // slots resolved in turn per submission
 
 static PlatMutex init_lock = PLAT_MUTEX_INIT;
+
+// ---- The read marks (REKARINA_POOL_FEEDBACK: unset, on for a card of 4.5 GiB or less; 1 on, 0 off)
+// Which pool textures the shaders read shows only on the GPU: the game's material tables name every texture it has
+// loaded, those of the maps it left too, so the tables keep textures no draw binds resident (vk_texture.c evictable),
+// 887 MiB of them on a 4 GB card that then sat over its budget for a minute and lost its device (2.0.11-rc.35). With
+// the marks on, every shader stage that indexes the pool's texture arrays stores 1 at the texture id of each pool
+// texture it indexes (gfx_shader.c patch_pool_feedback) into a buffer at GFX_POOL_FB; every FB_FRAMES frames an upload
+// batch copies it for the CPU and clears it, and the log says every 10 seconds how much of what the pool holds was
+// read. Work on the async compute queue may mark into the next copy. The texture code takes a read mark, not a
+// table's naming, for the use of a texture no draw binds (vk_tpool_fb_read, vk_texture.c ht_take), so the ones no
+// shader reads go cold and the eviction may take them under pressure.
+// On by default where the room is short: the benchmark tour with a 4 GB card's settings (game_res 1440, TAA fsr3,
+// texture quality half, a 3497 MiB budget cap) sat at 3,600-3,800 MiB from the field on with 690 MiB of such
+// textures resident (2.0.11-rc.38, scratch n57 c4a), as two players' 4 GB GeForce cards did before they lost the device.
+// Every FB_FRAMES frames: 30 until 2026-12-17, when a shader's read of an evicted texture's slot began to bring it back
+// at the copy that shows it (vk_texture.c vk_texture_standins_read), and a second of stand-in became a few frames. A
+// copy is 256 KiB on the GPU and one pass over the words on the CPU.
+#define FB_FRAMES 4
+// Whether the marks are asked for: the switch, else the card's size (vk_texpool.c fb_setup; vk_pipeline.c, which keeps
+// alpha to coverage out of the dynamic state for them). After the device.
+int vk_tpool_feedback_wanted(void) {
+    const char *e = cfg_get("REKARINA_POOL_FEEDBACK");
+    double gib = vk_mem_card_gib();
+    return e && *e ? strcmp(e, "0") != 0 : gib > 0 && gib <= 4.5;
+}
+
+static void fb_setup(VkCtx *c, VkBool32 fragment_stores, VkBool32 vertex_stores) {
+    const char *e = cfg_get("REKARINA_POOL_FEEDBACK");
+    if (!vk_tpool_feedback_wanted()) return;
+    if (!fragment_stores) {
+        rt_log("vk_texpool: the device has no fragment shader stores: no read marks (REKARINA_POOL_FEEDBACK)");
+        return;
+    }
+    uint32_t n = GFX_POOL_TEXTURES;
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = (VkDeviceSize)n * 4,
+                             .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                      VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    VmaAllocationCreateInfo da = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+    VkBufferCreateInfo ri = bi;
+    ri.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VmaAllocationCreateInfo ra = {.usage = VMA_MEMORY_USAGE_AUTO,
+                                  .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
+    VmaAllocationInfo info;
+    if (vmaCreateBuffer(c->vma, &bi, &da, &T.fb_buf, &T.fb_alloc, NULL) != VK_SUCCESS ||
+        vmaCreateBuffer(c->vma, &ri, &ra, &T.fb_rd, &T.fb_rd_alloc, &info) != VK_SUCCESS || !info.pMappedData) {
+        rt_log("vk_texpool: the read marks' buffers could not be made: no read marks");
+        return;
+    }
+    T.fb_map = info.pMappedData;
+    T.fb_last = calloc(n, sizeof *T.fb_last), T.fb_kib = calloc(n, sizeof *T.fb_kib), T.fb_cls = calloc(n, 1);
+    if (!T.fb_last || !T.fb_kib || !T.fb_cls) rt_fatal("vk_texpool: out of memory");
+    T.fb_on = 1;
+    T.fb_vertex = vertex_stores != 0;
+    T.fb_round = 1;
+    rt_log("vk_texpool: read marks on (%s): the shaders mark the pool textures they read%s, read back every %d frames "
+           "(REKARINA_POOL_FEEDBACK)", e && *e ? "asked" : "a card of 4.5 GiB or less",
+           vertex_stores ? "" : " (the vertex stages cannot store on this device: the tables still speak for those)", FB_FRAMES);
+}
+
+// 0: off; 1: on; 3: on, the vertex stages mark too (gfx_shader.c patch_pool_feedback).
+int vk_tpool_feedback_on(void) { return T.fb_on ? 1 | (T.fb_vertex ? 2 : 0) : 0; }
+
+// The read marks' word on pool slot id: 1 when a shader indexed it in the last `copies` copies, 0 when none did, -1
+// when the marks cannot say: off, or some shader reads the pool unmarked (an old SPIR-V version, a vertex stage on a
+// device without its stores), and then a table's naming stands for a use (vk_texture.c ht_take). A slot's earlier
+// texture's reads count for the one that took the slot for a few copies; a texture's first reads come at most a copy
+// and a table reading late, and in that time it is new and not cold. Any thread.
+int vk_tpool_fb_read(int id, uint32_t copies) {
+    if (!T.fb_on || id < 0 || id >= T.ntex) return -1;
+    int32_t sc[5];
+    gfx_shader_pool_feedback_counts(sc);
+    if (sc[1] || sc[2]) return -1;
+    uint32_t last = __atomic_load_n(&T.fb_last[id], __ATOMIC_RELAXED);
+    uint32_t round = (uint32_t)__atomic_load_n(&T.fb_round, __ATOMIC_RELAXED);
+    return last && round - last <= copies;
+}
+
+static void fb_report(void) {
+    // by class: arrays and volumes, single-layer from ASTC, other single-layer a draw bound, other single-layer
+    static const char *const cname[4] = {"arrays", "from ASTC", "single, drawn", "single, never drawn"};
+    uint64_t all[4] = {0}, read10[4] = {0}, never[4] = {0};
+    uint32_t n_all = 0, n_read = 0, n_img = 0, recent = (uint32_t)(10000 / (FB_FRAMES * 10));   // copies in ~10 s at 100 fps
+    int n = vk_texture_slot_count();
+    if (n > T.ntex) n = T.ntex;
+    // One image is in many slots (its views, the game's descriptors of one texture): the memory is counted once an image,
+    // read when any of its slots was.
+    typedef struct { const void *img; uint32_t kib, last; uint8_t cls; } Agg;
+    uint32_t cap = 1;
+    while (cap < 2u * (uint32_t)n + 2) cap <<= 1;
+    Agg *a = calloc(cap, sizeof *a);
+    if (!a) return;
+    for (int id = 0; id < n; id++) {
+        if (!T.img[id] || !T.fb_kib[id]) continue;
+        n_all++;
+        if (T.fb_last[id] && T.fb_round - T.fb_last[id] <= recent) n_read++;
+        uint32_t h = (uint32_t)(((uintptr_t)T.img[id] >> 4) * 0x9E3779B1u) & (cap - 1);
+        while (a[h].img && a[h].img != T.img[id]) h = (h + 1) & (cap - 1);
+        if (!a[h].img) a[h].img = T.img[id], a[h].kib = T.fb_kib[id], a[h].cls = T.fb_cls[id], n_img++;
+        if (T.fb_last[id] > a[h].last) a[h].last = T.fb_last[id];
+    }
+    for (uint32_t h = 0; h < cap; h++) {
+        if (!a[h].img) continue;
+        int c = a[h].cls, k = c & 4 ? 0 : c & 1 ? 1 : c & 8 ? 2 : 3;
+        all[k] += a[h].kib;
+        if (a[h].last && T.fb_round - a[h].last <= recent) read10[k] += a[h].kib;
+        if (!a[h].last) never[k] += a[h].kib;
+    }
+    free(a);
+    char line[512];
+    int o = 0;
+    for (int k = 0; k < 4; k++)
+        o += snprintf(line + o, sizeof line - o, "%s%s %.0f of %.0f MiB read lately, %.0f MiB never", k ? "; " : "",
+                      cname[k], read10[k] / 1024.0, all[k] / 1024.0, never[k] / 1024.0);
+    int32_t sc[5];
+    gfx_shader_pool_feedback_counts(sc);
+    rt_log("vk_texpool: read marks, frame %llu: %u of %u slots with an image read in the last %u copies, %u images; %s "
+           "(shaders marked %d, pool readers left unmarked %d, too old %d; fragment modules with early tests %d, without %d)",
+           (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), n_read, n_all, recent, n_img, line,
+           (int)sc[0], (int)sc[1], (int)sc[2], (int)sc[3], (int)sc[4]);
+}
+
+// vk_tpool_prepare (the replay thread): takes in a finished copy, starts the next.
+static void fb_tick(void) {
+    VkCtx *c = vk_ctx();
+    if (T.fb_seq) {
+        if (!vk_upload_done(T.fb_seq)) return;
+        vmaInvalidateAllocation(c->vma, T.fb_rd_alloc, 0, VK_WHOLE_SIZE);
+        __atomic_store_n(&T.fb_round, T.fb_round + 1, __ATOMIC_RELAXED);
+        static int standin[1024];   // read slots that show the stand-in (vk_texture_standins_read)
+        int ns = 0;
+        for (int id = 0; id < T.ntex; id++)
+            if (T.fb_map[id]) {
+                __atomic_store_n(&T.fb_last[id], (uint32_t)T.fb_round, __ATOMIC_RELAXED);
+                if (!T.img[id] && ns < (int)(sizeof standin / sizeof *standin)) standin[ns++] = id;
+            }
+        T.fb_seq = 0;
+        vk_texture_standins_read(standin, ns);
+        uint64_t now = plat_now_ns();
+        if (now - T.fb_said_ns > 10000000000ull) {
+            T.fb_said_ns = now;
+            vk_texture_lock();
+            fb_report();
+            vk_texture_unlock();
+        }
+    }
+    uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    if (f < T.fb_next) return;
+    T.fb_next = f + FB_FRAMES;
+    VkCommandBuffer cb = vk_upload_begin();
+    VkBufferMemoryBarrier b0 = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .buffer = T.fb_buf, .size = VK_WHOLE_SIZE};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &b0, 0, NULL);
+    VkBufferCopy r = {0, 0, (VkDeviceSize)T.ntex * 4};
+    vkCmdCopyBuffer(cb, T.fb_buf, T.fb_rd, 1, &r);
+    VkBufferMemoryBarrier b1 = b0;
+    b1.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT, b1.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &b1, 0, NULL);
+    vkCmdFillBuffer(cb, T.fb_buf, 0, VK_WHOLE_SIZE, 0);
+    VkBufferMemoryBarrier b2[2] = {b0, b0};
+    b2[0].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, b2[0].dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    b2[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, b2[1].dstAccessMask = VK_ACCESS_HOST_READ_BIT, b2[1].buffer = T.fb_rd;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                         0, 0, NULL, 2, b2, 0, NULL);
+    vk_upload_end();
+    T.fb_seq = vk_upload_flush(0);
+}
 
 static int setup(void) {
     VkCtx *c = vk_ctx();
@@ -89,35 +289,70 @@ static int setup(void) {
     }
     VkDescriptorBindingFlags bf = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
                                   VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
-    VkDescriptorBindingFlags flags[GFX_POOL_BINDINGS] = {bf, bf, bf};
-    VkDescriptorSetLayoutBinding b[GFX_POOL_BINDINGS] = {
+    VkDescriptorBindingFlags flags[GFX_POOL_BINDINGS + 1] = {bf, bf, bf, 0};   // the marks' buffer is written once
+    VkDescriptorSetLayoutBinding b[GFX_POOL_BINDINGS + 1] = {
         {GFX_POOL_SAMP, VK_DESCRIPTOR_TYPE_SAMPLER, GFX_POOL_SAMPLERS, VK_SHADER_STAGE_ALL, NULL},
         {GFX_POOL_2D, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, ntex, VK_SHADER_STAGE_ALL, NULL},
-        {GFX_POOL_2D_ARRAY, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, ntex, VK_SHADER_STAGE_ALL, NULL}};
+        {GFX_POOL_2D_ARRAY, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, ntex, VK_SHADER_STAGE_ALL, NULL},
+        {GFX_POOL_FB, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL, NULL}};
+    fb_setup(c, f2.features.fragmentStoresAndAtomics, f2.features.vertexPipelineStoresAndAtomics);
+    uint32_t nb = GFX_POOL_BINDINGS + (T.fb_on ? 1 : 0);
     VkDescriptorSetLayoutBindingFlagsCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
-                                                      .bindingCount = GFX_POOL_BINDINGS, .pBindingFlags = flags};
+                                                      .bindingCount = nb, .pBindingFlags = flags};
     VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .pNext = &fi,
                                           .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
-                                          .bindingCount = GFX_POOL_BINDINGS, .pBindings = b};
+                                          .bindingCount = nb, .pBindings = b};
     VkDescriptorSetLayoutCreateInfo ei = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_SAMPLER, GFX_POOL_SAMPLERS},
-                                     {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2 * ntex}};
-    VkDescriptorPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-                                     .flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT, .maxSets = 1,
-                                     .poolSizeCount = 2, .pPoolSizes = sizes};
     if (vkCreateDescriptorSetLayout(c->device, &li, NULL, &T.layout) != VK_SUCCESS ||
-        vkCreateDescriptorSetLayout(c->device, &ei, NULL, &T.empty) != VK_SUCCESS ||
-        vkCreateDescriptorPool(c->device, &pi, NULL, &T.pool) != VK_SUCCESS) {
+        vkCreateDescriptorSetLayout(c->device, &ei, NULL, &T.empty) != VK_SUCCESS) {
         rt_log("vk_texpool: the pool set could not be created: pool-indexed texture arrays keep the draw's slots");
         return -1;
     }
-    VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = T.pool,
-                                      .descriptorSetCount = 1, .pSetLayouts = &T.layout};
-    if (vkAllocateDescriptorSets(c->device, &ai, &T.set) != VK_SUCCESS) {
+    // The copies: as many as asked, as the device's update-after-bind total allows with one copy's worth to spare for
+    // the rest of the renderer, and as the pool and its sets can be made (fewer when not; one is the old way).
+    const char *ce = cfg_get("REKARINA_TPOOL_COPIES");
+    int want = ce && *ce ? atoi(ce) : 4;
+    if (want < 1) want = 1;
+    if (want > TP_COPIES) want = TP_COPIES;
+    uint64_t per = 2ull * ntex + GFX_POOL_SAMPLERS, all = p12.maxUpdateAfterBindDescriptorsInAllPools;
+    while (want > 1 && (uint64_t)(want + 1) * per > all) want--;
+    for (int k = want; k >= 1; k--) {
+        VkDescriptorPoolSize sizes[3] = {{VK_DESCRIPTOR_TYPE_SAMPLER, (uint32_t)k * GFX_POOL_SAMPLERS},
+                                         {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, (uint32_t)k * 2 * ntex},
+                                         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (uint32_t)k}};
+        VkDescriptorPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                                         .flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT, .maxSets = (uint32_t)k,
+                                         .poolSizeCount = T.fb_on ? 3 : 2, .pPoolSizes = sizes};
+        if (vkCreateDescriptorPool(c->device, &pi, NULL, &T.pool) != VK_SUCCESS) continue;
+        VkDescriptorSetLayout ls[TP_COPIES];
+        for (int i = 0; i < k; i++) ls[i] = T.layout;
+        VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = T.pool,
+                                          .descriptorSetCount = (uint32_t)k, .pSetLayouts = ls};
+        if (vkAllocateDescriptorSets(c->device, &ai, T.sets) == VK_SUCCESS) {
+            T.ncopies = k;
+            break;
+        }
+        vkDestroyDescriptorPool(c->device, T.pool, NULL);
+        T.pool = VK_NULL_HANDLE;
+    }
+    if (!T.ncopies) {
         rt_log("vk_texpool: the pool set could not be allocated: pool-indexed texture arrays keep the draw's slots");
         return -1;
     }
+    T.set = T.wset = T.sets[0], T.cur = 0;
     T.ntex = (int)ntex;
+    if (T.fb_on) {
+        VkDescriptorBufferInfo bi = {T.fb_buf, 0, VK_WHOLE_SIZE};
+        for (int i = 0; i < T.ncopies; i++) {
+            VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = T.sets[i],
+                                      .dstBinding = GFX_POOL_FB, .descriptorCount = 1,
+                                      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi};
+            vkUpdateDescriptorSets(c->device, 1, &w, 0, NULL);
+        }
+    }
+    T.clog = calloc(CLOG_N, sizeof *T.clog);
+    for (int b = 0; b < 3; b++) T.seen[b] = calloc((ntex + 63) / 64, sizeof(uint64_t));
+    if (!T.clog || !T.seen[0] || !T.seen[1] || !T.seen[2]) rt_fatal("vk_texpool: out of memory");
     T.reg = calloc(ntex, sizeof *T.reg), T.img = calloc(ntex, sizeof *T.img), T.dirty = calloc(ntex, 1);
     T.v2d = calloc(ntex, sizeof *T.v2d), T.v2da = calloc(ntex, sizeof *T.v2da);
     T.regbits = calloc((ntex + 63) / 64, sizeof *T.regbits);
@@ -126,8 +361,9 @@ static int setup(void) {
     const char *e = cfg_get("REKARINA_TPOOL_MS");
     int ms = e ? atoi(e) : 0;
     T.budget_ns = (uint64_t)(ms > 0 ? ms : 2) * 1000000ull;
-    rt_log("vk_texpool: the texture pool's set holds %d texture ids and %d sampler ids (set %d)", T.ntex,
-           GFX_POOL_SAMPLERS, GFX_POOL_SET);
+    rt_log("vk_texpool: the texture pool's set holds %d texture ids and %d sampler ids (set %d), in %d copies (asked %d; "
+           "the device allows %llu update-after-bind descriptors in all pools)", T.ntex, GFX_POOL_SAMPLERS, GFX_POOL_SET,
+           T.ncopies, ce && *ce ? atoi(ce) : 4, (unsigned long long)all);
     return 1;
 }
 
@@ -154,6 +390,30 @@ VkDescriptorSetLayout vk_tpool_empty_layout(void) { return ready() ? T.empty : V
 static struct { VkDescriptorImageInfo info[WB]; uint32_t at[WB]; int n; } PB[3];   // samplers, 2D views, 2D-array views
 static const uint32_t pb_binding[3] = {GFX_POOL_SAMP, GFX_POOL_2D, GFX_POOL_2D_ARRAY};
 
+// DEBUG-TPOOLRACE: views of slots that showed an image, written while earlier submissions were still on the GPU. The
+// set is one set bound by every submission, and the binding's UPDATE_UNUSED_WHILE_PENDING lets an update touch only
+// descriptors that pending submissions do not read: a slot rewritten under a frame still on the GPU may show that frame
+// the new texture (not uploaded or rendered yet) instead of the one it was recorded with. REKARINA_TPOOL_WAIT=1 (a test):
+// such a flush waits for the GPU to finish every submitted value first.
+static uint32_t live_writes;           // in the writes waiting for the flush
+static uint64_t race_flushes, race_slots, race_waits, race_depth_sum, race_depth_max;
+static void flush_race_check(void) {
+    if (!live_writes) return;
+    uint64_t issued = vk_sync_fence_issued(), gpu = vk_sync_fence_done();   // (the driver is not asked for a count)
+    if (gpu < issued) {   // with copies these go into a copy no pending submission binds (sync_copy)
+        race_flushes++, race_slots += live_writes;
+        race_depth_sum += issued - gpu;
+        if (issued - gpu > race_depth_max) race_depth_max = issued - gpu;
+        static int wait = -1;
+        if (wait < 0) wait = rt_knob("TPOOL_WAIT", "0") != 0;
+        if (wait && T.ncopies == 1) {
+            vk_sync_gpu_wait(issued, 1000000000ull);
+            race_waits++;
+        }
+    }
+    live_writes = 0;
+}
+
 static void flush(void) {
     static VkWriteDescriptorSet w[3 * WB];
     uint64_t st = sec_begin();
@@ -162,7 +422,7 @@ static void flush(void) {
         for (int i = 0; i < PB[b].n;) {
             int j = i + 1;
             while (j < PB[b].n && PB[b].at[j] == PB[b].at[j - 1] + 1) j++;
-            w[nw++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = T.set,
+            w[nw++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = T.wset,
                                              .dstBinding = pb_binding[b], .dstArrayElement = PB[b].at[i],
                                              .descriptorCount = (uint32_t)(j - i),
                                              .descriptorType = b ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLER,
@@ -177,11 +437,79 @@ static void flush(void) {
     T.written += nd;
 }
 
-static void put(uint32_t binding, uint32_t at, VkImageView view, VkSampler samp) {
-    int b = binding == GFX_POOL_SAMP ? 0 : binding == GFX_POOL_2D ? 1 : 2;
+// One entry into the batch for the copy being synced (T.wset), with the value the slot has now.
+static void emit(int b, uint32_t at) {
     if (PB[b].n == WB) flush();
-    PB[b].info[PB[b].n] = (VkDescriptorImageInfo){samp, view, VK_IMAGE_LAYOUT_GENERAL};
+    PB[b].info[PB[b].n] = b ? (VkDescriptorImageInfo){VK_NULL_HANDLE, b == 1 ? T.v2d[at] : T.v2da[at], VK_IMAGE_LAYOUT_GENERAL}
+                            : (VkDescriptorImageInfo){T.samp[at], VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL};
     PB[b].at[PB[b].n++] = at;
+}
+
+// A slot's entry changed (the caller set T.samp / T.v2d / T.v2da): logged; the update's end writes it into the copy the
+// next binds use (sync_copy), and the other copies take it in when they are used again.
+static void put(uint32_t binding, uint32_t at, VkImageView view, VkSampler samp) {
+    (void)view, (void)samp;
+    uint32_t b = binding == GFX_POOL_SAMP ? 0 : binding == GFX_POOL_2D ? 1 : 2;
+    T.clog[T.clog_pos++ & (CLOG_N - 1)] = b << 16 | at;
+}
+
+// The end of an update: its changes (and those the copy missed while other copies were used) go into a copy no pending
+// submission binds, and the binds that follow use it. Texture lock held.
+static void sync_copy(void) {
+    uint64_t pos = T.clog_pos;
+    int k = T.cur;
+    if (T.copy_pos[k] == pos) {   // nothing changed: the copy in use stays
+        live_writes = 0;
+        return;
+    }
+    flush_race_check();
+    if (T.ncopies > 1) {
+        uint64_t gpu = vk_sync_fence_done();   // asking the driver is a system call on Mesa's: only where this is not enough
+        if (__atomic_load_n(&T.copy_fence[k], __ATOMIC_ACQUIRE) > gpu) vk_sync_gpu_value(&gpu);
+        if (__atomic_load_n(&T.copy_fence[k], __ATOMIC_ACQUIRE) > gpu) {
+            int best = -1;   // of the copies the GPU is done with, the one with the fewest changes to take in
+            for (int i = 0; i < T.ncopies; i++)
+                if (__atomic_load_n(&T.copy_fence[i], __ATOMIC_ACQUIRE) <= gpu && (best < 0 || T.copy_pos[i] > T.copy_pos[best]))
+                    best = i;
+            if (best < 0) {   // every copy is on the GPU: the one bound longest ago, once the GPU is past it
+                best = 0;
+                for (int i = 1; i < T.ncopies; i++)
+                    if (T.copy_fence[i] < T.copy_fence[best]) best = i;
+                uint64_t v = __atomic_load_n(&T.copy_fence[best], __ATOMIC_ACQUIRE);
+                if (v <= vk_sync_fence_issued()) {   // a value not submitted yet (being recorded) is never waited for
+                    vk_sync_gpu_wait(v, 1000000000ull);
+                }
+                T.copy_waits++;
+            }
+            k = best;
+        }
+    }
+    T.wset = T.sets[k];
+    uint64_t from = T.copy_pos[k];
+    if (pos - from > CLOG_N) {   // the log no longer holds what this copy missed: every entry
+        T.copy_full++;
+        for (int i = 0; i < GFX_POOL_SAMPLERS; i++) emit(0, (uint32_t)i);
+        for (int i = 0; i < T.ntex; i++) emit(1, (uint32_t)i), emit(2, (uint32_t)i);
+    } else {
+        for (uint64_t p = from; p < pos; p++) {
+            uint32_t e = T.clog[p & (CLOG_N - 1)], b = e >> 16, at = e & 0xffff;
+            uint64_t bit = 1ull << (at & 63);
+            if (T.seen[b][at >> 6] & bit) continue;
+            T.seen[b][at >> 6] |= bit;
+            emit((int)b, at);
+        }
+        for (uint64_t p = from; p < pos; p++) {
+            uint32_t e = T.clog[p & (CLOG_N - 1)];
+            T.seen[e >> 16][(e & 0xffff) >> 6] = 0;
+        }
+    }
+    flush();
+    T.copy_pos[k] = pos;
+    if (k != T.cur) {
+        T.copy_switches++;
+        __atomic_store_n(&T.cur, k, __ATOMIC_RELEASE);
+        __atomic_store_n(&T.set, T.sets[k], __ATOMIC_RELEASE);
+    }
 }
 
 // Every entry as a stand-in (first update).
@@ -189,17 +517,19 @@ static void fill_dummies(void) {
     vk_exec_pool_dummies(&T.dummy2d, &T.dummy2da, &T.dummys);
     VkDescriptorImageInfo *ii = malloc(sizeof *ii * (size_t)T.ntex);
     if (!ii) rt_fatal("vk_texpool: out of memory");
-    VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = T.set,
-                              .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = ii};
-    for (int i = 0; i < T.ntex; i++) ii[i] = (VkDescriptorImageInfo){VK_NULL_HANDLE, T.dummy2d, VK_IMAGE_LAYOUT_GENERAL};
-    w.dstBinding = GFX_POOL_2D, w.descriptorCount = (uint32_t)T.ntex;
-    vkUpdateDescriptorSets(vk_ctx()->device, 1, &w, 0, NULL);
-    for (int i = 0; i < T.ntex; i++) ii[i].imageView = T.dummy2da, T.v2d[i] = T.dummy2d, T.v2da[i] = T.dummy2da;
-    w.dstBinding = GFX_POOL_2D_ARRAY;
-    vkUpdateDescriptorSets(vk_ctx()->device, 1, &w, 0, NULL);
-    for (int i = 0; i < GFX_POOL_SAMPLERS; i++) ii[i] = (VkDescriptorImageInfo){T.dummys, VK_NULL_HANDLE, 0}, T.samp[i] = T.dummys;
-    w.dstBinding = GFX_POOL_SAMP, w.descriptorCount = GFX_POOL_SAMPLERS, w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
-    vkUpdateDescriptorSets(vk_ctx()->device, 1, &w, 0, NULL);
+    for (int k = 0; k < T.ncopies; k++) {
+        VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = T.sets[k],
+                                  .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = ii};
+        for (int i = 0; i < T.ntex; i++) ii[i] = (VkDescriptorImageInfo){VK_NULL_HANDLE, T.dummy2d, VK_IMAGE_LAYOUT_GENERAL};
+        w.dstBinding = GFX_POOL_2D, w.descriptorCount = (uint32_t)T.ntex;
+        vkUpdateDescriptorSets(vk_ctx()->device, 1, &w, 0, NULL);
+        for (int i = 0; i < T.ntex; i++) ii[i].imageView = T.dummy2da, T.v2d[i] = T.dummy2d, T.v2da[i] = T.dummy2da;
+        w.dstBinding = GFX_POOL_2D_ARRAY;
+        vkUpdateDescriptorSets(vk_ctx()->device, 1, &w, 0, NULL);
+        for (int i = 0; i < GFX_POOL_SAMPLERS; i++) ii[i] = (VkDescriptorImageInfo){T.dummys, VK_NULL_HANDLE, 0}, T.samp[i] = T.dummys;
+        w.dstBinding = GFX_POOL_SAMP, w.descriptorCount = GFX_POOL_SAMPLERS, w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+        vkUpdateDescriptorSets(vk_ctx()->device, 1, &w, 0, NULL);
+    }
     free(ii);
     T.samp_gen = vk_sampler_gen() - 1;   // the samplers are read at the first update
 }
@@ -290,6 +620,7 @@ int vk_tpool_bound_recently(uint64_t frame) {
 // frames are not seen, so the slots are resolved in long runs; the lock is still let go between updates for the game's
 // registering threads.
 int vk_arrive_holding(void);
+int codec_movie_live(void);   // ns2_codec.c (frame_rate.c answers 0 where no codec is built)
 static uint64_t hold_ns(void) {
     static uint64_t ns;
     if (!ns) {
@@ -330,11 +661,30 @@ static void pw_note(int id, VkImage im, VkImageView a, VkImageView b, int force)
                                                     T.upd_fence, plat_now_ns(), id, (uint8_t)force, 0};
 }
 
-// One slot: its image and views now, or the stand-in. 1: left for a later update (it showed the stand-in and still does).
+// One slot: its image and views now, or the stand-in. 1: left for a later update (it showed the stand-in and still does,
+// or, REKARINA_TPOOL_DEFER_OLD=1, it keeps the image it showed).
+// A slot that showed an image and whose new texture's stream job is in flight waited for that job here, under the texture
+// lock: in the Market 150 frames after arrival one update waited 24 ms for 8 jobs (the game's threads blocked behind it in
+// vk_texture_register for 9 ms; frames of 25-39 ms, 2026-11-28). Now such a slot is left for a later update like a new
+// one, when its image is still there (not dirty): it shows that image a few frames longer, as it does when the update's
+// budget runs out before its turn. The 1440p tour (field and Market, two pairs): 12 frames over 25 ms against 25 before,
+// fps the same (2026-11-28). REKARINA_TPOOL_DEFER_OLD=0: the wait, as before.
+static int defer_old_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = cfg_get("REKARINA_TPOOL_DEFER_OLD");
+        on = e && *e ? atoi(e) != 0 : 1;
+        if (!on) rt_log("vk_texpool: a slot that shows a live image waits for its texture's stream job (REKARINA_TPOOL_DEFER_OLD=0)");
+    }
+    return on;
+}
 static int resolve_slot(int id, uint32_t reg) {
-    if (reg && !T.img[id] && vk_texture_stream_defer(id)) {
+    if (reg && (!T.img[id] || (!T.dirty[id] && defer_old_on())) && vk_texture_stream_defer(id)) {
         if (ndefer < DEFER_N) defer_ids[ndefer++] = id;
         else defer_over = 1;
+        // a look of the sweep at a slot that did not change: the next update looks at it all the same (it passes over
+        // slots whose registration it already resolved, and the sweep comes back to this one seconds later)
+        if (T.reg[id] == reg && !T.dirty[id]) T.reg[id] = 0;
         return 1;
     }
     lf_count(LF_POOL_RES, 1);
@@ -371,6 +721,7 @@ static int resolve_slot(int id, uint32_t reg) {
             if (x) a = x;
             if (y) b = y;
             im = img->image;
+            if (T.fb_on) T.fb_kib[id] = (uint32_t)(vk_texture_pool_bytes(img) >> 10), T.fb_cls[id] = (uint8_t)vk_texture_pool_class(img);
         }
         T.resolved++;
     }
@@ -390,6 +741,7 @@ static int resolve_slot(int id, uint32_t reg) {
                    (unsigned long long)n_same, id);
     }
     if (force || a != T.v2d[id] || b != T.v2da[id] || im != T.img[id]) pw_note(id, im, a, b, force);   // DEBUG-WHONAMES
+    if ((force || a != T.v2d[id] || b != T.v2da[id]) && (T.v2d[id] != T.dummy2d || T.v2da[id] != T.dummy2da)) live_writes++;
     if (force || a != T.v2d[id]) T.v2d[id] = a, put(GFX_POOL_2D, (uint32_t)id, a, VK_NULL_HANDLE);
     if (force || b != T.v2da[id]) T.v2da[id] = b, put(GFX_POOL_2D_ARRAY, (uint32_t)id, b, VK_NULL_HANDLE);
     T.reg[id] = reg, T.img[id] = im, T.dirty[id] = 0;
@@ -402,9 +754,29 @@ static uint64_t knob_ms(const char *name, int def) {
     return (uint64_t)(ms > 0 ? ms : 2) * 1000000ull;
 }
 
+// Between two slots of an update: the texture lock goes to a thread that waits for it when this one has held it for
+// REKARINA_TPOOL_BREATHE microseconds (1000; 0: held from the first slot to the last, as before). At an arrival an update
+// resolves new textures for up to 50 ms, and the game's threads that register the next ones stood behind it: single
+// holds of 16 ms on a Ryzen 7 9700X, 44 to 76 ms on a player's four-core laptop, where they came to a second in a
+// three-minute benchmark. Updates themselves run one at a time (the submission's replay makes them).
+static uint64_t n_breaths;
+static void breathe(uint64_t *since) {
+    static int64_t ns = -1;
+    if (ns < 0) {
+        const char *e = cfg_get("REKARINA_TPOOL_BREATHE");
+        int us = e && *e ? atoi(e) : 1000;
+        ns = us > 0 ? us * 1000ll : 0;
+    }
+    if (!ns || plat_now_ns() - *since < (uint64_t)ns) return;
+    if (vk_texture_lock_breathe()) n_breaths++;
+    *since = plat_now_ns();
+}
+
 // The slots to resolve, within the time budget; a slot left over is next.
+static uint64_t n_updates;
 static void update(void) {
     uint64_t sec0 = sec_begin();
+    n_updates++;
     T.upd_fence = vk_exec_recording_fence();
     static int filled;
     if (!filled) fill_dummies(), filled = 1;
@@ -458,6 +830,35 @@ static void update(void) {
     uint64_t budget_old = pumping ? pump_ns : backlog >= burst_min ? burst_ns : old_ns;
     uint64_t budget = pumping ? pump_ns : backlog >= burst_min ? burst_ns : backlog >= 16 ? mid_ns : T.budget_ns;
     if (vk_arrive_holding()) budget = budget_old = hold_ns();
+    // A movie plays (ns2_codec.c codec_movie_live): the game loads the forest behind its opening movie, and the place's
+    // slots are resolved while the movie shows (nothing is held then: vk_arrive.c movie_live). The movie must keep its
+    // 60 fps, or its picture falls behind its sound, but no scene binds the pool, so the pump ran its 8 ms in the game's
+    // own submission on every frame, and the replay thread waited for the lock meanwhile: a tester's 6-core PC (GTX
+    // 1650 SUPER, 2.0.9-rc.11) held the texture lock 3-9 ms a frame through the movie's first 100 frames and the movie
+    // ran under 60 fps there. While a movie plays the updates of a frame get REKARINA_TPOOL_MOVIE_MS together (default
+    // 2, 0: the budgets above), and the slots are done over more of the movie. Together, as the pool is updated at every
+    // submission, the game's and the replay's, four to six a frame in the movie: 2 ms for each update, and the two
+    // loops' budgets each measured from their own start, held the lock 12-18 ms a frame and the same tester's movie still
+    // fell behind its sound (2.0.9-rc.13).
+    static uint64_t movie_frame, movie_spent;   // the frame whose updates movie_spent counts (gfx_counters.frames)
+    uint64_t movie_ns = 0;
+    if (!vk_arrive_holding() && codec_movie_live()) {
+        static uint64_t movie_cfg = 1;
+        if (movie_cfg == 1) {
+            const char *e = cfg_get("REKARINA_TPOOL_MOVIE_MS");
+            int ms = e && *e ? atoi(e) : 2;
+            movie_cfg = ms > 0 ? (uint64_t)ms * 1000000ull : 0;
+            rt_log("vk_texpool: while a movie plays the pool's updates of a frame take %d ms together at most "
+                   "(REKARINA_TPOOL_MOVIE_MS%s)", ms, ms > 0 ? "" : ": off");
+        }
+        if ((movie_ns = movie_cfg)) {
+            uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+            if (f != movie_frame) movie_frame = f, movie_spent = 0;
+            uint64_t left = movie_spent < movie_ns ? movie_ns - movie_spent : 0;
+            if (budget > left) budget = left;
+            if (budget_old > left) budget_old = left;
+        }
+    }
     // The budget is looked at after every slot: a new texture's slot can cost milliseconds (its creation, its storage's
     // hash, its cache file's read), and sixteen of them between two looks held the lock 30-90 ms where the budget said
     // 4 or 8 (the start's logo, the title). REKARINA_TPOOL_CHECK_EVERY=16 (a power of two; the default with
@@ -472,6 +873,12 @@ static void update(void) {
     uint32_t sweep_lo = n ? T.sweep % (uint32_t)n : 0, sweep_n = n < SWEEP ? (uint32_t)n : SWEEP;
     const uint64_t *regs = vk_texture_slot_regs();   // n > 0: a slot was registered, so the words exist
     int nw = (n + 63) / 64;
+    // Cleared before the scans, not after them: a slot registered or marked while the lock is with another thread
+    // (breathe), or by a slot's own upload, keeps its bit for the next update. One that stops early makes the next look
+    // at every slot (update_stopped).
+    T.dirty_any = 0;
+    if (full && nw) memset(T.regbits, 0, (size_t)nw * sizeof *T.regbits);
+    uint64_t held = t0;
     if (!full && regs) {   // the slots the bits name, those that showed an image first (the long budget), then the rest
         for (int pass = 0; pass < 2 && !stopped; pass++)
             for (int w = 0; w < nw && !stopped; w++) {
@@ -488,9 +895,12 @@ static void update(void) {
                             stopped = 1;
                             break;
                         }
+                        T.regbits[w] &= ~bit;   // before the lock may go: a registration then sets it again
                         resolve_slot(id, reg);
+                        breathe(&held);
+                    } else {
+                        T.regbits[w] &= ~bit;
                     }
-                    T.regbits[w] &= ~bit;
                 }
             }
     }
@@ -502,8 +912,10 @@ static void update(void) {
             break;
         }
         resolve_slot(id, reg);
+        breathe(&held);
     }
     uint64_t t1 = plat_now_ns();
+    if (movie_ns) budget = budget > t1 - t0 ? budget - (t1 - t0) : 0;   // a movie: one budget for both loops
     for (int k = 0, id = !n ? 0 : full ? (int)(T.scan % (uint32_t)n) : (int)sweep_lo, todo = full ? n : (int)sweep_n; k < todo && !stopped;
          k++, id = id + 1 == n ? 0 : id + 1) {
         uint32_t reg = (uint32_t)(regs[id] >> 16);   // the slot's registration serial; 0: never registered
@@ -515,12 +927,11 @@ static void update(void) {
             break;
         }
         resolve_slot(id, reg);
+        breathe(&held);
     }
-    if (full && !stopped) {
-        scan_gen = reg_gen, scan_n = n, T.dirty_any = 0;
-        memset(T.regbits, 0, (size_t)nw * sizeof *T.regbits);   // every slot was looked at
-    } else if (!full && !stopped) {
-        scan_gen = reg_gen, T.dirty_any = 0;   // the bits named every change
+    if (!stopped) {   // every slot was looked at, or the bits named every change
+        scan_gen = reg_gen;
+        if (full) scan_n = n;
     }
     backlog = 0;
     if (stopped)
@@ -590,8 +1001,27 @@ static void update(void) {
         }
     }
     if (sec0 && stopped) sec_peak(SEC_TP_BACKLOG, (uint64_t)backlog);   // slots still to resolve after this update
+    if (movie_ns) movie_spent += plat_now_ns() - t0;
     T.sweep = sweep_lo + sweep_n;
-    flush();
+    sync_copy();
+    static uint64_t last_log;
+    uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    if (f >= last_log + 1800) {
+        last_log = f;
+        rt_log("vk_texpool: frame %llu: %llu slots resolved, %llu descriptors written so far; %llu updates rewrote %llu "
+               "slots that showed an image while earlier submissions were on the GPU (%s; %llu waited for it; submissions "
+               "on the GPU then: mean %.2f, at most %llu); %llu updates in all, which let a waiting thread have the lock %llu "
+               "times (REKARINA_TPOOL_BREATHE)",
+               (unsigned long long)f, (unsigned long long)T.resolved, (unsigned long long)T.written,
+               (unsigned long long)race_flushes, (unsigned long long)race_slots,
+               T.ncopies > 1 ? "into a copy none of them binds" : "in place", (unsigned long long)race_waits,
+               race_flushes ? (double)race_depth_sum / (double)race_flushes : 0.0, (unsigned long long)race_depth_max,
+               (unsigned long long)n_updates, (unsigned long long)n_breaths);
+        if (T.ncopies > 1)
+            rt_log("vk_texpool: %d copies of the set: %llu switches, %llu waits for the GPU, %llu copies written whole",
+                   T.ncopies, (unsigned long long)T.copy_switches, (unsigned long long)T.copy_waits,
+                   (unsigned long long)T.copy_full);
+    }
     vk_texture_unlock();
     sec_end(SEC_TP_UPDATE, sec0);
 }
@@ -635,6 +1065,7 @@ void vk_tpool_prepare(void) {
     uint32_t ep = vk_texture_epoch();
     if (ep != T.epoch) {
         T.epoch = ep;
+        if (T.fb_on) fb_tick();
         update();
     }
 }
@@ -675,17 +1106,18 @@ void vk_tpool_bind(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout 
     extern _Thread_local int vk_par_worker;
     if (ep != T.epoch && !vk_par_worker) {
         T.epoch = ep;
+        if (T.fb_on) fb_tick();
         update();
-        static uint64_t last_log;
-        uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
-        if (f >= last_log + 1800) {
-            last_log = f;
-            rt_log("vk_texpool: frame %llu: %llu slots resolved, %llu descriptors written so far",
-                   (unsigned long long)f, (unsigned long long)T.resolved, (unsigned long long)T.written);
-        }
     }
     if (__builtin_expect(vk_live_check_on(), 0)) live_check_bind();
-    vkCmdBindDescriptorSets(cb, bp, layout, GFX_POOL_SET, 1, &T.set, 0, NULL);
+    // The copy this submission binds remembers it: no update writes that copy until the GPU is past it.
+    int k = __atomic_load_n(&T.cur, __ATOMIC_ACQUIRE);
+    uint64_t f = vk_exec_recording_fence();
+    if (!f) f = vk_sync_fence_issued() + 1;
+    uint64_t was = __atomic_load_n(&T.copy_fence[k], __ATOMIC_RELAXED);
+    while (was < f && !__atomic_compare_exchange_n(&T.copy_fence[k], &was, f, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
+    VkDescriptorSet set = T.sets[k];
+    vkCmdBindDescriptorSets(cb, bp, layout, GFX_POOL_SET, 1, &set, 0, NULL);
 }
 
 // DEBUG-WHONAMES (the device fault report): pool entries that show the image
@@ -730,7 +1162,10 @@ void vk_tpool_shutdown(void) {
         vkDestroyDescriptorPool(c->device, T.pool, NULL);
         vkDestroyDescriptorSetLayout(c->device, T.layout, NULL);
         vkDestroyDescriptorSetLayout(c->device, T.empty, NULL);
+        if (T.fb_on) vmaDestroyBuffer(c->vma, T.fb_buf, T.fb_alloc), vmaDestroyBuffer(c->vma, T.fb_rd, T.fb_rd_alloc);
     }
+    free(T.fb_last), free(T.fb_kib), free(T.fb_cls);
     free(T.reg), free(T.img), free(T.dirty), free(T.v2d), free(T.v2da), free(T.gone);
+    free(T.clog), free(T.seen[0]), free(T.seen[1]), free(T.seen[2]);
     memset(&T, 0, sizeof T);
 }

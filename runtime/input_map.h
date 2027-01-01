@@ -67,6 +67,11 @@ typedef struct InputMap {
 extern InputMap input_map;
 
 void input_map_reset(void);
+// Lays the default keys out for a keyboard: at gives the key at a US key's place on it, NULL the US keys themselves.
+// input_map_configure does it with input_key_placed (input.h) unless REKARINA_KEY_PLACES is 0.
+void input_map_place(int (*at)(int key));
+int input_key_placed(int key);        // input_win.c, input_sdl.c
+unsigned input_key_layout(void);      // changes when the keyboard's layout does (the tables are built again)
 // The script and rekarina.ini names, any case when parsed; NULL for an id without one. Actions: A B X Y LCLICK RCLICK L R ZL
 // ZR PLUS MINUS LEFT UP RIGHT DOWN, then LSTICK_LEFT LSTICK_UP LSTICK_RIGHT LSTICK_DOWN and the same for RSTICK (the
 // stick directions the keys drive), then SHAKE. Keys: a-z 0-9 space tab lshift ... (key_names in input_map.c). Pads: south east ...
@@ -116,9 +121,11 @@ int input_prompts_of_folder(const char *folder);
 
 // The controller picture of the pause screen's System page (romfs.c, prompts-pads.bin): PAD_PIC_NINTENDO is the game's
 // own (a Switch Pro Controller); the others are ours, named as the file's sets (input_pad_picture_name).
-enum { PAD_PIC_NINTENDO, PAD_PIC_XBOX, PAD_PIC_PS5, PAD_PIC_PS4, PAD_PIC_DECK, PAD_PIC_SC, PAD_PIC_SC1, PAD_PIC_COUNT };
-const char *input_pad_picture_name(int pic);   // "nintendo", "xbox", "ps5", "ps4", "deck", "sc", "sc1"; NULL otherwise
-// A Valve controller's picture by its USB ids, -1 for any other pad. SDL 3.4.18 reports all of them as
+enum { PAD_PIC_NINTENDO, PAD_PIC_XBOX, PAD_PIC_PS5, PAD_PIC_PS4, PAD_PIC_DECK, PAD_PIC_SC, PAD_PIC_SC1, PAD_PIC_ELITE,
+       PAD_PIC_COUNT };
+const char *input_pad_picture_name(int pic);   // "nintendo", "xbox", "ps5", "ps4", "deck", "sc", "sc1", "elite"; NULL otherwise
+// A Valve controller's or an Xbox Elite controller's picture by its USB ids, -1 for any other pad (an Elite is an
+// Xbox pad to SDL; its ids alone tell it). SDL 3.4.18 reports all of Valve's as
 // SDL_GAMEPAD_TYPE_STEAM, so the ids tell them apart (SDL's controller_list.h): 0x1205 the Steam Deck's own controls;
 // 0x1302 and 0x1303 the Steam Controller of 2026 (SDL's "Triton", wired and Bluetooth) and 0x1304 / 0x1305 its
 // receivers; 0x1101, 0x1102, 0x1105, 0x1106 and 0x1142 the first Steam Controller (2015: wired, Bluetooth, its
@@ -157,6 +164,15 @@ void input_mouse_stick_curved(int32_t dx, int32_t dy, double dt_s, float sens, d
 // 0..0.5): inside the circle the stick reads 0, and the rest of the travel is scaled to start at 0 at the edge, so a
 // drifting stick rests at 0 and full deflection still reaches full. The result stays inside the unit square.
 void input_pad_stick(int32_t x, int32_t y, float dead, int32_t out[2]);
+// The same with the stick's rim: rim[] holds the longest deflection seen in each of INPUT_RIM_SECTORS directions (0:
+// none yet; the caller keeps it per stick and clears it for another gamepad), updated here. A deflection that reaches
+// the rim of its direction (between the two nearest sectors' rims; a direction not yet pushed as far as INPUT_RIM_MIN
+// counts as reaching the circle) reads full, and shorter ones are scaled to it before the dead zone. A stick whose housing stops it short of the circle in one direction (a
+// tester's Steam Deck toward back-left: running that way was always slower) reaches full there too. A stick that
+// reaches the circle everywhere reads as with input_pad_stick once its directions were seen at full.
+enum { INPUT_RIM_SECTORS = 16 };
+#define INPUT_RIM_MIN 0.85
+void input_pad_stick_rim(int32_t x, int32_t y, float dead, float rim[INPUT_RIM_SECTORS], int32_t out[2]);
 // The dead zone of gamepad stick 0 (left) or 1 (right) for input_pad_stick, as a fraction of full deflection:
 // REKARINA_LSTICK_DEADZONE or REKARINA_RSTICK_DEADZONE when set, else REKARINA_STICK_DEADZONE (both sticks), percent clamped to 0..50.
 float input_pad_deadzone(int stick);

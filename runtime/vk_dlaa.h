@@ -28,6 +28,7 @@ int vk_dlaa_fg_views(VkImageView *depth, VkImageView *mv);
 extern int vk_dlaa_hudless_wanted;
 // The game picture's size at the present, which a HUD-less copy must have (gfx_present.c hudless_record sets it).
 extern uint32_t vk_dlaa_hl_want_w, vk_dlaa_hl_want_h;
+extern uint32_t vk_dlaa_hl_win_w, vk_dlaa_hl_win_h;   // the window texture's size, where the picture is only a part of it; else 0
 int vk_dlaa_fg_hudless(VkImage *img, VkImageView *view, uint32_t *w, uint32_t *h, VkFormat *fmt);
 int vk_dlaa_fg_camera(VkDlaaCamera *c);     // ... and its temporal upscaler is AMD FSR 3.1 (REKARINA_TAA = fsr3) instead of DLSS
 // vk_device.c: NGX's instance and device extensions join the lists (room for max names); vk_dlaa_init after the
@@ -37,9 +38,16 @@ void vk_dlaa_device_exts(const VkExtensionProperties *have, uint32_t nhave, cons
 void vk_dlaa_init(void);
 // 1 when dlaa is on and NGX came up with DLSS (after vk_dlaa_init): a DLSS mode's smaller scene is scaled up by DLSS.
 int vk_dlaa_available(void);
+int vk_dlaa_applies_live(void);   // the upscaler's switch and its kind apply in the running game (up_live)
 // The menu: 1 when NVIDIA DLSS can run on this device (NGX's answer at start, else an RTX card with the model file);
 // where it cannot, taa = dlss or unset runs AMD FSR.
 int vk_dlaa_dlss_offered(void);
+// DLSS 5 (vk_dlss5.inc): offered where NVIDIA's model file is beside the executable, NGX runs it and DLSS is the
+// upscaler; the menu's line for it (why it is not offered or stopped, or what it does), NULL for none; the exit.
+int vk_dlss5_offered(void);
+int vk_dlss5_missing(void);   // an RTX 40 or 50 card without NVIDIA's DLSS 5 file (the menu's greyed row)
+const char *vk_dlss5_note(void);
+void vk_dlss5_close(void);
 void vk_dlaa_warm(void);          // boot: the first DLSS feature, before the guest starts
 int vk_dlaa_sharpens(void);        // DLSS's picture is sharpened at the present on every frame (vk_fsr.c)
 // The upscalers' own sharpness, 0..100 (REKARINA_UPSCALER_SHARPNESS), sharpening their 3D before the HUD; -1 (auto):
@@ -62,9 +70,16 @@ void vk_dlaa_pjitter(VkExec *ex, int stage);   // the scene camera block's proje
 // vk_exec.c, at the start of a submission's recording: the projection jitter in the game's own scene context blocks
 // (REKARINA_DLAA_PJITTER=2), before the uniform and mirror copies are taken
 void vk_dlaa_scene_jitter(VkExec *ex, const uint64_t *handles, int n);
+int vk_dlaa_scene_jitter_live(void);   // 1 while vk_dlaa_scene_jitter may change the game's camera blocks
+uint32_t vk_dlaa_jitter_lines(void);   // the height the scene is drawn at while its camera is jittered, else 0 (any thread)
 int vk_dlaa_pathlog(void);   // DEBUG-PATHLOG
 // vk_exec_draw.c, a compute dispatch about to be recorded: 1 when it is the game's scaling dispatch and DLSS took its place
 int vk_dlaa_dispatch(VkExec *ex, const GfxShader *cs);
+void vk_dlaa_late_copy(VkExec *ex, const VkTexImage *a, const VkTexImage *b);   // while vk_dlaa_swap_all: a copy between them comes next
+// The scaler network's dispatch (gfx_shader_scaler_net) that vk_dlaa_dispatch left to the game: 1 when the plain scaling
+// took its place, where the settings ask for that or its pipeline is still being built (pending).
+int vk_dlaa_net_plain(VkExec *ex, const GfxShader *cs, int pending);
+int vk_dlaa_movie_scale(VkExec *ex, const GfxShader *cs, int gx, int gy);   // 1: the movies' upscaler's dispatch (gx x gy groups) is done
 void vk_dlaa_ubodump(VkExec *ex, const GfxShader *vs, const GfxShader *ms, const GfxShader *fs, int mesh);   // DEBUG-UBODUMP
 void vk_dlaa_viewport(VkExec *ex, VkViewport *v);
 // vk_mvsurvey.c (REKARINA_MV_SURVEY): notes the uniform blocks of each scene draw, beside vk_dlaa_draw; each present
@@ -79,6 +94,19 @@ void vk_mvprev_draw(VkExec *ex);   // vk_mvprev.c: notes the scene draw's object
 int vk_mvobj_execute(VkExec *ex, uint64_t cam, VkImageView mv, VkImageView depth, VkFormat depth_fmt, uint32_t w,
                      uint32_t h);
 int vk_dlaa_prev_camera(VkDescriptorBufferInfo *out, float jitter[2]);
+// The characters' own motion in OoT's frame (vk_actor.c): op_draw_idx hands it each indexed draw after recording it
+// (order: the draw's command, its place in the stream); mv_pass draws the skinned ones again over the camera motion
+// with last frame's bones (cur and prev: this frame's view-projection and last frame's without the jitter, row major;
+// jx, jy: the jitter in render pixels) and clears the bias mask there; evaluate ends each frame with vk_actor_end.
+// vk_dlaa_actor_scene: the draw goes into the scene DLSS takes this frame (OoT's scene context bound).
+void vk_actor_draw(VkExec *ex, int prim, int itype, int count, int base_vertex, int instances, uint64_t ibuf,
+                   uint64_t order);
+int vk_actor_record(VkCommandBuffer cb, VkImageView mv, VkImageView mask, VkImageView depth, uint32_t w, uint32_t h,
+                    const double cur[16], const double prev[16], float jx, float jy);
+void vk_actor_end(void);
+void vk_exec_draw_index_forget(void);   // vk_exec_draw.c: the index buffer the replay last bound is unknown now
+int vk_dlaa_actor_on(void);   // DLSS takes a scene this frame and it is not over yet
+int vk_dlaa_actor_scene(const VkExec *ex);
 // vk_mvcheck.c (REKARINA_MV_CHECK, test): mv_pass hands it the motion image after the camera pass and, after the object
 // pass, the motion image again and the scene light target it ran on; it measures how well the vectors fit the picture.
 void vk_mvcheck_camera(VkCommandBuffer cb, VkImage mv, uint32_t w, uint32_t h, float jx, float jy);
@@ -89,3 +117,18 @@ void vk_mvcheck_output(VkCommandBuffer cb, VkImage out, uint32_t ow, uint32_t oh
 // vk_exec_draw.c, once a draw's fragment shader is known: 1 skips the draw (the game's FXAA while REKARINA_FXAA is 0, its
 // scaling draw when DLSS wrote the scaled picture).
 int vk_dlaa_skip_draw(VkExec *ex, const GfxShader *fs);
+
+// DLSS Frame Generation through NGX itself (vk_dlaa.c vk_ngxfg_*, vk_ngxsc.c's swapchain): REKARINA_FRAMEGEN =
+// dlss where NVIDIA Streamline does not run, which is the Linux build (Streamline is Windows only), and on Windows with
+// REKARINA_DLSSG_NGX=1 (a test of this path on a Windows RTX card). NVIDIA's frame generation library goes beside the
+// game: libnvidia-ngx-dlssg.so.<version> on Linux, nvngx_dlssg.dll on Windows.
+typedef struct { VkImage img; VkImageView view; VkFormat fmt; uint32_t w, h; } VkNgxImage;
+int vk_ngxfg_wanted(void);   // this run generates frames through NGX if it can: asked at start, DLSS upscaling on
+int vk_ngxfg_max(void);      // generated frames per rendered one NGX allows here (1 = 2x, 3 = 4x), 0 when it cannot run
+void vk_ngxfg_reset(void);   // the next generation starts without history (a resize, the menu, a pause screen)
+// vk_ngxsc.c, at the end of the present's command buffer once the frame's picture, HUD included, is in `frame`
+// (GENERAL): count generated pictures between the last call's frame and this one into out[0..count-1], in the order they
+// are shown. Returns the number made (0: none).
+int vk_ngxfg_evaluate(VkCommandBuffer cb, const VkNgxImage *frame, const VkNgxImage *hudless, const VkNgxImage *out,
+                      int count);
+void vk_ngxfg_release(void);   // vk_ngxsc.c vk_ngxsc_release, the device idle: the feature and its parameters go

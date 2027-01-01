@@ -1,0 +1,18 @@
+#version 450
+// Copies into the VRAM mirrors (vk_memory.c, copy_ranges_kernel): the pieces of a prologue's CPU -> mirror copies, each
+// up to 4 KiB, by device address. One workgroup a piece, one 16-byte word an invocation. vkCmdCopyBuffer from host
+// memory ran at about 7 GB/s on an RTX 5070 on a PCIe 5.0 x16 link (3 MiB of a frame's copies in 0.44 ms of GPU time,
+// 2026-12-17): a few reads in flight at a time. Here every invocation of every workgroup has its read in flight at once.
+// A piece: x, y the source address (low, high), z, w the destination's; the count of words in the next uvec4's x.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 256) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Words { uvec4 w[]; };
+layout(std430, set = 0, binding = 0) readonly buffer Pieces { uvec4 p[]; };
+
+void main() {
+    uvec4 a = p[gl_WorkGroupID.x * 2u];
+    uint n = p[gl_WorkGroupID.x * 2u + 1u].x;
+    uint i = gl_LocalInvocationID.x;
+    if (i < n) Words(a.zw).w[i] = Words(a.xy).w[i];
+}

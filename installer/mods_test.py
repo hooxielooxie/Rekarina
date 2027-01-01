@@ -4,6 +4,7 @@
 """
 import tempfile
 import unittest
+import subprocess
 import zipfile
 from pathlib import Path
 
@@ -117,6 +118,30 @@ class AddRemove(Sandbox):
         self.assertEqual((m.name, m.files, m.patches), ('Pack v2', 1, 1))
         self.assertTrue((self.dest / 'mods' / 'Pack v2' / 'romfs' / 'a.bin').is_file())
         self.assertEqual(mods.add(self.dest, z).name, 'Pack v2 (2)')
+        self.assertFalse([p for p in (self.dest / 'mods').iterdir() if p.name.startswith('.adding')])
+
+    def test_add_a_7z(self):
+        # Windows' tar.exe writes the .7z it then reads (libarchive); a system without it is skipped
+        tar = mods._windows_tar()
+        if tar is None:
+            self.skipTest('no tar.exe')
+        src = Path(self.tmp.name) / 'pack7'
+        put(src / 'Seven' / 'romfs' / 'a.bin')
+        z = Path(self.tmp.name) / 'Seven.7z'
+        r = subprocess.run([str(tar), '--format', '7zip', '-cf', str(z), '-C', str(src), 'Seven'], capture_output=True)
+        if r.returncode != 0:
+            self.skipTest('this tar.exe writes no .7z')
+        m = mods.add(self.dest, z)
+        self.assertEqual((m.name, m.files), ('Seven', 1))
+        self.assertTrue((self.dest / 'mods' / 'Seven' / 'romfs' / 'a.bin').is_file())
+        self.assertFalse([p for p in (self.dest / 'mods').iterdir() if p.name.startswith('.adding')])
+
+    def test_an_unreadable_archive_is_named(self):
+        bad = Path(self.tmp.name) / 'broken.rar'
+        bad.write_bytes(b'not an archive at all')
+        with self.assertRaises(mods.ModError) as e:
+            mods.add(self.dest, bad)
+        self.assertEqual(e.exception.id, 'mods.archive_tool')
         self.assertFalse([p for p in (self.dest / 'mods').iterdir() if p.name.startswith('.adding')])
 
     def test_what_is_no_mod_is_refused(self):
@@ -242,7 +267,8 @@ class Page(Sandbox):
         self.mod('c', 'exefs/E0F3.pchtxt')
         self.mod('plug', 'exefs/subsdk9')
         app.refresh_home()
-        self.assertEqual(app.facts[3][1].cget('text'), '3 of 4 on · waiting for a rebuild: 1')
+        # the status line's text before layout_home clips it to the line (the label is set there, at the next layout)
+        self.assertEqual(app.fact_texts[3], 'Mods: 3 of 4 on · waiting for a rebuild: 1')
         app.open_mods()
         self.assertEqual((self.shown(), app.mod_sel), (['a', 'b', 'c', 'plug'], 'a'))
         self.assertFalse(app.mods_rebuild.shown)   # the folder was not built by the setup: no rebuild to offer
@@ -277,6 +303,37 @@ class Page(Sandbox):
         self.assertIn('x.zip', app.stage.itemcget(app.mods_line, 'text'))
         app.panel_escape(None)
         self.assertEqual(app.screen, 'home')
+
+    def test_a_mod_goes_to_the_ends_and_past_the_hidden_ones(self):
+        app = self.app
+        for i in range(9):
+            self.mod(f'mod {i}')
+        app.refresh_home()
+        app.open_mods()
+        order = lambda: ''.join(m.name[-1] for m in mods.scan(self.dest))   # noqa: E731
+        app.step_mod(4)
+        app.move_mod(-10**6)
+        self.assertEqual((order(), app.mod_sel, app.mod_at), ('401235678', 'mod 4', 0))
+        self.assertFalse(app.mods_top.enabled)
+        app.move_mod(10**6)
+        self.assertEqual((order(), app.mod_at, app.mods_bottom.enabled), ('012356784', 8, False))
+        self.assertTrue(app.mods_filter.shown)
+        app.toggle_mod()   # 4 off; no mod is off yet when the page opens, so that choice would have been passed over
+        app.step_mod(-10**6)
+        app.step_mod(2)
+        app.toggle_mod()   # 2 off
+        app.next_mod_show()
+        self.assertEqual((app.mod_show, self.shown()), ('on', ['mod 0', 'mod 1', 'mod 3', 'mod 5', 'mod 6', 'mod 7', 'mod 8']))
+        self.assertEqual(app.stage.itemcget(app.mods_count, 'text'), 'Mods: 9  \u00b7  on: 7')
+        app.next_mod_show()
+        self.assertEqual((app.mod_show, self.shown()), ('off', ['mod 2', 'mod 4']))
+        app.step_mod(-10**6)
+        app.move_mod(1)   # past the next mod shown, over the seven between them
+        self.assertEqual((order(), app.mod_sel), ('013567842', 'mod 2'))
+        app.toggle_mod()   # on again: it leaves the rows shown, and the cursor takes the one in its place
+        self.assertEqual((self.shown(), app.mod_sel), (['mod 4'], 'mod 4'))
+        app.toggle_mod()   # nothing is off any more: the page shows all
+        self.assertEqual((app.mod_show, len(app.mod_seen)), ('all', 9))
 
     def test_a_long_list_follows_the_cursor(self):
         app = self.app

@@ -14,12 +14,16 @@
 #include "vk.h"
 #include "platform/platform.h"
 #include "vk_dlaa.h"
+#include "vk_fsr3own.h"
 #include "vk_fg.h"
 #include "vk_dlssg.h"
+#include "vk_reflex.h"
 
 static uint32_t g_gfx_queues = 1;   // queues the graphics family offers (pick_device)
+static uint32_t g_awb_queues;       // queues the compute-only family offers (pick_device)
 
 static VkCtx g_vk;
+uint32_t vk_nv_sm_count;   // an NVIDIA GPU's streaming multiprocessors (VK_NV_shader_sm_builtins), 0 unknown
 static int g_ready;
 static PlatMutex g_lock = PLAT_MUTEX_INIT;
 
@@ -33,7 +37,8 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debug_cb(VkDebugUtilsMessageSeverityFlagBi
     return VK_FALSE;
 }
 
-// ---- address bindings (VK_EXT_device_address_binding_report; REKARINA_VK_ADDR_REPORT=0 turns it off)
+// ---- address bindings (VK_EXT_device_address_binding_report; REKARINA_VK_ADDR_REPORT=0 turns it off, 1 asks for it on
+// every driver; without the setting AMD's Windows driver goes without, addr_report_costly)
 // A device fault gives the GPU address of the bad access and nothing else. Pool buffers are known by their device
 // address (vk_memory.c vk_mem_fault_report); images and the runtime's other buffers are not, and the faults of Castle
 // Town Market all read "an address in no pool buffer" (2026-11-12). With this extension the driver reports every image
@@ -56,6 +61,18 @@ static int addr_report_wanted(void) {
         ab_want = !(e && *e == '0');
     }
     return ab_want;
+}
+
+// AMD's Windows driver pays for the reports with every piece of command memory it hands out. The feature turns on its
+// sub-allocation events (pal: CmdAllocator::ReportSuballocationEvent, for each chunk a command buffer takes or gives
+// back), and the handler keeps them in hash maps of 32 buckets (xgl: GpuMemoryEventHandler, m_palSubAllocationHashMap),
+// so each lookup walks a list as long as everything alive / 32 under one lock. A player's profile on an RX 7700S had
+// 76 % of the replay thread in one loop of the driver, below vkBeginCommandBuffer, vkEndCommandBuffer and
+// vkCmdResetQueryPool, reached from the two places that hand chunks out and take them back; the fps fell from 34 to 12
+// within seven minutes. What is lost without the reports: the names of the images and buffers around a fault's address.
+static int addr_report_costly(void) {
+    const char *e = cfg_get("REKARINA_VK_ADDR_REPORT");
+    return hw_pol.amd_prop && !(e && *e && *e != '0');
 }
 
 static VKAPI_ATTR VkBool32 VKAPI_CALL addr_cb(VkDebugUtilsMessageSeverityFlagBitsEXT sev, VkDebugUtilsMessageTypeFlagsEXT type,
@@ -256,6 +273,78 @@ static int layer_present(const char *name) {
     return found;
 }
 
+// The layers the Vulkan loader knows, named in the log once: implicit ones (overlays, capture and recording tools, a
+// GPU switcher) load into the game without being asked and may sit in every command it records. A tester's RX 580
+// (2.0.11, 2026-12-18) recorded a frame in 50 to 80 ms where another RX 580 on the same Vulkan driver build took 5 to
+// 10 ms, with the processor's fixed loop faster, and the log could not say what else was in the game.
+//
+// vk_layers in rekarina.ini (REKARINA_VK_LAYERS): what of them may load. Unset: as the PC has them, without Steam's
+// recorder of pipelines (below); all: as the PC has them; none: no implicit layer; anything else: the layers it names
+// stay out (comma-separated, * allowed). It goes to the loader as
+// VK_LOADER_LAYERS_DISABLE (loader 1.3.234 and later), unless the environment has that already. To rule them out when one
+// PC alone is slow: an RX 7700S that falls from 39 to 10 fps in seven minutes of standing still had GOG Galaxy's, OBS's
+// and Steam's, and fell the same with none (MillenniumEagle, 2026-12-21).
+//
+// Steam's recorder (VK_LAYER_VALVE_steam_fossilize): Steam switches it on, by an environment variable, for the programs it
+// starts with its shader cache on. It copies every shader module and pipeline the program makes, hashes them and writes
+// the ones it has not seen to a file on the disk, for Steam to build ahead of the next start. The game does that itself
+// (vk_pipeline.c, the entry step and the launcher's preparation), with thousands of pipelines a start, so the recorder
+// costs processor time, memory and writes and gives nothing back.
+static void layers_choose(void) {
+    const char *e = cfg_get("REKARINA_VK_LAYERS"), *have = getenv("VK_LOADER_LAYERS_DISABLE");
+    const char *rec = getenv("ENABLE_VK_LAYER_VALVE_steam_fossilize_1");
+    if ((!e || !*e) && rec && *rec) {
+        plat_setenv("DISABLE_VK_LAYER_VALVE_steam_fossilize_1", "1");
+        rt_log("vk: started by Steam with its recorder of pipelines on (Fossilize): it stays out of the game (vk_layers = all "
+               "lets it in)");
+    }
+    if (have && *have) {
+        rt_log("vk: layers kept out by the environment: VK_LOADER_LAYERS_DISABLE=%s", have);
+        return;
+    }
+    if (!e || !*e || !strcmp(e, "all")) return;
+    const char *v = !strcmp(e, "none") ? "~implicit~" : e;
+    plat_setenv("VK_LOADER_LAYERS_DISABLE", v);
+    rt_log("vk: layers kept out of the game: %s (vk_layers = %s)", v, e);
+}
+static void log_layers(void) {
+    uint32_t n = 0;
+    if (vkEnumerateInstanceLayerProperties(&n, NULL) != VK_SUCCESS) return;
+    VkLayerProperties *l = calloc(n ? n : 1, sizeof *l);
+    if (!l) return;
+    if (vkEnumerateInstanceLayerProperties(&n, l) != VK_SUCCESS) n = 0;
+    char line[1536];
+    size_t at = (size_t)snprintf(line, sizeof line, "vk: the Vulkan loader knows %u layer%s%s", n, n == 1 ? "" : "s",
+                                 n ? " (implicit ones load without being asked):" : "");
+    for (uint32_t i = 0; i < n && at < sizeof line - 1; i++) {
+        l[i].description[60] = 0;
+        at += (size_t)snprintf(line + at, sizeof line - at, "%s %s (%s)", i ? ";" : "", l[i].layerName, l[i].description);
+    }
+    rt_log("%s", line);
+    free(l);
+}
+
+// The libraries of other programs at work in the game's process, each named once: the list above says what is installed, not
+// what runs in here. After the device is made, and with the memory line of frame 600, when the ones that wait for a
+// window or a first picture have come (vk_mem_footprint_log).
+void vk_foreign_say(void) {
+    static char said[64][64];
+    static int n_said;
+    char m[64][64], line[1200];
+    size_t at = 0;
+    int fresh = 0;
+    line[0] = 0;
+    for (int i = 0, n = plat_foreign_modules(m, 64); i < n; i++) {
+        int old = 0;
+        for (int j = 0; j < n_said && !old; j++) old = !strcmp(said[j], m[i]);
+        if (old || n_said == 64) continue;
+        memcpy(said[n_said++], m[i], sizeof said[0]);
+        if (at < sizeof line - 1) at += (size_t)snprintf(line + at, sizeof line - at, "%s%s", fresh ? ", " : "", m[i]);
+        fresh++;
+    }
+    if (fresh) rt_log("main: libraries of other programs in the game's process: %s", line);
+}
+
 static int instance_ext_present(const char *name) {
     uint32_t n = 0;
     vkEnumerateInstanceExtensionProperties(NULL, &n, NULL);
@@ -270,8 +359,13 @@ static int instance_ext_present(const char *name) {
 // Mesa's drivers (RADV on Linux and the Steam Deck) keep a shader cache of their own beside our pipeline cache, by
 // default in ~/.cache and up to 1 GB: about 35 MB in a minute of the title screen. A Deck's /home is small and the game
 // usually sits on the SD card, so unless MESA_SHADER_CACHE_DIR names a folder, it goes to mesa-cache beside the exe.
+// Its 1 GB cap is less than the stage libraries of the prepared variants (vk_pipeline.c lb_warm_prepared): Mesa trims the
+// oldest past it, so the warm-up's work went out again while the done list still counted it, and a Steam Deck built
+// libraries in play at 44 to 48 ms each, up to 2.2 s (a tester's sessions, 2.0.10-rc.20). The cap is 8 GB unless
+// MESA_SHADER_CACHE_MAX_SIZE is set (Steam sets its own for the games it caches).
 static void mesa_cache_beside_exe(void) {
     char dir[PLAT_PATH_MAX * 2];
+    if (!plat_getenv("MESA_SHADER_CACHE_MAX_SIZE", dir, sizeof dir)) plat_setenv("MESA_SHADER_CACHE_MAX_SIZE", "8G");
     if (plat_getenv("MESA_SHADER_CACHE_DIR", dir, sizeof dir)) return;
     int len = plat_exe_path(dir, sizeof dir - 16);
     char *cut = len ? plat_last_sep(dir) : NULL;
@@ -283,18 +377,151 @@ static void mesa_cache_beside_exe(void) {
 // NVIDIA's driver keeps its compiled pipelines in one per-user folder, capped at about 1 GB and shared by every Vulkan and
 // OpenGL program. Once that is full nothing more is stored: the 42,177 shaders tools/oot_prepare_shaders.py builds never
 // reached it, and pipelines met in play compiled from nothing on every run, for seconds at a time (a 4.9 s frame after
-// picking up a rock). Each of these is left alone when the user has set it. REKARINA_NV_CACHE=0 keeps the driver's own folder.
+// picking up a rock). Each of these is left alone when the user has set it. REKARINA_NV_CACHE=0 keeps the driver's own folder;
+// REKARINA_NV_CACHE_DIR names another folder for it (rekarina.ini nv_cache_dir: a player with the game on a slow drive
+// asked to put it on a faster one, and the driver's own variable cannot be set from the ini).
 // main calls this first: the window system loads the driver before the instance exists, and the driver reads these once.
+// rekarina.ini is read by then (mem_init).
+// NVIDIA's disk cache is one .bin of compiled pipelines per program with a .toc index beside it whose entries hold
+// 32-bit offsets into the .bin. Once the .bin passes 4 GiB, what the driver appends there never gets into the index: it
+// is never found again, those pipelines compile from nothing at every start, and the .bin keeps growing. The size limit
+// set below lets the folder pass that and the driver's cleanup is off, so pipelines of earlier translations pile up in
+// the one file. Seen in a test folder (2026-12-05): a 5.3 GB .bin whose index was last written two hours before, its
+// last entry at offset 0xffff5a92; every pipeline of a changed translator built anew at each of five starts, 130 to
+// 180 s of driver time per tour, against 3 s for pipelines indexed earlier. So a .bin of ours of REKARINA_NV_CACHE_ROLL_MB
+// (3900 by default, 0 never) or more goes with its index before the driver opens it: the driver starts the file anew and
+// what the game meets compiles once and is found from then on. That start is a cold one (the game's own pipeline cache
+// barely helps without the driver's file: the entry step's builders took 209 s on the RTX 5070's PC while play went on),
+// so the file goes only near the limit, not earlier.
+// A changed translator is the cheap moment: every shader's code is new, so its pipelines compile anyway, and what the
+// file holds of the earlier translation is never asked for again. Two players' rc.3 (2026-12-16, a GTX 1650 SUPER and
+// an RTX card) reached the limit within days of releases that changed the translator; the start that removed the file
+// then built 56,453 variants in play, with frames of 6 and 16 s and a white picture. So the translator identity the
+// files were filled under is kept in the folder (translator.id), and when the translator changed and the files hold half
+// the limit or more they go at that start, before they reach the limit on some later one.
+typedef struct {
+    char path[PLAT_PATH_MAX * 2];
+    uint64_t limit;   // 0: none goes
+    uint64_t total;   // the .bin files' bytes that stay
+    int depth;   // 0 in GLCache, 1 in a GPU's folder, 2 in a driver's folder (the .bin and .toc files)
+    int all;     // every .bin and .toc goes (a changed translator)
+} NvRoll;
+
+static int nv_roll_visit(const char *name, int is_dir, void *ctx) {
+    NvRoll *r = ctx;
+    size_t len = strlen(r->path), n;
+    if (len + strlen(name) + 2 >= sizeof r->path) return 0;
+    snprintf(r->path + len, sizeof r->path - len, "/%s", name);
+    n = strlen(r->path);
+    if (is_dir && r->depth < 2) {
+        r->depth++;
+        plat_dir_each(r->path, nv_roll_visit, r);
+        r->depth--;
+    } else if (!is_dir && r->depth == 2 && r->all && n > 4 &&
+               (!strcmp(r->path + n - 4, ".bin") || !strcmp(r->path + n - 4, ".toc"))) {
+        plat_file_delete(r->path);
+    } else if (!is_dir && r->depth == 2 && n > 4 && !strcmp(r->path + n - 4, ".bin")) {
+        int64_t size = plat_file_size(r->path);
+        if (size > 0 && (!r->limit || (uint64_t)size < r->limit)) r->total += (uint64_t)size;
+        else if (size > 0 && r->limit && (uint64_t)size >= r->limit) {
+            plat_file_delete(r->path);
+            int gone = !plat_file_exists(r->path);
+            if (!gone) r->total += (uint64_t)size;
+            if (gone) memcpy(r->path + n - 4, ".toc", 4), plat_file_delete(r->path);
+            rt_log("vk: NVIDIA's disk cache file %s had grown to %.2f GiB; its index reaches only the first 4 GiB%s: %s "
+                   "(REKARINA_NV_CACHE_ROLL_MB)", name, (double)size / (1 << 30),
+                   (uint64_t)size >> 32 ? ", so what the driver added past that was never found again" : "",
+                   gone ? "removed with its index, the driver starts it anew (pipelines compile again once)"
+                        : "it could not be removed (in use?)");
+        }
+    }
+    r->path[len] = 0;
+    return 0;
+}
+
+// The bytes of the driver's .bin files left in the folder the game chose for it, -1 where the game did not choose it
+// (vk_pipeline.c wd_driver_cache: an emptied cache under a note that says every shader was handed to the driver).
+static int64_t g_nv_bytes = -1;
+int64_t vk_nv_cache_bytes(void) { return g_nv_bytes; }
+
+static void nv_cache_roll(const char *dir) {
+    const char *e = cfg_get("REKARINA_NV_CACHE_ROLL_MB");
+    long long mb = e && *e ? atoll(e) : 3900;
+    NvRoll r = {.limit = mb > 0 ? (uint64_t)mb << 20 : 0};
+    g_nv_bytes = 0;
+    // the translator identity now (gfx_shader.c xlate_identity: REKARINA_XLATE_ID, else the .id file beside the exe)
+    // and the one the files were filled under
+    char now[80] = "", was[80] = "", stamp[PLAT_PATH_MAX * 2 + 32];
+    const char *env = cfg_get("REKARINA_XLATE_ID");
+    if (env && *env) snprintf(now, sizeof now, "%s", env);
+    else {
+        char p[PLAT_PATH_MAX * 2];
+        const char *xl = cfg_get("REKARINA_XLATE");   // a translator named in the settings: its .id beside it
+        char *cut = NULL;
+        if (xl && *xl && strlen(xl) < sizeof p - 8) {
+            strcpy(p, xl);
+            char *dot = strrchr(p, '.'), *sep = plat_last_sep(p);
+            if (dot && dot > sep) *dot = 0;
+            strcat(p, ".id");
+            cut = p;
+        } else {
+            int len = plat_exe_path(p, sizeof p - 32);
+            if (len && (cut = plat_last_sep(p))) strcpy(cut + 1, RT_FILE_STEM "_xlate.id");
+        }
+        if (cut) {
+            uint64_t n = 0;
+            uint8_t *t = plat_file_read(p, &n);
+            if (t) {
+                for (uint64_t i = 0; i < n && i + 1 < sizeof now && t[i] > ' '; i++) now[i] = (char)t[i];
+                free(t);
+            }
+        }
+    }
+    snprintf(stamp, sizeof stamp, "%s/translator.id", dir);
+    {
+        uint64_t n = 0;
+        uint8_t *t = plat_file_read(stamp, &n);
+        if (t) {
+            for (uint64_t i = 0; i < n && i + 1 < sizeof was && t[i] > ' '; i++) was[i] = (char)t[i];
+            free(t);
+        }
+    }
+    if (snprintf(r.path, sizeof r.path, "%s/GLCache", dir) < (int)sizeof r.path && plat_dir_exists(r.path)) {
+        plat_dir_each(r.path, nv_roll_visit, &r);
+        if (now[0] && was[0] && strcmp(now, was) && r.limit && r.total >= r.limit / 2 && rt_knob("NV_CACHE_XLATE_ROLL", "1")) {
+            uint64_t held = r.total;
+            r.all = 1, r.total = 0;
+            snprintf(r.path, sizeof r.path, "%s/GLCache", dir);
+            plat_dir_each(r.path, nv_roll_visit, &r);
+            rt_log("vk: NVIDIA's disk cache held %.2f GiB of pipelines of an earlier translator (%.8s, now %.8s): removed, "
+                   "the driver starts it anew while the new shaders compile anyway, before it reaches its 4 GiB index "
+                   "limit on a later start (REKARINA_NV_CACHE_XLATE_ROLL)", (double)held / (1 << 30), was, now);
+        }
+        g_nv_bytes = (int64_t)r.total;
+    }
+    if (now[0] && strcmp(now, was)) plat_file_write(stamp, now, strlen(now));
+}
+
 void vk_nvidia_cache_beside_exe(void) {
     char dir[PLAT_PATH_MAX * 2], tmp[32];
-    if (plat_getenv("REKARINA_NV_CACHE", tmp, sizeof tmp) && tmp[0] == '0') return;
+    const char *off = cfg_get("REKARINA_NV_CACHE");
+    if (off && off[0] == '0') return;
     if (!plat_getenv("__GL_SHADER_DISK_CACHE_PATH", dir, sizeof dir)) {
-        int len = plat_exe_path(dir, sizeof dir - 16);
-        char *cut = len ? plat_last_sep(dir) : NULL;
-        if (!cut) return;
-        strcpy(cut + 1, "nv-cache");
+        const char *own = cfg_get("REKARINA_NV_CACHE_DIR");
+        if (own && *own && strlen(own) < sizeof dir) {
+            snprintf(dir, sizeof dir, "%s", own);
+        } else {
+            int len = plat_exe_path(dir, sizeof dir - 16);
+            char *cut = len ? plat_last_sep(dir) : NULL;
+            if (!cut) return;
+            strcpy(cut + 1, "nv-cache");
+        }
         plat_file_mkdir_p(dir);   // the driver ignores a path that does not exist
+        // (only where the game chose the folder: a child of the game inherits the variable and leaves the files alone,
+        // and so does a folder the user named for the driver)
+        nv_cache_roll(dir);
         plat_setenv("__GL_SHADER_DISK_CACHE_PATH", dir);
+        if (own && *own) rt_log("vk: NVIDIA's disk cache in %s (REKARINA_NV_CACHE_DIR)", dir);
     }
     if (!plat_getenv("__GL_SHADER_DISK_CACHE", tmp, sizeof tmp)) plat_setenv("__GL_SHADER_DISK_CACHE", "1");
     if (!plat_getenv("__GL_SHADER_DISK_CACHE_SIZE", tmp, sizeof tmp)) plat_setenv("__GL_SHADER_DISK_CACHE_SIZE", "21474836480");
@@ -315,6 +542,8 @@ static int fse_wanted(void) {
 static int create_instance(void) {
     vk_dlssg_early();   // DLSS Frame Generation: Streamline before any Vulkan call of the process (its slInit asks so)
     mesa_cache_beside_exe();
+    layers_choose();
+    log_layers();
     const char *ext[12];
     uint32_t n_ext = (uint32_t)gfx_window_vk_extensions(ext, 7);
     const char *layers[] = {"VK_LAYER_KHRONOS_validation"};
@@ -521,7 +750,7 @@ again:
     g_vk.awb_family = UINT32_MAX;
     for (uint32_t i = 0; i < nq; i++)   // a compute-only family (async compute; the async write-back runs there)
         if ((qp[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(qp[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
-            g_vk.awb_family = i;
+            g_vk.awb_family = i, g_awb_queues = qp[i].queueCount;
             break;
         }
     for (uint32_t i = 0; i < nq; i++)   // a family that does transfer only (async DMA engine)
@@ -560,13 +789,21 @@ typedef struct {
     VkPhysicalDeviceShaderAtomicFloatFeaturesEXT af;
     VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pep;   // DEBUG-PIPESTATS
     VkPhysicalDeviceCooperativeMatrixFeaturesNV cm;
+    VkPhysicalDeviceDiagnosticsConfigFeaturesNV ndf;     // REKARINA_NV_DIAG
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR cmk;   // FSR 4 (vk_ffx.cpp) and HMMA.16816 on AMD (gfx_shader_coop_matrix)
 #ifdef VK_EXT_SHADER_FLOAT8_EXTENSION_NAME
-    VkPhysicalDeviceCooperativeMatrixFeaturesKHR cmk;   // FSR 4 (vk_ffx.cpp)
     VkPhysicalDeviceShaderFloat8FeaturesEXT f8;
+#endif
+#if !defined(_WIN32) && defined(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME)
+    VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR csd;   // Linux FSR 4 (vk_ffx.cpp): its auto exposure and INT8 models
 #endif
     VkPhysicalDevicePresentTimingFeaturesEXT pt;      // DEBUG-PRESENTTIMING
     VkPhysicalDevicePresentId2FeaturesKHR pid2;
+    VkPhysicalDevicePresentIdFeaturesKHR pid1;        // NVIDIA Reflex (vk_reflex.c): the present ids its markers name
+    VkPhysicalDeviceAntiLagFeaturesAMD antilag;       // AMD Anti-Lag 2 (vk_reflex.c)
     VkPhysicalDeviceMapMemoryPlacedFeaturesEXT mmp;   // Linux: driver-backed guest memory (vk_memory.c vk_mem_driver_backed)
+    VkPhysicalDeviceMaintenance5Features m5;          // vk_pipe_binary.c (REKARINA_PIPE_BINARY)
+    VkPhysicalDevicePipelineBinaryFeaturesKHR pbin;
 #ifdef GAME_NS2
     VkPhysicalDeviceMeshShaderFeaturesEXT mesh;
     VkPhysicalDeviceFragmentShadingRateFeaturesKHR vrs;
@@ -614,9 +851,165 @@ static VKAPI_ATTR void VKAPI_CALL memo_free(VkDevice d, VkDeviceMemory m, const 
     vkFreeMemory(d, m, a);
 }
 
+// The block reserve (REKARINA_VMA_RESERVE=<blocks>, 2 by default, 0 = off, at most RSV_MAX): a few
+// of the allocator's new device-local blocks made ahead on a thread of their own, handed out at once. With video memory
+// nearly full a single vkAllocateMemory took 4-18 ms on NVIDIA whatever its size (2026-12-03, REKARINA_SECTIONS' slow-call
+// lines: half of them the allocator's new 16 MiB blocks), and it ran under the texture lock (vk_texture.c's pool update)
+// or on the replay thread right after an arrival, so the frame waited for it. Only a request shaped like the last block
+// asked is served (its memory type, size, priority and allocate flags; a dedicated allocation never), and a block is made
+// ahead only while the budget keeps RSV_ROOM free above it, so a nearly full 4 GB card does not hold blocks it needs.
+// Measured 2026-12-03 (RTX, 1440p tour field + Market, ABBA plus a third pair): no slow block call left on the frame's
+// threads (8 and 4 without it), fps 117.7 / 1 % low 68.4 / 2.5 frames over 25 ms against 116.2 / 65.2 / 5.5.
+#define RSV_MAX 4
+#define RSV_ROOM (256ull << 20)
+typedef struct { uint64_t size; uint32_t type, flags, mask; float prio; int has_prio, has_flags; } RsvKey;
+static struct {
+    PlatMutex mu;
+    PlatCond cv;
+    int want, n, key_set, stale, cand_n;
+    RsvKey key, cand;
+    VkDeviceMemory mem[RSV_MAX];
+    uint64_t taken, made, tight, slow_ns, slow_n;
+} rsv;
+static uint64_t rsv_block_bytes;   // the allocator's block size (REKARINA_VMA_BLOCK_MB)
+
+static int rsv_same(const RsvKey *x, const RsvKey *y) {
+    return x->size == y->size && x->type == y->type && x->has_prio == y->has_prio && x->prio == y->prio &&
+           x->has_flags == y->has_flags && x->flags == y->flags && x->mask == y->mask;
+}
+
+// The request's shape, or 0 for one the reserve never serves: another size, a memory type that is not device-local
+// alone, or anything in the chain besides a priority and allocate flags (a dedicated allocation, an import).
+static int rsv_shape(const VkMemoryAllocateInfo *i, RsvKey *k) {
+    memset(k, 0, sizeof *k);
+    if (!rsv_block_bytes || i->allocationSize != rsv_block_bytes || i->memoryTypeIndex >= g_vk.mem_props.memoryTypeCount)
+        return 0;
+    VkMemoryPropertyFlags f = g_vk.mem_props.memoryTypes[i->memoryTypeIndex].propertyFlags;
+    if (!(f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) || (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) return 0;
+    k->size = i->allocationSize, k->type = i->memoryTypeIndex;
+    for (const VkBaseInStructure *s = (const VkBaseInStructure *)i->pNext; s; s = s->pNext) {
+        if (s->sType == VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT) {
+            k->has_prio = 1, k->prio = ((const VkMemoryPriorityAllocateInfoEXT *)s)->priority;
+        } else if (s->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO) {
+            const VkMemoryAllocateFlagsInfo *fi = (const VkMemoryAllocateFlagsInfo *)s;
+            k->has_flags = 1, k->flags = fi->flags, k->mask = fi->deviceMask;
+        } else {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// A held block of this shape (1, *m set), else 0. The reserve takes a new shape when it was asked for twice in a row
+// with no request of the held shape between, so two pools of different priorities asking in turn do not make it let
+// its blocks go and make new ones at every request.
+static int rsv_take(const RsvKey *k, VkDeviceMemory *m) {
+    int got = 0;
+    plat_mutex_lock(&rsv.mu);
+    if (rsv.key_set && rsv_same(&rsv.key, k)) {
+        rsv.cand_n = 0;
+        if (rsv.n > 0) *m = rsv.mem[--rsv.n], got = 1, rsv.taken++;
+    } else if (!rsv.key_set) {
+        rsv.key = *k, rsv.key_set = 1;
+    } else {
+        if (rsv.cand_n && rsv_same(&rsv.cand, k)) rsv.cand_n++;
+        else rsv.cand = *k, rsv.cand_n = 1;
+        if (rsv.cand_n >= 2) rsv.key = *k, rsv.stale = 1, rsv.cand_n = 0;   // the thread lets the old shape's blocks go
+    }
+    plat_cond_signal(&rsv.cv);
+    plat_mutex_unlock(&rsv.mu);
+    return got;
+}
+
+static void rsv_main(void *arg) {
+    VkDevice d = (VkDevice)arg;
+    uint64_t vk_mem_lost_seen_ns(void);
+    uint64_t said = 0;
+    for (;;) {
+        VkDeviceMemory drop[RSV_MAX];
+        int ndrop = 0;
+        plat_mutex_lock(&rsv.mu);
+        while (!rsv.key_set || (rsv.n >= rsv.want && !rsv.stale)) plat_cond_wait(&rsv.cv, &rsv.mu);
+        if (rsv.stale) {
+            while (rsv.n > 0) drop[ndrop++] = rsv.mem[--rsv.n];
+            rsv.stale = 0;
+        }
+        RsvKey k = rsv.key;
+        plat_mutex_unlock(&rsv.mu);
+        for (int j = 0; j < ndrop; j++) vkFreeMemory(d, drop[j], NULL);
+        if (vk_mem_lost_seen_ns()) return;
+        uint64_t used, budget;
+        int exact;
+        if (!vk_mem_vram(&used, &budget, &exact) || !exact || used + k.size + RSV_ROOM > budget) {
+            __atomic_fetch_add(&rsv.tight, 1, __ATOMIC_RELAXED);
+            plat_sleep_ms(250);   // the budget is read again; a block given back to the driver makes room
+            continue;
+        }
+        VkMemoryAllocateFlagsInfo fi = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = k.flags,
+                                        .deviceMask = k.mask};
+        VkMemoryPriorityAllocateInfoEXT pi = {.sType = VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT,
+                                              .priority = k.prio};
+        VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = k.size,
+                                   .memoryTypeIndex = k.type};
+        const void **tail = &ai.pNext;
+        if (k.has_flags) *tail = &fi, tail = &fi.pNext;
+        if (k.has_prio) *tail = &pi;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        uint64_t t0 = plat_now_ns();
+        VkResult r = vkAllocateMemory(d, &ai, NULL, &mem);
+        uint64_t took = plat_now_ns() - t0;
+        if (took >= 4000000ull) rsv.slow_ns += took, rsv.slow_n++;
+        if (r != VK_SUCCESS) {
+            __atomic_fetch_add(&rsv.tight, 1, __ATOMIC_RELAXED);
+            plat_sleep_ms(250);
+            continue;
+        }
+        plat_mutex_lock(&rsv.mu);
+        if (rsv_same(&rsv.key, &k) && !rsv.stale && rsv.n < rsv.want) {   // (a shape changed meanwhile: given back)
+            rsv.mem[rsv.n++] = mem, mem = VK_NULL_HANDLE;
+            rsv.made++;
+        }
+        uint64_t made = rsv.made, taken = rsv.taken, tight = rsv.tight, sn = rsv.slow_n, sns = rsv.slow_ns;
+        plat_mutex_unlock(&rsv.mu);
+        if (mem) vkFreeMemory(d, mem, NULL);
+        if (made >= said * 2 || made == said + 64) {
+            said = made;
+            rt_log("vk: block reserve: %llu blocks made ahead, %llu handed out, %llu waits for room; %llu calls of 4 ms or "
+                   "more off the frame's threads, %.1f ms (REKARINA_VMA_RESERVE)", (unsigned long long)made,
+                   (unsigned long long)taken, (unsigned long long)tight, (unsigned long long)sn, (double)sns / 1e6);
+        }
+    }
+}
+
+static void rsv_start(VkDevice d, uint64_t block_bytes) {
+    const char *e = cfg_get("REKARINA_VMA_RESERVE");
+    int want = e && *e ? atoi(e) : 2;
+    if (want <= 0) return;
+    if (want > RSV_MAX) want = RSV_MAX;
+    if (!g_vk.has_memory_budget) {
+        rt_log("vk: no block reserve: the driver gives no memory budget (REKARINA_VMA_RESERVE)");
+        return;
+    }
+    plat_mutex_init(&rsv.mu);
+    plat_cond_init(&rsv.cv);
+    rsv.want = want;
+    if (!plat_thread_spawn(rsv_main, d, "vk-reserve", 0)) {
+        rt_log("vk: no block reserve: its thread did not start");
+        return;
+    }
+    __atomic_store_n(&rsv_block_bytes, block_bytes, __ATOMIC_RELEASE);
+    rt_log("vk: block reserve on: %d blocks of %llu MiB made ahead while %llu MiB of the budget stay free "
+           "(REKARINA_VMA_RESERVE)", want, (unsigned long long)(block_bytes >> 20), (unsigned long long)(RSV_ROOM >> 20));
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL prio_alloc(VkDevice d, const VkMemoryAllocateInfo *i, const VkAllocationCallbacks *a,
                                                  VkDeviceMemory *m) {
     static uint64_t sum[3], said;   // frame, geometry, the default (textures with it)
+    // After the device was lost nothing more goes to the driver: the game's threads go on until the run's end and kept
+    // asking for memory, the allocator's retries 2 GiB a line in the log (8,000 lines on an RX 6800, 2026-11-26), and
+    // AMD's driver then crashed inside such a call (amdvlk64.dll writing address 0) before the report's message box.
+    uint64_t vk_mem_lost_seen_ns(void);
+    if (vk_mem_lost_seen_ns()) return VK_ERROR_DEVICE_LOST;
     if (alloc_memo_on < 0) alloc_memo_on = rt_knob("ALLOC_MEMO", "1") != 0;
     uint32_t heap = i->memoryTypeIndex < VK_MAX_MEMORY_TYPES ? i->memoryTypeIndex : 0;   // (the memo's key: the memory type)
     static int test_type = -2;
@@ -645,6 +1038,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL prio_alloc(VkDevice d, const VkMemoryAlloc
     if (all >> 31 > was && __atomic_compare_exchange_n(&said, &was, all >> 31, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
         rt_log("vk: memory allocated so far by priority: frame %llu, geometry %llu, default %llu MiB",
                (unsigned long long)(v[0] >> 20), (unsigned long long)(v[1] >> 20), (unsigned long long)(v[2] >> 20));
+    RsvKey k;   // a block made ahead (REKARINA_VMA_RESERVE), the priority above already in its shape
+    if (__atomic_load_n(&rsv_block_bytes, __ATOMIC_ACQUIRE) && (int)i->memoryTypeIndex != test_type && rsv_shape(i, &k) &&
+        rsv_take(&k, m))
+        return VK_SUCCESS;
     VkResult r = (int)i->memoryTypeIndex == test_type ? VK_ERROR_OUT_OF_DEVICE_MEMORY
                  : sec_on ? timed_alloc(d, i, a, m) : vkAllocateMemory(d, i, a, m);
     static uint64_t refused_n;
@@ -663,17 +1060,43 @@ static VKAPI_ATTR VkResult VKAPI_CALL prio_alloc(VkDevice d, const VkMemoryAlloc
 }
 
 static int create_device(void) {
+    // The hardware policy (hw_policy.c) first: the extension choices below read it (vk_pbin_wanted, the KHR matrices)
+    vk_caps_driver(g_vk.phys);
     uint32_t ne = 0;
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, NULL);
     VkExtensionProperties *ep = calloc(ne ? ne : 1, sizeof *ep);
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, ep);
 #ifdef GAME_NS2
-    const char *ext[59];   // (one for VK_EXT_memory_priority) one more: VK_EXT_mesh_shader (and one for DEBUG-PIPESTATS, one for cooperative matrices)
+    const char *ext[64];   // (two for NVIDIA Reflex, vk_reflex.c) (one for VK_EXT_memory_priority) one more: VK_EXT_mesh_shader (and one for DEBUG-PIPESTATS, one for cooperative matrices, one for Linux FSR 4's compute derivatives)
 #else
-    const char *ext[58];   // (one for VK_EXT_memory_priority) two for FSR 4's extensions, two for the placed map (VK_KHR_map_memory2, VK_EXT_map_memory_placed), one for full-screen exclusive
+    const char *ext[63];   // (two for NVIDIA Reflex, vk_reflex.c) (one for VK_EXT_memory_priority) three for FSR 4's extensions (Linux: compute derivatives too), two for the placed map (VK_KHR_map_memory2, VK_EXT_map_memory_placed), one for full-screen exclusive
 #endif
     uint32_t n_ext = 0;
     for (size_t i = 0; i < sizeof k_required_ext / sizeof *k_required_ext; i++) ext[n_ext++] = k_required_ext[i];
+    // Whether the driver could hand out its compiled pipelines for us to keep (VK_KHR_pipeline_binary): AMD's Windows
+    // driver for RDNA 1 and 2 builds every entry-step pipeline again at each start (vk_create_graphics's creation
+    // feedback), and that extension would let the game keep them itself. Asked of the players' logs only.
+    if (has_ext(ep, ne, VK_KHR_PIPELINE_BINARY_EXTENSION_NAME)) {   // and what it says of its own cache
+        VkPhysicalDevicePipelineBinaryPropertiesKHR pb = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_PROPERTIES_KHR};
+        VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &pb};
+        vkGetPhysicalDeviceProperties2(g_vk.phys, &p2);
+        rt_log("vk: the driver offers VK_KHR_pipeline_binary (an internal cache %d, its control %d, prefers it %d, "
+               "precompiled %d, compressed data %d)", (int)pb.pipelineBinaryInternalCache,
+               (int)pb.pipelineBinaryInternalCacheControl,
+               (int)pb.pipelineBinaryPrefersInternalCache, (int)pb.pipelineBinaryPrecompiledInternalCache,
+               (int)pb.pipelineBinaryCompressedData);
+    } else {
+        rt_log("vk: the driver does not offer VK_KHR_pipeline_binary");
+    }
+    // The GPU's size for the mesh path's choice (vk_exec_draw.c mesh_auto_choose): its streaming multiprocessors, as
+    // VK_NV_shader_sm_builtins reports them (a property: the extension is not enabled for it).
+    if (g_vk.props.vendorID == 0x10de && has_ext(ep, ne, VK_NV_SHADER_SM_BUILTINS_EXTENSION_NAME)) {
+        VkPhysicalDeviceShaderSMBuiltinsPropertiesNV sm = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_PROPERTIES_NV};
+        VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &sm};
+        vkGetPhysicalDeviceProperties2(g_vk.phys, &p2);
+        vk_nv_sm_count = sm.shaderSMCount;
+        rt_log("vk: %u streaming multiprocessors of %u warps", sm.shaderSMCount, sm.shaderWarpsPerSM);
+    }
 
     FeatureChain *c = calloc(1, sizeof *c);
     void **tail = &c->f2.pNext;
@@ -695,6 +1118,10 @@ static int create_device(void) {
     OPTIONAL_EXT(has_provoking_vertex, VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME, pv, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT);
     OPTIONAL_EXT(has_robustness2, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME, rob2, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT);
     OPTIONAL_EXT(has_device_fault, VK_EXT_DEVICE_FAULT_EXTENSION_NAME, fault, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT);
+    if (ab_want > 0 && addr_report_costly()) {
+        rt_log("vk: address binding reports left off: this driver slows down with them (vk_addr_report = 1 asks for them)");
+        ab_want = 0;
+    }
     if (ab_want > 0 && has_ext(ep, ne, VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME)) {
         ext[n_ext++] = VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME;
         CHAIN(abr, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ADDRESS_BINDING_REPORT_FEATURES_EXT);
@@ -723,7 +1150,8 @@ static int create_device(void) {
     vk_dlaa_device_exts(ep, ne, ext, &n_ext, 40);   // NGX's; the eight slots after it stay for the eight below
     // FSR 3.1 (vk_ffx.cpp): its Vulkan back end looks vkGetBufferMemoryRequirements2KHR up by that name, which resolves
     // only with the extension enabled (the core function has no suffix); without it the back end called address 0
-    if ((vk_dlaa_fsr3() || vk_fg_wanted() || vk_dlssg_wanted()) && has_ext(ep, ne, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME))
+    // (whichever upscaler runs at start: the menu takes FSR in the running game, vk_dlaa.c up_live)
+    if (has_ext(ep, ne, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME))
         ext[n_ext++] = VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME;
     // DLSS Frame Generation (vk_dlssg.c): Streamline's plugins look functions of extensions core in Vulkan 1.3 up by
     // their suffixed names too, which resolve only with the extension itself enabled
@@ -748,6 +1176,18 @@ static int create_device(void) {
     }
 #endif
     if (has_ext(ep, ne, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) { g_vk.has_memory_budget = 1; ext[n_ext++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME; }
+    // The game's own store of compiled pipelines (vk_pipe_binary.c vk_pbin_wanted: on by default on AMD's RDNA 1 / 2 branch): the extension needs maintenance5
+    int pbin = 0;
+    if (vk_pbin_wanted() && has_ext(ep, ne, VK_KHR_PIPELINE_BINARY_EXTENSION_NAME) && has_ext(ep, ne, VK_KHR_MAINTENANCE_5_EXTENSION_NAME) &&
+        n_ext + 2 <= sizeof ext / sizeof *ext) {
+        pbin = 1;
+        ext[n_ext++] = VK_KHR_MAINTENANCE_5_EXTENSION_NAME;
+        ext[n_ext++] = VK_KHR_PIPELINE_BINARY_EXTENSION_NAME;
+        CHAIN(m5, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES);
+        CHAIN(pbin, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR);
+    } else if (vk_pbin_wanted()) {
+        rt_log("vk: pipeline binary store wanted (REKARINA_PIPE_BINARY), but the driver lacks VK_KHR_pipeline_binary or VK_KHR_maintenance5: off");
+    }
     // ---- Memory priorities (REKARINA_MEM_PRIORITY, default 1; 0: every allocation as before, at the driver's 0.5)
     // When the game holds more video memory than the card has for it, Windows moves some of its allocations to system
     // memory, and nothing told it which: a 4 GB card's long session stood at 20 fps with the GPU busy 48 ms a frame at
@@ -789,12 +1229,37 @@ static int create_device(void) {
         g_vk.has_nv_checkpoints = 1;
         ext[n_ext++] = VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME;
     }
+    // REKARINA_NV_DIAG=<sum of 2 resource tracking, 4 automatic checkpoints, 8 shader error reports> (a test, off by
+    // default: the driver works more with them): NVIDIA's driver writes more into the crash dump of a lost device
+    // (rekarina-device-fault.bin): the resource at the faulting address, the shader that made the access.
+    VkDeviceDiagnosticsConfigCreateInfoNV ndc = {.sType = VK_STRUCTURE_TYPE_DEVICE_DIAGNOSTICS_CONFIG_CREATE_INFO_NV};
+    ndc.flags = cfg_get("REKARINA_NV_DIAG") ? (VkDeviceDiagnosticsConfigFlagsNV)(atoi(cfg_get("REKARINA_NV_DIAG")) & 15) : 0;
+    if (ndc.flags && has_ext(ep, ne, VK_NV_DEVICE_DIAGNOSTICS_CONFIG_EXTENSION_NAME)) {
+        ext[n_ext++] = VK_NV_DEVICE_DIAGNOSTICS_CONFIG_EXTENSION_NAME;
+        CHAIN(ndf, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DIAGNOSTICS_CONFIG_FEATURES_NV);
+        rt_log("vk: the driver's crash dump diagnostics %#x (REKARINA_NV_DIAG)", (unsigned)ndc.flags);
+    } else {
+        ndc.flags = 0;
+    }
+    int cmk_on = 0;   // VK_KHR_cooperative_matrix enabled and c->cmk chained (HMMA.16816 below, FSR 4 after it)
 #ifdef GAME_NS2
     // Cooperative matrices (gfx_shader_coop_matrix): HMMA.16816 with an f16 accumulator, the matrix multiply of the game's
-    // upscaler network, runs on the tensor cores (translator patch 0033) when the device has 16 x 8 x 16 f16 matrices at
-    // subgroup scope and 16-bit floats in shaders. REKARINA_COOP_MATRIX=0: the shared-memory emulation as before.
-    int coop_ok = 0;
-    if (has_ext(ep, ne, VK_NV_COOPERATIVE_MATRIX_EXTENSION_NAME) && rt_knob("COOP_MATRIX", "1")) {
+    // networks (the movies' and the 3D picture's upscalers), runs on the tensor cores (translator patch 0033) when the
+    // device has VK_NV_cooperative_matrix's 16 x 8 x 16 f16 matrices at subgroup scope and 16-bit floats in shaders.
+    // REKARINA_COOP_MATRIX=khr (a test switch) runs it on VK_KHR_cooperative_matrix's 16 x 16 x 16 f16 ones instead (patch
+    // 0047), on a device that lists them: AMD's RDNA 3 and 4 have matrix units for them (WMMA), where every card without
+    // the NV extension emulates the multiply in shared memory. Not on by default yet: no RDNA 3 or 4 card has run it here.
+    // Never on AMD's Windows driver for RDNA 1 and 2 (vk_caps.amd_sc), switch or not: it lists the matrices without the
+    // units and crashed inside vkCreateComputePipelines building the movie network's largest kernels with them
+    // (docs/oot-xlate.md). REKARINA_COOP_MATRIX=0: the emulation everywhere.
+    const char *coop_mode = cfg_get("REKARINA_COOP_MATRIX");
+    int coop_off = coop_mode && !strcmp(coop_mode, "0"), coop_force_khr = coop_mode && !strcmp(coop_mode, "khr");
+    int coop_ok = 0, coop_khr = 0;
+    if (coop_force_khr && !hw_pol.coop_khr_allowed) {
+        coop_force_khr = 0;
+        rt_log("vk: REKARINA_COOP_MATRIX=khr not taken: AMD's driver for RDNA 1 and 2 crashes building these kernels");
+    }
+    if (!coop_off && !coop_force_khr && has_ext(ep, ne, VK_NV_COOPERATIVE_MATRIX_EXTENSION_NAME)) {
         PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesNV q = (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesNV)
             vkGetInstanceProcAddr(g_vk.instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesNV");
         uint32_t np = 0;
@@ -813,6 +1278,27 @@ static int create_device(void) {
             CHAIN(cm, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_NV);
         }
     }
+    if (coop_force_khr && has_ext(ep, ne, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) && n_ext < sizeof ext / sizeof *ext) {
+        PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR q = (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)
+            vkGetInstanceProcAddr(g_vk.instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+        uint32_t np = 0;
+        VkCooperativeMatrixPropertiesKHR cp[64];
+        if (q && q(g_vk.phys, &np, NULL) == VK_SUCCESS && np) {
+            if (np > 64) np = 64;
+            for (uint32_t i = 0; i < np; i++) cp[i] = (VkCooperativeMatrixPropertiesKHR){.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR};
+            if (q(g_vk.phys, &np, cp) != VK_SUCCESS) np = 0;
+        }
+        for (uint32_t i = 0; i < np && !coop_khr; i++)
+            coop_khr = cp[i].MSize == 16 && cp[i].NSize == 16 && cp[i].KSize == 16 && cp[i].AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                       cp[i].BType == VK_COMPONENT_TYPE_FLOAT16_KHR && cp[i].CType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                       cp[i].ResultType == VK_COMPONENT_TYPE_FLOAT16_KHR && !cp[i].saturatingAccumulation &&
+                       cp[i].scope == VK_SCOPE_SUBGROUP_KHR;
+        if (coop_khr) {
+            ext[n_ext++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
+            CHAIN(cmk, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR);
+            cmk_on = 1;
+        }
+    }
 #endif
     // FSR 4 (vk_ffx.cpp): AMD's upscaler library runs FSR 4's network in shaders that need device features the
     // application enables, and it offers FSR 4 by the card, not by what was enabled. FSR 4.1 brings a model per card
@@ -828,13 +1314,16 @@ static int create_device(void) {
     // runs FSR 3.1 by itself). FSR 3.1 runs where the library refuses FSR 4's context or dispatch (vk_ffx.cpp).
     // REKARINA_FSR4_EXTS=0 leaves the extensions and the gate out, and FSR 3.1 then runs in FSR 4's place
     // (vk_ffx.cpp fsr_version).
-    int fsr4_exts = 0, fsr4_f8 = 0, fsr4_cm = 0;
+    int fsr4_exts = 0, fsr4_f8 = 0, fsr4_cm = 0, csd_on = 0;
 #ifdef VK_EXT_SHADER_FLOAT8_EXTENSION_NAME
     if (hw_pol.fsr4_exts && rt_knob("FSR4_EXTS", "1") && n_ext + 2 <= sizeof ext / sizeof *ext) {
         fsr4_exts = 1;
         if (has_ext(ep, ne, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) {
-            ext[n_ext++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
-            CHAIN(cmk, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR);
+            if (!cmk_on) {   // the HMMA path above (REKARINA_COOP_MATRIX=khr) may have enabled and chained it already
+                ext[n_ext++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
+                CHAIN(cmk, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR);
+                cmk_on = 1;
+            }
             fsr4_cm = 1;
             if (has_ext(ep, ne, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME)) {
                 ext[n_ext++] = VK_EXT_SHADER_FLOAT8_EXTENSION_NAME;
@@ -842,6 +1331,26 @@ static int create_device(void) {
                 fsr4_f8 = 1;
             }
         }
+#if !defined(_WIN32) && defined(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME)
+        // The Linux build of FSR 4 (vk_ffx.cpp vk_ffx_load: fsr4up-vk) takes derivatives in compute shaders for its auto
+        // exposure, and its INT8 models for RDNA 2 and 3 need them in the network too: the application enables them,
+        // as it does the matrices above. Windows is left as it was (AMD's library there asks for nothing more).
+        if (has_ext(ep, ne, VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME) && n_ext + 1 <= sizeof ext / sizeof *ext) {
+            ext[n_ext++] = VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME;
+            CHAIN(csd, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR);
+            csd_on = 1;
+        }
+#endif
+    }
+#endif
+#if !defined(_WIN32) && defined(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME)
+    // Another maker's card on Linux: the Linux FSR 4 library offers its INT8 network to any card that can run it
+    // (fsr4up-vk; vk_ffx.cpp fsr4_device), and that network's prepass takes derivatives in compute shaders as well
+    if (!fsr4_exts && rt_knob("FSR4_EXTS", "1") && has_ext(ep, ne, VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME) &&
+        n_ext + 1 <= sizeof ext / sizeof *ext) {
+        ext[n_ext++] = VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME;
+        CHAIN(csd, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR);
+        csd_on = 1;
     }
 #endif
     // DEBUG-PIPESTATS: REKARINA_PIPESTATS=1: the driver's statistics of each pipeline (vk_pipeline.c pipestats_log)
@@ -867,12 +1376,40 @@ static int create_device(void) {
         CHAIN(pid2, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR);
         g_vk.has_present_timing = 1;
     }
+    // NVIDIA Reflex without Streamline (vk_reflex.c): VK_NV_low_latency2 and the present ids its markers name; or AMD
+    // Anti-Lag 2 (VK_AMD_anti_lag)
+    int reflex = vk_reflex_device_exts(ep, ne, ext, &n_ext, sizeof ext / sizeof *ext);
+    if (reflex == 1) CHAIN(pid1, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR);
+    else if (reflex == 2) CHAIN(antilag, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD);
+    int drm_node = has_ext(ep, ne, VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME);   // vk_gpu_clock_hold below
     free(ep);
 
     // The driver fills the chain with what it supports; the same chain then enables all of it (robustBufferAccess
     // stays on: guest shaders index constant buffers freely and out-of-range reads must stay harmless).
     vkGetPhysicalDeviceFeatures2(g_vk.phys, &c->f2);
+    {   // DEBUG-ROB2: REKARINA_ROB2=0: robustBufferAccess2 and robustImageAccess2 off (robustBufferAccess and nullDescriptor stay)
+        const char *e = cfg_get("REKARINA_ROB2");
+        if (e && e[0] == '0' && g_vk.has_robustness2) {
+            c->rob2.robustBufferAccess2 = VK_FALSE;
+            c->rob2.robustImageAccess2 = VK_FALSE;
+            rt_log("vk: DEBUG-ROB2: robustBufferAccess2 and robustImageAccess2 off");
+        }
+    }
+    if (pbin && !c->pbin.pipelineBinaries) {
+        rt_log("vk: pipeline binaries: the driver has the extension without its feature: off");
+        pbin = 0;
+    }
     if (g_vk.has_present_timing && !(c->pt.presentTiming && c->pid2.presentId2)) g_vk.has_present_timing = 0;
+    // FSR 4 on a card AMD names no model for: on Windows its Lite model (vk_ffx_models.c), on Linux the INT8 network the
+    // Linux FSR 4 library offers any card (vk_ffx.cpp fsr4_device). The three core features their shaders take, enabled
+    // with the rest of the chain; on Linux also derivatives in compute shaders (above).
+    g_vk.fsr4_lite_ready = c->f12.shaderFloat16 && c->f12.shaderInt8 && c->f13.shaderIntegerDotProduct;
+#if !defined(_WIN32) && defined(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME)
+    if (!csd_on || !c->csd.computeDerivativeGroupLinear) g_vk.fsr4_lite_ready = 0;
+#else
+    (void)csd_on;
+#endif
+    if (cmk_on) c->cmk.cooperativeMatrixRobustBufferAccess = VK_FALSE;   // matrices load from shared memory only (and FSR 4's, below)
 #ifdef VK_EXT_SHADER_FLOAT8_EXTENSION_NAME
     if (fsr4_exts) {
         // (the robust form of the matrix loads is the library's to ask for, as Longshot leaves it: off)
@@ -896,7 +1433,6 @@ static int create_device(void) {
         rt_log("vk: present timing %s (presentTiming %d, presentAtAbsoluteTime %d, presentId2 %d)",
                g_vk.has_present_timing ? "on" : "not available", (int)c->pt.presentTiming, (int)c->pt.presentAtAbsoluteTime,
                (int)c->pid2.presentId2);
-    vk_caps_driver(g_vk.phys);
     vk_caps_features(&c->f2.features);
     if (gpl_link) {
         VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT gp = {
@@ -947,12 +1483,29 @@ static int create_device(void) {
         int layout_ok = has_fbl && has_lr && c->fbl.attachmentFeedbackLoopLayout && c->lr.dynamicRenderingLocalRead;
         int want_layout = !(e && !strcmp(e, "restart"));
 #ifdef GAME_OOT
-        // OoT on a card that is not AMD's: the restart, unless REKARINA_FEEDBACK=layout asks for the layout.
-        // The layout mode gives every attachable image the feedback usage at its creation, and with that usage an
-        // RTX 5070 took 12.2 ms of GPU time for a frame of forest village at 2560x1440 against 9.0 without (75 against
-        // 90 fps, standing camera); the game has two feedback draws a frame, so the restarts cost nothing to speak of.
-        // The layout mode came for AMD cards, where the read without it showed dark blocks (vk.h VkCtx.feedback).
-        if (!hw_pol.feedback_layout && !(e && !strcmp(e, "layout"))) want_layout = 0;
+        // OoT: the restart, unless REKARINA_FEEDBACK=layout asks for the layout. The layout mode gives every attachable image
+        // the feedback usage at its creation, and with that usage an RTX 5070 took 12.2 ms of GPU time for a frame of forest
+        // village at 2560x1440 against 9.0 without (75 against 90 fps, standing camera).
+        // It came for AMD cards, where a colour target read while its pass wrote it showed dark blocks (vk.h VkCtx.feedback),
+        // and they had it until 2.0.12-rc.50. There a draw that reads what it writes samples a copy now (vk_exec_draw.c "the
+        // draws that read what they write"), and the targets keep what the layout and its usage took from them:
+        // - The depth. 70 to 340 draws of a frame, the whole lit scene, read the depth of their own pass and only test against
+        //   it, and about one frame in two has a single draw that reads it after its pass wrote it. That one made the layout
+        //   the depth's for good. RADV takes the depth's hierarchy (HTILE) from a target in that layout and expands the whole
+        //   picture at each of its layout changes, 28 to 48 times a frame on the stand-in for a Steam Deck, and tests the
+        //   draws' depth after their shaders (radv_emit_db_shader_control: LATE_Z), so everything hidden was shaded too,
+        //   prepass or not.
+        // - The colours' compression (DCC). AMD's Windows driver leaves a target made with the usage uncompressed in every
+        //   layout but the optimal ones (its open sources, barrier_policy.cpp: LayoutUncompressed in the usages GENERAL
+        //   stands for), the depth with it; RADV decompresses it at each change into the layout.
+        // - Slot-kept descriptors, fast links and one pipeline instead of two for the draws of a learned target.
+        // REKARINA_FEEDBACK_DEPTH=1: the layout for AMD cards as before, the depth targets too; REKARINA_FEEDBACK=layout: for
+        // the colour targets.
+        const int depth = rt_knob("FEEDBACK_DEPTH", "0");
+        want_layout = (e && !strcmp(e, "layout")) || (hw_pol.feedback_layout && depth && !(e && *e));
+        g_vk.feedback_depth = depth;
+#else
+        g_vk.feedback_depth = 1;
 #endif
         g_vk.feedback = e && !strcmp(e, "0") ? VK_FEEDBACK_OFF : layout_ok && want_layout ? VK_FEEDBACK_LAYOUT : VK_FEEDBACK_RESTART;
         rt_log("vk: feedback loops: %s (attachmentFeedbackLoopLayout %d, dynamicRenderingLocalRead %d)",
@@ -962,11 +1515,14 @@ static int create_device(void) {
     }
 
     // Frame generation (vk_fg.cpp) presents on a second queue of the graphics family and acquires on a third
-    static const float prio_all[3] = {1.0f, 1.0f, 1.0f};
+    static const float prio_all[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     uint32_t nq_gfx = vk_fg_queue_count() < g_gfx_queues ? vk_fg_queue_count() : g_gfx_queues;
+    // one more graphics queue for a frame's end while DLSS runs on the compute queue (vk_sync.c "The frame's end beside
+    // the next frame"); NVIDIA alone, whose driver keeps resources across its queue families without ownership transfers
+    int tail_q = hw_pol.async_compute && g_vk.awb_family != UINT32_MAX && nq_gfx < g_gfx_queues && nq_gfx < 4 && rt_knob("ASYNC_DLSS", "0");
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qi[3] = {
-        {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g_vk.gfx_family, .queueCount = nq_gfx,
+        {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g_vk.gfx_family, .queueCount = nq_gfx + (tail_q ? 1u : 0u),
          .pQueuePriorities = prio_all}};
     uint32_t nqi = 1;
     if (g_vk.xfer_family != g_vk.gfx_family) {
@@ -974,17 +1530,36 @@ static int create_device(void) {
                                           .queueFamilyIndex = g_vk.xfer_family, .queueCount = 1, .pQueuePriorities = &prio};
         nqi = 2;
     }
+    // AMD frame generation's present queue (vk_fg_present_compute): a second queue of the compute-only family, beside the
+    // async write-back's first
+    // and its async compute queue for the generation work (vk_fg_async_wanted, REKARINA_FG_ASYNC): the next one
+    int fg_compute = nq_gfx >= 2 && g_vk.awb_family != UINT32_MAX && g_awb_queues >= 2 &&
+                     vk_fg_present_compute(gfx_window_vk_presentable(g_vk.instance, g_vk.phys, g_vk.awb_family));
+    int fg_async = nq_gfx >= 2 && g_vk.awb_family != UINT32_MAX && vk_fg_async_wanted() &&
+                   g_awb_queues >= 2u + (fg_compute ? 1u : 0u);
+    // A graphics family of one queue (RADV, Mesa's driver for AMD's cards, the Steam Deck's included): AMD frame
+    // generation presents and acquires on the compute-only family's second and third queues, as AMD's own samples
+    // present from a compute queue; without them it would stay off for want of queues
+    int fg_cq = vk_fg_queue_count() >= 3 && nq_gfx < 2 && g_vk.awb_family != UINT32_MAX && g_awb_queues >= 3 &&
+                gfx_window_vk_presentable(g_vk.instance, g_vk.phys, g_vk.awb_family);
+    uint32_t ncomp = fg_cq ? 3u : 1u + (fg_compute ? 1u : 0u) + (fg_async ? 1u : 0u);
     if (g_vk.awb_family != UINT32_MAX && g_vk.awb_family != g_vk.gfx_family && g_vk.awb_family != g_vk.xfer_family)
         qi[nqi++] = (VkDeviceQueueCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-                                              .queueFamilyIndex = g_vk.awb_family, .queueCount = 1, .pQueuePriorities = &prio};
-    else g_vk.awb_family = UINT32_MAX;
+                                              .queueFamilyIndex = g_vk.awb_family, .queueCount = ncomp,
+                                              .pQueuePriorities = prio_all};
+    else g_vk.awb_family = UINT32_MAX, fg_compute = fg_async = fg_cq = 0;
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &c->f2, .queueCreateInfoCount = nqi,
                              .pQueueCreateInfos = qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
+    if (ndc.flags) ndc.pNext = di.pNext, di.pNext = &ndc;
     VkResult r = vk_dlssg_create_device(g_vk.instance, g_vk.phys, &di, &g_vk.device);
 #ifdef GAME_NS2
     int coop_features = c->cm.cooperativeMatrix && c->f12.shaderFloat16;   // read before the chain is freed
+    // (the KHR matrices' modules take the Vulkan memory model, translator patch 0047)
+    int coop_khr_features = cmk_on && c->cmk.cooperativeMatrix && c->f12.shaderFloat16 && c->f12.vulkanMemoryModel &&
+                            c->f12.vulkanMemoryModelDeviceScope;
 #endif
     int nu_feature = c->f12.shaderSampledImageArrayNonUniformIndexing;
+    int reflex_feature = reflex == 1 ? c->pid1.presentId : reflex == 2 ? c->antilag.antiLag : 0;
     free(c);
     {   // REKARINA_NONUNIFORM=0|1|all (gfx_shader.c patch_nonuniform): texture array accesses with a per-invocation index
         // (1) or every computed index (all) decorated NonUniform. Vulkan leaves such an access undefined without the
@@ -1006,14 +1581,41 @@ static int create_device(void) {
                      : " (the default here; REKARINA_NONUNIFORM=0 turns it off)");
     }
     if (r != VK_SUCCESS) { rt_log("vk: vkCreateDevice failed (%d)", (int)r); return 0; }
+    {   // the Steam Deck's GPU held at amdgpu's peak power state (vk_gpu_clock.c; Linux, REKARINA_GPU_CLOCK)
+        void vk_gpu_clock_hold(VkPhysicalDevice pd, int drm_ext);
+        vk_gpu_clock_hold(g_vk.phys, drm_node);
+    }
     vk_uc_init(g_vk.device);   // DEBUG-USECHECK: before the first image, view or semaphore
+    if (pbin) vk_pbin_init(g_vk.device);   // vk_pipe_binary.c: its functions and the store's file
     vk_dlssg_device_ready(g_vk.device);
+    vk_reflex_device(g_vk.device, reflex_feature);
     vkGetDeviceQueue(g_vk.device, g_vk.gfx_family, 0, &g_vk.gfx_queue);
+    g_vk.tail_queue = VK_NULL_HANDLE;
+    if (tail_q) vkGetDeviceQueue(g_vk.device, g_vk.gfx_family, nq_gfx, &g_vk.tail_queue);
+    vk_tail_views = g_vk.tail_queue != VK_NULL_HANDLE;   // the views made from here on are kept with their images (vk_sync.c)
     if (nq_gfx >= 2) {
         VkQueue present, acquire;
-        vkGetDeviceQueue(g_vk.device, g_vk.gfx_family, 1, &present);
+        if (fg_compute) vkGetDeviceQueue(g_vk.device, g_vk.awb_family, 1, &present);
+        else vkGetDeviceQueue(g_vk.device, g_vk.gfx_family, 1, &present);
         vkGetDeviceQueue(g_vk.device, g_vk.gfx_family, nq_gfx - 1, &acquire);
-        vk_fg_queues(present, acquire);
+        VkQueue async = VK_NULL_HANDLE;
+        if (fg_async) vkGetDeviceQueue(g_vk.device, g_vk.awb_family, ncomp - 1, &async);
+        vk_fg_queues(present, fg_compute ? g_vk.awb_family : g_vk.gfx_family, acquire, g_vk.gfx_family, async, g_vk.awb_family);
+        rt_log("fg: queues: the graphics family offers %u, the compute-only family %u; AMD frame generation presents on the "
+               "%s family's second queue%s (REKARINA_FG_PRESENT_QUEUE, REKARINA_FG_ASYNC)", g_gfx_queues, g_awb_queues,
+               fg_compute ? "compute-only" : "graphics",
+               fg_async ? ", its generation work on a compute queue of its own" : ", its generation work beside the game's");
+    }
+    if (fg_cq) {
+        VkQueue present, acquire;
+        vkGetDeviceQueue(g_vk.device, g_vk.awb_family, 1, &present);
+        vkGetDeviceQueue(g_vk.device, g_vk.awb_family, 2, &acquire);
+        vk_fg_queues(present, g_vk.awb_family, acquire, g_vk.awb_family, VK_NULL_HANDLE, g_vk.awb_family);
+        rt_log("fg: queues: the graphics family offers %u, the compute-only family %u; AMD frame generation presents and "
+               "acquires on the compute-only family's second and third queues", g_gfx_queues, g_awb_queues);
+    } else if (vk_fg_queue_count() >= 3 && nq_gfx < 2) {
+        rt_log("fg: queues: the graphics family offers %u, the compute-only family %u%s: no queues for AMD frame generation",
+               g_gfx_queues, g_awb_queues, g_vk.awb_family != UINT32_MAX && g_awb_queues >= 3 ? " (it cannot present to the window)" : "");
     }
     if (g_vk.xfer_family != g_vk.gfx_family) vkGetDeviceQueue(g_vk.device, g_vk.xfer_family, 0, &g_vk.xfer_queue);
     else { g_vk.xfer_queue = g_vk.gfx_queue; g_vk.xfer_shared = 1; }
@@ -1031,8 +1633,11 @@ static int create_device(void) {
     // vk_mem_gmem_table); shaderInt64 is required above. Read by gfx_shader_set_host, which vk_caps_init calls.
     gfx_shader_gmem = g_vk.has_buffer_device_address;
     gfx_shader_float_atomics = g_vk.has_atomic_float && rt_knob("FLOAT_ATOMICS", "1");
-    gfx_shader_coop_matrix = coop_ok && coop_features;
-    rt_log("vk: HMMA.16816 %s", gfx_shader_coop_matrix ? "on cooperative matrices (VK_NV_cooperative_matrix)" : "emulated in shared memory");
+    // 1: NV's 16 x 8 x 16, 2: KHR's 16 x 16 x 16 (vk_caps.c takes 2 back where compute does not run 32 lanes wide)
+    gfx_shader_coop_matrix = coop_ok && coop_features ? 1 : coop_khr && coop_khr_features ? 2 : 0;
+    rt_log("vk: HMMA.16816 %s", gfx_shader_coop_matrix == 1 ? "on cooperative matrices (VK_NV_cooperative_matrix)"
+                                 : gfx_shader_coop_matrix == 2 ? "on 16 x 16 x 16 cooperative matrices (VK_KHR_cooperative_matrix)"
+                                                               : "emulated in shared memory");
     {   // REKARINA_MESH_INDICES=auto|whole|split: how a mesh shader's entry point stores a primitive's indices (translator
         // patch 0041). Split (a thread per index byte) is what NVIDIA has run since the first mesh draw and stays there;
         // AMD's Windows driver for RDNA 1 and 2 loses split stores (no mesh draw showed anything), so every other
@@ -1092,6 +1697,7 @@ static int create_device(void) {
                                           (g_vk.has_memory_priority ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_PRIORITY_BIT : 0),
                                  .pDeviceMemoryCallbacks = vk_headroom_callbacks(),
                                  .pVulkanFunctions = vma_fn.vkAllocateMemory ? &vma_fn : NULL};
+    rsv_start(g_vk.device, (uint64_t)block_mb << 20);   // before the allocator's first block (REKARINA_VMA_RESERVE)
     if ((r = vmaCreateAllocator(&ai, &g_vk.vma)) != VK_SUCCESS) { rt_log("vk: vmaCreateAllocator failed (%d)", (int)r); return 0; }
     {   // DEBUG-VRAMHOG: REKARINA_VRAM_HOG_MB=<n> takes that much device memory away for the life of the process, to see
         // the port on a card with less VRAM (dedicated 256 MiB buffers, never used)
@@ -1127,6 +1733,7 @@ static void destroy_all(void) {
     if (g_vk.device) vkDeviceWaitIdle(g_vk.device);
     if (g_vk.device) vk_astc_release();
     if (g_vk.device) vk_crumbs_release();
+    if (g_vk.device && g_ready) vk_fsr3own_release();   // (vk_ctx answers only while g_ready: a failed start made none)
     if (g_vk.timeline) vkDestroySemaphore(g_vk.device, g_vk.timeline, NULL);
     vk_headroom_stop();
     if (g_vk.vma) vmaDestroyAllocator(g_vk.vma);
@@ -1147,7 +1754,7 @@ int vk_init(void) {
     plat_mutex_lock(&g_lock);
     if (!g_ready) {
         memset(&g_vk, 0, sizeof g_vk);
-        if (create_instance() && pick_device() && create_device()) g_ready = 1, vk_headroom_start(), vk_dlaa_init();
+        if (create_instance() && pick_device() && create_device()) g_ready = 1, vk_headroom_start(), vk_dlaa_init(), vk_foreign_say();
         else destroy_all();
     }
     int ok = g_ready;
@@ -1176,12 +1783,41 @@ static const char *fault_address_type(VkDeviceFaultAddressTypeEXT t) {
     }
 }
 
+// A hang seen before any loss (vk_sync.c completion_main: no submission finished for seconds while work was pending):
+// the breadcrumbs and the pass and draw marks that are on, while the GPU still holds them. The line's "GPU hang"
+// counts as a lost device for the runs after it (report.c), which mark their passes and draws (vk_crumbs.c
+// marks_after_loss): the Deck's faults ended in a kill before the game saw a loss, so no run after them had the marks.
+// A hang the GPU comes out of (vk_gpu_hang_over) does not count: an RX 7700S laptop stood 3 s without a finished
+// submission while other programs took 1.5 GiB of its card and the game's budget fell 660 MiB under what it held, then
+// played on and closed cleanly; its next three runs marked every pass and draw (2026-12-10). Four reports a run at most.
+static int hang_reports, hang_open;
+void vk_gpu_hang_report(double secs, uint64_t reached, uint64_t issued) {
+    if (__atomic_load_n(&hang_open, __ATOMIC_RELAXED) || hang_reports >= 4) return;
+    hang_reports++, __atomic_store_n(&hang_open, 1, __ATOMIC_RELAXED);
+    rt_log("vk: GPU hang: no submission finished for %.1f s while %llu waited (the last finished %llu); where the GPU "
+           "stopped:", secs, (unsigned long long)(issued - reached), (unsigned long long)reached);
+    vk_crumbs_report();
+    vk_pass_marks_report();
+}
+
+// The GPU finished a submission again after a reported hang (vk_sync.c completion_main): the words report.c looks for
+// after the last "GPU hang" line, so the runs after this one do not take it for a lost device.
+void vk_gpu_hang_over(double secs, uint64_t reached) {
+    if (!__atomic_exchange_n(&hang_open, 0, __ATOMIC_RELAXED)) return;
+    rt_log("vk: GPU went on after the hang: submission %llu finished after %.1f s without progress; a stall, not a lost device",
+           (unsigned long long)reached, secs);
+}
+
 // The query runs once per process. Threads that hit the loss at the same time wait on the lock until it is logged, so
 // none of them reaches its rt_fatal and ends the process before the report is written.
+static volatile int32_t device_gone;
+int vk_device_was_lost(void) { return __atomic_load_n(&device_gone, __ATOMIC_RELAXED); }
+
 void vk_device_fault_report(VkResult r) {
     static PlatMutex lock = PLAT_MUTEX_INIT;
     static int done;
     if (r != VK_ERROR_DEVICE_LOST) return;
+    __atomic_store_n(&device_gone, 1, __ATOMIC_RELAXED);
     plat_mutex_lock(&lock);
     if (done) { plat_mutex_unlock(&lock); return; }
     done = 1;
@@ -1200,6 +1836,14 @@ void vk_device_fault_report(VkResult r) {
     }
     VkDeviceFaultCountsEXT n = {.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
     VkResult q = get(c->device, &n, NULL);
+    // The driver may still be gathering the report when the loss is first seen (a counter or a fence read, before a call of
+    // ours returns it): NVIDIA's answered with an unknown error (-13) in 8 of 10 losses of 2026-12-20 to -22. Asked again
+    // for three seconds.
+    for (int i = 0; i < 30 && q != VK_SUCCESS && q != VK_INCOMPLETE; i++) {
+        plat_sleep_ms(100);
+        q = get(c->device, &n, NULL);
+        if (q == VK_SUCCESS || q == VK_INCOMPLETE) rt_log("vk: the device fault report was ready after %d ms", (i + 1) * 100);
+    }
     VkDeviceFaultAddressInfoEXT *ai = calloc(n.addressInfoCount + 1, sizeof *ai);
     VkDeviceFaultVendorInfoEXT *vi = calloc(n.vendorInfoCount + 1, sizeof *vi);
     VkDeviceFaultInfoEXT info = {.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT, .pAddressInfos = ai, .pVendorInfos = vi};
@@ -1245,8 +1889,13 @@ void vk_device_fault_report(VkResult r) {
             if (ai[i].addressType != VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_UNKNOWN_EXT &&
                 ai[i].addressType != VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_INVALID_EXT &&
                 ai[i].addressType != VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_FAULT_EXT)
+            {
                 vk_mem_fault_report(ai[i].reportedAddress, ai[i].addressPrecision), addr_fault_report(ai[i].reportedAddress, ai[i].addressPrecision);
-            else
+#ifdef GAME_NS2
+                void vk_exec_gmem_fault(uint64_t addr, uint64_t precision);   // vk_exec_draw.c (DEBUG-GMEMFAULT)
+                vk_exec_gmem_fault(ai[i].reportedAddress, ai[i].addressPrecision);
+#endif
+            } else
                 addr_ip_report(ai[i].reportedAddress);   // DEBUG-FAULTIP
         for (uint32_t i = 0; i < n.vendorInfoCount; i++)
             rt_log("vk: device fault vendor info %u: \"%s\" code %#llx data %#llx", i, vi[i].description,
@@ -1331,24 +1980,219 @@ static void pipe_retry_log(const char *what, VkResult first, VkResult second) {
                second == VK_SUCCESS ? "made without it" : "not made without it either");
 }
 
+// The build gate. Three starts of an RTX 3080 (NVIDIA 621.40, 3840x2160, Windows HDR on) with Fullscreen and a picture
+// height other than the window's stopped inside the driver (nvoglv64.dll+0xf6389 reading 0x10, once +0x9ceca) on a
+// thread four frames under its start, as a pipeline builder's call is, right after the entry step queued the mesh
+// pipelines' stage libraries; each of those starts had not logged its window yet, and the good starts made the window
+// and its swap chain before that point (2026-11-26). The progress picture opens the window on the main thread while the
+// step's builders run (boot.c prep_wait), so the surface and swap chain were made at the same time as pipelines. They are
+// no longer: making them waits for the builds under way and holds new ones back meanwhile (REKARINA_BUILD_GATE=0: off).
+static PlatMutex build_gate = PLAT_MUTEX_INIT;
+static _Thread_local int gate_held;   // this thread holds the gate closed (nested): its own builds pass
+static int gate_on(void) {
+    static int on = -1;
+    if (on < 0) on = rt_knob("BUILD_GATE", "1") != 0;
+    return on;
+}
+void vk_build_gate_close(const char *what) {
+    if (!gate_on() || gate_held++) return;
+    uint64_t t0 = plat_now_ns();
+    plat_mutex_lock(&build_gate);
+    uint64_t ms = (plat_now_ns() - t0) / 1000000;
+    if (ms >= 50) rt_log("vk: %s waited %llu ms for the pipeline builds under way", what, (unsigned long long)ms);
+}
+void vk_build_gate_open(void) {
+    if (!gate_on() || !gate_held || --gate_held) return;
+    plat_mutex_unlock(&build_gate);
+}
+static void gate_in(void) { if (!gate_held && gate_on()) plat_mutex_lock_shared(&build_gate); }
+static void gate_out(void) { if (!gate_held && gate_on()) plat_mutex_unlock_shared(&build_gate); }
+
+// DEBUG-PIPEMEM: REKARINA_PIPE_MEM_TRACE=<MiB>: the pipeline builds run one at a time, each followed by a look at the
+// device-local heaps' usage (VK_EXT_memory_budget). The rise is summed by kind (graphics, library, compute) and apart
+// from what grew between builds (images, buffers, the allocator's blocks); a build that raised it by at least <MiB> is
+// logged. On NVIDIA the driver's part of video memory grew to 1.7 GB on a 4 GB card over a long round, and destroying
+// pipelines gave nothing back (PIPE_EVICT, 2026-12-04): this says whether the growth follows the builds one by one
+// (their code) or comes in steps (a pool sized for the largest pipeline so far, such as the local memory for spills).
+// Taken after the build gate (gate_in), released before gate_out, so it never waits on the gate while held.
+static int pm_mib = -1;
+static PlatMutex pm_lock = PLAT_MUTEX_INIT;
+static uint64_t pm_rise[3], pm_count[3], pm_jumps[3], pm_between, pm_last, pm_next_report = 500;
+static uint64_t pm_used(void) {
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT b = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = &b};
+    vkGetPhysicalDeviceMemoryProperties2(g_vk.phys, &p2);
+    uint64_t u = 0;
+    for (uint32_t h = 0; h < p2.memoryProperties.memoryHeapCount && h < VK_MAX_MEMORY_HEAPS; h++)
+        if (p2.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) u += b.heapUsage[h];
+    return u;
+}
+static int pm_begin(uint64_t *before) {
+    if (pm_mib < 0) {
+        const char *e = cfg_get("REKARINA_PIPE_MEM_TRACE");
+        int v = e && *e ? atoi(e) : 0;
+        if (v > 0 && !g_vk.has_memory_budget) v = 0;
+        if (v > 0) rt_log("PIPEMEM: pipeline builds one at a time, a rise of %d MiB or more logged (REKARINA_PIPE_MEM_TRACE)", v);
+        pm_mib = v;
+    }
+    if (!pm_mib) return 0;
+    plat_mutex_lock(&pm_lock);
+    uint64_t u = pm_used();
+    if (pm_last && u > pm_last) pm_between += u - pm_last;
+    *before = u;
+    return 1;
+}
+static void pm_end(uint64_t before, int kind, VkResult r) {
+    static const char *names[3] = {"graphics", "library", "compute"};
+    uint64_t u = pm_used();
+    pm_count[kind]++;
+    if (u > before) {
+        uint64_t d = u - before;
+        pm_rise[kind] += d;
+        if (d >= (uint64_t)pm_mib << 20) {
+            pm_jumps[kind]++;
+            rt_log("PIPEMEM a %s build (#%llu of its kind, result %d) raised the device-local usage by %.1f MiB to %.0f MiB",
+                   names[kind], (unsigned long long)pm_count[kind], (int)r, d / 1048576.0, u / 1048576.0);
+        }
+    }
+    pm_last = u;
+    uint64_t n = pm_count[0] + pm_count[1] + pm_count[2];
+    if (n >= pm_next_report) {
+        pm_next_report = n + 500;
+        rt_log("PIPEMEM after %llu builds: graphics %llu +%.0f MiB (%llu jumps), libraries %llu +%.0f MiB (%llu), compute %llu "
+               "+%.0f MiB (%llu); between builds +%.0f MiB; device-local in use %.0f MiB", (unsigned long long)n,
+               (unsigned long long)pm_count[0], pm_rise[0] / 1048576.0, (unsigned long long)pm_jumps[0],
+               (unsigned long long)pm_count[1], pm_rise[1] / 1048576.0, (unsigned long long)pm_jumps[1],
+               (unsigned long long)pm_count[2], pm_rise[2] / 1048576.0, (unsigned long long)pm_jumps[2],
+               pm_between / 1048576.0, u / 1048576.0);
+    }
+    plat_mutex_unlock(&pm_lock);
+}
+
+// What the driver says of each build through an application pipeline cache (VkPipelineCreationFeedback, core in Vulkan
+// 1.3, which the device needs): whether it found the pipeline in that cache, and how long the build took by its clock.
+// On AMD's Windows driver for RDNA 1 and 2 every start built the entry step's pipelines again (an RX 6800: 6,491 in 390 s
+// at each of three starts, 2026-11-26; this PC's integrated Radeon: about 115 s at each of six starts) while the cache
+// file stayed the size it was loaded at; these counts say whether that driver finds anything in it. vk_pipe_feedback
+// reads them (vk_pipeline.c: the entry step and the exit). REKARINA_PIPE_FEEDBACK=0: nothing asked.
+static volatile int64_t fb_asked, fb_valid, fb_hits, fb_ns, fb_cs_asked, fb_cs_hits;   // fb_cs_*: compute pipelines
+static int fb_on(void) {
+    static int on = -1;
+    if (on < 0) on = rt_knob("PIPE_FEEDBACK", "1") != 0;
+    return on;
+}
+static void fb_note(VkResult r, const VkPipelineCreationFeedback *f, int compute) {
+    if (r != VK_SUCCESS) return;
+    plat_inc64(&fb_asked);
+    if (compute) plat_inc64(&fb_cs_asked);
+    if (!(f->flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT)) return;
+    plat_inc64(&fb_valid);
+    if (f->flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) {
+        plat_inc64(&fb_hits);
+        if (compute) plat_inc64(&fb_cs_hits);
+    }
+    plat_add64(&fb_ns, (int64_t)f->duration);
+}
+void vk_pipe_feedback(uint64_t *asked, uint64_t *valid, uint64_t *hits, uint64_t *ns) {
+    *asked = (uint64_t)fb_asked, *valid = (uint64_t)fb_valid, *hits = (uint64_t)fb_hits, *ns = (uint64_t)fb_ns;
+}
+void vk_pipe_feedback_compute(uint64_t *asked, uint64_t *hits) { *asked = (uint64_t)fb_cs_asked, *hits = (uint64_t)fb_cs_hits; }
+
+static int chained(const void *next, VkStructureType t) {   // a structure of type t in a pNext chain
+    for (const VkBaseInStructure *b = next; b; b = b->pNext)
+        if (b->sType == t) return 1;
+    return 0;
+}
+
+// Pipelines made so far (libraries, whole graphics pipelines, compute), for the minute's footprint line: on NVIDIA every
+// one adds code the driver keeps in video memory, so a player's log can set the driver's part against them.
+static volatile int64_t made_n[3];
+static void made_note(VkResult r, int kind) {
+    if (r == VK_SUCCESS) plat_inc64(&made_n[kind]);
+}
+void vk_pipe_made_counts(int64_t out[3]) {
+    for (int i = 0; i < 3; i++) out[i] = made_n[i];
+}
+
+static VkResult create_graphics(VkDevice d, VkPipelineCache cache, const VkGraphicsPipelineCreateInfo *ci, VkPipeline *p);
 VkResult vk_create_graphics(VkDevice d, VkPipelineCache cache, const VkGraphicsPipelineCreateInfo *ci, VkPipeline *p) {
+    if (!vk_drvguard_in(ci->pStages, ci->pStages ? ci->stageCount : 0)) return VK_ERROR_UNKNOWN;
+    VkResult r = create_graphics(d, cache, ci, p);
+    vk_drvguard_out();
+    made_note(r, (ci->flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) ? 0 : 1);
+    return r;
+}
+static VkResult create_compute(VkDevice d, VkPipelineCache cache, const VkComputePipelineCreateInfo *ci, VkPipeline *p);
+VkResult vk_create_compute(VkDevice d, VkPipelineCache cache, const VkComputePipelineCreateInfo *ci, VkPipeline *p) {
+    if (!vk_drvguard_in(&ci->stage, 1)) return VK_ERROR_UNKNOWN;
+    VkResult r = create_compute(d, cache, ci, p);
+    vk_drvguard_out();
+    made_note(r, 2);
+    return r;
+}
+
+static VkResult create_graphics(VkDevice d, VkPipelineCache cache, const VkGraphicsPipelineCreateInfo *ci, VkPipeline *p) {
+    gate_in();
+    VkPipelineCreationFeedback fbk = {0};
+    VkPipelineCreationFeedbackCreateInfo fbi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
+                                                .pPipelineCreationFeedback = &fbk};
+    VkGraphicsPipelineCreateInfo asked;
+    int fb = cache && fb_on();
+    uint64_t pmb = 0;
+    const int pmk = (ci->flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) ? 1 : 0, pmo = pm_begin(&pmb);
+    if (cache && vk_pbin_on() && !(ci->flags & (VK_PIPELINE_CREATE_LIBRARY_BIT_KHR | VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR)) && !chained(ci->pNext,
+            VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR) && vk_pbin_create(d, cache, ci, 0, p) == VK_SUCCESS) {
+        if (pmo) pm_end(pmb, pmk, VK_SUCCESS);
+        gate_out();   // from the game's own store, or built and kept there (vk_pipe_binary.c)
+        return VK_SUCCESS;
+    }
+    if (fb) asked = *ci, fbi.pNext = ci->pNext, asked.pNext = &fbi, ci = &asked;
     VkResult r = pipe_refused_for_test() ? VK_ERROR_UNKNOWN : vkCreateGraphicsPipelines(d, cache, 1, ci, NULL, p);
-    if (!pipe_retry_wanted(r, ci->flags)) return r;
+    if (fb) fb_note(r, &fbk, 0);
+    if (!pipe_retry_wanted(r, ci->flags)) {
+        if (pmo) pm_end(pmb, pmk, r);
+        gate_out();
+        return r;
+    }
     VkGraphicsPipelineCreateInfo again = *ci;
     again.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
     *p = VK_NULL_HANDLE;
     VkResult r2 = vkCreateGraphicsPipelines(d, cache, 1, &again, NULL, p);
+    if (pmo) pm_end(pmb, pmk, r2);
+    gate_out();
     pipe_retry_log((ci->flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) ? "library" : "graphics", r, r2);
     return r2;
 }
 
-VkResult vk_create_compute(VkDevice d, VkPipelineCache cache, const VkComputePipelineCreateInfo *ci, VkPipeline *p) {
+static VkResult create_compute(VkDevice d, VkPipelineCache cache, const VkComputePipelineCreateInfo *ci, VkPipeline *p) {
+    gate_in();
+    VkPipelineCreationFeedback fbk = {0};
+    VkPipelineCreationFeedbackCreateInfo fbi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
+                                                .pPipelineCreationFeedback = &fbk};
+    VkComputePipelineCreateInfo asked;
+    int fb = cache && fb_on();
+    uint64_t pmb = 0;
+    const int pmo = pm_begin(&pmb);
+    if (cache && vk_pbin_on() && !(ci->flags & VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR) &&   // statistics come with a build
+        vk_pbin_create(d, cache, ci, 1, p) == VK_SUCCESS) {
+        if (pmo) pm_end(pmb, 2, VK_SUCCESS);
+        gate_out();
+        return VK_SUCCESS;
+    }
+    if (fb) asked = *ci, fbi.pNext = ci->pNext, asked.pNext = &fbi, ci = &asked;
     VkResult r = pipe_refused_for_test() ? VK_ERROR_UNKNOWN : vkCreateComputePipelines(d, cache, 1, ci, NULL, p);
-    if (!pipe_retry_wanted(r, ci->flags)) return r;
+    if (fb) fb_note(r, &fbk, 1);
+    if (!pipe_retry_wanted(r, ci->flags)) {
+        if (pmo) pm_end(pmb, 2, r);
+        gate_out();
+        return r;
+    }
     VkComputePipelineCreateInfo again = *ci;
     again.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
     *p = VK_NULL_HANDLE;
     VkResult r2 = vkCreateComputePipelines(d, cache, 1, &again, NULL, p);
+    if (pmo) pm_end(pmb, 2, r2);
+    gate_out();
     pipe_retry_log("compute", r, r2);
     return r2;
 }

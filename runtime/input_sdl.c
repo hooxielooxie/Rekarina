@@ -23,7 +23,11 @@ static volatile uint8_t key_held[KEY_COUNT];
 static volatile int32_t esc_held, f8_held, focused;
 static volatile int32_t mouse_dx, mouse_dy;   // relative motion since the last ikb_mouse_take, whole counts
 static float rem_x, rem_y;                    // window thread: the fractions SDL reported beyond them
+static volatile int32_t mouse_wheel;          // the wheel's turn not yet taken (ikb_wheel_take), 120 a notch
+static volatile int32_t ptr_pos;              // the shown cursor in the window: x << 16 | y, each 0..32767 (ikb_pointer)
+static volatile int32_t ptr_in, ptr_warp;     // it is over the window; the game asked to move it (ikb_pointer_set)
 static volatile int32_t captured;             // relative mouse mode is on
+static int32_t confined;                      // window thread: the shown cursor is kept inside the window (cursor_apply)
 enum { CUR_REL = 1, CUR_ESC = 2 };            // as input_win.c: released by Esc or a click elsewhere; by Esc
 static volatile int32_t cur_rel, cur_suspend, cur_pending;
 static uint32_t wake_event;                   // SDL_RegisterEvents: wakes the window thread for a cursor change
@@ -109,6 +113,9 @@ static int mouse_key(uint8_t button) {
     return 0;
 }
 
+int input_key_placed(int key) { return key; }   // SDL's scancodes are places already
+unsigned input_key_layout(void) { return 0; }
+
 uint32_t input_key_char(int key) {
     if (key < KEY_MINUS || key > KEY_GRAVE) return 0;
     SDL_Keycode k = SDL_GetKeyFromScancode(key_sc(key), SDL_KMOD_NONE, false);
@@ -118,20 +125,55 @@ uint32_t input_key_char(int key) {
 int input_flight_key(void) { return focused && f8_held; }
 
 // ---- the cursor (window thread)
+// REKARINA_CURSOR_CONFINE (default 1, live), read again when cfg_version changes: cursor_apply runs after every event.
+static int confine_on(void) {
+    static unsigned seen = ~0u;
+    static int on;
+    unsigned v = cfg_version();
+    if (v != seen) on = cfg_bool("REKARINA_CURSOR_CONFINE"), seen = v;
+    return on;
+}
+
+// Relative mouse mode (the cursor hidden, the camera takes the motion) while the window has the focus and the mouse
+// camera may have it. A cursor shown in full screen (the menus, Esc) is kept inside the window by a mouse grab: on a
+// second monitor beside it a click would take the focus away. oké's report on X11, 2.0.11-rc.20: from the first screen
+// on, a move or a click took the cursor out of the full-screen window, and his log shows the focus lost and gained
+// again and again.
 static void cursor_apply(void) {
     __atomic_store_n(&cur_pending, 0, __ATOMIC_RELAXED);
     if (!win) return;
-    int want = focused && !(cur_rel & CUR_REL) && !cur_suspend && input_cursor_allowed() &&
-               !(SDL_GetWindowFlags(win) & SDL_WINDOW_MINIMIZED);
-    if (want == captured) return;
-    if (!SDL_SetWindowRelativeMouseMode(win, want)) {
-        rt_log("input: relative mouse mode %s failed (%s)", want ? "on" : "off", SDL_GetError());
-        return;
+    SDL_WindowFlags fl = SDL_GetWindowFlags(win);
+    int may = focused && !cur_suspend && !(fl & SDL_WINDOW_MINIMIZED);
+    int want = may && !(cur_rel & CUR_REL) && input_cursor_allowed();
+    if (want != captured) {
+        if (SDL_SetWindowRelativeMouseMode(win, want)) {
+            plat_xchg32(&mouse_dx, 0);
+            plat_xchg32(&mouse_dy, 0);
+            rem_x = rem_y = 0;
+            plat_xchg32(&captured, want);
+        } else rt_log("input: relative mouse mode %s failed (%s)", want ? "on" : "off", SDL_GetError());
     }
-    plat_xchg32(&mouse_dx, 0);
-    plat_xchg32(&mouse_dy, 0);
-    rem_x = rem_y = 0;
-    plat_xchg32(&captured, want);
+    if (!captured && plat_xchg32(&ptr_warp, 0) && focused) {   // (a captured cursor has no place to move to: dropped)
+        int w = 0, h = 0;
+        int32_t p = ptr_pos;
+        if (SDL_GetWindowSize(win, &w, &h)) SDL_WarpMouseInWindow(win, (float)(p >> 16) * w / 32767, (float)(p & 0xffff) * h / 32767);
+    }
+    int confine = may && !captured && (fl & SDL_WINDOW_FULLSCREEN) && confine_on();
+    if (confine != confined) {
+        if (SDL_SetWindowMouseGrab(win, confine)) {
+            static int said;   // the first changes, for a check from the log
+            if (said < 6) {
+                said++;
+                if (confine) rt_log("input: the shown cursor is kept inside the full-screen window (cursor_confine)");
+                else rt_log("input: the shown cursor is no longer kept inside the window (%s)", captured ? "captured" : "let go");
+            }
+            confined = confine;
+        } else {
+            static int said;
+            if (said++ < 4) rt_log("input: keeping the cursor in the window %s failed (%s)", confine ? "on" : "off", SDL_GetError());
+            confined = confine;   // not asked again at every event
+        }
+    }
 }
 
 // Any thread: the window thread applies the change at its next event.
@@ -180,6 +222,15 @@ void input_sdl_idle(void) {
     idle_check();
 }
 
+// Window thread: the shown cursor is at (x, y) in the window's own units.
+static void pointer_at(float x, float y) {
+    int w = 0, h = 0;
+    if (!win || !SDL_GetWindowSize(win, &w, &h) || w < 1 || h < 1) return;
+    int in = x >= 0 && y >= 0 && x < w && y < h;
+    if (in) plat_xchg32(&ptr_pos, (int32_t)(x * 32767 / w) << 16 | (int32_t)(y * 32767 / h));
+    plat_xchg32(&ptr_in, in);
+}
+
 void input_sdl_event(const SDL_Event *e) {
     switch (e->type) {
     case SDL_EVENT_KEY_DOWN:
@@ -213,7 +264,16 @@ void input_sdl_event(const SDL_Event *e) {
             rem_x -= (float)dx, rem_y -= (float)dy;
             if (dx) plat_add32(&mouse_dx, dx);
             if (dy) plat_add32(&mouse_dy, dy);
-        }
+        } else pointer_at(e->motion.x, e->motion.y);
+        break;
+    case SDL_EVENT_MOUSE_WHEEL:
+        plat_add32(&mouse_wheel, (int32_t)(e->wheel.y * 120.0f));   // a smooth wheel turns by parts of a notch
+        break;
+    case SDL_EVENT_WINDOW_MOUSE_ENTER:
+        plat_xchg32(&ptr_in, 1);
+        break;
+    case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+        plat_xchg32(&ptr_in, 0);
         break;
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
         plat_xchg32(&focused, 1);
@@ -235,9 +295,35 @@ int ikb_foreground(void) { return focused != 0; }
 int ikb_down(int key) { return key > 0 && key < KEY_COUNT && key_held[key]; }
 int ikb_escape(void) { return esc_held != 0; }
 int ikb_captured(void) { return captured != 0; }
-int ikb_pointer(float *nx, float *ny) { (void)nx, (void)ny; return 0; }   // (menu_cursor.c: Windows only for now)
-void ikb_pointer_set(float nx, float ny) { (void)nx, (void)ny; }
-uint32_t ikb_mouse_travel(void) { return 0; }   // (the last-device switch: keys and buttons only for now)
+
+int ikb_pointer(float *nx, float *ny) {
+    if (!focused || captured || !ptr_in) return 0;
+    int32_t p = ptr_pos;
+    *nx = (float)(p >> 16) / 32767, *ny = (float)(p & 0xffff) / 32767;
+    return 1;
+}
+
+// Any thread. The place counts at once; the window thread moves the cursor itself (cursor_apply), after it let go of a
+// capture. Where the system refuses (some Wayland desktops), the next motion of the mouse says where it really is.
+void ikb_pointer_set(float nx, float ny) {
+    if (!focused || !(nx >= 0 && nx <= 1 && ny >= 0 && ny <= 1)) return;
+    plat_xchg32(&ptr_pos, (int32_t)(nx * 32767) << 16 | (int32_t)(ny * 32767));
+    plat_xchg32(&ptr_in, 1);
+    plat_xchg32(&ptr_warp, 1);
+    ikb_cursor_update();
+}
+
+// Not counted here: motion alone does not make the mouse the device used last, a click or a key does. On a Steam Deck
+// the gyro and the trackpads reach the game as a mouse in many players' layouts, and a hand's tremor would take the menus
+// from the pad.
+uint32_t ikb_mouse_travel(void) { return 0; }
+
+// The wheel's whole notches since the last call (up positive); what is left of a notch stays for the next.
+int ikb_wheel_take(void) {
+    int32_t n = mouse_wheel / 120;
+    if (n) plat_add32(&mouse_wheel, -n * 120);
+    return n;
+}
 
 void ikb_mouse_take(int32_t *dx, int32_t *dy) {
     *dx = plat_xchg32(&mouse_dx, 0);

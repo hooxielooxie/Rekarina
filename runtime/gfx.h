@@ -7,6 +7,7 @@
 // ---- moved from ov.h
 enum { OE_MSG_FOCUS_STATE_CHANGED = 15, OE_MSG_OPERATION_MODE_CHANGED = 30, OE_MSG_PERFORMANCE_MODE_CHANGED = 31 };
 void oe_push_message(uint32_t message);                   // ov_system.c
+void oe_mode_live(void);                                 // ov_system.c: REKARINA_OPERATION_MODE changed while playing
 void oe_set_focus(int in_focus);                          // ov_system.c: GetCurrentFocusState; REKARINA_ASSUME_FOCUS pins 1
 typedef struct { uint64_t alloc, free, realloc, user; } OvNvAllocator;
 typedef struct { OvNvAllocator graphics, devtools; uint64_t memory, memory_size; int initialized; } OvNvState;
@@ -63,7 +64,11 @@ void gfx_shader_counts(uint64_t *keys, uint64_t *translated);   // distinct keys
 extern int gfx_shader_gmem;
 // 1 when the device has float atomic add on buffers (vk_device.c, before gfx_shader_set_host): jobs say "float_atomics".
 extern int gfx_shader_float_atomics;
-extern int gfx_shader_coop_matrix;   // HMMA.16816 f16 on VK_NV_cooperative_matrix (vk_device.c; translator patch 0033)
+// 1 without float atomics where the subgroups sum in every stage (vk_caps.c, before gfx_shader_set_host): jobs say
+// "subgroup_arith", and a float add every lane makes to one word is summed over the subgroup (translator patch 0051)
+extern int gfx_shader_subgroup_arith;
+extern int gfx_shader_coop_matrix;   // HMMA.16816 f16 on cooperative matrices (vk_device.c): 1 VK_NV_cooperative_matrix
+                                     // (translator patch 0033), 2 VK_KHR_cooperative_matrix 16 x 16 x 16 (patch 0047)
 extern int gfx_shader_mesh_whole;    // mesh shaders store a primitive's indices whole (vk_device.c; translator patch 0041)
 #define GFX_CB_GMEM (-2)
 #endif
@@ -75,6 +80,15 @@ extern uint32_t gfx_shader_mesh_subgroup;
 // Texture array accesses decorated NonUniform at load (gfx_shader.c patch_nonuniform): 0 none, 1 those whose index
 // depends on a per-invocation value, 2 every computed index. vk_device.c sets it (REKARINA_NONUNIFORM).
 extern int gfx_shader_nonuniform;
+// spv_private.c: a module's Private arrays of guest local memory declared again as long as its accesses reach; returns
+// how many were cut (*words and *nwords replaced then), with each one's old and new length in from[] and to[] (16).
+int gfx_spv_private_shrink(uint32_t **words, uint64_t *nwords, uint32_t *from, uint32_t *to);
+// spv_water.c: the water volumes' composition pass (known by its shape) reads the volume's number and front depth with
+// texel fetches (*words replaced); returns the reads changed, 0 leaving any other module as it was.
+int gfx_spv_water_fetch(uint32_t **words, uint64_t *nwords);
+// spv_plants.c: the plants' culling kernels (known by a comparison) draw a touched plant's standing instance `more` passes
+// longer, until the CPU's moving one is there; returns the comparisons changed, 0 leaving any other module as it was.
+int gfx_spv_plant_handover(uint32_t **words, uint64_t *nwords, uint32_t more);
 const uint8_t *gfx_shader_key(const GfxShader *s);          // the 32-byte cache key (stable while the translator is)
 const uint8_t *gfx_shader_input_id(const GfxShader *s);     // the 32-byte input id (stable across translators)
 // By input id from memory or disk; xlate 1 also translates it from its stored inputs. NULL if absent.
@@ -91,6 +105,8 @@ void gfx_shader_prepare_recorded(int threads, int procs);
 // rekarina.exe --prepare-shaders: translates <dir>/seed-answers.bin + seed-programs.bin (tools/prepare_shaders.py) and
 // writes <dir>/shader-prepared.bin (stage, priority, input id per variant). 0 on success.
 int gfx_shader_prepare_seed(const char *dir, int threads, int procs);
+// The prepared list a run reads: <dir>/shader-prepared.bin, or the game folder's when <dir> has none (caches moved).
+void gfx_shader_prepared_path(const char *dir, char *out, size_t cap);
 typedef struct { uint8_t iid[32]; uint8_t stage, prio; } GfxWarmEnt;   // prio 0: met in play; 1..3: prepared
 void gfx_shader_cache_flush(int on);                       // 0: the cache's files are not flushed as written (preparation)
 size_t gfx_shader_warm_list(GfxWarmEnt **out);              // malloc'd; recorded first, then prepared; needs recording on
@@ -140,6 +156,8 @@ typedef struct {
 // SSBO flags: the shader adds into the buffer with float atomics (an OpAtomicFAddEXT whose pointer leads into its
 // variable): a sum, such as a luminance measurement the CPU reads back and resets (vk_memory.c, write-back merge).
 #define GFX_SSBO_FADD 0x40
+// TEX flags: the texture is read at the pixel's own texel, not filtered (gfx_shader.c mark_pixel_reads)
+#define GFX_TEX_PIXEL 0x80
 typedef struct { uint8_t type, comps, packed; } GfxShaderIo;   // GFX_TYPE_*, components, 1 with a Component decoration
 int gfx_shader_stage(const GfxShader *s);                   // GFX_STAGE_VS, GFX_STAGE_FS or GFX_STAGE_CS
 // A GFX_STAGE_MSC shader: the vec4s of each vertex it writes to the emulation buffer, the meshlets that fit and the
@@ -160,24 +178,49 @@ const GfxShader *gfx_shader_ndc_twin(const GfxShader *s);
 // thread; NULL when the module could not be patched (the draw then keeps the device's clamp).
 const GfxShader *gfx_shader_near_twin(const GfxShader *s, int converted);
 const GfxShader *gfx_shader_meshc_vs(const GfxShader *s);
+// An emulation kernel of points, or the vertex shader gfx_shader_meshc_vs made for one: its draw is a point list.
+int gfx_shader_emu_points(const GfxShader *s);
+// A direct kernel (spv_mesh_direct.c) or its vertex shader: that one's only vertex input is the address at
+// VK_MESH_EMU_ADDRESS_OFFSET of the draw's head, one an instance.
+int gfx_shader_emu_direct(const GfxShader *s);
+int gfx_shader_mesh_direct(void);   // REKARINA_MESH_EMU_DIRECT
+// The bytes a meshlet of a kernel takes at most of the emulation buffer's vertex region or its index region, whichever is more;
+// the bytes of a task's payload (a mesh or a task kernel; 0: not known).
+uint32_t gfx_shader_emu_share(const GfxShader *msc);
+uint32_t gfx_shader_emu_payload(const GfxShader *s);
+// What a recorded pipeline's vertex shader of an emulated draw stands for with the kernels of this run: the shaders to build it
+// with (now[0..most), the count returned); 0: none (of direct kernels, turned off); -1: not such a shader.
+int gfx_shader_emu_vs_now(const GfxShader *vs, const GfxShader **now, int most);
+int gfx_shader_is_emu_vs(const GfxShader *s);   // the vertex shader of an emulated mesh draw (no stand-in for its pipeline)
+void gfx_shader_emu_vs_load(void);              // emu-vs.bin into the memory cache, before the entry step resolves records
 int gfx_shader_resources(const GfxShader *s, int kind, const GfxShaderRes **res);   // count of GFX_RES_* kind; array in *res
 uint32_t gfx_shader_slot_mask(const GfxShader *s);                    // texture/image slots whose type its translation read
 int gfx_shader_guess_refine(const GfxShader *s, int stage, const GfxShaderAnswers *a, GfxShaderAnswers *out);   // gfx_shader_guess.c
 uint32_t gfx_shader_inputs(const GfxShader *s, GfxShaderIo io[32]);    // Input Locations (VS attributes, FS varyings) as a mask
 uint32_t gfx_shader_outputs(const GfxShader *s, GfxShaderIo io[32]);
+uint32_t gfx_shader_np_inputs(const GfxShader *s);       // Input Locations read screen-linear (NoPerspective)
+int gfx_shader_writes_position(const GfxShader *s);      // 1: an Output variable is BuiltIn Position
 uint32_t gfx_shader_mvprev_banks(const GfxShader *s);   // a last-frame variant: the banks (bit n: cn) its position reads   // Output Locations (VS varyings, FS colour targets)
 void gfx_shader_local_size(const GfxShader *s, uint32_t local[3]);     // CS: the LocalSize execution mode; 1, 1, 1 otherwise
+int gfx_shader_mesh_prim(const GfxShader *s);              // MS: its output, 1 points, 2 lines, 3 triangles; 0 other
 // The texture pool as one descriptor set (NVN2, vk_texpool.c): a shader that takes texture and sampler handles from memory
 // (a table in a storage buffer, as OoT's baked lightmaps) indexes the whole pool by the handle's texture id (bits 0-19)
 // and sampler id (bits 20-31). The translator declares such an array from the pool (constant buffer 0, handle
 // 0x40000000) with the length its QueryTextureArrayLengthFromPool answer gave; gfx_shader.c moves the array to set
 // GFX_POOL_SET at the binding of its kind and widens it to the pool. Bit b of the mask: binding b used.
-enum { GFX_POOL_SET = 2, GFX_POOL_SAMP = 0, GFX_POOL_2D = 1, GFX_POOL_2D_ARRAY = 2, GFX_POOL_BINDINGS = 3 };
+enum { GFX_POOL_SET = 2, GFX_POOL_SAMP = 0, GFX_POOL_2D = 1, GFX_POOL_2D_ARRAY = 2, GFX_POOL_BINDINGS = 3,
+       GFX_POOL_FB = 3 };   // the read marks' storage buffer (REKARINA_POOL_FEEDBACK; gfx_shader.c patch_pool_feedback)
 #define GFX_POOL_TEXTURES 65536     // texture ids the set covers (OoT's texture pool: 33068 descriptors)
 #define GFX_POOL_SAMPLERS 4096      // sampler ids (NVN2's sampler id field: 12 bits)
 uint32_t gfx_shader_pool_mask(const GfxShader *s);          // GFX_POOL_* bindings the shader's SPIR-V uses; 0 none
 int gfx_shader_debug_mark(const GfxShader *s);   // DEBUG-UVDEBUG: 1 when the module was patched to write (u, v, alpha)
 int vk_tpool_available(void);                                 // vk_texpool.c: the device can hold the pool set
+int vk_tpool_feedback_on(void);                               // the set has the read marks' buffer (GFX_POOL_FB); 3: vertex stages too
+int vk_tpool_fb_read(int id, uint32_t copies);                // slot id read in the last copies: 1, 0; -1 the marks cannot say
+int vk_tpool_feedback_wanted(void);                           // the marks are asked for (the switch, else the card's size)
+void gfx_shader_pool_feedback_counts(int32_t out[5]);         // marked, readers left unmarked, too old; fragment early, late
+int gfx_shader_scaler_net(const GfxShader *s);                // the game's scaler network: 1 on the HMMA stand-in, 2 on cooperative matrices
+int gfx_shader_pf_early(const GfxShader *s);                  // the read marks gave the fragment module its early tests
 
 // ---- back end (gfx_null.c, vk_*.c). Called by the NVN front end (nvn_api_*.c, nvn_ext.c) on guest threads.
 typedef struct {

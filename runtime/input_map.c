@@ -34,8 +34,10 @@
 enum { DEFAULT_KEY_COUNT = 27, DEFAULT_PAD_COUNT = 16 };
 _Static_assert(sizeof (Binding[]){DEFAULT_KEYS} / sizeof (Binding) == DEFAULT_KEY_COUNT, "DEFAULT_KEY_COUNT");
 
-static const InputMap defaults = {{DEFAULT_KEYS}, DEFAULT_KEY_COUNT, {{NINTENDO_PADS}, {XBOX_PADS}},
-                                  {DEFAULT_PAD_COUNT, DEFAULT_PAD_COUNT}};
+static const Binding us_keys[] = {DEFAULT_KEYS};
+// The default keys, at the places of us_keys on the keyboard in use (input_map_place), and the default gamepad buttons.
+static InputMap defaults = {{DEFAULT_KEYS}, DEFAULT_KEY_COUNT, {{NINTENDO_PADS}, {XBOX_PADS}},
+                            {DEFAULT_PAD_COUNT, DEFAULT_PAD_COUNT}};
 InputMap input_map = {{DEFAULT_KEYS}, DEFAULT_KEY_COUNT, {{NINTENDO_PADS}, {XBOX_PADS}},
                       {DEFAULT_PAD_COUNT, DEFAULT_PAD_COUNT}};
 
@@ -64,6 +66,41 @@ const char *input_key_name(int key) { return key > KEY_NONE && key < KEY_COUNT ?
 const char *input_pad_name(int pad) { return pad > PAD_NONE && pad < PAD_COUNT ? pad_names[pad] : NULL; }
 
 void input_map_reset(void) { input_map = defaults; }
+
+// The default keys are chosen by their places on a US keyboard: W A S D under one hand, Q and E beside W. Windows names a
+// key by the letter the keyboard in use has on it, so on a French keyboard (AZERTY) those four letters lie apart, and
+// the keys under the hand did other things. at gives the key at a US key's place (input_key_placed); NULL: the US keys.
+// M opens the map and is found by its letter, so it stays M.
+void input_map_place(int (*at)(int key)) {
+    for (int i = 0; i < DEFAULT_KEY_COUNT; i++) {
+        int k = us_keys[i].key, p = at && k != KEY_M ? at(k) : k;
+        defaults.keys[i].key = (uint8_t)(p > KEY_NONE && p < KEY_COUNT ? p : k);
+    }
+}
+
+// Default keys that moved with the keyboard give way to the bind lines: a key a line gives to another button is taken
+// off the button it only moved to (a French player who had put a button on W by a line keeps it, and Z's W goes).
+static void moved_keys_yield(void) {
+    for (int i = 0; i < DEFAULT_KEY_COUNT; i++) {
+        const Binding d = defaults.keys[i];
+        if (d.key == us_keys[i].key) continue;
+        int taken = 0, w = 0;
+        for (int j = 0; j < input_map.nkeys; j++) {
+            const Binding *b = &input_map.keys[j];
+            if (b->key != d.key || b->action == d.action) continue;
+            int def = 0;   // another button's own default has no line behind it
+            for (int n = 0; n < DEFAULT_KEY_COUNT; n++) def |= defaults.keys[n].key == b->key && defaults.keys[n].action == b->action;
+            taken |= !def;
+        }
+        char var[40];
+        snprintf(var, sizeof var, "REKARINA_BIND_%s", action_names[d.action]);
+        const char *line = cfg_get(var);
+        if (!taken || (line && *line)) continue;
+        for (int j = 0; j < input_map.nkeys; j++)
+            if (input_map.keys[j].key != d.key || input_map.keys[j].action != d.action) input_map.keys[w++] = input_map.keys[j];
+        input_map.nkeys = w;
+    }
+}
 
 static int key_id(const char *name) {
     for (int k = KEY_A; k < KEY_COUNT; k++)
@@ -187,6 +224,7 @@ int input_map_bind(const char *button, const char *list) {
 }
 
 void input_map_configure(void) {
+    input_map_place(cfg_bool("REKARINA_KEY_PLACES") ? input_key_placed : NULL);
     input_map_reset();
     for (int a = 0; a < ACTION_COUNT; a++) {
         char var[32];
@@ -194,6 +232,7 @@ void input_map_configure(void) {
         const char *v = cfg_get(var);
         if (v && *v && input_map_bind(action_names[a], v)) rt_log("input: %s = %s", var + strlen("REKARINA_"), v);
     }
+    moved_keys_yield();
     // A bind_ line gives its button the pads it names without taking them from other buttons (the menu's remapping
     // swaps instead), so a line written by hand can leave one pad button on two Switch buttons and another on none: a
     // player's "B dashes and rolls, A does nothing" looks like that. Said once per layout, with the buttons involved.
@@ -370,11 +409,15 @@ int input_prompts_of_folder(const char *folder) {
            : strstr(folder, "-rekarina") ? PROMPTS_RK : PROMPTS_XBOX;
 }
 
-static const char *const pad_pic_names[PAD_PIC_COUNT] = {"nintendo", "xbox", "ps5", "ps4", "deck", "sc", "sc1"};
+static const char *const pad_pic_names[PAD_PIC_COUNT] = {"nintendo", "xbox", "ps5", "ps4", "deck", "sc", "sc1", "elite"};
 
 const char *input_pad_picture_name(int pic) { return pic >= 0 && pic < PAD_PIC_COUNT ? pad_pic_names[pic] : NULL; }
 
 int input_pad_picture_of_ids(unsigned vendor, unsigned product) {
+    // Microsoft's Elite controllers (SDL's controller_list.h): Series 1 02e3, Series 2 0b00 over USB, 0b05 and 0b22
+    // over Bluetooth; Microsoft's other pads take the Xbox picture by their labels
+    if (vendor == 0x045e)
+        return product == 0x02e3 || product == 0x0b00 || product == 0x0b05 || product == 0x0b22 ? PAD_PIC_ELITE : -1;
     if (vendor != 0x28de) return -1;
     switch (product) {
     case 0x1205: return PAD_PIC_DECK;
@@ -389,7 +432,8 @@ const char *input_pad_picture_pick(const char *set, int pic, int is_auto) {
     if (!strncmp(set, "playstation", 11)) return pad_pic_names[pic == PAD_PIC_PS4 ? PAD_PIC_PS4 : PAD_PIC_PS5];
     if (!strcmp(set, "pc")) return pad_pic_names[pic >= 0 && pic < PAD_PIC_COUNT ? pic : PAD_PIC_XBOX];
     if (!strncmp(set, "xbox", 4) || !strncmp(set, "rekarina", 8)) {
-        if (pic == PAD_PIC_XBOX || pic == PAD_PIC_DECK || pic == PAD_PIC_SC || pic == PAD_PIC_SC1) return pad_pic_names[pic];
+        if (pic == PAD_PIC_XBOX || pic == PAD_PIC_DECK || pic == PAD_PIC_SC || pic == PAD_PIC_SC1 || pic == PAD_PIC_ELITE)
+            return pad_pic_names[pic];
         return pad_pic_names[is_auto && pic == PAD_PIC_NINTENDO ? PAD_PIC_NINTENDO : PAD_PIC_XBOX];
     }
     return pad_pic_names[PAD_PIC_NINTENDO];
@@ -458,6 +502,28 @@ void input_pad_stick(int32_t x, int32_t y, float dead, int32_t out[2]) {
     out[1] = (int32_t)lrint(fmax(-1, fmin(1, fy * k)) * STICK_MAX);
 }
 
+void input_pad_stick_rim(int32_t x, int32_t y, float dead, float rim[INPUT_RIM_SECTORS], int32_t out[2]) {
+    const int N = INPUT_RIM_SECTORS;
+    double fx = x / (double)STICK_MAX, fy = y / (double)STICK_MAX, m = sqrt(fx * fx + fy * fy);
+    out[0] = out[1] = 0;
+    if (m <= dead || !(m > 0)) return;
+    double a = atan2(fy, fx) / (2 * M_PI) * N;   // in sectors, 0..N
+    if (a < 0) a += N;
+    int s = (int)a % N;
+    if (m > rim[s]) rim[s] = (float)(m > 1 ? 1 : m);
+    double t = a - 0.5, w = t - floor(t);   // between the centres of sectors i0 and i1
+    int i0 = ((int)floor(t) % N + N) % N, i1 = (i0 + 1) % N;
+    // a direction not yet pushed as far as INPUT_RIM_MIN is taken to reach the circle
+    double r0 = rim[i0] >= INPUT_RIM_MIN ? rim[i0] : 1, r1 = rim[i1] >= INPUT_RIM_MIN ? rim[i1] : 1;
+    double r = r0 + (r1 - r0) * w;
+    if (r > 1) r = 1;
+    double mm = m >= r ? 1 : m / r;
+    if (mm <= dead) return;
+    double k = (mm - dead) / (1 - dead) / m;
+    out[0] = (int32_t)lrint(fmax(-1, fmin(1, fx * k)) * STICK_MAX);
+    out[1] = (int32_t)lrint(fmax(-1, fmin(1, fy * k)) * STICK_MAX);
+}
+
 float input_pad_deadzone(int stick) {
     const char *own = stick ? "REKARINA_RSTICK_DEADZONE" : "REKARINA_LSTICK_DEADZONE", *set = cfg_get(own);
     double v = cfg_double(set && *set ? own : "REKARINA_STICK_DEADZONE");
@@ -494,8 +560,13 @@ int input_menu_gate(int *held, int menu_open, uint64_t *buttons, int32_t sticks[
     return edge;
 }
 
-// Both stick clicks held together step the performance overlay as F10 does (a gamepad has no F10: the Steam Deck in
-// Game Mode). The same latch as the menu's above; the game sees neither click while it holds.
-int input_overlay_gate(int *held, uint64_t *buttons) {
-    return chord(held, buttons, 1ull << B_STICK_L | 1ull << B_STICK_R);
+// Both of the gamepad's stick clicks held together step the performance overlay as F10 does (a gamepad has no F10: the
+// Steam Deck in Game Mode). pad: the gamepad's own buttons; the keys bound to the clicks (Left Ctrl and C by default) do
+// not count, or Ctrl+C stepped the overlay (a player, 2.0.10-rc.23), and the keyboard has F10. The same latch as the
+// menu's above; the game sees neither click while it holds.
+int input_overlay_gate(int *held, uint64_t *buttons, uint64_t pad) {
+    const uint64_t combo = 1ull << B_STICK_L | 1ull << B_STICK_R;
+    int edge = chord(held, &pad, combo);
+    if (*held) *buttons &= ~combo;
+    return edge;
 }

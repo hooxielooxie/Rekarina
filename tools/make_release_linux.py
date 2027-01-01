@@ -289,6 +289,21 @@ def used_sysroot_files(out, llvm, sysroot, rtlib_build):
                        capture_output=True)
         if (probe / f'{i}.d').is_file():
             used.update(re.findall(r'\S+', (probe / f'{i}.d').read_text().replace('\\\n', ' ')))
+    # FSR 4 for Linux, which the setup builds from fsr4up-vk's sources (installer/components.py build_linux_fsr): the
+    # C++ library headers its compile reads, by preprocessing it with an empty stand-in for its generated tables
+    # (assets_gen.h, made from AMD's library at install; a compile that stops on a missing header writes no dependency
+    # file). Its link takes the static C++ runtime (GCC_LIBS) and glibc's libraries.
+    fsr4 = ROOT / 'tools' / 'vendor' / 'fsr4up-vk'
+    (probe / 'fsr4-stub').mkdir()
+    (probe / 'fsr4-stub' / 'assets_gen.h').write_text('', encoding='ascii')
+    subprocess.run([str(c) for c in [llvm / 'bin' / 'clang++', '--target=x86_64-linux-gnu', f'--sysroot={sysroot}',
+                                     '-std=c++20', '-I', fsr4 / 'third_party' / 'amd-fidelityfx-api',
+                                     '-I', out / 'runtime' / 'deps' / 'include', '-I', probe / 'fsr4-stub',
+                                     '-E', '-o', os.devnull, '-MD', '-MF', probe / 'fsr4.d', fsr4 / 'src' / 'fsr4up.cpp']],
+                   capture_output=True)
+    if not (probe / 'fsr4.d').is_file():
+        sys.exit('sysroot probe: the FSR 4 sources left no dependency file')
+    used.update(re.findall(r'\S+', (probe / 'fsr4.d').read_text().replace('\\\n', ' ')))
     trace = subprocess.run([str(c) for c in [
         llvm / 'bin' / 'clang', '--target=x86_64-linux-gnu', f'--sysroot={sysroot}', *build_game.LINK_FLAGS[:3],
         '-Wl,--trace', '-Wl,--unresolved-symbols=ignore-all', '-Wl,--whole-archive', out / 'runtime' / 'librekarina.a',
@@ -493,6 +508,20 @@ def build_entry(out):
     (out / '.DirIcon').symlink_to('totk-setup.png')
 
 
+def settle_times(out):
+    """One old time for all that a player's setup compiles from. A file copied for this release carries today's, and Ninja
+    took the game's whole code for older than its profile after every update. What a release did change is found by content
+    (tools/build_game.py, INPUTS)."""
+    then = 1767225600   # 2026-01-01
+    n = 0
+    for top in ('runtime', 'data', 'llvm'):
+        for p in (out / top).rglob('*'):
+            if p.is_file() and not p.is_symlink():
+                os.utime(p, (then, then))
+                n += 1
+    print(f'settle_times: {n} files')
+
+
 def write_appimage(out, path):
     # The folders a setup run leaves in the setup folder (its temp folder holds generated game code, which the content
     # check of tools/make_rekarina_release.py leaves alone because a player's own copy keeps them): never packed.
@@ -500,6 +529,7 @@ def write_appimage(out, path):
     if leftovers:
         sys.exit(f'write_appimage: {out} holds {", ".join(leftovers)} from running the setup there: remove it before packing '
                  '(it can hold files derived from the game)')
+    settle_times(out)
     tool = mr.fetch('appimagetool')
     tool.chmod(0o755)
     runtime = mr.fetch('appimage-runtime')

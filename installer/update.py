@@ -21,8 +21,8 @@ show its "a newer version is out" notice, and these two keep their name, type an
 The other keys are the launcher's own and may change: "format" (1), "current" (the version that asked), "available",
 "notes" (the release text, shortened), "page" (the release's web page), "asset" ({"name", "url", "size", "digest"} of
 the setup archive, or null), "sums_url" (the SHA256SUMS asset, or ""), "retry_after" (after a rate limit answer: no
-request before this time). An answer is reused for six hours; a check that fails (offline, rate limit) leaves the
-file's "latest" as it was.
+request before this time). An answer of the site's feed is reused for ten minutes, one of GitHub for six hours; a check
+that fails (offline, rate limit) leaves the file's "latest" as it was.
 
 Where things are
 ----------------
@@ -80,6 +80,18 @@ folder, its caches, rekarina.ini and the settings in the application data stay a
 
 A source checkout (no bundled Python beside VERSION, or a .git folder) is never updated this way: check() reports,
 can_apply is False.
+
+On Linux: the AppImage updates itself
+-------------------------------------
+On Linux the release is one file, the AppImage, and the launcher runs from its read-only mount: nothing beside the
+running files can be swapped as above. The AppImage runtime names the file it was started from in APPIMAGE. An update,
+or another version from the Versions page, is then that version's AppImage (Rekarina-<version>-x86_64.AppImage on the
+download host, website/publish_linux.py), downloaded into .rekarina-update/ beside the file and checked against the
+signed SHA256SUMS-linux exactly as the Windows archive is against SHA256SUMS (install_appimage). restart() renames it
+over the file the player started (the running copy keeps its mount: the runtime holds the old file open), so the
+player's path, menu entry and Steam shortcut stay right, and starts it with --after-update, which rebuilds the game
+folder as step 4 above does. Versions before the first signed Linux build (LINUX_SIGNED) carry no signature and are
+not installed this way: the Versions page links their AppImage instead.
 """
 import binascii
 import json
@@ -109,7 +121,10 @@ CHANNELS = ('stable', 'test')
 # the second is the spare whose private half is kept offline, for a release after the first is lost or leaked.
 SIGNING_KEYS = ('3d2c5774c8f60fc0067af2a9f51480a7ca11f29f01c71bfdca15abbc5426a2e5',
                 'e69d2622597a0ceb2cd48cf44b1db3f424518329f67e7a2bcdb7b4656858c646')
-CACHE_SECONDS = 6 * 3600
+CACHE_SECONDS = 6 * 3600   # a GitHub answer: its hourly limit of requests is shared by the player's address
+# An answer of the site's feed (its own server, no such limit): a test build published since shows at the next launcher
+# start, not hours later (a tester was still offered the build before the newest one after starting the launcher again)
+FEED_CACHE_SECONDS = 10 * 60
 CHECK_TIMEOUT = 6
 NOTES_CHARS = 4000
 FORMAT = 1
@@ -180,7 +195,33 @@ def signing_keys():
     return [bytes.fromhex(k) for k in SIGNING_KEYS]
 
 
+PORTABLE = 'portable.txt'
+
+
+def portable_home(root=None):
+    """Rekarina's folder when the player made it a portable one, else None: a file named portable.txt in it, beside
+    Rekarina.exe (installer/launcher/rekarina_single.c find_home, which then unpacks into its setup folder)
+    or in the launcher's own folder (a release zip unpacked there). The launcher's state (state_dir: the folders it
+    opens on, the test builds switch, the update check) then lives in its state folder, and the Start menu and
+    desktop shortcuts are left to the usual install (oot.ensure_shortcuts): a second Rekarina with its own version and
+    its own updates beside the player's usual one. A tester asked for it (2026-12-09): the copy he keeps for testing
+    fresh installs followed the main one's launcher and its updates."""
+    root = Path(root or net.ROOT)
+    homes = [root] + ([root.parent.parent] if root.parent.name.lower() == 'setup' else [])
+    for home in homes:
+        if (home / PORTABLE).is_file():
+            return home
+    return None
+
+
 def state_dir():
+    # (under RecompLauncher its data folder, RECOMPLAUNCHER_DATA: its games write nothing outside their folder)
+    data = os.environ.get('RECOMPLAUNCHER_DATA') if under_recomplauncher() else None
+    if data:
+        return Path(data)
+    home = portable_home()
+    if home:
+        return home / 'state'
     base = os.environ.get('APPDATA') if os.name == 'nt' else os.environ.get('XDG_CONFIG_HOME')
     return Path(base or Path.home() / '.config') / 'Rekarina'
 
@@ -224,8 +265,19 @@ def newer(candidate, current):
     return bool(a) and a > b
 
 
+def under_recomplauncher():
+    """RecompLauncher installed this folder (it sets RECOMPLAUNCHER=1 for every program it starts): it delivers the
+    updates, so nothing here asks for one or installs one (its docs/DEVELOPERS.md: never update yourself under it)."""
+    return os.environ.get('RECOMPLAUNCHER') == '1'
+
+
 def can_apply(root=None):
-    """True in a release folder: its own Python and launcher beside VERSION, and no checkout around it."""
+    """True in a release folder: its own Python and launcher beside VERSION, and no checkout around it. On Linux: run
+    from an AppImage whose folder can be written (appimage()). Never under RecompLauncher."""
+    if under_recomplauncher():
+        return False
+    if appimage():
+        return True
     root = Path(root or net.ROOT)
     return (os.name == 'nt' and (root / 'VERSION').is_file() and (root / 'python' / 'pythonw.exe').is_file()
             and (root / LAUNCHER).is_file() and not (root / '.git').exists() and not (root.parent / '.git').exists())
@@ -309,10 +361,12 @@ def ask_release():
 def result(cache, current, status, reason='', root=None):
     latest = cache.get('latest') or ''
     available = newer(latest, current)   # also from an older answer when this check failed: the release is still out
+    files = {'asset': cache.get('asset'), 'sums_url': cache.get('sums_url') or '', 'sig_url': cache.get('sig_url') or ''}
+    if appimage():   # the version's AppImage, not the Windows archive the record names
+        files = linux_files(latest)
     return {'status': 'available' if available else status, 'available': available, 'current': current,
             'version': latest, 'notes': cache.get('notes') or '', 'page': cache.get('page') or '',
-            'asset': cache.get('asset'), 'sums_url': cache.get('sums_url') or '', 'sig_url': cache.get('sig_url') or '',
-            'checked': cache.get('checked') or 0,
+            **files, 'checked': cache.get('checked') or 0,
             'can_apply': can_apply(root), 'reason': reason}
 
 
@@ -324,9 +378,11 @@ def check(root=None, force=False, now=None):
     when none), 'notes', 'page', 'asset', 'sums_url', 'sig_url', 'checked', 'can_apply', 'reason'}. 'unknown' (offline, rate
     limit, no release published yet, an answer that makes no sense) carries its reason for the log, not for the
     player: the window shows nothing alarming. A failed check still says 'available' when an earlier answer named a
-    newer release. force skips the six-hour reuse and a rate limit's waiting time. 'kept': the folder runs the
+    newer release. force skips the reuse of an earlier answer and a rate limit's waiting time. 'kept': the folder runs the
     earlier version the player keeps (kept_version): nothing is asked and no update is offered; force lets it go."""
     current = net.local_version(root)
+    if under_recomplauncher():   # nothing asked, nothing cached for the game's notice
+        return result({}, current, 'unknown', 'recomplauncher', root=root)
     now = int(time.time() if now is None else now)
     cache = load_cache()
     chan = channel(root)
@@ -339,8 +395,9 @@ def check(root=None, force=False, now=None):
             save_cache(cache)
         return {**result(cache, current, 'kept', root=root), 'kept': kept}
     if not force:
+        reuse = FEED_CACHE_SECONDS if cache.get('source') in ('feed', 'test') else CACHE_SECONDS
         if (cache.get('current') == current and cache.get('latest') and (cache.get('channel') or 'stable') == chan
-                and 0 <= now - int(cache.get('checked') or 0) < CACHE_SECONDS):
+                and 0 <= now - int(cache.get('checked') or 0) < reuse):
             return result(cache, current, 'current', root=root)
         if now < int(cache.get('retry_after') or 0):
             return result(cache, current, 'unknown', 'rate_limit', root=root)
@@ -506,7 +563,10 @@ def stage(archive, root, version, progress=None, cancel=None):
 
 
 def staged_version(root=None):
-    """The version waiting in update-staging for the launcher exe's swap, or ''."""
+    """The version waiting in update-staging for the launcher exe's swap (on Linux: the AppImage waiting beside the
+    running one for restart()), or ''."""
+    if appimage():
+        return appimage_staged()[0]
     root = Path(root or net.ROOT)
     try:
         return (root / STAGING / READY).read_text(encoding='utf-8').strip() if (root / STAGING / NEW).is_dir() else ''
@@ -519,6 +579,8 @@ def install(info, root=None, report=None, cancel=None):
     staging folder. UpdateError when the folder is not a release (a checkout only reports); net.Cancelled."""
     root = Path(root or net.ROOT)
     report = report or (lambda *a: None)
+    if appimage():
+        return install_appimage(info, report, cancel)
     if not can_apply(root):
         raise UpdateError('update.dev_only')
     folder = root / STAGING / 'download'
@@ -662,6 +724,123 @@ def xlate_id(root=None):
     return ''
 
 
+def linux_appimage_url(version, test):
+    """The Linux AppImage of a version on the download host (website/publish_linux.py), '' before Linux builds existed:
+    test builds since 2.0.0-rc.9, releases since 2.0.0."""
+    first = '2.0.0-rc.9' if test else '2.0.0'
+    if not version or version_key(version) < version_key(first):
+        return ''
+    return f'{test_downloads() if test else downloads()}/{version}/{appimage_name(version)}'
+
+
+# ---- Linux: the AppImage updates itself (the module text, "On Linux") ------------------------------------------------
+
+APPIMAGE_STAGE = '.rekarina-update'                      # beside the AppImage: the download and its ready mark
+LINUX_SIGNED = {'test': '2.0.5-rc.4', 'stable': '2.0.5'}   # the first versions whose SHA256SUMS-linux is signed
+
+
+def appimage_name(version):
+    return f'Rekarina-{version}-x86_64.AppImage'
+
+
+def appimage():
+    """The AppImage this launcher was started from (APPIMAGE, set by the AppImage runtime), when it is a file whose
+    folder can be written; None otherwise (Windows, a source checkout, an AppImage on a read-only disk)."""
+    name = os.environ.get('APPIMAGE', '').strip()
+    if not name:
+        return None
+    path = Path(name)
+    try:
+        return path if path.is_file() and os.access(path.parent, os.W_OK | os.X_OK) else None
+    except OSError:
+        return None
+
+
+def linux_files(version, test=None):
+    """The download fields (asset, sums_url, sig_url) of a version's AppImage; asset None for a version before the first
+    signed Linux build of its channel, or before Linux builds existed."""
+    test = is_test_version(version) if test is None else bool(test)
+    url = linux_appimage_url(version, test)
+    if not url or version_key(version) < version_key(LINUX_SIGNED['test' if test else 'stable']):
+        return {'asset': None, 'sums_url': '', 'sig_url': ''}
+    base = url.rsplit('/', 1)[0]
+    return {'asset': {'name': appimage_name(version), 'url': url, 'size': 0, 'digest': ''},
+            'sums_url': base + '/SHA256SUMS-linux', 'sig_url': base + '/SHA256SUMS-linux.sig'}
+
+
+def appimage_staged():
+    """(version, path) of the AppImage waiting beside the running one, or ('', None)."""
+    image = appimage()
+    if not image:
+        return '', None
+    try:
+        lines = (image.parent / APPIMAGE_STAGE / READY).read_text(encoding='utf-8').split('\n')
+    except OSError:
+        return '', None
+    if len(lines) < 2 or not lines[0].strip() or not lines[1].strip() or '/' in lines[1] or lines[1].strip() in ('.', '..'):
+        return '', None
+    path = image.parent / APPIMAGE_STAGE / lines[1].strip()
+    return (lines[0].strip(), path) if path.is_file() else ('', None)
+
+
+def install_appimage(info, report=None, cancel=None):
+    """download() of a version's AppImage beside the running one, checked as an update's archive is (signed
+    SHA256SUMS-linux), made executable and marked ready for restart(). Returns its path. UpdateError; net.Cancelled."""
+    report = report or (lambda *a: None)
+    image = appimage()
+    if not image:
+        raise UpdateError('update.dev_only')
+    version = info.get('version') or ''
+    if not (info.get('asset') or {}).get('url'):
+        raise UpdateError('update.no_asset', version=version, name=appimage_name(version))
+    folder = image.parent / APPIMAGE_STAGE
+    try:
+        (folder / READY).unlink(missing_ok=True)   # first: a half-downloaded file must never look ready
+        folder.mkdir(exist_ok=True)
+        for old in folder.glob('*.AppImage'):
+            old.unlink()
+    except OSError as e:
+        raise UpdateError('update.write_failed', path=str(folder), reason=str(e)) from None
+    report('update_download', 'started', None, None)
+    got = download(info, folder, lambda done, total: report('update_download', 'progress', done, total), cancel)
+    report('update_download', 'done', None, None)
+    report('update_unpack', 'started', None, None)
+    try:
+        with open(got, 'rb') as f:
+            head = f.read(16)
+        if head[:4] != b'\x7fELF' or head[8:11] != b'AI\x02':   # an ELF that carries the type-2 AppImage mark
+            raise UpdateError('update.bad_archive', reason='it is not an AppImage')
+        os.chmod(got, 0o755)
+        with open(folder / READY, 'w', encoding='utf-8', newline='\n') as f:
+            f.write(f'{version}\n{got.name}\n')
+    except OSError as e:
+        raise UpdateError('update.write_failed', path=str(folder), reason=str(e)) from None
+    report('update_unpack', 'done', None, None)
+    return got
+
+
+def restart_appimage(image, arguments=()):
+    """Rename the AppImage waiting beside the running one over it, then start the file the player started, with
+    --after-update when a version was swapped in. False when it did not start."""
+    _, new = appimage_staged()
+    args = list(arguments)
+    if new:
+        try:
+            os.replace(new, image)   # one rename on one disk: the old file stays open in the running mount
+            (image.parent / APPIMAGE_STAGE / READY).unlink(missing_ok=True)
+            if '--after-update' not in args:
+                args.append('--after-update')
+        except OSError:
+            return False
+    # the runtime of the new file sets these for its own mount; the old mount's paths must not reach it
+    env = {k: v for k, v in os.environ.items() if k not in ('APPIMAGE', 'APPDIR', 'ARGV0', 'OWD', 'TCL_LIBRARY', 'TK_LIBRARY')}
+    try:
+        subprocess.Popen([str(image), *args], cwd=str(image.parent), close_fds=True, start_new_session=True, env=env)
+        return True
+    except OSError:
+        return False
+
+
 def list_releases(root=None):
     """Every release for the Versions page: {'status': 'listed' | 'unknown', 'reason', 'current', 'kept', 'releases':
     [{'version', 'date', 'notes', 'page', 'asset', 'sums_url', 'sig_url', 'installed', 'newest', 'shaders' ('same': the same
@@ -699,16 +878,44 @@ def list_releases(root=None):
         known = {version_key(e['latest']) for e in entries}
         entries = sorted(entries + [t for t in tests if version_key(t['latest']) not in known],
                          key=lambda e: version_key(e['latest']), reverse=True)
-    mine, apply = xlate_id(root), can_apply(root)
+    mine, apply, linux = xlate_id(root), can_apply(root), os.name != 'nt' or appimage() is not None
     for i, e in enumerate(entries):
         installed = version_key(e['latest']) == version_key(current)
         shaders = '' if not (mine and e['xlate_id']) else 'same' if e['xlate_id'] == mine else 'other'
+        files = {'asset': e['asset'], 'sums_url': e['sums_url'], 'sig_url': e['sig_url']}
+        if linux:   # the entries' translator ids are the Windows build's; a version comes as its AppImage
+            shaders, files = 'linux', linux_files(e['latest'], e.get('test'))
         out['releases'].append({'version': e['latest'], 'date': e['date'], 'notes': e['notes'], 'page': e['page'],
-                                'asset': e['asset'], 'sums_url': e['sums_url'], 'sig_url': e['sig_url'],
-                                'installed': installed, 'newest': i == 0, 'shaders': shaders, 'can_apply': apply,
-                                'test': bool(e.get('test'))})
+                                **files, 'installed': installed, 'newest': i == 0, 'shaders': shaders, 'can_apply': apply,
+                                'test': bool(e.get('test')), 'linux_url': linux_appimage_url(e['latest'], e.get('test'))})
     out['status'] = 'listed'
     return out
+
+
+def newer_test_build(root=None):
+    """The newest test build when it is newer than this setup's own version, shaped as list_releases() shapes an entry
+    for install_version(), or None. The first-run form offers it (gui_oot.py, the Version row), so a player who wants
+    the test build gets it before the first build and builds the game once, instead of building the release first and
+    the test build after it (a player's request, Discord 2026-12-17). None when there is none, when its list cannot be
+    read, or where this folder cannot install a version (a checkout, RecompLauncher, Linux outside the AppImage)."""
+    linux = os.name != 'nt'
+    if not can_apply(root) or (linux and appimage() is None):
+        return None
+    try:
+        tests = ask_test_releases()
+    except urllib.error.HTTPError as e:
+        e.close()
+        return None
+    except (*net.NET_ERRORS, ValueError, TypeError, UnicodeDecodeError):
+        return None
+    if not tests or not newer(tests[0]['latest'], net.local_version(root)):
+        return None
+    e = tests[0]
+    files = linux_files(e['latest'], True) if linux else {'asset': e['asset'], 'sums_url': e['sums_url'],
+                                                          'sig_url': e['sig_url']}
+    if not files.get('asset'):
+        return None
+    return {'version': e['latest'], 'date': e['date'], **files, 'test': True, 'newest': True, 'can_apply': True}
 
 
 def launcher_state_path():
@@ -772,7 +979,11 @@ def install_version(entry, root=None, report=None, cancel=None):
 
 def restart(root=None, arguments=()):
     """Start the launcher exe, which swaps a staged update in before it opens the window. The caller closes its own
-    window right after: the swap waits a few seconds for this Python to end. False when the exe did not start."""
+    window right after: the swap waits a few seconds for this Python to end. False when the exe did not start. On Linux
+    the AppImage swaps itself (restart_appimage)."""
+    image = appimage()
+    if image:
+        return restart_appimage(image, arguments)
     exe = Path(root or net.ROOT) / LAUNCHER
     try:
         subprocess.Popen([str(exe), *arguments], cwd=str(exe.parent), close_fds=True,
@@ -782,9 +993,60 @@ def restart(root=None, arguments=()):
         return False
 
 
+def prune_setups(root=None, game=None):
+    """Remove the setup folders of older versions that Rekarina.exe unpacked beside this one: <home>\\setup\\<version>,
+    each marked by unpacked.txt (installer/launcher/rekarina_single.c), one per version a player ever started, about
+    0.5 GB each and never removed before (a developer's PC held four). Only when this launcher runs from such a folder
+    itself; a folder goes only when its VERSION is older than this one's, the game folder's build-cache/rebuild.txt (the
+    command the game runs for a mod rebuild, oot.write_rebuild_command) does not name it, and it can be renamed first: a
+    folder with a file in use cannot, and a half-deleted setup is worse than an old one. Rekarina.exe of that version
+    unpacks it again when it is started. The names of the folders removed."""
+    if appimage():
+        return []
+    root = Path(root or net.ROOT).resolve()
+    parent = root.parent
+    if parent.name.lower() != 'setup' or not (root / 'unpacked.txt').is_file():
+        return []
+    try:
+        mine = (root / 'VERSION').read_text(encoding='utf-8').strip()
+    except OSError:
+        return []
+    named = ''
+    if game:
+        try:
+            named = (Path(game) / 'build-cache' / 'rebuild.txt').read_text(encoding='utf-8').lower()
+        except OSError:
+            pass
+    gone = []
+    for d in parent.iterdir():
+        try:
+            if d.resolve() == root or not d.is_dir() or d.is_symlink() or not (d / 'unpacked.txt').is_file():
+                continue
+            version = (d / 'VERSION').read_text(encoding='utf-8').strip()
+        except OSError:
+            continue
+        if not newer(mine, version) or (named and str(d.resolve()).lower() in named):
+            continue
+        doomed = d.with_name(d.name + '.removing')
+        try:
+            d.rename(doomed)
+        except OSError:
+            continue
+        shutil.rmtree(doomed, ignore_errors=True)
+        gone.append(d.name)
+    for d in parent.glob('*.removing'):   # what an earlier start renamed and could not finish removing
+        shutil.rmtree(d, ignore_errors=True)
+    return gone
+
+
 def cleanup(root=None):
     """Remove what a finished swap left: the old release's files in update-old-* and an empty staging folder. Files
     still in use (the launcher exe that did the swap, for a moment) stay for the next start."""
+    image = appimage()
+    if image:   # what an AppImage update left beside the file: a download that was never swapped in
+        if not appimage_staged()[0]:
+            shutil.rmtree(image.parent / APPIMAGE_STAGE, ignore_errors=True)
+        return
     root = Path(root or net.ROOT)
     for old in root.glob('update-old*'):
         shutil.rmtree(old, ignore_errors=True)

@@ -41,7 +41,7 @@ void rt_patches_init(void) {
     if (!plat_mem_commit(RT_PATCH_PAGE, 0x1000))
         rt_fatal("patches: cannot commit the patch page at %#llx", RT_PATCH_PAGE);
     page = (void *)(uintptr_t)RT_PATCH_PAGE;
-    char list[512];
+    char list[2048];   // some 60 sets, all of them named
     size_t n = 0;
     list[0] = 0;
     for (int i = 0; i < RT_PATCH_COUNT; i++) {

@@ -39,12 +39,15 @@
 #define MAX_PASSES 1200
 #define PNG_CAP (2ull << 30)
 #define INFLIGHT_CAP (3ull << 30)   // host buffers waiting for their submission
-#define MAX_ENTS 48                 // distinct pipeline + texture sets listed per pass
+// Distinct pipeline + texture sets listed per pass. 48 hid draws: during sword swings the scene pass held more sets,
+// the foliage's fell past the cap, and a count of the pass log's draws read them as missing frames (2026-12-19).
+#define MAX_ENTS 256
 #define MAX_LUTS 256                // 3D textures and small sampled 8-bit 2D textures dumped per frame
 #define TEX2D_CAP (1u << 20)        // texels of a sampled 2D texture that is dumped
 
 int vk_dump_armed;
 static uint64_t dump_tick;   // REKARINA_DUMP=t<ticks>: dump_frame is set once game time reaches it
+static uint64_t warp_ofs, warp_log;   // REKARINA_DUMP=w<n>: frames from a warp's request to the dump and to the log's start
 static uint64_t dump_frame, log_from;   // log_from: REKARINA_DUMP_LOG, first frame logged to passes.txt without images
 static char dir[400];
 static FILE *passes_f, *images_f;
@@ -943,11 +946,15 @@ void vk_dump_init(void) {
         dump_tick = strtoull(e + 1, NULL, 10);   // (frame_step_ticks): the same scene at any frame rate
         dump_frame = dump_tick ? UINT64_MAX : 0;
         if (!dump_frame) return;
+    } else if (e && *e == 'w') {   // REKARINA_DUMP=w<n>: the n-th frame after the first request of REKARINA_WARP_AT, and
+        warp_ofs = strtoull(e + 1, NULL, 10);   // REKARINA_DUMP_LOG counts from the request too (vk_dump_arm_warp)
+        if (!warp_ofs) return;
+        dump_frame = UINT64_MAX;
     } else if (!e || !*e || !(dump_frame = strtoull(e, NULL, 10))) {
         return;
     }
     const char *lf = cfg_get("REKARINA_DUMP_LOG");
-    if (lf && *lf) log_from = strtoull(lf, NULL, 10);
+    if (lf && *lf) warp_ofs ? (warp_log = strtoull(lf, NULL, 10)) : (log_from = strtoull(lf, NULL, 10));
     const char *sr = cfg_get("REKARINA_DUMP_SKIP_RUNS");
     skip_runs = sr && *sr && *sr != '0';
     const char *du = cfg_get("REKARINA_DUMP_UBO");
@@ -985,6 +992,15 @@ void vk_dump_init(void) {
     }
     vk_dump_armed = 1;
     rt_log("vk_dump: frame %llu goes to %s", (unsigned long long)dump_frame, dir);
+}
+
+// The game was asked for another place (oot_warp.c): REKARINA_DUMP=w<n>
+void vk_dump_arm_warp(uint64_t frame) {
+    if (!warp_ofs || dump_frame != UINT64_MAX) return;
+    log_from = warp_log ? frame + warp_log : 0;
+    dump_frame = frame + warp_ofs;
+    rt_log("vk_dump: a warp was asked for at frame %llu: frame %llu is dumped, the passes are listed from frame %llu on",
+           (unsigned long long)frame, (unsigned long long)dump_frame, (unsigned long long)(log_from ? log_from : dump_frame));
 }
 
 // DEBUG-LUMLOG: with REKARINA_DUMP=t<ticks never reached>, dump the frame after the next present (nvn_api_cmd.c arms it at

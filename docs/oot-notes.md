@@ -40,9 +40,9 @@ of the 1.1.1 modules.
   1/60. Shipping: interval 1, so the step is a whole 1/60 s per frame and faster pacing ran the game fast (at 120 Hz
   the title movie's 1800 pictures went by in 15 s).
 - Unlock (recomp/patches-oot-v111.txt, set realtime, REKARINA_REALTIME): ratio = base * the measured step from the patch
-  page (frame_rate.c, 5-frame average of display intervals, 1/240..1/15 s). Generate with
+  page (frame_rate.c, 5-frame average of display intervals, 1/1000..1/15 s). Generate with
   `recomp/gen.py --exefs ../build/oot/exefs --out generated/oot --patches recomp/patches-oot-v111.txt`. The frame limit
-  is TotK's fps_limit / REKARINA_FPS_LIMIT, unset = the monitor's rate capped at 240 under GAME_OOT. Checked on the title:
+  is TotK's fps_limit / REKARINA_FPS_LIMIT, unset = the monitor's rate, `none` = no limit. Checked on the title:
   speed 1.000 (game seconds per wall second) at 60 and at a 240 limit (112..155 fps there), and the title movie no
   longer speeds up. Gameplay not checked yet (the 3D scene is still black).
 
@@ -187,7 +187,15 @@ of the 1.1.1 modules.
 - Frame time at 41 fps in the village: replay 12-20 ms, then the present waits 10-20 ms for its own frame's GPU work
   (REKARINA_PRESENT_SYNC=c, against white frames): CPU and GPU take turns. Overlapping them is the next performance step.
 - REKARINA_GPU_PASSTIME=<frame> (vk_crumbs.c): GPU time of every pass and dispatch of two frames, the 40 longest logged.
-  Its first run stalled after frame 4200 while the player started another game; not confirmed either way.
+  REKARINA_GPU_PASSTIME=every:<frames> (gpu_passtime = every:3600 in rekarina.ini) profiles two frames that many frames
+  apart, again and again, so a player sends the times from wherever they stand without knowing a frame number.
+- REKARINA_DRAWTIME=<frame> or every:<frames> (vk_exec_draw.c): the GPU time of every draw of one frame, summed per pair of
+  shaders and per pass, with draws recorded in the chunks of a stretch too (each chunk's thread links its own stamps). The
+  shaders are named by the hash of their SPIR-V and by the id GPU_PASSTIME prints. Beside the time stand the fragments a pair
+  shaded and its triangles behind the clipping (pipeline statistics), which tell overdraw from geometry: in the field at
+  1080p (RTX 5070, 2026-12-28) the three dearest draws are the grass, 0.77 of 4.5 ms, with 0.34, 0.18 and 0.10 million
+  fragments of the picture's 2.07 and 90,000 triangles. Nothing is shaded twice there (the game lays the depth first); the
+  time is in the task and mesh shaders.
 - Test runs from a copy of the player's save (scratch profile, script_save.txt / script_up.txt in build/oot) reach the
   village in about two minutes; never run with the player's own profile folder.
 - Foliage flicker, the real cause (trees, bushes, grass and ground leaves flickering and vanishing, worst when the
@@ -574,14 +582,20 @@ of the 1.1.1 modules.
   light structs: zero coefficients, 1/0, NaN, white. The default mode (present waits for its own frame) hid it by
   timing: the late write landed before the next submit.
 - Fix: OP_WAIT_EVENT is recorded (nvn_api_cmd.c) and the replay waits there for the CPU's signal when no GPU signal of
-  that word is in flight and the CPU has signalled it before (vk_exec_xfer.c vk_exec_wait_event; 100 ms limit,
-  REKARINA_EVENT_WAIT_MS; REKARINA_EVENT_WAIT=0 off), then copies the uniform ranges the rest of the submission binds again
+  that word is in flight and the CPU has signalled it before (vk_exec_xfer.c vk_exec_wait_event; 1 s limit since
+  2.0.9, 100 ms before, REKARINA_EVENT_WAIT_MS; REKARINA_EVENT_WAIT=0 off), then copies the uniform ranges the rest of the submission binds again
   (vk_usnap_resnap). Waits on the porch: ~1-3 ms a frame. The game's other waits (an array of per-frame words at
   0x13D6C80xx, set by GPU work of another queue) are not waited for.
 - Result (fast_porch, 50 s, frames in flight + submit-time mirror copies): 0 white frames (before: ~60), the darker
   console look (mean luma of the porch shot 81 against 129 in mode c). The reference script with the pause menu
   (PLUS at 2100 and 2400): 0 white frames; opening the menu costs two 100 ms waits once (the event is not set within
-  the limit there).
+  the limit there). On the 2.0.9 builds the menu sets it in time (four runs through the game's pause settings: no
+  wait ran out, 1.4 ms the longest).
+- 2.0.9: the 100 ms limit ran out on busy or slow processors (a laptop building pipelines, an older Xeon at 15-20
+  fps), and the frame then read half-written light lists: white or dark frames, and on an RX 580 device losses inside
+  a compute pass that loops over the lists' counts (cs e82c35fcf99e9978) right after two such waits. The limit is 1 s,
+  a wait past 100 ms is logged with its time, and a word left out after three waits ran out in a row is waited for
+  again (up to three times) once a wait finds it already met.
 - Default now: REKARINA_PRESENT_SYNC=1 for OoT (one frame in flight) with the submit-time mirror copies.
 - Ruled out on the way, each with a run: the list pool's write-back and its whole-pool copy back into the mirror at
   the next submission (REKARINA_WB_SKIP_POOLS, REKARINA_MERGE_POOL, REKARINA_SYNCLOG), a grid mismatch between the compute and the
@@ -846,7 +860,8 @@ program. It was full since 2026-11-07, so nothing built after that was stored: p
 took 533 ms on average in play (max 2.6 s; frames of 4.9 and 2.3 s). `vk_device.c vk_nvidia_cache_beside_exe`, called first in
 `main`, points `__GL_SHADER_DISK_CACHE_PATH` at `nv-cache` beside the exe with a 20 GiB limit. The driver ignores a path that does
 not exist, so the folder is created first. All 42,177 variants take 1.6 GB; in play libraries then took 2-5 ms and no frame
-waited for a pipeline.
+waited for a pipeline. `nv_cache_dir` in rekarina.ini (REKARINA_NV_CACHE_DIR) names another folder for it, for a game on a
+slow drive; `nv_cache = 0` leaves the driver's own folder. The driver's variable, when set, wins over both.
 
 Reported in play on 2026-11-08, not fixed yet: the second movie (the rider) is black and silent; teal and beige square blocks in
 a grid of about 64 cells across near the great tree, worst when fireflies are around, with a lag-like smear there; a rectangle in
@@ -946,7 +961,7 @@ Spin bench after these, three runs: first minute 99 fps, 1% low 42, 35-40 frames
 
 What is left in the window, after the pump, frames over 30 ms: +1 (207 ms: 95 ms in one alias bind of a 1600x1600 depth image, shadow atlas), +2, and a group at +28 to +37 from the second wave of registrations.
 
-Also: `REKARINA_MOVIE_FPS` (default 60) holds the frame rate while a movie plays, above and (since 2.0) below it, because the event script counts updates as 60 Hz frames (a 30 fps limit stalled the opening movie against its sound), and the NV12 copy tells the page tracking about its write. The window paints black until the first present (the white flash at launch).
+Also: `REKARINA_MOVIE_FPS` (default 60) holds the frame rate while a movie plays, above and (since 2.0) below it, because the event script counts updates as 60 Hz frames (a 30 fps limit stalled the opening movie against its sound), and the NV12 copy tells the page tracking about its write. The window paints black until the first present (the white flash at launch). `REKARINA_PAGE_FPS` (default 60, 2.0.7) does the same on a page of the game (the item picker, the pause screens: under 32 render passes a frame while no map loads), only lowering: the game closes such a page over one 60 Hz tick of game time, so at a quarter-tick step the picker's fade showed 2 to 3 dark frames without the world before the scene came back (`frame_rate.c` `page_cap_hz`).
 
 ## The one-frame flicker: queue order (2026-11-09)
 
@@ -1138,6 +1153,27 @@ stays whole (8.9 ms measured with the stand-in, 4.4 with the tensor cores); a ca
 some 36 ms with it and some 6 ms without the U-Net. `REKARINA_MOVIE_UNET=1` keeps it whole everywhere, `=0` leaves it
 out of every movie, `REKARINA_MOVIE_FIT_MS` tests the cut on a fast card. The CPU was never the limit: the replay of a
 movie frame takes 0.5-1 ms, also with four processors.
+
+Mesa's driver for AMD cards without cooperative matrices (RADV on RDNA 1, RDNA 2 and the handhelds with them) does not
+get through building the network at all: it inlines the HMMA stand-in at every call, 580 to 1536 times a program. Built
+as for a Steam Deck on Mesa 25.2.8, five of the eight programs take under three seconds each, one 30 s and 840 MB, one
+80 s and 1.9 GB, and the last one was stopped at 6 GB after 50 s. 2.0.12-rc.31 named these programs in a map's pipeline
+set and filled the memory of such handhelds from the title screen on. `vk_movienet_unbuilt` keeps them out of every
+builder on such cards, and the movies run without the U-Net there. To look at such a build without the card:
+`RADV_FORCE_FAMILY=vangogh` with `MESA_SHADER_CACHE_DISABLE=true` makes RADV compile on its null device.
+
+NVIDIA's driver is no better at it (2026-12-24). An RTX 5070 without its matrix units (`REKARINA_COOP_MATRIX=0`, what a
+GTX 10 or 16 card has) stood still in the entry step's preparation: a dozen threads at full processor time inside the
+driver, each on one of the scaler's or the movies' networks, and one of them done after three and a half minutes. A
+player's GTX 1650 took 55 minutes for its preparation. Two changes:
+
+- The scaler networks are known by their programs (`gfx_shader_scaler_net`: HMMA, one texture, one image; 59 of them) and
+  are left out of every build ahead of play where the plain scaling replaces them (`vk_dlaa_net_idle`). The movies' U-Net
+  is never built on NVIDIA cards without matrix units (`vk_movienet_unbuilt`), where every card measured so far left it out.
+- The scaler's dispatch asks the upscalers and the plain scaling first and for its pipeline last (`op_dispatch_`). Before,
+  a pipeline still being built left the dispatch out with everything that would have replaced it, so the picture had no
+  scaling step at all: 398 dispatches in the test start above. While a wanted pipeline is being built the plain scaling
+  stands in for it (`vk_dlaa_net_plain`), on any card.
 
 Video memory. At 1440p the game holds about 6.5 GiB: textures 4.3 GiB (ASTC transcoded to BC3 2.8 GiB), mirrors
 0.6 GiB. When another program holds most of the card the system's budget for the game falls under that (After Effects
@@ -1346,7 +1382,10 @@ an entry with memory of its own is made, a released entry of the same descriptor
 one, and the images of destroyed entries wait in a cache by content, at most 512 images and 384 MiB
 (`REKARINA_TEX_PARK_MB`) for 1,800 presents. In the Market nearly every new texture of the steady state finds an image
 this way (24,576 against 13,120 that found none over a run of 130 s, most of those at the two loads; 36.8 GiB not
-uploaded again). The hash costs about 0.4 ms of the replay a frame there.
+uploaded again). The hash costs about 0.4 ms of the replay a frame there. Under Linux it was off from 2.0.5 (black
+buildings on a ROG Ally X: an image adopted from a hash taken ahead kept bytes written after it), which brought back the
+uploads (70-100 textures every 4th or 5th frame in the field, 5-7 ms); since 2.0.9 Linux runs it strict
+(`REKARINA_TEX_ADOPT=2`): the storage is hashed in full as the texture is made, the bytes an upload would read then.
 
 A destroyed entry's record keeps its image handle when the image goes into the cache: the replay holds `&e->pub`
 for the rest of the command buffer it is recording (`destroy_tex`), and with the handle cleared a draw recorded after
@@ -3379,9 +3418,16 @@ twenty times (no write lost). `vk_memory.c` `backed_pool` is the placed way: dev
 cached where offered) bound to the pool's buffer, the guest bytes copied in through a plain map, then mapped at the
 pool's address with `VK_MEMORY_MAP_PLACED_BIT_EXT`; `vk_pool_fini` gives the pages back after the queue wait and the
 record's memory is freed later as before. A pool that cannot be backed is imported as without driver memory. The
-dma-buf way and the per-pool 64 KiB rule for NVIDIA's allocation limit are not built. It is off by default: set
-`REKARINA_LINUX_GUEST_MEMORY=driver` (`auto` and `shadow` still mean shadow storage) until a play session has shown the
-frame, the saves and a map change are right with it.
+dma-buf way and the per-pool 64 KiB rule for NVIDIA's allocation limit are not built. It was off by default until a
+play session showed the frame, the saves and a map change right with it.
+
+Played 2026-11-28 (a tester, RTX 4060 laptop, NVIDIA 620.73, rc.22, the forest and a map change): 78.3 fps against
+54.7 under shadow storage, 47 frames over 25 ms against 931, 4,536 pools backed and none refused (NVIDIA's limit of
+4,096 allocations was not met), no fault. The early results come back (vk_sync.c: shadow storage needs them off), and
+the frames that alternated brighter and darker under shadow storage, the fog on far trees most, are gone: steps of
+more than two levels between neighbouring frames of the clip 15 against 300 to 369; neither the shadow mask's filter
+(`REKARINA_MASK_FILTER=0`) nor eager write-back (`REKARINA_SHADOW_LAZY=0`) changed them. So `auto` takes driver memory
+on NVIDIA from then on; AMD and Intel keep shadow storage until a Deck or a RADV handheld plays it.
 
 The test: `Rekarina --memory-test` (runtime/memtest.c), or built alone with
 `cc -O1 -DMEMTEST_STANDALONE runtime/memtest.c -l:libvulkan.so.1 -o memtest`. In WSL (lavapipe only) the placed way is
@@ -3789,7 +3835,7 @@ Also seen: one map in, the process's working set is 15.7-16.9 GiB and its privat
 The set `realtime` feeds the game its measured step (in 60 Hz frames, under 1 above 60 fps). More places cut that step
 to a whole number or test it as if it were a whole frame; nine sets at the end of `recomp/patches-oot-v111.txt` fix
 them, with their host halves in `runtime/oot_fps.c` (an install-side file: its functions sit on the patch page at
-+0xe50..+0xf60). Every site is a bl to its host function; each host function changes only the registers its comment
++0xe10..+0xf60; `drivebody` and `takeoff` came on 2026-11-26). Every site is a bl to its host function; each host function changes only the registers its comment
 names and gives the game's own values back while the frame's step (the VFR manager's, `[[main+0x4c7e890]]+0x10`) is
 one frame or more. A bl loses x30, so each site sits in a function that saved x30 in its prologue; the recording
 function `main+0x3296840` is a leaf, and its two sites move x30 to x16 first (the host puts it back). The lifted bl
@@ -3807,6 +3853,8 @@ x19-x29 or sp (the caller keeps them in locals it does not reload).
 | `clothtime` (REKARINA_CLOTH_TIME) | `main+0x1b1ac68` (ldr d0, [x22, #8]) | a 60th per cloth step whatever the frame: fps / 60 too fast | the time times the step (below 60 fps left as it is) |
 | `webstep` (REKARINA_WEB_STEPS) | `main+0x632cfc` (after the fdiv) | (int)(dt / a 60th) steps = 0: the web stayed rigid | the fraction kept per web |
 | `inputstep` (REKARINA_INPUT_STEP) | `main+0x3b4eaf8` (60 / the nominal rate, stored at `main+0x4d41fc8`) | the input repeat ran fps / 60 fast | the real-time step (patch page +8) |
+| `drivebody` (REKARINA_DRIVE_BODY, 2026-11-26) | `main+0x4d51e4`, `+0x4d5e9c` (after the driven body's load in `main+0x4d5030`, x20 the controller) | the physics delivered part of each move to a target (0.86 at 120 fps) and the next target started from there: a ledge's pull-up fell short | the hero's body (his controller's +0x20, `oot_warp.c oot_hero_body`) gets last update's target plus this move, at most three moves carried |
+| `takeoff` (REKARINA_TAKEOFF, 2026-11-26) | `main+0xb77da4` (the takeoff speed's last store, x30 in x16), `main+0x4d6690` (before the world's set-velocity call) | a backflip rose one step of the takeoff speed only, less above 60 fps, and could take off a second time on a slope | a body handed the takeoff speed gets the rest of a 60 fps step's rise on its next update when the game asks it for no vertical speed |
 
 Seen in two smoke runs of 200 s (the forest, then the field, a 240 cap, 70-140 fps): no fault; the day's clock added
 119.8-120.0 game seconds a second in steady 20 s windows (the game's own cut in the same windows: 64.5-104.5), the
@@ -5012,114 +5060,6 @@ distinct values, as layer 0) in each of three dumps, and the far ground's sunlig
 still read 0.0 with clears in a pass, the clear is ruled out and the image serials of the five passes say whether the
 image changed within the frame.
 
-## 2026-11-23: text speed, the stick camera's speed, the game's voice option after a restart
-
-Three patch sets (2.0) give players what the game lacks or loses. The game steps the letters of a text pane in
-main+0xafe140 with the frame's time in s0; past the early returns, the letters' block (main+0xafe1b4) moves the letters'
-clock (+0x60 += the message's rate +0x4c times the time) and counts a pause down (+0x58). Set `textspeed` calls
-runtime/oot_options.c after the block's first load and multiplies s0 by the Game tab's Text speed (normal, 2x, 4x,
-instant: a page at once, a pause ending in one frame); with Faster dialogue (the pauses left out of the messages) it
-makes the dialogue as quick as players asked. The auto-advance timer, before the site, keeps the game's time.
-
-The right stick turns the camera by the stick times a speed that four functions return in s0 (main+0x623f10,
-main+0x623b60, and main+0x2e821f0 / main+0x2e82220 on the path taken while the stick's actor has the flag at +0x218),
-each from the game's own camera speed option in a table. Set `camspeed` multiplies that speed after its load in each of
-them by the Controls tab's Stick camera speed (0.1 to 3, the row TotK has for its camera pack). The mouse camera does
-not go through them; its stick emulation divides by the same factor (camera_speed.c cam_speed_applied), so the mouse
-keeps its own speed. Both sets are off in the patch file and switched on only while their row is not the game's own
-value (oot_options_live, on a settings change), so the defaults run the game's code. Which functions to touch for
-both is from the Longshot project's notes (nx2/oot_patches.py, read for what the game does).
-
-The game's own Voice language option did not survive a restart (a player: Korean text, Japanese voices chosen, English
-heard after the next start). The voice resource's update (main+0xa7ca30) applies the text language's default at its
-first update and after that applies the option only when GameDataMgr lists it among the values written since its last
-pass (main+0xa7d1c0, asked at main+0xa7ca98). The saved options are read later and put into the options without being
-listed, so the saved choice stood in the option while the voices stayed the default. Set `voiceopt` (on) calls the host
-in place of that question: the game's answer, and yes at its first question (here the saved options may stand in the
-option by then already) and when the option's value is not the one it had at the update before.
-REKARINA_VOICE_OPTION_FOLLOW=0 leaves the game's answer alone. The cause is from Longshot's notes
-(host/oot_voice.c). The Game tab's Voice language row (REKARINA_VOICE_LANG, voice_lang.c, after a restart) serves one
-language's voice files whatever the game asks for; Automatic leaves the choice to the game's option.
-
-## 2026-11-23: the window's shape in fullscreen, and pictures narrower than 16:9
-
-A player's "window" picture shape drew 16:9 on a 2622x1206 screen in fullscreen: widescreen.c reads the shape at start,
-before the window exists, and gfx_window_monitor_size answered only for an existing window, so the log said "the
-screen's size is unknown; the game's own 16:9". Before the window exists it now answers the primary monitor, where a
-new window opens (gfx_window_win.c; the SDL back end the primary display once SDL's video is up); --probe-dpi checks it.
-
-Shapes narrower than 16:9 (a 1920x1200 screen showed bars) go through the same five sets since 2.0. The height stays the
-game's and the width shrinks (16:10 at 1440 lines: 2304x1440, the scene 1728x1080; 4:3 the narrowest). The HUD and the
-menus keep 16:9 across the whole width and are squeezed from top and bottom instead of from the sides: wide_hud
-multiplies the UI projection's second row by four lanes at page +224 under the same mask as the first (three more
-words at the site), and wide_movie letterboxes a movie at the viewport's top and bottom by the margin at +196 (the
-rect main+0x9cc020 fills holds x0, y0, x1, y1 at +8..+0x14; nine more words). The camera keeps the 16:9 view across and
-sees more above and below (Vert+): wide_aspect gives it the picture's ratio, and the set fov widens the vertical angle
-by (16/9) / ratio (wide_fov_factor, res_fov_live, times the Field of view row). That factor multiplies the angle, not
-its tangent: exact for small angles, and 1 to 2 % more across than 16:9 for a 45 to 60 degree view at 16:10. The
-Picture shape row offers 16:10, and "window" takes a narrower window or screen. What it costs: the lift step runs for
-every player at the update (the two sites changed), nothing else; a 16:9 or wider picture writes 1.0 and 0 to the new
-page words and runs as before.
-
-## 2026-11-23: page write generations in 64 bits
-
-Every check whether guest memory under a texture or a mirror was written since its last upload compares page stamps
-with a generation (vk_memory.c: gen_now, the page table gen_chunk, the per-region maximum reg_max, the mirrors' and
-shadows' mgen / sgen, the textures' wgen / gpu_gen). The generation counts every check and every stamp, tens of
-thousands a second, and was 32 bits: it passed 2^32 after 15 to 66 hours of play (another port of the game found the same), and
-from then on a page stamped after the wrap read as older than a texture's last check, so a write to it was missed (a
-texture that stops changing on screen) while every page stamped before the wrap read as new. VkMemGen (vk.h) is 64
-bits wherever a generation is kept or compared, and the page table's slots grow from 4 to 8 bytes (0.2 % of the guest
-memory that is tracked). REKARINA_GEN_SEED=<n> (a test switch) starts the count at n; --probe-vkmem with it set just
-below 2^32 (4294967040) crosses the boundary and checks that a check made before it still sees a write made after it,
-on the snapshot path too, and that a check after it sees nothing older.
-
-## 2026-11-23: the game's end, guarded
-
-Two players with FSR frame generation on 8 GB cards (RTX 3070, 3070 Ti) had a frozen game whose process could not be
-ended. Every exit path (the window's close and the menu's Quit, the game's own exit through svc ExitProcess, the end of a
---seconds run) now arms a guard before its flushes (main.c rt_exit_guard): if the process still runs 30 s later,
-something the exit waits for does not come back (a stalled present, a driver call), and the log says so and the process
-ends without the rest (plat_terminate: TerminateProcess, so no library's own end runs either). What the flushes write
-survives a cut: saves commit through ready-<n> folders that the next start rolls forward (fs_host.c), the pipeline cache
-through a file that replaces the old one whole. 30 s leaves a 0.6 GB pipeline cache time to reach a slow disk.
-REKARINA_EXIT_GRACE_MS sets the wait and REKARINA_TEST_EXIT_HANG=1 makes an exit wait for ever once the guard is armed
-(test switches).
-
-## 2026-11-23: the swapchain image waited for on the CPU (a test switch for Radeon players)
-
-A player's Radeon 8060S (FSR frame generation on, borderless fullscreen) lost the device right after the window got the
-focus back from 2 s away. AMD's Windows driver returns from vkAcquireNextImageKHR at once and leaves the wait for the
-image to the acquire's semaphore, which the present's copy waits on in the game's own queue (c->gfx_queue); a window the
-system stops presenting then holds that queue, and every submission of the game's work queued behind it, until the image
-comes back. REKARINA_PRESENT_FENCE=1 (gfx_present.c acquire_image) makes the acquire signal a fence instead: the CPU
-waits up to 250 ms for it before the copy is recorded and the submission waits for nothing; an image not back in time is
-held, the frame is not shown, and the next present looks at the same image again without a second acquire. AMD's frame
-generation swapchain takes the fence too (vk_fg_acquire); DLSS Frame Generation keeps the semaphore. Off by default until
-a player's run shows that it keeps the device and costs nothing on a window that is shown. The ReLink project made the
-same change for the same report (gpu/vk/vk_replay.cpp present_one). REKARINA_TEST_FOCUS=<lose>,<gain>,<period> repeats
-the game's focus loss and gain every period frames (in the process only: the window stays where it is).
-
-## 2026-11-23: a right stick that moves the hero (not reproduced)
-
-A player's DualShock 4 (054c:09cc; the Compatibility driver in one log, Automatic in the next; an "XBOX Synthetic
-Gamepad Bus" in Device Manager) made the hero step forward and attack while only the right stick was held after a run.
-The input code has no path from the right stick to the move axes: pad_read reads SDL's named axes, only the first
-gamepad is read while "use the controller pressed last" is off (his setting; his log names the PS4 Controller), and
-poll_merged keeps the two sticks apart through the keyboard's, the mouse camera's, the script's and the warp's parts.
-Scripted sticks do not reproduce it: the child in the field and the grown-up in the village (with his dead zones of
-13 %) stand still under a right stick held full left, up, right and down and after
-a run, with the sticks' direction bits 16-23 in the buttons word (stick_bits, a TotK inheritance) and without them;
-an earlier run with a virtual PS4 pad through SDL's own drivers found the same. The other port of the game, which the player
-says does not do it, leaves those bits out (Longshot, host/nn_hid.c: the game takes bits 16-19 as the D-pad, and A
-while running forward did not roll there). Here the bits change nothing seen: the pause screen's cursor follows the
-left stick and A while running forward rolls, with and without them, so they stay by default. Two test switches go
-to the player: REKARINA_STICK_BITS=0 leaves the bits out, and REKARINA_STICK_TRACE=1 (input.c stick_trace)
-logs where a move of the hero's stick comes from: the keyboard and mouse, a script or the warp while the gamepad's own
-left stick rests (another program that types keys for the controller shows there), or the gamepad's own left stick
-leaving its rest while its right stick is held (the controller or its driver), each with SDL's raw axes.
-## 2026-11-23: the shadow mask filtered over time (a test switch)
-
 ### 2026-11-24: the depth clamp with negativeOneToOne (two test switches for RDNA 3 / 4)
 
 BatzZie's next runs (RX 7900 XTX, 2.0 RC1) ruled the clear and the mesh path out: with REKARINA_MESH_EMULATE=1 (mesh
@@ -5309,6 +5249,113 @@ decoded from the game's storage whenever they are made (at the start, and again 
 reads and stages the ASTC blocks, the GPU decodes them), where the full arrays were read from their 2 x 214 MiB files.
 What that costs in frame time is not measured yet.
 
+## 2026-11-23: text speed, the stick camera's speed, the game's voice option after a restart
+
+Three patch sets (2.0) give players what the game lacks or loses. The game steps the letters of a text pane in
+main+0xafe140 with the frame's time in s0; past the early returns, the letters' block (main+0xafe1b4) moves the letters'
+clock (+0x60 += the message's rate +0x4c times the time) and counts a pause down (+0x58). Set `textspeed` calls
+runtime/oot_options.c after the block's first load and multiplies s0 by the Game tab's Text speed (normal, 2x, 4x,
+instant: a page at once, a pause ending in one frame); with Faster dialogue (the pauses left out of the messages) it
+makes the dialogue as quick as players asked. The auto-advance timer, before the site, keeps the game's time.
+
+The right stick turns the camera by the stick times a speed that four functions return in s0 (main+0x623f10,
+main+0x623b60, and main+0x2e821f0 / main+0x2e82220 on the path taken while the stick's actor has the flag at +0x218),
+each from the game's own camera speed option in a table. Set `camspeed` multiplies that speed after its load in each of
+them by the Controls tab's Stick camera speed (0.1 to 3, the row TotK has for its camera pack). The mouse camera does
+not go through them; its stick emulation divides by the same factor (camera_speed.c cam_speed_applied), so the mouse
+keeps its own speed. Both sets are off in the patch file and switched on only while their row is not the game's own
+value (oot_options_live, on a settings change), so the defaults run the game's code. Which functions to touch for
+both is from the Longshot project's notes (nx2/oot_patches.py, read for what the game does).
+
+The game's own Voice language option did not survive a restart (a player: Korean text, Japanese voices chosen, English
+heard after the next start). The voice resource's update (main+0xa7ca30) applies the text language's default at its
+first update and after that applies the option only when GameDataMgr lists it among the values written since its last
+pass (main+0xa7d1c0, asked at main+0xa7ca98). The saved options are read later and put into the options without being
+listed, so the saved choice stood in the option while the voices stayed the default. Set `voiceopt` (on) calls the host
+in place of that question: the game's answer, and yes at its first question (here the saved options may stand in the
+option by then already) and when the option's value is not the one it had at the update before.
+REKARINA_VOICE_OPTION_FOLLOW=0 leaves the game's answer alone. The cause is from Longshot's notes
+(host/oot_voice.c). The Game tab's Voice language row (REKARINA_VOICE_LANG, voice_lang.c, after a restart) serves one
+language's voice files whatever the game asks for; Automatic leaves the choice to the game's option.
+
+## 2026-11-23: the window's shape in fullscreen, and pictures narrower than 16:9
+
+A player's "window" picture shape drew 16:9 on a 2622x1206 screen in fullscreen: widescreen.c reads the shape at start,
+before the window exists, and gfx_window_monitor_size answered only for an existing window, so the log said "the
+screen's size is unknown; the game's own 16:9". Before the window exists it now answers the primary monitor, where a
+new window opens (gfx_window_win.c; the SDL back end the primary display once SDL's video is up); --probe-dpi checks it.
+
+Shapes narrower than 16:9 (a 1920x1200 screen showed bars) go through the same five sets since 2.0. The height stays the
+game's and the width shrinks (16:10 at 1440 lines: 2304x1440, the scene 1728x1080; 4:3 the narrowest). The HUD and the
+menus keep 16:9 across the whole width and are squeezed from top and bottom instead of from the sides: wide_hud
+multiplies the UI projection's second row by four lanes at page +224 under the same mask as the first (three more
+words at the site), and wide_movie letterboxes a movie at the viewport's top and bottom by the margin at +196 (the
+rect main+0x9cc020 fills holds x0, y0, x1, y1 at +8..+0x14; nine more words). The camera keeps the 16:9 view across and
+sees more above and below (Vert+): wide_aspect gives it the picture's ratio, and the set fov widens the vertical angle
+by (16/9) / ratio (wide_fov_factor, res_fov_live, times the Field of view row). That factor multiplies the angle, not
+its tangent: exact for small angles, and 1 to 2 % more across than 16:9 for a 45 to 60 degree view at 16:10. The
+Picture shape row offers 16:10, and "window" takes a narrower window or screen. What it costs: the lift step runs for
+every player at the update (the two sites changed), nothing else; a 16:9 or wider picture writes 1.0 and 0 to the new
+page words and runs as before.
+
+## 2026-11-23: page write generations in 64 bits
+
+Every check whether guest memory under a texture or a mirror was written since its last upload compares page stamps
+with a generation (vk_memory.c: gen_now, the page table gen_chunk, the per-region maximum reg_max, the mirrors' and
+shadows' mgen / sgen, the textures' wgen / gpu_gen). The generation counts every check and every stamp, tens of
+thousands a second, and was 32 bits: it passed 2^32 after 15 to 66 hours of play (another port of the game found the same), and
+from then on a page stamped after the wrap read as older than a texture's last check, so a write to it was missed (a
+texture that stops changing on screen) while every page stamped before the wrap read as new. VkMemGen (vk.h) is 64
+bits wherever a generation is kept or compared, and the page table's slots grow from 4 to 8 bytes (0.2 % of the guest
+memory that is tracked). REKARINA_GEN_SEED=<n> (a test switch) starts the count at n; --probe-vkmem with it set just
+below 2^32 (4294967040) crosses the boundary and checks that a check made before it still sees a write made after it,
+on the snapshot path too, and that a check after it sees nothing older.
+
+## 2026-11-23: the game's end, guarded
+
+Two players with FSR frame generation on 8 GB cards (RTX 3070, 3070 Ti) had a frozen game whose process could not be
+ended. Every exit path (the window's close and the menu's Quit, the game's own exit through svc ExitProcess, the end of a
+--seconds run) now arms a guard before its flushes (main.c rt_exit_guard): if the process still runs 30 s later,
+something the exit waits for does not come back (a stalled present, a driver call), and the log says so and the process
+ends without the rest (plat_terminate: TerminateProcess, so no library's own end runs either). What the flushes write
+survives a cut: saves commit through ready-<n> folders that the next start rolls forward (fs_host.c), the pipeline cache
+through a file that replaces the old one whole. 30 s leaves a 0.6 GB pipeline cache time to reach a slow disk.
+REKARINA_EXIT_GRACE_MS sets the wait and REKARINA_TEST_EXIT_HANG=1 makes an exit wait for ever once the guard is armed
+(test switches).
+
+## 2026-11-23: the swapchain image waited for on the CPU (a test switch for Radeon players)
+
+A player's Radeon 8060S (FSR frame generation on, borderless fullscreen) lost the device right after the window got the
+focus back from 2 s away. AMD's Windows driver returns from vkAcquireNextImageKHR at once and leaves the wait for the
+image to the acquire's semaphore, which the present's copy waits on in the game's own queue (c->gfx_queue); a window the
+system stops presenting then holds that queue, and every submission of the game's work queued behind it, until the image
+comes back. REKARINA_PRESENT_FENCE=1 (gfx_present.c acquire_image) makes the acquire signal a fence instead: the CPU
+waits up to 250 ms for it before the copy is recorded and the submission waits for nothing; an image not back in time is
+held, the frame is not shown, and the next present looks at the same image again without a second acquire. AMD's frame
+generation swapchain takes the fence too (vk_fg_acquire); DLSS Frame Generation keeps the semaphore. Off by default until
+a player's run shows that it keeps the device and costs nothing on a window that is shown. The ReLink project made the
+same change for the same report (gpu/vk/vk_replay.cpp present_one). REKARINA_TEST_FOCUS=<lose>,<gain>,<period> repeats
+the game's focus loss and gain every period frames (in the process only: the window stays where it is).
+
+## 2026-11-23: a right stick that moves the hero (not reproduced)
+
+A player's DualShock 4 (054c:09cc; the Compatibility driver in one log, Automatic in the next; an "XBOX Synthetic
+Gamepad Bus" in Device Manager) made the hero step forward and attack while only the right stick was held after a run.
+The input code has no path from the right stick to the move axes: pad_read reads SDL's named axes, only the first
+gamepad is read while "use the controller pressed last" is off (his setting; his log names the PS4 Controller), and
+poll_merged keeps the two sticks apart through the keyboard's, the mouse camera's, the script's and the warp's parts.
+Scripted sticks do not reproduce it: the child in the field and the grown-up in the village (with his dead zones of
+13 %) stand still under a right stick held full left, up, right and down and after
+a run, with the sticks' direction bits 16-23 in the buttons word (stick_bits, a TotK inheritance) and without them;
+an earlier run with a virtual PS4 pad through SDL's own drivers found the same. The other port of the game, which the player
+says does not do it, leaves those bits out (Longshot, host/nn_hid.c: the game takes bits 16-19 as the D-pad, and A
+while running forward did not roll there). Here the bits change nothing seen: the pause screen's cursor follows the
+left stick and A while running forward rolls, with and without them, so they stay by default. Two test switches go
+to the player: REKARINA_STICK_BITS=0 leaves the bits out, and REKARINA_STICK_TRACE=1 (input.c stick_trace)
+logs where a move of the hero's stick comes from: the keyboard and mouse, a script or the warp while the gamepad's own
+left stick rests (another program that types keys for the controller shows there), or the gamepad's own left stick
+leaving its rest while its right stick is held (the controller or its driver), each with SDL's raw axes.
+
 ## 2026-11-23: the upscalers' own sharpness, before the HUD
 
 The Sharpness row (80 % by default) sharpened DLSS's picture only at the present, on the finished picture with its
@@ -5458,6 +5505,7 @@ HDR10 with the driver's metadata function as before, the swapchain gives "lumina
 generated frames has the hearts while every real one has (the player's clip); with the metadata through AMD's function
 it gives 0..1000 nits and every generated frame has them (12 of 12; with the fill switched on too, 9 of 9). The fill
 is a guard for a swapchain that still gives none (REKARINA_HDR_METADATA_DRIVER=1 with the fill on shows that case).
+
 ## 2026-11-23: the fog's source draws were left out (REKARINA_SIM_NO_ATTACH off by default)
 
 Since 2026-11-08 every 512x512 RG16F and RGBA16F image with storage usage was made without render target usage
@@ -6019,6 +6067,14 @@ last pair of tours 80.3 / 90.1 / 79.2 fps with 5 / 9 / 27 frames over 25 ms agai
 seen", not "none"). What it gains needs a PC that is really out of memory: a run here cannot stand in for one
 without the whole PC paging. It waits for a tester with 16 GB (`set "REKARINA_COLD_TRIM=auto"`).
 
+Since 2.0.0-rc.6 it is on by default and runs only while the PC is within a sixteenth of its memory (1 GiB at most)
+of running out. In 2.0.11-rc.25 a tester's 16 GB laptop (GTX 1650) at 1,143 MiB available had 5,946 MiB taken by one
+map load's sweep: the PC gained 500 MiB (the pages went to the page file), and 43 s later the replay thread spent
+1.7 s off the processor inside a submission, at pages it had not read since. 8 frames went over 100 ms in the 12,000
+after the sweep, against 1 in the 50,000 before it. A sweep now takes only what the PC lacks to twice the line,
+512 MiB at least. If the PC is still short, the next map load takes the next piece.
+`REKARINA_COLD_SWEEP_MB` sets what one sweep may take; 0 is the old sweep of every resident piece.
+
 ## 2026-11-26: an RX 5600 XT on 2.0.0-rc.5: seconds of waiting for pipelines, and requests a full heap refused every frame
 
 A tester's four clips and logs (RX 5600 XT 6 GB, 16 GB, 900p, Half textures, a 60 fps limit; scratch/d/p18,
@@ -6052,3 +6108,1030 @@ Checked with REKARINA_ALLOC_TEST_REFUSE_TYPE=4 on the RTX (every request of that
 Also his: square depth targets made anew every frame at a new size ("own memory after alias failed", 3 to 16 ms
 each, 400 to 730 ms when the card was full): the pool of 2026-11-25 (REKARINA_SQ_MEM) is newer than his build.
 What ended the game is not known.
+
+## 2026-11-26: RX 6600 to 6950 lose the device at their task draws; the task draws on the mesh emulation there
+
+The rc.6 reports of the first night (scratch, p19): an RX 6800 (Navi 21, AMD 26.11.2, driver 0x800161) with four lost
+devices in one report, three on rc.5 and one on rc.6, each with the breadcrumb "the GPU last reached the end of mesh
+draw count copies": the copies of the counts of a stretch's indirect mesh draws had run, the draws after them had
+not. The pass marks of the rc.5 losses name a 2560x1440 pass of the scene (colour 122, depth 126) left unfinished,
+the forest and the field, video memory far under the budget (8.3 of 13.3 GiB). An RX 6600 (Navi 23, the same driver)
+lost the device in the village with the camera on the mountain, on rc.6 too: the predicate copies that no longer
+wait (cb2c845) were not that loss. Both are AMD's Windows driver on its RDNA 1/2 branch.
+
+Another port of the same game (Longshot, gpu/vk/mesh_mode.h task_mesh_fallback_default, and the task_mesh_fallback
+rule of gpu/vk/device_policy.h) found the same: the driver timed out on the native task and mesh path of Navi 21 to 23
+(an RX 6800 XT lost the device within minutes where its compute path played 25 minutes; an RX 6600 at the session's
+first task and mesh draws), and draws those through compute there by default, while its other mesh draws keep the
+card's mesh shaders. RedTunic does the same for RX 6600 to 6900.
+
+What changed (hw_policy.c mesh_task_emu, vk_exec_draw.c mesh_emu_tasks): REKARINA_MESH_EMULATE=tasks runs only the draws
+through a task shader on the mesh emulation (the task and mesh kernels, the meshlets drawn as indexed triangles, the
+path RX 5000 cards take for every mesh draw), and auto is that on AMD's Windows driver for the PCI ids of Navi 21, 22
+and 23. A task draw whose mesh shader outputs points or lines (the grass's shadow) keeps the card's path: the
+translator makes kernels of triangle meshes only. A parallel recording stretch ends before such a draw (vk_exec.c
+par_try follows the program binds of the stretch), as the emulation ends the pass. REKARINA_MESH_EMULATE=0 keeps the
+card's own task shaders. Navi 24 and the RDNA 2 integrated GPUs are not in the list (the integrated Radeon here drew
+the short grass on its own task shaders without a loss on 2026-11-15).
+
+Checked on the RTX 5070 with the switch set (scratch\o\te_ab.sh, pic_ab.sh): the tour through the forest, the field and
+the Market and two fixed places (the RX 6800's loss place in the forest and a place in the field), no fault, no
+skipped draw logged, the short grass, the bushes and their shadows the same in the shots as with the card's own task
+shaders. Cost there: the forest place 97.6 -> 89.0 fps (GPU 9.22 -> 10.17 ms), the field place 112.1 -> 103.1 (7.41 ->
+8.04 ms): each emulated draw ends the pass and waits for its two dispatches. On a Navi 2x card the cost is not known,
+and the alternative there is the lost device. The emulation's kernels are translated and their pipelines built the
+first time a task draw needs them, the draw skipped until then (the grass shows a moment later the first time).
+
+Also: the pass and draw marks that a lost device asks for now stay on for the three runs after it (report.c
+report_recent_run_lost_device), not only the next one: that RX 6800's one run with the marks ended cleanly and its
+next loss came without them.
+
+Later the same day:
+- The emulation's kernels on AMD's RDNA 1/2 driver branch (gfx_shader.c patch_strict_fmul, REKARINA_MESH_STRICT_FMUL=
+  auto|0|1, auto = hw_pol.amd_sc): every 32-bit float multiply the translator marked NoContraction becomes
+  fma(a, b, -0.0). Longshot (gpu/vk/device_policy.h mesh_fallback_strict_fmul) found that compiler ignoring
+  NoContraction in compute stages and folding a multiply into a neighbouring fma in a depth-only kernel and not in its
+  colour twin: the colour pass's EQUAL depth test failed at the grass blades' tips and the sky showed through as white
+  triangles (an RX 6000 on 26.11.2). The task draws of Navi 21 to 23 now run on these kernels, and so does every mesh
+  draw of an RX 5000. The rewrite is at load, after the translation: no translator change, no new shader keys.
+- 2026-11-27: auto is off. The RX 6800 tester (26.11.2) saw white spots with dark edges in the field on rc.7 and rc.8
+  with it on (two runs: every mesh draw emulated, and the task draws only) and none in two runs with
+  `REKARINA_MESH_STRICT_FMUL=0`. Our rewrite also dropped the multiply's NoContraction mark, which Longshot's fma keeps
+  (emit_spirv_floating_point.cpp EmitFPMul32 decorates it); =1 now keeps it, so a test with it on is theirs.
+- A square depth target read after its release goes SQ_LET_GO_READ (8) frames after its last read (vk_texture.c
+  sq_pend_sweep). The rule was "read since the release: stay", so in the village with the camera on the mountain, where
+  the game makes the sun's map at another size every frame and reads the one before, an RX 6600's pool grew from 228
+  to 1,081 MiB in seconds (280 of 308 stayed). The RTX 5070 at the village well facing the trail did not change the
+  map's size (90 MiB, 3 released beside a live one, before and after): not reproduced here.
+- After the device is lost no memory request goes to the driver (vk_device.c prio_alloc, vk_memory.c's import): the
+  game's threads went on asking until the run's end, the allocator's retries put 8,000 lines into an RX 6800's log, and
+  AMD's driver crashed inside one such call (amdvlk64.dll writing address 0) before the report's message box.
+
+- Cards under 9.5 GiB (vk_texture.c compact_on, REKARINA_VRAM_COMPACT=auto|0|1; tex_pool_on, REKARINA_TEX_POOL=auto|0|1):
+  the textures have VMA pools of their own and the textures of nearly empty blocks move (the compaction of 2026-11-16,
+  off since then). VMA's detailed map on a 6 GB card's budget (scratch\o\holes_tour.sh, holes_sum.py, the Market and
+  the field by turns with Full textures): at the field's arrivals the game went over the budget for 40 s while the
+  eviction freed some 900 MiB of allocations and the blocks only 200 MiB: the sparse blocks held the game's pool
+  mirrors and textures together (23 blocks "mirror + texture"), so no eviction could empty them. The compaction's moves
+  had asked for a place in a fuller block of the same pool (NEVER_ALLOCATE) and found none in 341 of 342 looks (the full
+  blocks' holes were smaller than the textures); now each round moves into a destination pool of its own (cp_dst_pool),
+  packed block after block, and starts only when it frees CP_GAIN_BLOCKS (2) blocks more than it fills; a destination pool
+  goes once empty (cp_pools_trim). Over the budget a round starts at a third of CP_SLACK. Tours (scratch\o\holes_tour2.sh,
+  tourcmp.py, logs scratch\t7\r): 6 GB, Full: over the budget in 2 and 3 of 35 counts against 4 and 8 without, 14 with
+  the pools alone (each pool keeps its own blocks part empty); free space inside blocks 330-550 MiB by stay against
+  430-900; frame rates inside the spread (95.6 / 115.2 / 103.2 / 118.7 / 99.0 against 97.4 / 113.8 / 104.7 / 119.6 / 98.0);
+  the use check saw no command name a destroyed image in 213 million. 4 GB, Quarter: 21 of 35 against 27; the Market
+  there is still over its budget (VMA's device memory 2.9 GiB: the physical pool 561 MiB and its twin 305, render
+  targets with memory of their own 352, large CPU textures 478, mirrors 420), the driver's own part ~750 MiB on top.
+
+## 2026-11-26: a hard disk: cache file reads inside the frame
+
+A player's laptop (RTX 3050, 4 GB) ran the title at about 5 fps, each new texture taking 15-30 ms. A texture whose cache
+file the texture stream has not read by its first use is read by the replay inside the frame, and on a hard disk that is
+a seek and more per file. `REKARINA_TEX_READ_DELAY_MS=<ms>` (a test) makes every cache file read wait that long first,
+one read at a time as a disk head serves them, the stream workers' reads too (`vk_texture.c` tc_test_delay; a first
+version delayed only the replay's reads and understated it: 62.6 fps where the fair one gives 11.9).
+
+Tour (field, then the Market for its last 45 s, 1440p base, RTX 5070), Market mean / 1 % low:
+
+| Build, setting | 20 ms a read | own disk |
+|---|---|---|
+| before (294b160: the stream's times in time, not frames) | 11.9 / 3.9 (fair delay), 62.6 / 5.6 (replay's reads only) | 112.4 / 65.6 |
+| no texture cache at all (GPU decode) | 113.8 / 70.2 | 113.2 / 64.5 |
+| the slow-disk rule (1f27a91) | 99.9 / 65.6 | 108.6 / 66.7; ABBA old 111.9 / 58.8, new 111.0 / 59.7, new 112.7 / 62.5, old 111.6 / 62.5 |
+
+The rule (`vk_texture.c` tc_read_note, tc_slow; `REKARINA_TC_SLOW` unset: the disk decides, 0 never, 1 always): every
+cache file read is timed. While a small file (up to 1 MiB) takes over 8 ms on average or large ones (4 MiB and more) come
+at under 150 MiB a second, the disk is slow, until below 4 ms and over 250 MiB a second: a texture the stream does not
+hold is decoded on the GPU (its file is not written again), the stream's hash is taken without waiting out its file read
+(`ts_main` puts it on the job first), staged bytes are not waited for, and an image is BC1 only with its file in hand.
+On this PC's disk a small file takes 0.2 ms and large ones come at about 3 GiB a second: the rule stays off. What GPU
+decoding costs a weak GPU in its place was not measured here.
+
+## 2026-11-27: the water by the temple went darker for a few frames: pass type 0's depth passes
+
+Above 60 fps the pond by the town's temple went about 3 % darker for one to eight frames, 15 to 20 times a thousand
+frames while the camera turned, and never at a cap of 60. The steps that found it (debug set passprobe,
+`REKARINA_GRAPH_PROBE`, `runtime/oot_fps.c`):
+
+- The render graph's callback main+0x6402e0 runs pass types 0, 1, 4, 8, 9, a, b, c, f and 10 once each every frame; the
+  set does not change. Pass type 0 calls main+0x2667f0, which sets up four depth-only 640x360 passes only when its head's
+  tests pass: w8 = ([view+0x14] & [x23+0x70]) != 0 && [view+0x2c] > 0, w9 the same with [x23+0x74] (0x20000 and 0x220000
+  in the pond). At every darkening the view's mask lost bit 0x20000 (87020072 -> 87000072) and the passes went.
+- The mask is zeroed each frame by main+0x7ad670 and built by main+0x538e0 as the OR of [entry+8] over the entries the
+  culling jobs (main+0x7bb80, several threads) put in the view's list ([view+0x20], count [view+0x2c]); found with
+  `REKARINA_HWWATCH` on the mask and the count (the view object sat at the same address in every run).
+- Bit 0x20000 comes from objects of three classes (vtables main+0x4c0a130, +0x4c09760, +0x4c124d0) that leave and enter
+  the view's list as the camera turns: 100-190 switches in a two-minute run above 60 fps against 4-12 at a cap of 60.
+  Occlusion results are not the cause: `REKARINA_OQ_FORCE=1000` left 20.0 and 15.8 dips a thousand frames.
+- Forcing the two tests true while the view has entries (`REKARINA_GRAPH_PROBE=2`) took the dips to 0.8 and 0.0 and the
+  switches to 0: the darkening is the frames without those passes, not the objects themselves.
+
+The patch set `depthkeep` (`REKARINA_DEPTH_PASSES_KEEP`, on) does that: in the pond 0 dips in 2 x 2400 frames with the
+defaults; the tour 113.6 / 67.8 and 112.9 / 67.8 fps against 112.8 / 64.5 and 111.9 / 64.5 without it. With none of the
+category in view the passes only set up their targets.
+
+## 2026-11-27: AMD's RDNA 1 and 2 driver builds every pipeline again at each start; the game's own store
+
+The entry step of an RX 6800 (AMD 26.11.2, its own shader compiler: hw_pol.amd_sc) took about 390 s at three starts in a
+row, an RX 6600 304 s, this PC's integrated Radeon about 115 s at each of six starts (old logs), and pipeline-cache.bin
+kept its size each time. The creation feedback (vk_device.c vk_create_graphics, rc.10) on the RX 6600: the driver found
+1,443 of 10,207 builds in the cache; what it keeps there is not what it builds. AMD's open driver source (refs/amd/xgl)
+offers VK_KHR_pipeline_binary on every card, so the game can keep the compiled pipelines itself: vk_pipe_binary.c,
+`REKARINA_PIPE_BINARY=1` (off by default until the testers' runs), pipeline-binaries.bin beside the pipeline cache.
+On the RTX 5070 with REKARINA_GPL=0 (whole pipelines, as on that branch): without the store the entry step took 120 s
+(cold), the run that filled it 11 s, the run made from it 1.9 s, 3,141 of 3,141 pipelines from the store and the same
+picture (shots). NVIDIA's binaries came to 2.1 MiB a pipeline (6.6 GiB): the store stops at
+`REKARINA_PIPE_BINARY_MAX_MB` (8192). A run's new records go to pipeline-binaries.new (the file is read through a
+read-only view) and the next start appends their whole records.
+An RX 6600's second start with the switch (2.0.0-rc.12, a tester's log): 10,283 pipelines from the store and 7 built,
+329 MiB, the entry step's last build back after 1.2 s where it took 304 s. From rc.13 the store is on by default on
+that branch (vk_pipe_binary.c vk_pbin_wanted reads hw_pol.amd_sc, so vk_device.c create_device now decides the hardware
+policy before it chooses the extensions); elsewhere it stays off.
+
+## 2026-11-27: the global memory pool table on a PC whose memory is nearly full
+
+A 16 GB laptop (RTX 4050 Laptop, Core 5 210H, 2.0.0-rc.12, a tester's log; Windows paging: "the PC's memory is nearly
+full") rebuilt the table (vk_exec_draw.c gmem_snapshot_build) some 700 times in a minute of the Market at night, 6.1 ms
+a rebuild and 25 ms at most, while the parts it times (GMEMSPLIT) came to 1.6 ms; on the RTX 5070 PC 0.96 ms against
+0.78. The rest went to the allocations of each rebuild: a cleared 256 KiB snapshot, the entries' scratch and some 1.9 MiB
+of page tables, allocated and freed every time, pages Windows had to find and zero. The rebuild now allocates nothing but
+a new buffer when no kept one is large enough: kept snapshots (gmem_unref keeps 8, as for the buffers), the scratch and
+the page tables stay from table to table, and only the used part of the page tables is cleared. The tour of the field
+and the Market at 1440p (ABBA, 105 s each, rc.13 against the change): 1.05 and 0.97 ms a rebuild (19.1 and 7.5 ms at
+most) against 0.54 and 0.54 (5.4 and 4.1); 111.4 / 62.5 and 117.3 / 67.8 fps against 113.7 / 61.5 and 115.1 / 69.0. The
+laptop's own numbers wait for the next test build.
+
+## 2026-11-27: the mesh emulation's kernels at the entry step
+
+Where mesh draws run emulated (a Steam Deck, RX 5000, RX 6600 to 6950 XT, or REKARINA_MESH_EMULATE=1) the kernels were
+built at their first draw, the draw skipped until then: an RX 6600's first minute in the village built 42 of them in
+80 s (16 s the longest; the grass missing meanwhile and single-digit frame rates, a tester's rc.12 log), and the same
+happened at every start on our RTX with the emulation on (the field and Market tour: 73 compute pipelines built in
+play, 135 s of builds, 18 s the longest; NVIDIA's own cache kept almost none of them). Three things kept them out of
+the entry step: its compute list took GFX_STAGE_CS only (vk_pipeline_prewarm); a kernel that names the emulation
+buffer by its marker constants could not be built before the first emulated draw had made the buffer
+(vk_pipeline.c meshc_module returned NULL, and the entry step's build failed without a word); and a compute shader went
+into compute-used.bin only at a dispatch after its build, so the 48 kernels of the start map, built while the hero
+had already left, never went in. Now the list takes the kernels where the emulation is on, the entry step makes the
+buffer first (vk_exec_draw.c vk_exec_mesh_emu_any), a kernel that takes the address from push constants builds without
+it, and the ask itself puts a shader in the list (vk_pipeline_compute). The tour with REKARINA_MESH_EMULATE=1 at 1440p:
+no compute pipeline built in play (was 73), the entry step's pipelines 15.3 s the first time (the kernels compiled)
+and 2.7 s the next (2.7 before), 109.9 and 112.7 fps against 111.1. Without the emulation nothing changes.
+
+## 2026-11-27: shader code the in-game preparation read stayed pinned
+
+Where the entry step hands the prepared variants to the driver in the game (lb_warm_prepared: a Linux AppImage's first
+start, or a Windows start before the launcher's background build has run), each worker read the cached shaders' code
+and never dropped its pins (vk_pipeline.c lb_warm_worker had no gfx_shader_code_release), so the parking thread could
+free none of it: a desktop RTX 3080 on Linux kept 1,120 MiB of SPIR-V for the whole run and parked 17 MiB (a tester's
+rc.11 log). The worker now drops its pins between two jobs. Our test folder with the release's shader-prepared.bin and no
+shader-warm-done.bin (scratch/o/park_ab.sh, 42,177 variants prepared in the game, then 60 s in the field): rc.15 parked
+392 shaders (114 MiB) in the run, the change 4,754 (603 MiB, the whole memory cache).
+
+## 2026-11-30: achievements from the game's own counters
+
+The console's companion app shows medals for the game's own stat counters, and the game keeps a hall of the foes it has
+seen defeated. Rekarina shows both as achievements on the menu's Achievements tab and as a toast while playing
+(`runtime/oot_achievements.c`, `runtime/ui/achievements_page.cpp`; settings `achievements`, `achievement_toasts`,
+`achievement_sound`).
+
+- The values are read live, a second apart, from the game data manager (`oot_warp.c oot_game_data`): one table per
+  value type 0xc0 bytes apart from +0x10 ({count, records, key map, slots}), the 32-bit integers the second, the 32-bit
+  unsigned ones the eleventh, the 64-bit ones the twelfth, found as the game's own getters find them (main+0x837070,
+  +0x1450, +0xe395f0). A key is the Murmur3 x86 32-bit hash, seed 0, of its name. The stat keys and their steps come
+  from the Boomerang Tracker value map (Sable / luciethefool, free to use with credit; the page credits it).
+- The foes of the hall are the labels of the game's foe messages (`ActorMsg/Enemy.msbt`) whose counter
+  `DefeatedEnemyNum.<label>` is in the game data (a mid-boss's counter drops `MiddleBoss_`); names and captions are read
+  from the player's dump in the game's language, so the sources hold hashes only.
+- A step unlocks when two looks in a row reach it; what a newly loaded save brings at once is one toast. Unlocks are
+  appended to `profile/achievements.txt` (never the game's save). The latest written `progress.sav` is read at start as
+  the fallback for the title screen.
+- The look is the game's own art, read at runtime (`runtime/oot_game_art.c`: the common interface archive streamed, only
+  nine textures kept; item icons; the Cetra Display Pro and Clarimo UD PE faces) and the sound the game's own BWAV clips
+  (`runtime/host_sound.c`, mixed into the device sink).
+- Left out until known: six stats with no key yet, the magic stat (its steps do not match the counter's unit), the
+  chests' last step ("all of them").
+- Test knob: `REKARINA_ACHIEVEMENT_TEST=<seconds>` queues one toast of each kind that long after the hero comes into
+  play, from the real data, without storing them.
+
+## 2026-12-02: the game over screen at a picture of another shape than 16:9
+
+A player at 32:9 saw the scene go on, bright and moving, at both sides of the game over screen. The screen
+(UIGameOverScreen, vtable main+0x4be7068) darkens and blurs the scene with two panes of its layout as large as the
+layout (GameOver_00 in the common UI archive: panes 7 and 9, 3840x2160 like the root), and wide_hud squeezes the UI's
+projection into the middle 16:9, so they covered the middle only. Two ways were tried at a real death in the crater
+(the child hero warped in, the heat ends him about 25 s later):
+
+- The screen kept whole, as the menus' backgrounds are (its class in the wide_hud list through the test setting
+  REKARINA_WIDE_KEEP_TEST): the cover reached the edges, but the text was stretched across with it. The root pane's scale
+  in the layout file does not change the drawn size (set to 0.5 it changed nothing), so the stretch cannot be taken
+  back there.
+- The two panes and the root made wider in the layout by the picture's ratio to 16:9: the cover reaches the edges, the
+  text keeps its shape. romfs.c gameover_overlay serves that layout, built at start from the served archive (a prompt
+  set's archive too) for the picture of the start (widescreen.c wide_ui_cover; a picture narrower than 16:9 makes them
+  taller instead).
+
+The common UI archive (`UI/Layout2Archive/Common.Product.100.Nin_Ounce_NVN2.blarc.zs`) holds each layout four times
+under one name, with the same bytes, and the game may read any of the four: a change to one copy did nothing. Every
+copy changes.
+
+### The HUD at the picture's edges (2026-12-02)
+
+With the UI kept in the middle 16:9, the hearts, the item slots, the minimap and the prompts sat a 16:9 screen's edge
+in from the picture's. `runtime/oot_hud_edges.c` plans the HUD's layouts of the common UI
+archive at start, in the same pass as the game over cover (romfs.c common_ui_overlay), and the served archive has them
+moved; setting REKARINA_HUD_EDGES (the Screen row "HUD at the screen's edges", on by default, after a restart).
+
+- The rules follow a community ultrawide mod (ozwaldorf/oot_ultrawide_ui, no licence: read for its behaviour). That mod
+  is built for a UI the emulator stretches across the whole picture: it scales the roots back and pushes. Here the UI
+  is already in its 16:9 shape, so only the pushes and the growth of spanning panes are taken, by the width the middle
+  16:9 leaves in the layout's units (1920 x (ratio / 16:9 - 1): 642 at 64:27, 1920 at 32:9), or down by 1080 x
+  (16:9 / ratio - 1) for a narrower picture (120 at 16:10).
+- The minimap is not a HUD layout of its own: it is the map screen's layout (MapMenu_00) in its minimap mode, the map
+  screen centred in the same file. Its branches N_MiniMap_00 (the field and dungeon maps, the caption slots),
+  N_EventEndIn_01 (the frame, the floor), N_MiniMapCap_00 (the capture slots) and N_VRS_00 move; the map icons' layer is
+  placed by animation keys per map mode (MapType on N_MapIcon_00: 1490, -644 for the field minimap, 0 for the map
+  screen; DungeonMiniMapPattern on N_PatternDungeonMini_01: 1536, -690), so only the keys out at a side move.
+  Checked: the minimap whole at the edge with the hero's arrow in place, the map screen (minus) centred and whole.
+- N_VRS_00 (in PlayerStatus_00 and MapMenu_00) is the area the game turns into a normalised rectangle for a shading-rate
+  image (main+0x33e0e3c, main+0x33f6968); the shading-rate calls are stubs here (nvn_api_ns2.c), so it moves along only
+  to stay with its group.
+- The C planner gives the same bytes as the Python prototype that was checked in the game at 21:9 and 32:9
+  (scratch tools of the main session: a harness over hud_edges_build).
+- The icons' keys move out by their own sign: at 16:10 the minimap's panes go down (-120, y up) and a key at -644 goes
+  to -764; the log prints such keys as "keys out by 120".
+- Checked in the game with the built runtime (1440 high, the village, the map screen opened and closed): 21:9 and 32:9
+  with the hearts and prompts at the left and the minimap at the right edge; 16:10 with the hearts at the top and the
+  minimap at the bottom edge, the map screen centred; hud_edges = 0 with the HUD in the middle 16:9; the PC's button
+  prompts in every case (the pass starts from the archive the prompts overlay serves); none of the runs had a frame over
+  25 ms. A death in the crater at 21:9: the game over cover still fills the whole picture.
+
+## 2026-12-05: the plain scaler by default where the network is emulated
+
+A tester's GTX 1660 Ti (2.0.10-rc.17, 2560x1440, no upscaler, REKARINA_GPU_PASSTIME) spent 8.0 to 9.4 ms of each frame
+on one dispatch, the game's scaler network (df55fc291b0f86ba, 64x36x1 groups), out of about 28.5 ms of timed GPU work
+(30.8 ms with the untimed parts): the card has no VK_NV_cooperative_matrix, so the network's HMMA.16816 runs on the
+shared-memory emulation ("vk: HMMA.16816 emulated in shared memory"). The same dispatch took 0.53 ms on an RTX 5070 and
+0.57 ms on an RTX 3080 Ti, both on cooperative matrices. Every device without that extension emulates it: GTX 10 and 16
+cards, every AMD card (the KHR form is a test switch), Intel. The light-grid kernel (a8c46fdd1c615026) took 0.58 ms there,
+and the global memory switches (gmem_cache, cs_contract) left the network's time where it was (9.4 / 8.7 ms, 39.2 fps
+against 40.0).
+
+REKARINA_PLAIN_SCALER now defaults to auto (vk_dlaa.c plain_wanted): the plain scaling of 2026-11-23 where
+gfx_shader_coop_matrix is 0, the network elsewhere; 0 and 1 choose as before, and the handheld profiles keep 1. It only
+acts with no upscaler (DLSS, DLAA and FSR off), where the scene has the picture's own size and the network only sharpens.
+
+Measured on the RTX 5070 (the forest's exit at 06:00, base mode, 2560x1440, frames 4000-4001; scratch/n43/q25.sh):
+
+| run | the network | timed GPU work a frame |
+|---|---|---|
+| REKARINA_COOP_MATRIX=0, plain_scaler = 0 | 0.92 ms (emulated) | 9.30 ms |
+| REKARINA_COOP_MATRIX=0, auto (plain scaling) | not run | 8.23 ms |
+| cooperative matrices, auto (the network stays) | 0.53 ms | 8.80 ms |
+
+So the plain scaling costs next to nothing, and on the 5070 the emulation is 1.7 times the matrices' time; on the GTX
+1660 Ti it is 17 times. The mean luma step over the whole picture (the measure of the sections above) is 9.55 with the
+emulated network and 7.64 with the plain scaling at the Sharpness row's default of 80: about 80 %, the network's halos
+gone. With DLAA (on these devices FSR's native anti-aliasing) the network still runs after the upscaler's picture;
+REKARINA_DLAA_PAST_SCALER covers that case and stays a test switch.
+
+## 2026-12-05: FSR's anti-aliased picture past the game's scaler where the network is emulated
+
+With FSR 3.1 as the native anti-aliasing (the DLSS row on DLAA, `taa = fsr3`) the game's post chain still ran its scaler
+network on FSR's picture, and on a card without cooperative matrices that network is the costly dispatch of the frame
+(8 to 9.4 ms of a GTX 1660 Ti's frame at 1440p, rc.18). `dlaa_past_scaler` unset is now auto: on where
+`gfx_shader_coop_matrix` is 0 (vk_dlaa.c past_on), as `plain_scaler` auto is with no upscaler. Measured on the RTX 5070
+with `REKARINA_COOP_MATRIX=0` (the forest at 1440, 60 s each, q26): the network's dispatch df55fc291b0f86ba 0.93 ms in
+the default run and gone with the switch, 18.64 against 15.89 ms of timed passes over two frames, 89.8 against 94.2 fps;
+300 frames past the scaler, none with the light target drawn into after FSR. The picture loses the network's strong
+sharpening (mean luma step between neighbours 8.1 against 4.1 over the whole shot, a moving camera) and keeps FSR's own
+RCAS at the Sharpness row. `dlaa_past_scaler = 0` brings the network back.
+
+## 2026-12-05: no boot compute prebuild on cards of 4.5 GiB or less
+
+A tester's GTX 1060 3GB (2.0.10-rc.18) built the 2,414 compute pipelines its used list named at boot: after the entry
+step the driver held 210 to 276 MiB outside our allocations with no graphics pipeline made yet, while play at the
+lowest settings ran 400 to 500 MiB over the card's budget. `cs_keep` unset (auto) is now `none` on a card of 4.5 GiB of
+its own video memory or less (vk_pipeline.c cs_keep_none): each compute pipeline is built at its first dispatch, from
+the driver's cache; `used` and `all` keep the old behaviour. The tour of five places on the RTX 5070 (q28, base mode
+1080, 230 s each): the used list 135.0 and 135.6 fps (1 % low 81.6, 83.3; 0 and 1 frames over 25 ms), none 136.7 fps
+(1 % low 88.9; 1 frame over 25 ms, cause the game's cycle); 163 compute pipelines built in the tour against 693, no
+first-dispatch build logged over 8 ms. The driver's footprint here moves in large steps (915 MiB outside our
+allocations after the entry step with 686 compute pipelines and with 2), so the saving shows on the small card, not here.
+
+## 2026-12-05: FSR 3.1 as the runtime's own passes on Windows cards of 4.5 GiB or less
+
+The same GTX 1060 3GB report: with FSR as the anti-aliasing (960x540 to 1280x720) AMD's library asked for one 256 MiB
+block when it made its context, the card refused it ("memory refused for DLSS or FSR (out of GPU memory) (256.0 MiB)"),
+each refusal sent the texture cache into giving memory back as at a full budget for 16 sweeps, and the frame ran without
+FSR until the next of 13 tries. `fsr3_own` unset (auto) now takes FSR 3.1's own passes (vk_fsr3own.c) on a Windows card
+of 4.5 GiB or less (vk_dlaa.c fsr3_own_small), in both ways FSR comes in: `taa = fsr3`, and DLSS unable to run. The own
+passes make separate images at the output's size, 195 MiB at 2560x1440. FSR 4 needs an RDNA 4 card, none that small;
+Linux keeps its order. Checked on the RTX 5070 counted as a 3 GiB card (`REKARINA_VRAM_BUDGET_MB=3072`, FSR as the
+anti-aliasing, matrices emulated, the forest at 1440, q29): the own passes, the picture past the scaler and no compute
+prebuild all came in, 96.1 fps, no fault; the 110 ms frames of that run are the shots' frames, as in the library's run.
+
+## 2026-12-17: what the high-end frame is made of, the present's wait, the mirror copy kernel
+
+The benchmark tour on the RTX 5070 at 2560x1440 (base picture, no cap) is not GPU-bound: the GPU is busy 5.7 ms of an
+8 ms frame. Per frame (`REKARINA_SECTIONS`, medians after the first quarter): an interval of 7.27 ms, of which the
+replay is 5.7 ms (SUB_REST 5.3) and the game's own work on its render thread the rest; the present's wait for the GPU
+is 0 in most frames. Present sync `1` (the previous present's work) and `n` (none) were slower, not faster: 116.3 and
+118.7 fps against 131.9 and 131.5 for `c`, with the replay's time unchanged and the interval 0.4-0.5 ms longer. The
+present's wait is not what limits the frame. What would: the replay off the game's render thread
+(`REKARINA_REPLAY_ASYNC=1`), dropped on 2026-11-08 when the same PC was GPU-bound.
+
+The prologue's copies from guest memory into the VRAM mirrors (pools a shader writes; ~3 MiB in ~160 copies a frame)
+took 0.20-0.45 ms of GPU time as `vkCmdCopyBuffer` regions, about 7 GB/s over a PCIe 5.0 x16 link: many small regions
+from host memory. As one compute dispatch (`runtime/shaders/mirror_copy.comp`, one 4 KiB piece a workgroup, addresses
+by buffer device address) they take 0.065-0.10 ms; the ring uploads go the same way. Checked: `REKARINA_MEMORY=verify`
+finds the same mismatches with it on and off (one pool, pre-existing), and the frame rate is the same (an ABBA within
+noise), as expected where the GPU is not the limit. `REKARINA_MIRROR_COPY_KERNEL=0` goes back to the copies;
+`REKARINA_PRO_PARTS=1` times each part of a prologue in the pass timing.
+
+On cards of 4.5 GiB or less the read marks (`vk_texpool.c`) decide which textures read through the pool may be evicted.
+An evicted one came back only when the marks' next copy (every 30 frames) and the handle tables' next pass had both seen
+a read of its slot; until then the slot showed the stand-in's zeros. Two players' 4 GB GeForce cards showed the far hills
+of the field, and parts of the scenery after an arrival, dark for about a second, with 4,620 textures brought back in one
+session. Now the marks are copied every 4 frames and a read of a slot that shows the stand-in brings its texture back at
+that copy (`vk_texture.c vk_texture_standins_read`).
+
+NVIDIA's disk cache: every translator change adds a whole set of pipelines to the driver's one .bin, which reached the
+4 GiB index limit within days for two players; the start that then removed it built 56,453 variants in play (6 and 16 s
+frames, a white picture). The cache now goes at the start where the translator identity changed (kept in
+`nv-cache/translator.id`) when it holds half the roll limit or more. On Linux an integrated GPU's budget follows the
+PC's free memory (`MemAvailable`): a Steam Deck's game was ended by the out-of-memory killer with nothing ever evicted.
+
+## 2026-12-17 (morning): CPU bound on the RTX, compute binds, saves in protected folders, AMD's emulated mesh
+
+- The base benchmark at 1440p on the RTX 5070 is CPU-bound: the GPU is busy 6.5 ms a frame there and 4.8 ms at 720p
+  (`REKARINA_TRACE=perf`, `gpu_busy_us`), and the frame interval goes from 7.16 to 6.93 ms only.
+- A dispatch's binding (`REKARINA_BIND_STATS_CS=1`, the benchmark): 5.25 us, of which the bindings' loop 4.64 and the
+  storage buffers 3.34; 0.6 global memory table binds a dispatch, each 3.0 us in `vk_mem_gmem_sync`. About 0.23 ms a frame.
+- The far shadow map at 6144 against the game's 12288 on the RTX (the tour, shots every 150 presents): no lines on lit
+  walls at 6144. The lines a tester's RX 580 shows on lit surfaces run along the triangles' edges and vanish in shade;
+  with `mesh_strict_fmul = 1` the white glow of the far buildings and plants was gone there, the lines were not.
+- `REKARINA_MESH_STRICT_FMUL` auto is on with AMD's drivers too where mesh draws run emulated (`gfx_shader.c`
+  `strict_fmul_on`).
+- A player's saves vanished at every exit with the game folder in Documents (Windows' Controlled folder access); moving
+  it to a folder on C: fixed it. The save storage now writes a test file where the commits are staged
+  (`fs_host.c` `storage_init`) and counts failed Commits (`commit_run`); while either says the saves cannot be kept, the
+  menu layer shows a notice for 30 s after each refusal (`ui/menu.cpp` `save_notice_draw`, Windows only). A folder that
+  refuses new files altogether still stops the game at the first save mount (`work_create`), now with the reason.
+
+## 2026-12-19: the menu's Tools, the hero's age and the game's clock
+
+- The Cheats tab's Tools (`runtime/ui/cheats_tab.cpp` `tools_block`, done on the game's thread by `runtime/oot_warp.c`
+  `tools_tick`): travel to one of 42 places named by the game's own text, the hero's age, the time of day, and a place
+  kept to come back to.
+- The age through the game's bool setter alone (main+0x682b20) loaded the other age's map with the hero still a child:
+  the setter queues its write, and the hero was made before the queue was applied. Written in place first (`oot_fps.c`
+  `game_bool_set`, the way Hookshot writes it), then through the setter for the save's copy, the hero arrives grown.
+- The clock's update (main+0x3cdfc8) asks main+0x345c020 each frame whether to hold the clock. It holds it unless a
+  quest is at one state, while the game-data bool 0x804aec99 is clear (early in the story: both test saves, a child in
+  the forest, were held at 06:00) or the first grown-up night's lock 0x8592aa82 is set. While held, no time passes and
+  the update writes the time main+0x345c450 gives (06:00, 20:00 or 00:00 from those two bools) into the clock. So
+  0x804aec99 is not a night flag: clearing it froze a running clock at 06:00, and the `REKARINA_DAYTIME` test knob,
+  which writes it each update, holds the clock at 06:00 for any day time it is given.
+- Where the clock runs, the game's own change of time (main+0x34522d0, world and seconds) takes any time, forward or
+  earlier (18:09 to 12:00), in the forest, the field and the village alike. A time written into the clock was undone
+  by the next held update. The Tools call the game's change only and show the row as off while the clock is held;
+  `REKARINA_TOOLS_TEST_CLOCK=1` lets the early hold go in memory for a test run on an early save.
+
+## 2026-12-21: place sets, and what holds the Steam Deck's frame
+
+- The owner's stutters in play (2026-12-20, RTX 5070): pipelines built in play, fragment libraries mostly, and on
+  NVIDIA an eviction that frees nothing (the driver keeps a destroyed pipeline's memory) and then builds the same
+  pipelines again. Place sets (`runtime/vk_pipeline.c`, section "place sets"): each map keeps the list of pipelines and
+  compute programs its frames used (`pipeline-places.bin`, 48-byte records: the place's hash, the kind, the record's
+  key or the program's id), and when a map starts loading its list is built on a thread of its own in slices of 64,
+  behind the loading picture. The current map's pipelines are left out of eviction (`evict_batch`), and on NVIDIA the
+  eviction stops at the count it made in play less the count it built again (`REKARINA_PIPE_EVICT_NV=0`: no cap).
+  `REKARINA_PLACE_SETS=0` turns the building ahead off.
+- The map is taken from the game data's current map (`runtime/oot_warp.c` `place_watch`, every 0.5 s), which names the
+  next map before its files are opened (`vk_pipeline_place_is`), and from the map files opened (`prep.c`
+  `prep_map_open`). The files alone missed a map entered within 10 s of the last one (`MAP_KEEP_NS`): the benchmark's
+  Market drew into the forest's set.
+- 4 GB settings (seed none, `CS_KEEP` none, eviction after 30 s, a 4500 MiB budget), a warp route twice: draws that
+  waited for a pipeline 596 and 570 before, 99 and 17 after; draws left out 317 and 319, 16 and 9. The second round
+  built 151 evicted pipelines again while their maps loaded. The 1440p benchmark: no fps change.
+- The release carries a place seed (`tools/data/pipeline-places-oot.bin.gz`, unpacked as `pipeline-places-seed.bin`,
+  315 KB) from a tour of 78 maps by the carrier (the benchmark runs added their own): 34,194 records naming 5,700
+  graphics pipelines, 4,792 of them in the keys seed already; the other 908 went into it (26,874 records, 988 KB). A
+  seed record whose shaders a PC never translated (the last-frame variants of DLSS, for one) is dropped at the entry step and never reaches a place's set. Warps that stood: the field's
+  point before the village, the fortress from the training ground, the last boss's stage and the boss rush's room.
+- The Tools' travel to a boss room asked the plain arrival event at a start no entrance leads to, and stood on a black
+  screen (the shadow dungeon's room). Such a start is now reached with the carrier, as the game's own warps do
+  (`oot_warp.c` `plan_resolve`).
+- The Deck (a tester's logs, 1080p output, 800 picture height): frames of 28 to 31 ms against 16 to 18 ms of GPU work.
+  The replay thread records for about 16 ms and waits 10 to 15 ms for the game's events; the game's seven submits a
+  frame each wait 1.5 to 2.6 ms for the replay to take their copies (the handshake), and pool ends drain 1.3 to 5.5
+  ms. Copies taken at the submit call (`REKARINA_ASYNC_CAPTURE=1`) remove the handshake, but the Deck's AA keys (DLAA on,
+  FSR 1) kept it: `vk_dlaa_scene_jitter_live` counted FSR 1 as jittered, which it never is. Fixed. One frame in four
+  shots came out with a night sky and dark buildings in the Market with capture on (native mesh): open.
+- On the Deck's GPU (RDNA 2, float atomic add as a compare-and-swap loop) three compute programs of the Market take
+  0.33 ms a dispatch (75d59321f3269834 eight times a frame, acc70d7f and 77173061): every lane adds to one address, 64
+  loop rounds a wave. About 2.6 ms a frame there; 0.14 ms a dispatch on the RTX. A subgroup sum before one atomic per
+  wave would end it (a translator change or a SPIR-V patch at load); left until the Deck's CPU side is shorter.
+
+## 2026-12-22: DLSS on the compute queue beside the next frame
+
+- What there is to win (RTX 5070, blocks of 300 frames in one run, DLSS replaced by a blit): a field at 3840x2160 with
+  DLSS Quality, where the GPU holds the frame, 97.5 to 115.1 fps. DLSS itself is 2.2 ms of the GPU's 9.7 there. A town
+  square at 3840x2160 and both places at 2560x1440 give 1 % or nothing: the replay thread holds those frames.
+- What it gives in the field at 3840x2160 with DLSS Quality: 89.4 to 102.8 fps over eight whole runs, 100.6 to 111.5 in
+  blocks of one run. The 1 % low did not gain: 55.8 to 52.4 in the whole runs, where a few hitches make it (56 to 69 in
+  the blocks); the 99th percentile frame went from 14.7 to 14.4 ms. Where the replay thread holds the frame nothing
+  changes, since the rule below leaves DLSS where it was.
+- How it is done (`runtime/vk_sync.c`, "The frame's end beside the next frame"; the idea is the Longshot project's,
+  the code our own). The scene's colour and depth are copied, DLSS, DLSS 5 and the sharpening go to a queue of the
+  compute-only family, and what is left of the frame (the picture into the game's, the HUD, the output pass, the copy
+  into the window) to a second graphics queue, where it waits for DLSS on the GPU. The next frame's parts go on in the
+  first graphics queue. No submission is held on the CPU, and that queue's timeline keeps its order; a value counts as
+  reached once the frame ends bound to it have run as well (`vk_sync_gpu_value`).
+- What stood in the way was the next frame, which waited for the end before it every time, for two reasons. The game
+  updates uniform blocks inline that the HUD reads: while frame ends run beside, all of a frame's updates are kept back
+  and its bindings read copies made on the CPU (`vk_usnap.c`; deferring those of the end alone drops the block's copy).
+  And the game clears the picture its last frame ended in as its first act: that clear goes behind the end, on the end's
+  own queue (`vk_sync_tail_clear`). Of 3000 frame ends 23 were waited for after that, at the test's switches. Whatever
+  else meets (an image, a buffer range, the texture pool or an address table used by the end) makes the later part wait
+  on the GPU.
+- `REKARINA_ASYNC_DLSS`: 0 off (the default while the lost device below is not explained: no second queue is made then),
+  1 while the GPU holds the frame, 2 always. It costs the replay thread 0.1
+  to 0.2 ms a frame, 1.0 to 1.6 % fps where that thread holds the frame, so the game's own waits for the GPU decide
+  (`vk_dlaa.c` `async_gpu_holds`). DLSS keeps its history when it changes the queue. NVIDIA alone; not for DLAA, the
+  other upscalers, any frame generation or Streamline's window (`dlssg_preload`). The log says which queue and why.
+- What a shader of such an end writes into a mirror goes back to guest memory with the submission's last part, on the
+  first graphics queue, which waits for the end then: the snapshot copy is in the prologue of the end's own part (the
+  first queue too, waited for), and `wb_early` records nothing in the middle of an end. With
+  `REKARINA_ASYNC_CAPTURE=1` the uniform updates are written where they come, so the next frame waits for the end's
+  reads of them and most of the gain is gone; it is right, only slower.
+- One run with frame ends beside the next frame lost the device in play (always on, the field at 3840x2160, recording): a
+  hang the driver's fault report was asked about too early (-13), the game 1.1 GiB over its video memory budget, 11.6 of
+  the card's 11.9 GiB taken. By the semaphores the first graphics queue stood in the next scene's own work; DLSS and the
+  end behind it waited for that. The log reads like those of the losses at a first scene, which builds without this have
+  too. Not repeated: runs of 250 s in the same state (another process filling the card) went through with it and without.
+  The cause is open, so the rule keeps DLSS on the graphics queue while the card is nearly full (`async_card_full`; 2 does
+  not), which gives away the gain there (79 fps against 87 in that state, one run each).
+- After a hang the log has a breadcrumb pair for each queue (`vk.h` `VK_CRUMB_ON`), the three semaphores' progress and,
+  with `REKARINA_PASS_CRUMBS=nv`, the checkpoints of both graphics queues. One pair for all queues had hidden the hang
+  above behind the window copy's crumb.
+- `REKARINA_ASYNC_DLSS_AB=<frames>` switches inside one run, off, on, on, off. Numbered shots wait for the GPU and hide
+  what a race would do to the picture: `REKARINA_VIDEO` copies every presented frame without a wait.
+
+## 2026-12-22: settings that change in the running game, and what they cost
+
+- Every live graphics setting was switched in one run each on DLSS, FSR 3.1 and the plain scaler (222 changes, a
+  picture after each, `REKARINA_MENU_SCRIPT` on a settings file named by `REKARINA_INI_FILE`): no wrong picture. An
+  environment variable wins over a change in the menu, so such a run takes its settings from the file.
+- The picture height (`runtime/oot_picture.c`, `widescreen.c`): the game reads its picture's size from the patch page and
+  makes its targets again as it does between its console modes. Heights up to the one of the start apply at once; its
+  heaps were sized for that one, so a larger one waits for a restart. The upscalers and both frame generations take the
+  size from the frame, not from the start.
+- Texture quality: the textures the change concerns are let go over several frames (16 MiB of what is read again and 24
+  textures in use a frame), and the old ones are destroyed 16 a frame three seconds later. All at once was a frame of 101
+  ms at the change and one of 40 ms at the end.
+- What a new size or upscaler needs is made on a thread of its own (`vk_dlaa.c` `make_ahead`). FSR 4 is made in 20 ms but
+  builds its network's programs at its first dispatch (2.1 s, an RTX 5070 with a cold driver cache): that dispatch runs
+  on the same thread now, on images of its own (`ffx_ready`). Its contexts were never let go and the thirteenth found no
+  place: the four used last stay.
+- AMD's frame generation did not start once NVIDIA's had been picked: `dlssg_preload` had Streamline's swapchain hooks
+  loaded, and both took the window.
+- The first seconds after an arrival: the last map's pools were freed in play, and each import of the new map's memory
+  held a lock the frame waited for. The frees wait for the next loading picture (up to a limit under a tight budget) and
+  the imports run outside the lock: frames of 22 ms or more in the benchmark's play 16 -> 2.
+- The plants above 60 frames a second: their update (12 compute programs) carries (1 - share) * damping * strength of a
+  plant's bend into the next frame, and only the first two are scaled by the frame's length. With a strength over 1.07 the
+  product passes 1 at 144 frames a second and the plant ends on the ground. `oot_grass.c` `plant_spring` keeps the
+  share, in the block the game makes for the plants' view, at what gives the product of 60 frames a second.
+
+## 2026-12-22: DLSS frame generation on a queue of its own: tried, dropped
+
+- The idea: generation runs on the graphics queue between two frames of the game, about 2 ms each at 1440 lines on an
+  RTX 5070. On a second graphics queue, with copies of the depth, the motion and the picture without the HUD (a ring of
+  three, a timeline value after each present), the next frame would be drawn beside it.
+- What it did: with the hero standing still the frame time swung between 9 and 19 ms, once every 0.22 s (15 frames), 70
+  frames a second at the mean. In the slow half the GPU finished a frame 10 ms after its start and then had nothing to do
+  for 7 ms: Reflex, which generation cannot run without, held the start of the next frame too long. Then it let go, the
+  queue filled up to three frames, and it held again. Its delay is computed for the queue the game's work and the
+  present share. On the game's own queue the same measure shows no swing (4x, 11.0 ms at the mean, 9.2 to 12.6 ms from
+  the 5th to the 95th of a hundred frames).
+- So generation stays on the game's queue. `pl.csv` (`runtime/pacelog.h`) shows such a swing: the time from the present
+  to the GPU's end of the frame (`gpu_us`) falls and rises while the GPU's work per frame stays the same.
+- `REKARINA_HOLD_SHOTS=<count>:<step>[:<map>]` (`runtime/vk_arrive.c`) takes pictures from the first frame shown after a
+  loading screen, for what a player sees come in late there.
+
+## 2026-12-23: the held present measured its own hold
+
+- The held present (`nvn_api_obj.c hold_until`) shows a frame at its handover plus the 90th percentile of the last 48
+  handover-to-ready times. Ready is the GPU's end of the present blit: a timestamp where something had asked for the frame
+  clock, else the moment the completion thread ran the blit's callback. Nothing asks for it while a player has no counter on
+  screen, and the callback was queued only after the hold and the flip. So the hold went into its own measure and grew to its
+  limit, the 10th percentile of the cycle: at the Market, 119 fps, every frame was held by 7.5 ms of its 8.4. Every run here
+  had the frame-time files on, which ask for the clock, so none showed it.
+- Now the blit carries its timestamp wherever the hold runs, the callback is queued right after the blit's submit, and the log
+  line gives the hold's length: 4.1 ms after the present call in the same place, most of it the GPU's own tail.
+- The same late callback made false long frames in the minute's `frametime:` lines: a frame counted as ready together with
+  the next one. A Legion Go S (RADV) had 600 of them a minute, a 1 % low of 24 fps that went to 37 in the minute its overlay
+  came on. The 1 % lows of players' minutes with the overlay off, from before this fix, are too low; the benchmark's are right.
+- The hold had also been off wherever DLSS Frame Generation was loaded, generating or not: every RTX 40 and 50.
+  By turns inside one run on an RTX 5070 with the hold on and off: the Market 114.6 against 114.3 fps with a 1 % low of 72.0
+  against 65.6, the forest 130.0 against 128.1 with 79.6 against 78.8.
+- `REKARINA_AB` counts its blocks on the host's clock for this game (`perf.c rt_ab`): the game never starts the world clock.
+
+## 2026-12-23: what a handheld's frame waits for, and the submission's own work
+
+Recorded on a Steam Deck (rc.32, `REKARINA_CRIT`, `tools/crit_path.py`): with the asynchronous replay the 20.0 ms of a frame
+are the game's own job chain, not the drawing thread. 14.5 ms of the path are the game's threads at work, 2.2 ms host calls,
+1.4 ms sleeps, 1.3 ms wakes. A shorter replay does not raise the frame rate there; work of ours on the game's threads does.
+
+- **Calls of recordings** (`REKARINA_CMD_QUICK`, on; `nvn_api_cmd.c quick_mode`). The game calls about 2,900 small recordings a
+  frame. With the asynchronous replay each call took a shared lock and a map lookup and marked the recording as used by the
+  next submission, though its records are copied into the caller at the call. So nearly every small recording became one that
+  "the replay still reads" when its memory came back, and each AddControlMemory (50 a frame) looked through all of them under
+  the exclusive lock. A call now reads the copy's own prefix and marks nothing, and the waiting copies are looked at once per
+  replayed submission.
+- **Notes** (`nvn_recording_notes`). The thread that submits read all of a submission's records three times (the CPU's signals to
+  wait for, the deferred binds, the uniform ranges to copy) and once more when their memory came back: ~1.5 MiB a frame that
+  other processors had written. EndRecording's check now notes where those records are, a caller takes over the notes of what it
+  calls, and the submission reads only them: one record in five. `REKARINA_CMD_NOTES_CHECK=1` holds every submitted
+  recording's notes against a walk over all its records (Market, 25,200 recordings, 31 million records: no difference).
+- **The uniform copies** (`vk_usnap.c`): a block bound again in the same submission is left out before the sort, and the second
+  copy, into the memory the GPU reads, is the replay thread's work, not the submitting one's.
+- **The capture thread** (`REKARINA_CAPTURE_THREAD`, on; `vk_usnap.c capture_far`). The copies of a frame's one large submission are
+  taken on a thread of their own while the game's thread goes on. The replay waits for them before it records that submission,
+  and the next submission waits for the ones before it. The console reads those blocks milliseconds after the submit call, so
+  the game leaves them alone until the GPU is done. `REKARINA_CAPTURE_THREAD_CHECK=1` sums the blocks at the submit call and holds the
+  copies against it: 73 of 2.1 million ranges at the Market had newer bytes, all but
+  six of them one 64 KiB block the game goes on filling. The console's GPU reads later still and finds them the same way.
+- **Host functions** (`dispatch.c dispatch_slow`): an address in the loader's window goes to its function directly, without the
+  search through the table of host functions (1.2 % of the time in which one thread holds the frame up).
+- A sun setting's lookup read the game's floats with one system call each (`oot_sunfit.c`): plain reads now, once a frame.
+- Threads woken at once: 99.99 % of 4.8 million wakes were of a single thread, so waking a group by a tree has nothing to give.
+- By turns inside one run (a Ryzen 7 9700X with a handheld's settings, 8 processors): the
+  calls and notes gave the field 0.60 ms (± 0.28) and the Market nothing beyond its noise (+0.30 ± 0.23 and +0.32 ± 0.36); the
+  capture thread gave the field 0.23 ms (± 0.11; 1 % low 55 to 62 fps) and the Market 0.08 ms (± 0.21), while the drawing thread
+  waits 0.3-0.4 ms longer for the copies. A recording of the critical path with the thread by turns shows where the time went:
+  the path's host calls fell from 0.91 to 0.46 ms at the Market and from 0.80 to 0.41 ms in the field, but another chain of the
+  game's jobs is about as long, so little of it reaches the frame. The PC had other programs on half of its processors.
+- A trap in those recordings: they hold 1,600 frames, 16 seconds, and an error computed from single frames is two to four times
+  too small, because the frames of one second move together. The Market's frame looked 0.63 ms shorter (± 0.10) in one, and
+  a spin before a sleep 0.69 ms longer (± 0.07); over the whole runs these are 0.08 ± 0.28 and 0.15 ± 0.16 ms, which is nothing.
+  Take the error from the blocks, over the whole run.
+- Trees and bushes at 0.6 of the game's distance and grass at half of it do not shorten a handheld's frame: by turns inside one
+  run, trees -0.24 ± 0.26 ms in the field and +0.11 ± 0.22 ms in the forest, grass +0.05 ± 0.20 ms in the field. Both save the
+  graphics card's time, and the frame waits for the game's threads there.
+- A trap for comparing whole runs: the Market loads in one of two states, about 440 or 660 uniform ranges a submission, and
+  the second costs a fifth more. Compare by turns, or runs of the same state (`vk_usnap: 3600` in the log).
+
+The same day's work on the drawing thread:
+
+- **Indirect mesh draws in the stretches** (`REKARINA_PAR_MESH_IND`, on). The plants are drawn with counts the game's culling
+  writes on the GPU. Each such draw ended the draw stretch it was in, because its count is copied into Vulkan's layout outside a
+  pass. The copies are now made once ahead of the stretch (`vk_exec_mesh_ind_stretch`), the walk looks up each draw's copy
+  (`vk_exec_mesh_ind_take`), and the chunk's thread records it as a direct one. An emulated one runs one by one and closes its
+  chunk's batch. The field at 1440p with the synchronous replay: the drawing thread 0.35 ms shorter (± 0.02), the frame 0.12 ms
+  (± 0.03); with a handheld's settings 0.40 ms (± 0.10) of the drawing thread and nothing certain of the frame.
+- Tried and left off: a count batch that goes on over the game's barriers (`REKARINA_MESH_IND_OVER`), a part's last stretch left
+  out at its end (`REKARINA_PAR_TAIL`) and a buffer's clear that does not wait for the chunks (`REKARINA_PAR_FILL_JOIN=0`): no gain
+  beyond the noise.
+
+Also in this change:
+
+- The water volumes' front pass reads a volume's number and front depth at the nearest texel (`gfx_shader.c mark_pixel_reads`,
+  `REKARINA_WATER_PIXEL`). Its samplers filter, at a coordinate interpolated over the screen, and at a volume's edge a little of
+  the empty neighbour came in: a thin red line on the paving in the Market from some angles. Longshot (#4366) found it on
+  Radeon cards and fixed it in the translator. Here the pass is known by its bindings and gets another sampler, so no
+  shader is translated again.
+- The request for a fixed graphics clock (`gpu_clock`) is for the Steam Deck's own chips only; `gpu_clock = force` asks on any.
+  Another port had handhelds with a Z1 Extreme switch off under it.
+- `REKARINA_PROFILE_ALONE=<k>` samples only while at most k of the game's threads run, `REKARINA_PROFILE_LONGRUN=<us>` only threads
+  that have run that long; a thread that has just yielded does not count.
+
+## 2026-12-23: the flicker of a handheld with copies at the submit call
+
+- A tester's Steam Deck: "light flickering and texture flickering … nearly unplayable" on 2.0.12-rc.34 and rc.35, not on
+  rc.30 and rc.32. rc.34 had made `REKARINA_ASYNC_CAPTURE` the default with at most 12 logical processors.
+- Every check of that mode had run on a card that is done early. `REKARINA_GPU_SLOW=<n>` (vk_sync.c gpu_slow) fills
+  64 MiB n times before every part, so an RTX 5070 takes 14 to 15 ms a frame (n = 4 to 5) or 27 (6). With it, the
+  Deck's settings, four cores and a still camera at the Market, 200 s a run, the flight recorder's pictures against
+  their neighbours: 12 and 4 brightness pulses and 3 and 2 single frames with the copies at the submit call, none in
+  the runs with the handshake (one of them ended after three recordings).
+- A pulse is the auto exposure: -0.9 levels, four frames later +2.3, 15 frames later back. Each one has a "two frames'
+  sums were due" event of the late sums, 11 ranges each: 24 and 23 a run here, 90 to 400 in the Deck's benchmark.
+- The single frames go with waits given up at the submit call (vk_exec_xfer.c ev_blocked): the submitting guest thread
+  waits for a word whose signalling thread waits for that submission. 20 a run here, 1,600 on the Deck, 0 with the
+  handshake, 0 to 2 with the synchronous replay.
+- What it had brought: 50.0 -> 51.6 fps on that Deck. Off by default since rc.36.
+- Every picture test of a handheld's settings runs with `REKARINA_GPU_SLOW` from now on, beside one without.
+
+## 2026-12-24: pipelines compiled beside the game, and the runtime's own profile
+
+- A tester's laptop (GTX 1650, 4 cores / 8 threads, 2.0.12-rc.38) ran its benchmark with two pipeline threads at one and a
+  half cores from the first place to the last. Its driver cache was new, and the launcher's preparation had put the
+  stage libraries into it, not the optimised pipelines: each place's set (`pipeline-places.bin`) was compiled while the
+  place was played, about 3,000 of them.
+- The preparation now builds every place's pipelines too (`vk_pipeline.c places_warm`, `place-warm-done.bin`,
+  `REKARINA_WARM_PLACES=0` leaves it out). A Ryzen 7 9700X held to 8 logical processors with a 4 GB card's budget and an emptied
+  driver cache, the benchmark's five places at 1080p, one tour each: 118.8 fps (1 % low 72.9, 0.1 % 53.1) without, 138.9
+  (97.1, 80.7) with. The preparation took 575 s for 42,177 libraries and 145 s for 6,959 pipelines on 8 threads.
+- A rest for the pipeline threads after each compiled build (`REKARINA_PIPE_REST=3`): 120.1 fps, 73.1. Off.
+- A start of the game that misses more than 1,000 prepared variants (a new driver, an emptied cache) leaves `warm-again` in
+  the game folder; the launcher then runs its preparation once more when no game runs (`installer/oot.py`).
+- The release's lists (`pipeline-keys-seed.bin` and its kin) were looked for beside the PC's own lists. With the caches moved
+  (`pipeline_cache` in rekarina.ini) none was found: "0 of the release's" in ten logs of that tester. They are read from the game
+  folder now (`seed_find`).
+- `-Wno-backend-plugin` hides that a function changed since the profile's training is compiled without one. By rc.40 that
+  held for 104 functions of the runtime, `bind_resources`, `exec_op_`, `par_take_run`, `dispatch_slow` and the mixer among
+  them. The runtime has a profile of its own now, `pgo-oot-rt.profdata` beside the whole game's (`build_game.py
+  runtime_profile`): trained in three benchmark tours of a build whose runtime alone is instrumented, and a new one costs a
+  player the runtime's compile, not the game code's.
+
+## 2026-12-24: a profile from the handheld itself
+
+- `REKARINA_PROFILE=1` works on Linux too (`runtime/prof_linux.c`): with the benchmark it reads the processor's own counters
+  for the busiest threads while a place counts, and writes `rekarina-profile.txt` beside the log: cycles, instructions,
+  data fetched from memory and from the L3, TLB walks, and the functions and addresses by cycles and by memory fetches.
+  It asks for no rights (`perf_event_paranoid` 2 is enough) and falls back to sampling by time without counters.
+- Why: a handheld's 4 MB of L3 and slow memory make cache misses cost far more than a desktop shows.
+- With `rt_cpu_save` a stretch of draws wakes only as many recording threads as it has chunks for, and the threads left
+  without one no longer spin until the hand-out ends: 2.9 % of the processor time in a profile of that path.
+- The dynamic resolution knows a power limit that processor and graphics share (`vk_power_bound`, the kernel's hwmon files):
+  a tester's Steam Deck drew 14.9 of 15 W in every place, with the processor at 2.5 of 3.5 GHz and the card busy for 13 to
+  16 of 18 to 20 ms. There a late frame lowers the scene from 60 % of the card's time on instead of 88; a step after which
+  the frames are no shorter is taken back, and the next try waits twice as long. The benchmark names the mean size.
+  Not measured on a Deck yet.
+- A late frame used to lower the scene in steps of 5 %, one every half second, each with a hitch of its own. It goes to the
+  size that fits in one change now (`frame_rate.c dyn_next`).
+- The far shadows held (`REKARINA_SUN_HOLD=1`, set `sunfit`, runtime/oot_sunfit.c): the third cascade, 336 of the field's
+  1,966 draws and 131 of the Market's 1,983, is drawn again only when it is 25 ms old or no longer covers its slice. No
+  flicker in recordings of the field, the forest and the village, standing and turning. By turns inside one run on a desktop:
+  the process's cycles -2.1 +- 0.2 % (field) and -0.5 +- 0.1 % (Market) without a frame limit, but the frame itself +0.10
+  +- 0.05 ms and +0.07 +- 0.03: those draws are recorded beside the replay thread, so leaving them out shortens nothing the
+  frame waits for. Off by default, to be tried on a handheld.
+- A texture's copy back to guest memory asks the storage's pages once more after the wait for the GPU's copy
+  (`vk_texture.c write_back_n`): what the game wrote there meanwhile stays. The hole and its crash around autosaves are from
+  the Longshot project's pull request 4499 (GPL-3.0; read for behaviour, this code is ours).
+
+## 2026-12-24: draw kits
+
+A draw in a program that was drawn before with the same state asks the same questions again: which translation of its two
+shaders, which pipeline, which descriptor layout. A census of the field and the Market at rest found the answers the same
+for every draw but the first of its kind, and whole draws the same as a frame before in only 19 to 25 % of them, so what is
+kept is the answers and not the draw. A program's shaders carry a list of kits (`vk_exec_draw.c` "draw kits"), each the
+state that chose and what it chose. A set of 1,700 to 2,350 of them serves every draw (100.0 % of them after the first
+frames). `REKARINA_DRAW_KITS=check` looks everything up as before too and stops at the first difference: none in the
+field, the Market and on the handheld's path.
+
+By turns (`draw_kits = ab`), processor cycles of the whole game a frame, on an RTX 5070 with 16 processors:
+
+| | cycles a frame | frame time |
+|---|---|---|
+| the handheld's path (emulated mesh draws, asynchronous replay) at 60 fps, field | -2.4 +- 0.4 % | the limit's |
+| the same, Market | -2.7 +- 0.4 % | the limit's |
+| the PC's path without a limit, field | -0.7 +- 0.4 % and -1.7 +- 0.2 % | -0.03 +- 0.08 ms |
+| the PC's path without a limit, Market | -1.1 +- 0.2 % | +0.14 +- 0.27 ms |
+
+So a PC gains nothing one could see, and a handheld, whose processor and graphics share one power limit, a little. On by
+default.
+
+## 2026-12-24: the start of a PC with few threads
+
+A tester's i5-4690 with a GTX 1050 Ti stood 12 s in the entry step at every start, under "about 87 minutes left".
+
+- The figure was the assumed time of a pipeline on that processor (0.6 s, over its threads) times 34,837 pipelines that were
+  nearly all built already. A part of the step now gives no figure until its own pace is measured, or a part before it has
+  one (`prep.c part_left`), and a target under half of the shown figure is taken at once.
+- 5.6 s of the 12 went into packing 1,723 MiB of shader code before the game was let start. On a card of 4.5 GiB or less
+  nearly every shader is edited, so nearly every one is packed. The parking thread does it beside the game's start now, on
+  half the processors, unless the PC's memory is short already (`gfx_shader.c park_now`; `REKARINA_CODE_PARK_BESIDE=0`:
+  before the start, as it was). On 16 processors here the whole of it is 1.1 to 1.7 s either way; the tester's PC is not
+  measured yet.
+- Left: about 3 s of reading 20,600 shaders, of which that PC builds 5 %.
+
+## 2026-12-24: clears in a pass, on for NVIDIA
+
+`REKARINA_CLEAR_IN_PASS` was off since 2026-12-16, because it gave nothing on an RTX 5070. A tester with a GTX 1650, whose
+card holds the frame back, ran the benchmark with and without it on three builds and sent the tables: 42.3 to 43.6 fps on
+the last of them, the 1 % low 36.1 to 38.0, frames over 25 ms down by 28 to 48 %, no difference in the picture. With the
+mesh draws emulated the gain was 0.2 to 0.4 fps. By turns on the RTX 5070 at 1440p without a limit, 15 pairs each: -0.11
++- 0.05 ms in the field, +0.05 +- 0.16 in the Market. It is on by default on NVIDIA's cards now.
+
+What a fast card does not show is worth a tester's run on a slow one: `REKARINA_UB_ROW` and `REKARINA_SUN_HOLD` are with
+the same tester.
+
+## 2026-12-24: dynamic resolution changes in one step, and its first frame is not shown
+
+A player with a GTX 1050 Ti and `dynamic_scale` saw a white flash and two changes in a row where the camera turned towards
+a heavier view: 100 to 95, then 95 to 80 a moment later. The first window was measured while the camera still turned, so
+its mean was of a cheaper view than the one the next frames showed.
+
+- The second half of a window is measured on its own, and the heavier half decides.
+- A step down is 10 % at least, 20 % when the one before it is less than two seconds old, and goes to the player's floor
+  when that is 10 % further or less.
+- A step up is one change too. It waited for room for 10 % more at first, and the same player saw 80, 95 and 100 a few
+  seconds apart as a picture that keeps changing. It goes to the whole picture when that fits, by the same measure as a step
+  down (two thirds of the card's time go with the pixels), and to a size below nine tenths of it only when that is worth 10 %.
+- The first frame at a new size is not shown (`REKARINA_RESIZE_HOLD=0` shows it): the scene's targets are new, and what the
+  game carries over from the frame before (the exposure, the history of its own effects) is read out of targets that were
+  never drawn. The last picture stays for that one frame, as for a frame with a hole (`vk_arrive.c`).
+
+On an RTX 5070 with every part of its work slowed (`REKARINA_GPU_SLOW=3`, 2160p, 60 fps, the camera swinging): 100 to 80 in
+one change with the floor at 80, 60.0 fps on average, 1 % low 45. With the floor at 60 it took three changes in 1.2 seconds
+(100, 90, 75, 60), which is why a second step goes twice as far. The flash itself never showed here, so the player's word
+decides. `REKARINA_DYNAMIC_TEST=<frame>:<percent>,...` sets the size at given frames for pictures.
+
+### Which thread the frame waits for
+
+`REKARINA_DRAG=<thread>:<us>` makes one thread's frame longer (r the replay, g the game's main, p the presenting one), by
+turns with `REKARINA_AB=1`. On a Ryzen 7 with an RTX 5070 at 1440p without a limit, half a millisecond more on the replay thread made the
+field's frame 0.36 +- 0.20 ms longer, on the game's main thread 0.15 +- 0.05, on the presenting thread 0.10 +- 0.07; in the
+Market 0.16 +- 0.14, 0.04 +- 0.04 and 0.10 +- 0.11. No single thread holds the frame: the replay counts most, and only
+both it and the main thread shorter would give their whole gain.
+
+`REKARINA_VK_RECORDER=1` (the driver calls on a thread of their own) by turns: field -0.01 +- 0.10 ms, Market -0.45 +- 0.12,
+forest +0.38 +- 0.10. It stays off.
+
+## 2026-12-24: descriptors kept from the draw before
+
+On the path a handheld takes, building a draw's descriptors was 13 % of the processor's work, and three quarters of that
+function's own time were cache misses: for every draw it read each binding's description and its reflection entry, about 16
+of them, though only 3.3 bind commands stand between two draws. A pipeline's bindings are packed into a plan of 12 bytes each
+now, the descriptor made for a slot stays beside the slot, a bind command clears the bit of the slot it changes, and a draw
+makes only the descriptors whose bits are clear (`vk_exec_draw.c` "bindings kept from the draw before",
+`REKARINA_BIND_KEEP`). About 5.7 descriptors a draw are still made: the storage a shader writes, the pool's table and the
+slots that changed.
+
+- Keeping them by pipeline is not enough: only 14 to 19 % of the draws of a recording thread use the program and state of the
+  draw before. Keeping them by slot serves the others too.
+- A dispatch goes the old way and forgets what was kept, because the sets are shared.
+- `REKARINA_BIND_KEEP=check` makes every draw's descriptors again in full, compares them and stops at a difference that no
+  generation explains.
+- By turns, one second each: the process spends 1.1 +- 0.2 % fewer cycles a frame in the field, 0.6 +- 0.3 % at the Market
+  and 1.4 +- 0.4 % on a handheld's path in the field. The frame time of a PC without a frame limit does not show it
+  (-0.07 +- 0.07 ms, +0.12 +- 0.10 ms): these draws are made on threads that do not set the frame's pace there. The saving
+  counts where the processor's work costs the graphics chip its power.
+
+## 2026-12-24: a plant the sword touches waits for the one that moves
+
+A standing plant is an instance the GPU culls and draws. The culling kernel tests the swing's volume, sets a touched
+instance's state to 1 and lists it, and the CPU draws a plant of its own there that bends or falls. The kernel counts the
+state up each pass and leaves the instance out from 3 to 252; when the moving plant rests, the CPU writes 253, and both are
+drawn for three passes. So the game gives its CPU two passes to answer. Here the answer comes a frame or more later, and
+the plant was gone in between: one frame on an RTX 5070, five to seven on a player's GTX 1650 SUPER, at every swing.
+
+- `spv_plants.c` edits the three kernels that have the comparison: the instance is left out from state 3 + 5 on
+  (`REKARINA_PLANT_HANDOVER=<passes>`, 0 as the game has it). No shader is translated again.
+- Until then the standing and the moving plant are drawn in one place, as the game itself does on the way back.
+
+## 2026-12-24: a start that lost the graphics device showed it before the first scene
+
+About one start in ninety on an RTX 5070 ended at the game's very first submission with "write invalid at 0", up to 38
+seconds after the prepared pipelines were bound once (`vk_pipeline.c` `pipe_warm`). The logs of 432 starts say where it
+really happened: that step takes 9 to 117 ms, and in the five starts that were lost, and in no other, it took 322 to 594 ms.
+It submits one command buffer that only binds each pipeline, and it did not look at the result.
+
+- So some pipelines are bad as the driver hands them out, in a start now and then, and binding one is enough: there is no
+  draw and no dispatch in that command buffer. Which start it hits does not go with the build of the game, the number of
+  pipelines or how many of them the driver's cache had.
+- The step is a test of them, and its result counts now: the start ends there at once and the game starts again by itself, as
+  it does for any device lost before the first seconds of play (`report.c` `start_again`). Without the step the bad pipeline
+  would wait for its first draw in play.
+- `REKARINA_PIPE_WARM=lost` takes the first process's step as lost, to see that.
+
+## 2026-12-24: arrivals, four waits on the frame's threads
+
+What a frame does at an arrival (a place just loaded, or the hero runs into a new part of it), read out of the section
+times and lock reports of a player's laptop (GTX 1650, four cores and eight threads) and of a Ryzen 7 9700X with an
+RTX 5070. The numbers below are from before the changes; the changes have run in a test program of their own (the table)
+or not at all yet, and their effect in the game is not measured.
+
+- The program hash. A draw's first use of a program on each recording thread took the sha256 of the whole program: 258 to
+  670 times in a frame, 9 to 17 ms, on the laptop; up to 700 times, 10 ms, on the Ryzen. A 128-bit quick id of the same
+  bytes now finds the sha256 in a table kept in `<cache>/code-names.bin` (gfx_shader.c). `REKARINA_CODE_NAMES=0`: off;
+  `check`: every program is hashed as well, and a difference stops the run.
+- The texture lock. The pool's update held it from its first slot to its last (211 holds, a second in a three-minute run,
+  44 ms the longest, on the laptop; 16 ms on the Ryzen) while the game's threads waited to register the next textures.
+  It now lets a waiting thread have the lock after each millisecond (`REKARINA_TPOOL_BREATHE=<us>`, 0: off). The stream's
+  threads no longer wait for the upload lock with the texture lock in hand, and a flush of the uploads goes ahead of
+  uploads that have not begun (30 flushes had waited 13 ms each on average): `REKARINA_UPLOAD_ASIDE=0` turns the second off.
+- The table of the pools for loads at loaded addresses. Each mirror made after a part of the frame had gone to the GPU
+  built the table anew: 1.3 to 1.6 ms, up to 13 times a frame, on the laptop. The next table is now the layout of the one
+  before with the mirror's entries changed (vk_exec_draw.c `gmem_next`); a build is left for a pool that comes or goes and
+  a mirror given up. `REKARINA_GMEM_NEXT=0`: off. `REKARINA_GMEM_VERIFY=1` reads the first 200 such tables back and compares
+  them with the pools. The `GMEMTIME` line counts both and says how many builds a pool's change caused.
+- The achievements' pictures were read while the game's own files were still being replaced by the overlays' (the button
+  prompts of another controller): 5 of a player's 21 starts had none. They wait for the end of the file system's start now.
+
+## 2026-12-24: what a handheld's own profile showed
+
+A tester ran the benchmark on a Steam Deck with `REKARINA_PROFILE=1` (2.0.12-rc.42): 52.0 fps on average over the five places,
+the 15 W spent, the graphics at 1.25 to 1.52 GHz. With `dynamic_scale = 50` it was 42.8 fps in full screen and 40.4 in a
+window, the scene at half to three quarters of its size, 13.2 to 14.5 W, the graphics at 1.0 GHz and the processor at 3.2 to
+3.4: a smaller scene made the game slower.
+
+- With the card done early, the replay thread waits once a frame for a word the game's processor signals (a job that still
+  writes the lists of lights), 6 to 9 ms of each frame; with the card behind, the word is there before it looks.
+- That wait was made in sleeps of 50 us, and `plat_sleep_ns` on Linux spent the last 100 us of every sleep on `sched_yield`
+  calls: it never slept. The profile has the replay thread two fifths of its time in the kernel. Over hours of play with a frame
+  limit on a Legion Go S it was 3.6 ms of every frame. It sleeps now, and where the processor shares its power with the graphics,
+  or has fewer than 12 threads, a wait of more than 0.3 ms sleeps on the system's timer on Windows too
+  (`REKARINA_EVENT_SLEEP=0`: as before). A test program with the same loop: a whole processor before, a quarter after (WSL).
+- The thread that submits, the game's main one, stood in its handshake as long as the replay waited: the copies the handshake
+  is for come after the signal. On the console a submit call does not wait. It goes on now while the replay waits
+  (`REKARINA_SUBMIT_GO=0`: as before, `ab`: by turns).
+- The last millisecond of a frame limit's wait went with yields on Linux too; it is 0.12 ms now, twice what the timer is late there.
+- The textures' compaction made its 16 MiB blocks at a submission's start, on the game's thread and under the texture lock: 43
+  times in one benchmark, 8 to 60 ms each. A thread of its own makes and frees them now (`REKARINA_COMPACT_AHEAD=0`: as before).
+- The sound: each output sample of a voice copied the whole decoder and decoded two to four source samples, 2.7 % of all the
+  processor cycles together with the mixer. Inside one wave buffer each source sample is decoded once now (4 to 5 times as fast;
+  494,000 frames of random voices the same to the bit).
+- `REKARINA_PROFILE` on Linux names each thread's share in the kernel and the system calls by time, with the function that
+  made them (a signal every 2 ms of a thread's processor time; no rights needed). The long frame line says how many pages the
+  replay thread had to have read in and how often its processor was taken.
+- The runtime's rarely run blocks go to a section of their own in the Linux build (`-fsplit-machine-functions`, tools/build_game.py):
+  the replay thread waited for 10.5 lines of code from beyond the L2 in 1000 instructions. On the Deck's driver in WSL, two
+  ABBA quartets with the PC busy: +7.3 and +6.9 % frames.
+
+## 2026-12-28: what a week of players' logs showed
+
+- **AMD's Windows driver and 16 GB of RAM.** It keeps every pipeline the game builds in the process. "By use" (the entry step
+  builds what this PC has drawn before) grows with the play: after a week an RX 580 had 14,894 records of its own, 23 s of builds
+  at each start and 20.9 GiB of commit, and the PC paged for up to a second at a time. The entry step builds the records that four
+  or more places' sets name (`PLACE_COMMON`), a place's set is built while its map loads, and past `REKARINA_PLACE_KEEP` (5000)
+  pipelines the ones of places left behind go (`vk_pipeline.c` `seed_place`, `REKARINA_SEED_PREBUILD=place`).
+- **A slow disk.** Four workers read the prepared shaders in the list's order, 40 a second out of 20,000, each its own seek. One
+  thread reads them in the order of the pack now, up to 4,096 ahead of the workers (`gfx_shader.c`, `REKARINA_PREWARM_ORDER=0`).
+- **The table of vertex output unions was full.** It held 6,143 vertex shaders; the release's records name 9,028, this folder 3,895,
+  so no run here ever filled it. 608 of the 9,028 lack an output that a fragment shader of theirs reads: past the table's end their
+  libraries were prepared as if nothing were missing and built again while a draw waited. Those go to the driver once more
+  (`shader-warm-done.unions`). The lookup tables of pipelines, libraries and shaders had chains of 5, 36 and 10 entries at a
+  player's numbers; they are 32,768, 32,768 and 65,536 wide now. A folder with the release's lists and nothing of its own shows
+  such limits; the developer's does not.
+- **Movies on a card without the U-Net.** Their upscaler (pass 13) alone took 29 ms on a GTX 1050. Where a movie frame does not
+  fit without the U-Net either, a filtered blit takes its place (`vk_movienet.c`, `REKARINA_MOVIE_SCALER`).
+- **Frame generation and the HUD in handheld mode.** In that mode the game draws into the top left three quarters of its window
+  texture and the present shows that part. The picture before the HUD was asked for at the whole texture's size
+  (`gfx_present.c` `hudless_record`), so none was ever taken: "2940 generated (0 with the HUD kept out)" in a player's log, and
+  hearts, map and prompts tore while the camera turned. It is the default mode of every handheld PC. The size is the shown part's
+  now, and the pass into the larger window texture counts as the window copy in frames without a HUD.
+- **A mod without its code patch.** A randomizer's files without the code they belong to ended every start with a read at a wild
+  address. A mod that runs without a patch the port cannot apply is named when the game stops within its first 10,000 frames, and
+  stays off in this version (`mods-codeless.txt`, `mods_codeless = 1` loads it all the same).
+- **The game's code waits for itself.** Counted by the processor (`REKARINA_PROFILE=1`, the Linux program in WSL on a Ryzen 7 9700X),
+  the game's threads run 0.58 instructions a cycle: 3.7 data fetches from main memory and 10 lines of code from beyond the L2 in
+  every 1000 instructions. Of the 25 MiB of its hot functions 15 are blocks the profile never saw run. The Linux build puts those
+  into a section of their own as it does the runtime's (`tools/build_game.py` `SPLIT`): 0.60 and 0.62 instructions a cycle in two
+  runs against 0.577 in both of the others, with 9 to 14 % fewer fetches of code. Windows' object format has no such option in the
+  compiler (it refuses it); `tools/coff_split.py` does it there: the chunk goes through the ELF form of the assembly, which is
+  rewritten for Windows with the unwind data that form does not hold. 17,151 of the 297,414 functions have such a part.
+- **Copies are not where memory time goes.** Counted at the game's own `memcpy` in the Market: 7,350 calls and 0.65 MiB a frame, the
+  largest caller 0.1 MiB.
+- **Prefetches from the game's `prfm`** (the lifter drops them): no gain on the game's threads, with the replay thread as the
+  measure for what else ran on the PC.
+- **What our side cost the game's threads.** Timed at the calls in the Market (Ryzen 7 9700X, sums over six threads, microseconds a
+  frame): `nvnCommandBufferCallCommands` 885, `EndRecording` 245, `AddControlMemory` 400. The game calls 2,350 recordings a frame into
+  others, 1,050 of them without a record in them, 21 of 16 KiB and more that made 2 of the 2.5 MiB copied; and every end and every
+  give-back of the 130 a frame it records took one lock. Large recordings are called where they lie now
+  (`nvn_api_cmd.c`, `REKARINA_CMD_PIECES`), empty ones are known by their handle, each 64 KiB of control memory has a list and a
+  lock of its own, and a recording lists its textures, so nothing walks its records again: 430, 63 and 97.
+- **38,000 host calls a frame**, 8,400 of them `memcpy`, went through `rt_dispatch`, `dispatch_slow`, `hostfn_entry` and
+  `hostfn_tracked`, 1.7 % of all processor time on the stand-in for a Steam Deck. The dispatch table names 340 of the functions
+  themselves (`hostfn.c hostfn_go_direct`, `REKARINA_HOST_DIRECT`).
+- **System calls on Linux.** Of 460 signals of condition variables a frame 390 had no waiter and called the kernel all the same, and a lock let
+  go woke every sleeper. Both are gone (`platform/linux.c`). What is left are 430 wakes of single threads a frame that someone
+  waits for. By a recording of a real Steam Deck 53 of them lie on the frame's critical path, and handing a thread over in user
+  space would win half a millisecond of twenty there: not worth a scheduler of our own.
+
+## 2026-12-29 (night): calls that know where they go, the stack without marks, a handheld's clock
+
+- **Where the game's calls go.** `REKARINA_DISPATCH_SITES=<file>` counts the targets of every indirect branch by its place. In the town
+  288,689 a frame, 77 % of them import stubs into the system library, whose functions are known when the code is lifted; the next most are the
+  game's virtual calls (66,571), four in five of them to one function. Both go straight now (docs/architecture.md, the lifter). 17,500 mutexes
+  are taken and given back in a frame, nearly all of them free: a compare-and-swap each (`runtime/os_fast.h`), and a scan of 5,000 slots
+  that took the mutex of every empty one passes over them (patch set `emptyslots`).
+- **What it brought**, on the stand-in for a Steam Deck (RADV over a kernel driver that does nothing, processor counters over the
+  benchmark's windows): the game's threads 77.3 -> 69.3 million instructions a frame in the town and 58.4 -> 50.8 in the field, their cycles
+  133.5 -> 126.5 and 104.0 -> 93.8. On a 9700X the frame rate stays: there the replay thread is what bounds it.
+- **What those threads do** (19,673 samples there, by the instruction they lie on): 34 % plain arithmetic, 17 % loads, 15 % branches, 9 %
+  stores, 10 % float and vector, 8 % the host stack, 3.4 % push and pop, 3.1 % the stores' page marks. No function has more than 3.1 %. Their
+  pace, 0.55 instructions a cycle, is the memory's: less code and fewer stores help more than they weigh.
+- **Marks.** A store to the guest stack never needs one; 15 % of the marked stores were that, through the frame pointer or a register made from
+  sp (`recomp-rs/src/stack.rs`). The mark's `and` stays: without it a store the game makes to host memory could write into the guest's.
+- **The profile's list of functions.** 99.99 % of all counts lie in 16,874 of the 297,414 functions. A tour of twelve more places (dungeons, the
+  grown hero, a script that runs and fights) found 8,546 functions the list did not have, but 629 of them hold 99.5 % of the missing counts.
+- **White leaves on AMD's Windows driver.** The kernel that draws the plants' depth and the one that draws their colour were compared as
+  expression trees (fifty kernels): their positions are the same sums to the last operation. What is left is the compiler joining two operations in
+  one of them, so there every float operation hands its result through an exclusive or with a zero only the run knows (`gfx_shader.c`
+  `patch_opaque`). RADV's own estimate: 1.6 % more time for these kernels.
+- **The forest's light changes by itself**: the left wall at the arrival is bright or dark by the weather, so single pictures taken there do not
+  compare two builds.
+- **A Ryzen Z2 Go at 15 W** (a tester's benchmarks): the driver's clocks gave its graphics part 0.6 GHz on average and the game 23.9 fps, a fixed
+  1000 MHz 34.0 fps, the power (14 to 15 W) and the processor's clock (1.4 GHz) the same. A Deck at its 15 W runs 1.4 to 1.6 GHz and 2.4 to
+  2.8 GHz with the driver's. `vk_gpu_tune.c` looks for the clock by the frame time and holds it through steamos-manager.
+- **The Linux crash report** had no stack pointer, so it never named the game's functions on the way to a crash. It does now
+  (`REKARINA_TEST_FAULT=guest:<frame>` makes one).
+
+## 2026-12-29 (morning): the plants' kernels without their vertices in workgroup memory
+
+- **Where a Steam Deck's graphics time goes.** By a tester's own pass times (2.0.12-rc.47, 1280x800, 15 W) the kernels of the emulated mesh
+  draws took 5.4 of the 19.3 ms a frame in the field, 3.6 of 18.3 in the village, 3.1 of 18.6 at the lake, 2.4 of 16.5 in the forest and
+  1.5 of 16.0 in the Market. A single pass of the field, 80 draws, took 5.0 ms, and 4 of them were kernels.
+- **Why.** The translator's kernel keeps the stage's outputs in workgroup memory, as the console does, and copies them out at the end: 7 to 20 KiB
+  a meshlet. A workgroup processor of an RDNA 2 card has 128 KiB for its four SIMDs, so six to eight meshlets ran at a time, one or two a SIMD, and
+  each stood still through its loads. The clearing of that memory (118 rounds of a loop) and the copy (18 to 20 rounds) came on top, and an
+  index byte was stored by a compare-and-swap loop in which the four threads of a word retried each other.
+- **What it is now** (`runtime/spv_mesh_direct.c`, `mesh_emu_direct = 0` turns it off). An attribute goes to the emulation buffer where the
+  shader stores it, in the console's layout (32 vertices side by side, a component a block), so a store of 32 threads is one line of 128 bytes. The
+  vertex shader loads the components by address. 344 to 3,320 bytes of workgroup memory are left. The translator, its identity and the
+  cached translations stay as they are: the kernel is rewritten when it is loaded, and one that does not look as expected stays as it was
+  (the two of points and the one with attributes of primitives do, 92 of 95 change).
+- **By the statistics of RADV for the Deck** the 92 kernels take 1.7 to 9.3 times less time each, 3.6 times over all of them, the dearest of the
+  field 2.0 to 4.1 times. The vertex shaders cost what they did (100 against 105 for eight attributes, 70 against 55 for a position alone).
+- **Room.** A draw in a chunk's batch asked for 40 MiB over the most meshlets the kernel holds, a meshlet; for a depth kernel that is 3.8 KiB
+  where its indices need 1.5. It asks for what it needs now (`gfx_shader_emu_share`), and a task's payload for its own size instead of 16 KiB.
+- **Recorded pipelines.** A record of an emulated draw names the vertex shader of the old layout, which several kernels shared. The entry step
+  builds one for each kernel of this run with that layout (`gfx_shader_emu_vs_now`).
+- **How it was checked.** `tests/mesh_direct_check.py` runs both forms of a kernel in a small SPIR-V interpreter on the same made-up buffers: 92
+  kernels, six sets of data each, 550,630 words of vertices and 23,637 corners of triangles the same bit for bit, with `patch_opaque` on top
+  too.
+- **Finding an address without branches** (`runtime/spv_gmem_cache.c` `body4`, `gmem_flat`). A shader of the game that follows a pointer of its own
+  looks the address up in a table of the memory pools: a word for the 2 MiB piece, one more where the piece is split, the entry's four words, the load.
+  The translator writes that with two or three branches, and AMD's compilers end every wait for memory before a branch, so 137 look-ups a vertex waited
+  one behind the other. In one block, with a word of zeros to read for an address that no entry holds, the loads of independent look-ups go out
+  together, and the entry's words come in one load. By RADV's statistics for the Deck (sums of the latencies, in cycles) the 25 plants' kernels that
+  look addresses up go from 933,000 to 452,000 and 60 of the 1,244 vertex programs that do from 14.4 to 6.0 million. Both changes together: the ten
+  dearest kernels of that Deck's log take a fifth to an eighth of the time. On for AMD's cards. On an RTX 5070, whose compiler loads the
+  entry's words one by one, it made no difference.
+- **Where that is wrong.** The game's compute programs keep the last range they found (`gmem_cache`). The statistics count every branch as taken and
+  promise them the most from the walk without branches (59 programs: 12.9 million cycles against 2.5), but a range that is found again needs one load, not
+  four: the light-grid program took 0.14 to 0.20 ms a dispatch on the RTX 5070 as it is and 0.52 ms that way. They stay as they are.
+- **Marks where they do nothing.** Kernels mark the ranges they read in host memory, so that those get a copy in video memory. On a Deck that made 14
+  copies in 13,000 frames, while 33,000 reports ended with the range left where it was. A graphics part that shares the PC's memory has no marks now.
+- **Barriers that emptied the whole cache** (`runtime/vk_rec.c` `l2_kept`, `keep_l2`). RADV writes back and empties the card's L2 cache at every barrier
+  that names writes without an image, and all of the runtime's barriers are of that kind: a frame of the Market had 262 such flushes on the
+  stand-in, one of the village 1,009, one of the field 1,167 (counted in the driver; the stand-in draws more plants one by one than a real
+  Deck, whose frames have some 330 marks). A real Deck's frame spent 3 to 4.5 ms outside every mark, about 10 us a gap. On RDNA 1 to 3 everything
+  the graphics part does goes through L2, so it need not be emptied; Mesa's own OpenGL driver does not. The barriers leave the writes unnamed there now
+  and ask for the render targets' caches on the other side: 143 to 181 flushes of L2 a frame are left, the driver's own at its copies of query
+  results. With the two changes above it took a real Deck from 55.7 to 60.7 fps in the benchmark (2.0.12-rc.49, a tester; the field from 51.9 to
+  59.7), its GPU from 17.3 to 14.5 ms a frame in the Market, 18.9 to 17.5 in the field.
+- **What less code did not do.** 2.0.12-rc.48's lift, 13 % fewer instructions a frame on the stand-in, left a real Deck where it was: 55.7 fps
+  against 55.6, 81 million processor cycles a frame in both. Its frame was the graphics part's: 18.9 ms from the first mark to the last of a 19.3 ms
+  frame in the field.
+
+## 2026-12-29 (later): an AMD card shaded what the prepass had hidden
+
+- **What it was.** The game's lit pass reads the depth of its own pass (the prepass's, to weigh the half-size shadow and ambient pictures): 70 to 340 draws
+  a frame, nearly every object, all of them testing against that depth without writing it. About one frame in two has one draw that reads the depth
+  after its pass wrote it, some places up to 39. On AMD's cards the runtime answered such a draw with the feedback layout and kept the target in it from
+  then on (`VkTexImage.fb_learned`), since dark blocks on an RX 9070 in the other game.
+- **What it cost.** RADV takes the depth's hierarchy from a target in that layout and expands the whole picture at each change into it, 28 to 48 times a frame on
+  the stand-in for a Steam Deck (counted in the driver), and a pipeline with the depth's feedback flag tests the depth after its shader
+  (`radv_emit_db_shader_control`, LATE_Z). So every lit draw shaded what was hidden behind other things, prepass or not. AMD's Windows driver ignores
+  the flag, but an image made with the feedback usage has no compression and no hierarchy in GENERAL, the one layout the runtime uses (xgl's
+  `barrier_policy.cpp`: `LayoutUncompressed`), and every attachable image had the usage. The processor paid too: the descriptors' slot cache is off while an
+  image is in that layout, such pipelines get no fast link and stood twice in the lists.
+- **What it is now** (`runtime/vk_device.c` `feedback_depth`; `feedback_depth = 1` brings the old way back). Depth targets have no feedback usage. A draw that
+  reads what its pass wrote of the depth ends the pass behind a full barrier, as on every other card. Colour targets stay as they were: 3 to 5 draws a frame
+  read the colour they write. The driver of the stand-in counts no expansion of a depth picture any more.
+- **The draws that write the depth they read** (`vk_exec_draw.c` `depth_copy`; the switch has the same name). Four materials of the benchmark's places test the depth, write it and
+  read it at once: what the prepass leaves out, such as an object fading in. No mesh draw does, and none of the scene's draws reads the depth after a mesh draw of
+  its pass wrote it (counted with `REKARINA_FEEDBACK_LOG=1`: "FBCOUNT"). Without the feedback layout an AMD card would read compressed tiles that are being
+  written, so these draws read a copy of the depth, taken once a pass: none or one a frame, 37 such draws over the lake with one copy or two. On other cards the
+  copy is used in frames with four of them or more: over the lake each had ended the pass and begun it again, 40 times a frame, now 5; 4.4 against 4.7 ms of GPU time
+  and 5.9 against 6.8 ms of the replay thread's on the RTX 5070.
+- **On the RTX 5070** the same mode, all targets with the usage, took 3.9 to 5.1 ms of GPU time a frame against 3.3 to 4.7 without (2.0.12, the
+  benchmark's places, 1080 lines), as in November (12.2 against 9.0 ms at 1440 lines).
+- **The plants' kernels beside the fragment work** (`par_emu_batch_narrow`). The full barrier ahead of each batch of kernels in a chunk (some 30 a frame in the
+  field) let the graphics part run dry, and the kernels ran alone. They wait for the vertex work and the kernels before them now, and for a copy of the game's where
+  there was one. What a fill or a copy of the driver's did in a batch (clearing the draws' heads, copying a count) is a kernel of a few lines
+  (`shaders/mesh_emu_heads.comp`) and a load by address: RADV waits for the fragment work at every transfer. On the RTX 5070 with every mesh draw emulated 3 % less
+  GPU time a frame.
+
+## 2026-12-30 to 2027-01-01: what reached the screen, what stayed on the card, and the music
+
+- **How it was measured.** NVIDIA's FrameView SDK comes with its app and holds a test client, `FvSDKTestClient_Public.exe --test_case 6`, that needs no
+  administrator: ten seconds of every program's presents with the time between two pictures on the display (`MsBetweenDisplayChange`; 0: never shown; the
+  rows repeat, `QpcTime` tells them apart). With the display off (Windows turns it off after minutes without input) the stream is empty. Nothing the game
+  counts itself can stand in for it: the library's "2 presented per frame" was right about frames nobody saw.
+- **Every generated frame was lost with Mailbox** (`runtime/vk_dlssg.c` `vk_dlssg_no_mailbox`). On an RTX 50 Streamline hands the generated frame and the game's
+  to the driver 0.3 ms apart and the display spaces them (`VK_NV_present_metering`). A mailbox swapchain shows the newest present of a refresh, so the game's frame
+  took the generated one's place: 225 presents a second and 113 on the screen, against 153 without generation (RTX 5070, 1440 lines, DLAA, 320 Hz). An immediate
+  swapchain showed 223 of 223, 4.3 ms apart; FIFO 218 of 218. So while generation is on, Mailbox makes an immediate swapchain on a card with the feature. AMD's
+  generation spaces its presents itself: 221 of 225 with Mailbox.
+- **Generation beside the next frame stays off** (`dlssg_parallel`). 252 shown a second against 223 to 226, but at 1.0/3.9/6.6 ms (1st, 50th, 99th percentile)
+  against 3.7/4.3/5.6, and at a limit of 90 1.8/5.5/9.4 against 3.9/5.5/7.0. A player had seen it with the naked eye.
+- **Render targets the game forgot** (`runtime/vk_texture.c` `dead_over_sweep`). The game gives the scene's targets their place in one heap of 305 MiB anew as its needs
+  change and never finalizes the texture objects of the places before. On the console they share their bytes. Here each place had an image with memory of its own, and
+  the texture pool's round through the registered slots kept renewing its age. After seven maps at 4K 55 of them held 1.1 GiB, the oldest drawn 17,000 presents before, and
+  1.0 GiB of it lay under targets written since. What no draw bound for 600 presents, in memory only the GPU reads, goes once later writes cover half of its storage: 0.9 GiB of
+  live targets in place of 1.5, and 37 to 42 of 103 made again in five minutes. `REKARINA_TEX_GPU_LIST=1` lists what such a run holds.
+- **The release's pipelines on a card too small for them** (`runtime/vk_pipeline.c` `seed_whole_needs_gib`). Built whole at the start they are 19,900 graphics pipelines, 1.2 GiB of
+  the card and 4 to 5 GiB of the process's commit. The development PC's own folder had no seed file and built 8,000, so its runs never showed it: a run about memory takes a
+  player's files. A card under 12.5 GiB at 4K, 10.5 at 1440 lines and 9 below takes the places' sets alone: 1.4 to 1.8 GiB outside our allocations in place of 2.2 to 2.3,
+  the frame rate equal. An RTX 3080 with 10 GB at 4K, 7 fps in the village with 10.0 to 10.5 GiB held, ran 60 to 70 there with 7.1 to 8.0.
+- **The music** (`runtime/pad_speaker.c`, `music_volume`). All of it is streamed from files of its own (`Sound/Resource/Stream/BGM_*.bwav`), 128 KiB of a channel at a time. The
+  title's voices play from where the read put them. In the places the game copies 8 KiB at a time into the voices' own buffers, so such a voice is known by its first 64 bytes, held
+  against the blocks read last. With the music at 0 the forest's loudness went from 16.2 to 3.6 (RMS in thousandths), and the share of steady tones in it from 0.46 to 0.07.

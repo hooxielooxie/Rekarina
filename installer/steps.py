@@ -1148,10 +1148,12 @@ class Prepare(Step):
 # with --dlss it downloads NVIDIA's own copy from the DLSS SDK repository (NVIDIA RTX SDK license) at a pinned tag and
 # checks its hash. The game runs without it; dlaa and the DLSS modes then do nothing.
 DLSS_DLL = 'nvngx_dlss.dll'
-DLSS_VERSION = '310.9.1'
+DLSS_VERSION = '310.9.16'
 DLSS_URL = f'https://raw.githubusercontent.com/NVIDIA/DLSS/v{DLSS_VERSION}/lib/Windows_x86_64/rel/{DLSS_DLL}'
 DLSS_SIZE = 58956912
-DLSS_SHA256 = '3975567b8943c53acce397f2b72380092f84f162d00b0d2c7d08a1025c563983'
+DLSS_SHA256 = 'd00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e'
+# The copies earlier releases downloaded (310.9.1, 1.0.0 to 2.0.0-rc.20): replaced, not kept as the player's own
+DLSS_OURS = ('3975567b8943c53acce397f2b72380092f84f162d00b0d2c7d08a1025c563983',)
 DLSS_LICENSE = 'https://github.com/NVIDIA/DLSS/blob/main/LICENSE.txt'
 
 
@@ -1162,8 +1164,8 @@ def nvidia_rtx(host):
 
 class Dlss(Step):
     """With --dlss on Windows and an NVIDIA RTX GPU: nvngx_dlss.dll next to totk.exe. A DLSS library the player put
-    there (another version) is kept. A failed download warns and is tried again on the next run; the game runs
-    without it."""
+    there (another version) is kept; the one an earlier release downloaded (DLSS_OURS) is replaced. A failed
+    download warns and is tried again on the next run; the game runs without it."""
 
     id = 'dlss'
 
@@ -1188,10 +1190,12 @@ class Dlss(Step):
             return {'skipped': 'no_rtx'}
         rep, target = ctx.reporter, ctx.dest / DLSS_DLL
         if target.is_file():
-            if file_sha256(target) == DLSS_SHA256:
+            digest = file_sha256(target)
+            if digest == DLSS_SHA256:
                 return {'installed': DLSS_VERSION}
-            rep.warning('warn.dlss_kept', path=str(target))
-            return {'kept': True}
+            if digest not in DLSS_OURS:   # the player's own library; an earlier release's is replaced below
+                rep.warning('warn.dlss_kept', path=str(target))
+                return {'kept': True}
         part = ctx.temp / (DLSS_DLL + '.part')
         rep.progress('dlss', 'download', 0, DLSS_SIZE, 'bytes', force=True)
         rep.log(f'dlss: {DLSS_URL} (license {DLSS_LICENSE})')

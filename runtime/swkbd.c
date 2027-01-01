@@ -187,7 +187,7 @@ static void ov_show_keyboard(Cpu *c) {
             size_t units = size / 2;   // one kept for the terminator
             if (units) {
                 if (n > units - 1) { n = units - 1; if (n && u[n - 1] >= 0xd800 && u[n - 1] < 0xdc00) n--; }
-                memcpy((void *)(uintptr_t)buf, u, n * 2);
+                rk_gmemcpy(buf, u, n * 2);
                 ((uint16_t *)(uintptr_t)buf)[n] = 0;
             }
         }

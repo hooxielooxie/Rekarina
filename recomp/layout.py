@@ -51,7 +51,9 @@ def write(mods, outdir):
         lines.append(f'#define MOD_{n.upper()}_BASE {b:#x}ull')
         lines.append(f'#define MOD_{n.upper()}_SIZE {s:#x}ull')
     lines += ['', f'#define MOD_COUNT {len(mods)}',
-              '#define MOD_LIST(X) ' + ' '.join(f'X({n}, {n.upper()})' for n, _, _ in mods), '']
+              '#define MOD_LIST(X) ' + ' '.join(f'X({n}, {n.upper()})' for n, _, _ in mods), '',
+              '// the lifted code marks the pages its stores and atomics write (runtime/cpu.h, the soft write watch)',
+              '#define RT_GEN_WMARKS 1', '']
     (outdir / 'layout.h').write_text('\n'.join(lines))
 
 

@@ -4,7 +4,8 @@
 // address bits). Fixed parts of the guest address map:
 //   modules           MOD_<X>_BASE from layout.h, from 0x70_0000_0000
 //   kernel region     RT_KERNEL_BASE, 256 MiB: TLR, TLS blocks, host objects the guest reads (mem_kernel_alloc)
-//   host functions    RT_HOSTFN_BASE, 1 MiB, never accessible: synthetic addresses of host functions
+//   host functions    RT_HOSTFN_BASE, 1 MiB, never accessible: synthetic addresses of host functions, right above the
+//                     modules, so that the dispatch table (dispatch.c) reaches from the one to the other
 // The stack, heap and alias regions are placed at start-up (mem_layout).
 #pragma once
 #include <stdarg.h>
@@ -26,6 +27,9 @@ void rt_logf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void rt_vlogf(const char *fmt, va_list ap);
 void rt_log_raw(const char *p, size_t n);
 const char *rt_log_path(void);                  // the log file, NULL when this run writes none
+void rt_log_flush(int ms);   // waits until the file holds every line so far, ms at most (the log has a thread of its own)
+void rt_log_direct(void);    // the same, 2 s at most, and from then on every line is written by the thread that makes it
+int rt_log_user_folder(char *out, size_t n);    // the per-user logs folder used when the game folder's cannot be written
 enum { RT_TRACE_SVC = 1, RT_TRACE_HOSTCALL = 2, RT_TRACE_IPC = 4, RT_TRACE_FS = 8, RT_TRACE_GFX = 16, RT_TRACE_PERF = 32,
        RT_TRACE_SCHED = 64, RT_TRACE_AUDIO = 128, RT_TRACE_PRESENT = 256 };
 extern unsigned rt_trace;                       // from REKARINA_TRACE=svc,host,ipc,fs,gfx,perf,sched,audio,present (or all)
@@ -37,6 +41,7 @@ void prof_write(void);                          // idempotent; boot.c calls it b
 uint64_t perf_begin(void);                      // start time of a wait; pair with perf_end
 void perf_end(int kind, uint64_t t0);           // counts render-thread time only
 void perf_replay(uint64_t t0);                  // replay (NVN -> Vulkan recording) time on any thread, waits inside it included
+void perf_replay_wait(uint64_t ns);             // the game waited that long in a submit call for the replay thread to take its copies
 void perf_replay_thread(void);                  // the calling thread replays for the render thread: perf_end counts its waits
 void perf_main_thread(void);                    // the calling thread is the guest main thread (REKARINA_PROFILE_MAIN)
 // REKARINA_SECTIONS=<file>: sums of the replay's sections per present, a row of CSV each with the interval and the render
@@ -62,7 +67,7 @@ void perf_main_thread(void);                    // the calling thread is the gue
     X(REP_ALIAS_NEW) X(REP_ALIAS_REPEAT) X(REP_OWN_NEW) X(REP_OWN_REPEAT) \
     X(UP_TOTAL) X(DESW_S) X(DESW_M) X(DESW_L) X(DESW_XL) X(STAGING) X(UP_FLUSH) \
     X(ASTC_REC) X(ASTC_SCRATCH) X(ASTC_GLOCK) X(ASTC_TLOCK) \
-    X(MIR_CREATE) X(MIR_SYNC) \
+    X(MIR_CREATE) X(MIR_SYNC) X(GM_BUILD) X(GM_LIST) X(GM_PATCH) X(POOL_FREE) \
     X(MB_TOTAL) X(MB_AWB) X(MB_DEMOTE) X(MB_LOCKS) X(MB_SNAP) X(MB_FREEZE) X(FZ_QUERY) X(FZ_LOCK) X(FZ_STATE) X(FZ_PROTECT) \
     X(FZ_OK) X(FZ_REFUSED) \
     X(TEXREG) X(TEXREG_LOCK) X(VKALLOC_R) X(VKALLOC_O) X(MR_BUDGET) X(GPU_UPLOAD) X(GPU_PROLOGUE) \
@@ -90,7 +95,8 @@ double sec_ticks_ms(uint64_t ticks);
 void sec_init(void);                                         // reads REKARINA_SECTIONS; repeat calls do nothing
 void sec_alloc_note(uint64_t size, uint32_t type, uint64_t ticks);   // VMA's vkAllocateMemory wrapper (vk_device.c)
 // The long-frame report (perf.c "Long frames"): running totals of what the back end did, taken per frame. Any thread.
-enum { LF_UP_BYTES, LF_ADOPT, LF_DROP, LF_EVICT, LF_EVICT_BYTES, LF_POOL_RES, LF_POOL_STANDIN, LF_N };
+enum { LF_UP_BYTES, LF_ADOPT, LF_DROP, LF_EVICT, LF_EVICT_BYTES, LF_POOL_RES, LF_POOL_STANDIN, LF_READ_IN, LF_TAKEN_OFF,
+       LF_PAGES_IN, LF_PAGE_READS, LF_PAGES_OUT, LF_N };   // the last three: the whole system's (plat_paging)
 void lf_count(int kind, int64_t n);
 int perf_scene_frames_ago(void);   // presents since a submission last drew a scene (weak: 0; vk_texture.c has it)
 extern _Thread_local int sec_thread_off;   // this thread's sections are not timed (the chunk threads of vk_exec.c)
@@ -111,6 +117,11 @@ enum { PERF_CNT_PIPE_ASYNC, PERF_CNT_PIPE_SKIP, PERF_CNT_TEX_UP, PERF_CNT_TEX_RE
        PERF_CNT_COND_MEM_FALSE, PERF_CNT_MESH_SKIP, PERF_CNT_CS_SKIP, PERF_CNT_N };
 void perf_count(int kind);
 void perf_present(uint64_t frame);
+void disk_report_begin(const char *path);         // disk_report.c: who keeps the disk of path busy, from now on
+void vk_drvguard_crashed(void);                 // vk_drvguard.c, from the crash handler
+void who_cpu_long(uint64_t frame);               // disk_report.c: a long frame (0: start counting)
+void disk_report(void);                          // a line for the time since the last one, when the disk had work
+void perf_handed(void);                         // the frame goes to the screen's queue now (vkQueuePresentKHR), any thread
 void perf_summary_flush(void);                  // prints the frame-time summary of the running period (exit); the 60 s lines come from perf_present
 void gfx_exit_log(void);                        // back end's lines for the exit summary (weak no-op in prof_win.c)
 void perf_gpu_wait(uint64_t t0);                // a wait for a GPU fence ended (any thread; the render thread's also counts as PERF_FENCE)
@@ -128,6 +139,7 @@ extern void (*perf_gpu_stats)(PerfGpu *out);
 // The performance overlay (perfmon.c): mode 0 off, 1 fps, 2 full. While it is on, perf_present hands every frame to
 // perfmon_frame; full also takes the event counts (perf_count) and the GPU timestamps as REKARINA_TRACE=perf does.
 void perf_set_overlay(int mode);
+void perf_gpu_timing_ask(int on);                // one asker (vk_gpu_tune.c)
 int perf_gpu_timing(void);                      // GPU timestamps wanted: REKARINA_TRACE=perf or the full overlay
 void perf_gpu_busy(uint64_t ns);                // GPU busy time of a timed submission part (vk_sync.c, any thread)
 uint64_t perf_gpu_busy_total(void);             // its running total (the overlay's GPU time per frame)
@@ -136,9 +148,12 @@ void rt_sha256(const void *p, size_t n, uint8_t out[32]);   // BCrypt; fatal if 
 
 // ---- guest address map (fixed part)
 #define RT_ADDRESS_LIMIT (1ull << 39)
+#define RK_WMARK_BASE 0x40000000ull   // the soft write watch's table (runtime/cpu.h RK_WMARK, memory.c)
 #define RT_KERNEL_BASE 0x7010000000ull
 #define RT_KERNEL_SIZE 0x10000000ull
-#define RT_HOSTFN_BASE 0x7020000000ull
+extern uint64_t rt_hostfn_base;   // memory.c rt_hostfn_place
+void rt_hostfn_place(void);
+#define RT_HOSTFN_BASE rt_hostfn_base
 #define RT_HOSTFN_SIZE 0x100000ull
 
 // ---- AAPCS64 argument access for host functions (section 2.2)
@@ -185,6 +200,8 @@ uint64_t hostfn_calls(void);                               // host-function call
 // host calls are no longer counted and the SVCs are added in batches per thread.
 extern int rt_counts_exact;
 void hostfn_report(void);                                  // call count per host function to stderr, busiest first
+void hostfn_go_direct(void);                               // the first present: short, frequent ones are called without
+                                                           // hostfn_entry in between (REKARINA_HOST_DIRECT)
 int hostfn_table_size(int observers);                      // linked HOST_OVERRIDE (0) / HOST_OBSERVER (1) entries
 const char *hostfn_table_name(int observers, int i);       // symbol of linked entry i, NULL past the end
 uint64_t rt_original(Cpu *c);                              // inside an observer: call the guest definition with the
@@ -194,7 +211,7 @@ uint64_t rt_call(Cpu *c, uint64_t fn, int n, ...);         // host -> guest, sec
                                                            // as uint64_t: cast every argument. Seals the dispatch
                                                            // table on first use. Sets x30 = RT_RET_HOST, restores
                                                            // x30 and pc, returns x0. Does not touch sp
-#define RT_RET_HOST 0x70200ff000ull                        // x30 sentinel inside the host-function window; a jump to
+#define RT_RET_HOST (rt_hostfn_base + 0xff000ull)          // x30 sentinel inside the host-function window; a jump to
                                                            // it is a named fatal
 
 // ---- guest memory (memory.c)
@@ -212,6 +229,8 @@ uint32_t mem_unmap(uint64_t dst, uint64_t src, uint64_t n);                     
 uint32_t mem_query(uint64_t a, RtMemoryInfo *out);                              // 0x06
 uint32_t mem_map_physical(uint64_t a, uint64_t n);                              // 0x2C
 uint32_t mem_unmap_physical(uint64_t a, uint64_t n);                            // 0x2D
+int mem_commit_refused_recent(void);                        // the system refused a commit in the last 30 s (memory.c)
+void mem_commit_refused_note(void);                         // a host allocation refused now: the renderer gives back
 int mem_info(uint32_t id, uint64_t *out);                  // GetInfo memory ids 2-7, 12-17, 21, 22, 28; 0 if not a memory id
 void *mem_kernel_alloc(uint64_t size, uint64_t align);     // zeroed, guest-visible, in the kernel region; align <= 64 KiB
 uint64_t mem_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max);
@@ -229,16 +248,44 @@ int mem_freeze(uint64_t a);                                // makes the 2 MiB re
                                                            // mem_thaw thaws it; 1 frozen (or already), 0 refused
 int mem_frozen(uint64_t a);                                // the 2 MiB region of a is frozen: no page in it changed
                                                            // since its freeze
+// Host code wrote [a, a+n) of guest memory (a file read, an overlay's bytes): its pages get the soft write watch's
+// marks, as the lifted code's stores give them (runtime/cpu.h RK_MARK), after the bytes. Nothing outside guest memory.
+void mem_wrote(uint64_t a, uint64_t n);
+int mem_soft_watch(void);   // written pages come from the stores' marks (REKARINA_SOFT_WW, on with a marking lift)
+// A host copy or fill into guest memory that marks its pages as the lifted code's stores do (mem_wrote).
+static inline void rk_gmemcpy(uint64_t a, const void *s, size_t n) { memcpy((void *)(uintptr_t)a, s, n), mem_wrote(a, n); }
+static inline void rk_gmemset(uint64_t a, int v, size_t n) { memset((void *)(uintptr_t)a, v, n), mem_wrote(a, n); }
 void mem_thaw(uint64_t a, uint64_t n);                     // makes the frozen regions over [a, a+n) writable again;
                                                            // before a kernel write (file read) into guest memory
 void mem_freeze_stats(uint64_t *frozen, uint64_t *freezes, uint64_t *fault_thaws, uint64_t *other_thaws);
+// mem_source.c: guest memory that the game's own file can give back (REKARINA_MEM_SOURCES).
+int src_mode(void);                                        // 0 off, 1 notes, 2 check, 3 drop
+void src_read(uint64_t buf, uint64_t n, uint64_t row, uint64_t off);   // the game read these bytes of its file's row
+void src_unpacked(uint64_t dst, uint64_t n, uint64_t from, uint64_t packed, const void *dd);   // dst is what `from` unpacks to
+void src_copied(uint64_t dst, uint64_t from, uint64_t n);  // the game copied them
+void src_new(uint64_t a, uint64_t n);                      // all of it is about to be written over
+void src_need(uint64_t a, uint64_t n);                     // the kernel or a driver is about to use it
+void src_forget(uint64_t a, uint64_t n);                   // the game gave it back
+int src_fault(uint64_t a);                                 // an access to a page that is not there; 1: run it again
+uint64_t src_take(uint64_t lo, uint64_t size, uint64_t budget);
+void src_say(void);
+int mem_take_same(uint64_t a, uint64_t n, const void *same, int step);   // memory.c, for src_take
+int mem_fault_hooked(void);                                // memory.c: src_fault is asked at a fault
 void mem_cold_start(void);                                 // memory.c "Cold memory given back": its thread, once
+void mem_renew(uint64_t a, uint64_t n);                    // memory.c: all of it is about to be written over: what the
+                                                           // page file holds of it is not read back
+int mem_renew_on(void);                                    // whether that does anything on this PC now
 // vk_memory.c (memory.c has a weak 0): up to max pools that hold texture storage alone (no buffer object, never
 // imported) and that the texture code has not asked about for three 64-frame spans: their guest ranges.
 uint32_t vk_mem_cold_pools(uint64_t *lo, uint64_t *size, uint32_t max);
 void mem_heap_need(uint64_t a, uint64_t n);                // commits the heap's reserved regions over [a, a+n): before
                                                            // the kernel reads a guest buffer (a file write from it)
 void mem_heap_commit(uint64_t *committed, uint64_t *size); // the heap's committed bytes and its size
+// Called before the guest takes pages away (a thread stack moved out, physical memory unmapped, the heap shrunk), with
+// no memory lock held: the renderer finishes what still reads them (vk_backend.c vk_be_guest_unmap). NULL: nothing.
+extern void (*volatile mem_unmap_hook)(uint64_t a, uint64_t n);
+int mem_guest_readable(uint64_t a, uint64_t n);            // [a, a+n) lies in committed heap or mapped alias memory
+                                                           // (no lock; the audio render thread asks)
 // GPU result watch (REKARINA_RESULT_WATCH=1, a diagnostic for running frames ahead of the GPU): the guest pages that hold a
 // result the GPU produces (counter reports, events) are made inaccessible when the replay records the command and
 // accessible again when the completion thread writes the value; the first access before that is logged with the
@@ -267,6 +314,15 @@ void mem_lazy_open(uint64_t addr, uint64_t n);
 void mem_result_guard(uint64_t addr, uint64_t n, uint64_t fence);
 void mem_result_set_wait(int (*wait)(uint64_t fence), int (*guest)(void));
 int kern_guest_thread(void);   // 1 on a guest thread (kernel.c)
+uint64_t kern_guest_tlr(void);   // the guest thread's TPIDRRO (the address the logs name it by), 0 on a host thread
+// Whether the guest thread tlr waits for the thread me or one of blk (guest threads that wait for the replay themselves).
+enum { KERN_HELD_NOT, KERN_HELD_LIKELY, KERN_HELD_SURE };
+int kern_thread_held_by(uint64_t tlr, uint64_t me, const uint64_t *blk, int nblk, uint64_t *wait_id);
+int kern_thread_name(uint32_t tid, char *buf, int n);   // the game's name of its thread with that host id; 0: not a game thread
+uint64_t kern_main_tlr(void);   // the guest's main thread, 0 before it exists
+void kern_wait_story(uint64_t tlr, char *buf, size_t n, int others);   // the chain of waits behind that thread (others: and who runs), for a log line
+int kern_thread_describe(uint64_t tlr, char *buf, size_t n);   // what that guest thread does now, for a log line
+int kern_thread_waits_for(uint64_t tlr, uint64_t owner);   // 1: it waits for that thread (its mutex, or a word it signals)
 void mem_result_release(uint64_t addr, uint64_t n);                // completion thread, before writing the value
 void mem_result_log(uint64_t frame);                               // the readers seen so far, every few seconds
                                                            // regions frozen now; freezes and thaws since the last call
@@ -280,9 +336,12 @@ typedef struct {
 void ldr_load(const char *exefs_dir);                      // load, relocate (overrides applied), seal; once
 int ldr_count(void);
 const RtLoaded *ldr_module(int i);                         // order: main, subsdk0, sdk
+void ldr_imports_fill(void);                               // rt_imports (cpu.h) from the slots and the dispatch table
 uint64_t ldr_symbol(const char *name);                     // exported definition, 0 if none
 uint64_t ldr_plt_stub(const char *module, const char *name); // PLT stub whose GOT slot holds name, 0 if none
 const char *ldr_describe(uint64_t a, char *buf, int n);    // "main+0x1234 (symbol+0x10)", "host <name>", or the address
+int rt_guest_stack(uint64_t sp, uint64_t *fn, int max);   // main.c: the game's functions on a host stack from sp on
+void rt_log_guest_stack(uint64_t sp);                      // and their names in the log
 uint8_t *ldr_read_verified(const char *dir, const char *file, size_t *len);   // whole file, SHA-256 checked against
                                                            // modules.c (fatal on mismatch); free() it
 
@@ -357,6 +416,7 @@ static inline int kern_preempt_pending(const void *thread) { return __atomic_loa
 // the thread's second int, so the kernel knows whether a core owner runs game code at the top level.
 extern int kern_host_track;
 static inline int *kern_host_depth(void *thread) { return (int *)thread + 1; }
+static inline void **kern_host_fn(void *thread) { return (void **)((char *)thread + 8); }   // the newest host call's function
 void kern_host_left(void *thread);                         // back at depth 0 with a preempt request pending
 int kern_core_diag_on(void);                               // REKARINA_CORE_DIAG
 void kern_core_diag_frame(uint64_t frame, uint64_t interval_ns);   // perf_present, every present (also logs the
@@ -373,6 +433,17 @@ void kern_event_signal(uint32_t writable);
 void kern_bind_system_event(Cpu *c, uint64_t ev, int autoclear);   // guest thread only
 void kern_signal_system_event(uint64_t ev);                // any thread
 int kern_svc(Cpu *c, uint32_t imm);                        // thread/sync SVCs; 1 if handled
+// A guest thread's wait on a host word (oot_fps.c's barrier wait): its virtual core given up as for a sleep, back
+// when *w differs from expect, at a plat_addr_wake_all(w) or after timeout_ns; counted as a sleep of ask_ns. 0 when the
+// system has no address wait.
+int kern_wait_word(uint32_t *w, uint32_t expect, uint64_t timeout_ns, uint64_t ask_ns);
+int kern_sleep_yields(void);   // short sleeps yield the processor (at most 12 usable logical processors)
+// The calling thread's short sleeps (SleepThread up to the spin limit) end early once *w no longer holds v; NULL: none.
+void kern_sleep_watch(const uint32_t *w, uint32_t v);
+enum { KERN_PAUSE_KEY = 1, KERN_PAUSE_BG = 2 };              // the reasons of a pause (kernel.c kern_pause_set)
+int kern_pause_set(int bit, int on);                         // 1: paused now (some reason left)
+int kern_pause_toggle(int bit);
+int kern_paused(void);
 uint64_t kern_now_ns(void);
 extern uint64_t rt_guest_start_ns;   // kern_now_ns when the guest started (boot.c), 0 before
 typedef struct { uint64_t svcs, threads, host_calls; } RtStats;
@@ -441,10 +512,18 @@ int frame_step_realtime(void);                             // the real-time step
 void wide_init(void);                                      // widescreen.c
 int wide_available(void);                                  // the generated C has the widescreen sets
 void wide_picture(unsigned *w, unsigned *h);               // the picture the game draws (its scene is never larger)
+void wide_picture_start(unsigned *w, unsigned *h);         // the one it started with, the largest there will be
+int wide_picture_is(unsigned w, unsigned h, int handheld); // w x h is that picture (or the one just before a change)
+void wide_live_present(void);                              // each present: another picture height, without a restart
+int wide_height_live(const char *value);                   // REKARINA_GAME_RES=value applies in the running game
+int oot_picture_size(unsigned w, unsigned h, unsigned sw, unsigned sh);   // oot_picture.c: the game's half of it
+int wide_ui_cover(double *fx, double *fy);                 // a full-screen UI pane's growth to reach the picture's edges
+void wide_ui_squeeze(float *sx, float *sy);                // the UI's share of the picture, across and down (1 at 16:9)
 uint64_t wide_heap_extra_kib(void);                        // the texture heap's growth (OoT: full scene, widescreen)
 uint64_t wide_heap_base_kib(void);                         // the texture heap's shipped size (OoT)
 double wide_scale_k(void);                                 // the picture's height over the game's 1440
 int res_adjustable(void);                                  // the generated C has the output and scene patch sets
+int res_dynamic_floor(void);                              // frame_rate.c: REKARINA_DYNAMIC_SCALE's smallest scene, percent; 0 off
 void res_fixed_present(void);                              // frame_rate.c: each present, the fixed scene scale
 uint64_t frame_step_cap_ns(void);                          // with the real-time step: the shortest frame in ns
 double frame_step_limit_hz(void);                         // the frame rate the limit gives (overlay); 0 unknown
@@ -459,7 +538,38 @@ uint64_t frame_step_ticks(void);                           // game time since th
 // compares the windows that are wholly A or wholly B).
 int rt_ab(void);
 int rt_knob(const char *name, const char *def);
+// REKARINA_SUBMIT_PRIO (a test, off): 0, unset; 1 above normal; 2 highest: the host priority of the thread that
+// replays a frame inside the game's submit call while it replays, and of the draw stretches' chunk threads. Read once;
+// a set value is logged so a player's run with it can be told from one without.
+int rt_submit_prio(void);
+// perf.c: a benchmark window (oot_warp.c's tour): the frames shown between begin and end, as the frame-time summary
+// counts them; perf_bench_result gives it once the present thread closed it (0 until then).
+// replay_ms: the replay's time a frame, with its waits; copies_ms: the game's waits a frame for the replay thread to
+// take a submission's copies (the asynchronous replay; 0 without it).
+// ab_ms: with REKARINA_AB, the mean frame time in the A and the B blocks (0 without).
+typedef struct { double secs, mean_fps, low1_fps, low01_fps, replay_ms, copies_ms, ab_ms[2]; uint64_t frames, over25, over50; } PerfBench;
+void perf_bench_begin(void);
+void perf_bench_end(void);
+int perf_bench_result(PerfBench *out);
 #define RT_KNOB_ON(mode) ((mode) == 2 ? rt_ab() : (mode))
+// DEBUG-DRAG: which thread makes the frame long. REKARINA_DRAG=<who>:<us> adds that many microseconds of work a frame to
+// one of them, by turns (REKARINA_AB): r the replay thread (spread over its submissions), g the game's thread that reads
+// the pads, p the one that presents, s the submitter thread. The frame grows by all of it where the thread is what the
+// frame waits for, and by nothing where it has room (perf.c).
+enum { DRAG_REPLAY = 'r', DRAG_GAME = 'g', DRAG_PRESENT = 'p', DRAG_SUBMIT = 's' };
+void rt_drag(int who);
+// REKARINA_CPU_SAVE (1; 0 off, "ab" by turns): less processor work for the same frames, for machines whose processor and
+// graphics chip share one power limit: the job pools' wake-ups (oot_fps.c set wakecount), the chunk threads' spin before
+// they sleep and the replay thread's waits for them at a split (vk_exec.c).
+int rt_cpu_save(void);
+// perf.c: on a Ryzen X3D with two CCDs (platform.h plat_cpu_cache_cores) the calling thread keeps to the CCD with the
+// 3D V-Cache (REKARINA_CACHE_CORES, default 1). who: 0 a game thread, 1 the presenting thread, 2 a replay chunk thread
+// (placed only where that cache serves 16 or more processors). 1 when placed.
+int rt_cache_cores(int who);
+// perf.c: REKARINA_FAST_CORES=2 on a processor with slower cores: the calling game thread keeps to the fast cores
+// (fast_cores = 1 places the frame's two threads and the replay's chunk threads only). 1 when placed.
+int rt_fast_cores_game(void);
+void rt_draw_cores(void);   // perf.c: the replay thread and its chunk threads, before each piece of work (REKARINA_DRAW_CORES)
 void frame_step_present(uint64_t display_ns, int interval); // nvnQueuePresentTexture: the frame's display time and
                                                            // present interval (60 Hz ticks)
 // ---- boot (boot.c, main.c)

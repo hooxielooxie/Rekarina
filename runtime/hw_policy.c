@@ -9,6 +9,44 @@ HwPolicy hw_pol;
 
 static int has(const char *s, const char *sub) { return s && strstr(s, sub) != NULL; }
 
+// Navi 21, 22 and 23 (RX 6600 to 6950 XT, their mobile and Pro forms): every PCI device id the PCI ID database names a
+// card for on those chips. Navi 24 (RX 6400 / 6500 XT, 4 GB cards) and the RDNA 2 integrated GPUs are not in it: no
+// report of theirs.
+static int navi21_23(uint32_t device) {
+    static const uint16_t ids[] = {0x73a1, 0x73a2, 0x73a3, 0x73a5, 0x73ab, 0x73ae, 0x73af, 0x73bf,   // Navi 21
+                                   0x73df,                                                           // Navi 22
+                                   0x73e0, 0x73e1, 0x73e3, 0x73ef, 0x73ff};                          // Navi 23
+    for (size_t i = 0; i < sizeof ids / sizeof *ids; i++)
+        if (device == ids[i]) return 1;
+    return 0;
+}
+
+// Turing (GeForce GTX 16 and RTX 20, TITAN RTX, Quadro RTX and T series, Tesla T4): its PCI device ids, TU102 to
+// TU106 and TU117 from 0x1e00 to 0x1fff, TU116 from 0x2180 to 0x21ff. Volta and Pascal end below 0x1e00, Ampere
+// begins at 0x2200.
+static int turing(uint32_t device) { return (device >= 0x1e00 && device <= 0x1fff) || (device >= 0x2180 && device <= 0x21ff); }
+
+// RDNA 4 (RX 9060 to 9070 XT, Radeon AI PRO R9700): RADV names those chips by their GFX level ("AMD Radeon RX 9070 XT
+// (RADV GFX1201)") where older ones keep a code name (NAVI33, PHOENIX, VANGOGH); the Navi 48 and 44 ids as well, for a
+// Mesa that names them otherwise.
+static int rdna4(const HwFacts *f) {
+    return has(f->name, "(RADV GFX12") || f->device == 0x7550 || f->device == 0x7551 || f->device == 0x7590;
+}
+
+// RDNA 1, 2 and 3 under RADV, by the code name it puts behind the card's own ("AMD Custom GPU 0932 (RADV VANGOGH)"), or
+// their GFX level for a chip without one. A name not in the list is no such chip.
+static int radv_rdna123(const HwFacts *f) {
+    static const char *const n[] = {"NAVI1", "NAVI2", "NAVI3", "VANGOGH", "REMBRANDT", "RAPHAEL", "MENDOCINO", "PHOENIX", "HAWK",
+                                    "STRIX", "KRACKAN", "GFX10", "GFX11"};
+    char want[32];
+    if (f->driver_id != HW_DRV_MESA_RADV) return 0;
+    for (size_t i = 0; i < sizeof n / sizeof *n; i++) {
+        snprintf(want, sizeof want, "(RADV %s", n[i]);
+        if (has(f->name, want)) return 1;
+    }
+    return 0;
+}
+
 void hw_policy_decide(const HwFacts *f, HwPolicy *p) {
     memset(p, 0, sizeof *p);
     // who
@@ -24,8 +62,17 @@ void hw_policy_decide(const HwFacts *f, HwPolicy *p) {
     p->intel_win = p->intel && !p->mesa;
     p->intel_legacy = p->intel && f->api_version <= ((1u << 22) | (3u << 12) | 215u);   // VK_MAKE_API_VERSION(0, 1, 3, 215)
     p->rtx = p->nvidia && has(f->name, "RTX");
+    // The menu offers DLSS Frame Generation on every RTX card from the RTX 20 series on (Turing: GeForce RTX 20 and TITAN
+    // RTX; Ampere: GeForce RTX 30, RTX A2000 to A6000). NVIDIA's runtime refuses those two by itself; it runs there when
+    // the player's setup lets it (the mod dlssg_for_sm86 on Windows, which the launcher installs on request,
+    // installer/fgmod.py; dlssg-open under Proton), and Streamline's own answer at the start decides (vk_dlssg.c
+    // vk_dlssg_offered): without it the row says the card does not run it. A player's report, 2026-11-28.
     p->rtx_fg = p->nvidia && !has(f->name, "Quadro") &&
-                (has(f->name, "RTX 40") || has(f->name, "RTX 50") || has(f->name, "Ada") || has(f->name, "RTX PRO"));
+                (has(f->name, "RTX 20") || has(f->name, "TITAN RTX") || has(f->name, "RTX 30") || has(f->name, "RTX A") ||
+                 has(f->name, "RTX 40") || has(f->name, "RTX 50") || has(f->name, "Ada") || has(f->name, "RTX PRO"));
+    // The menu shows the DLSS 5 row on these without NVIDIA's model file, saying where it goes (the owner, 2026-12-16)
+    p->rtx_40plus = p->nvidia && !has(f->name, "Quadro") &&
+                    (has(f->name, "RTX 40") || has(f->name, "RTX 50") || has(f->name, "Ada") || has(f->name, "RTX PRO"));
 
     // device creation
     p->gpl = !p->amd_sc;                       // vk_caps.c vk_caps_gpl: RDNA 1/2 crashed linking stage libraries in play
@@ -36,6 +83,7 @@ void hw_policy_decide(const HwFacts *f, HwPolicy *p) {
     p->mesh_whole = !p->nvidia;                // vk_device.c: AMD's RDNA 1/2 driver loses split index stores
     p->gather_bias = p->nvidia ? 0 : (uint8_t)f->subtexel_bits;   // vk_caps.c vk_caps_init: NVIDIA rounds as Maxwell
     p->async_compute = p->nvidia;              // vk_sync.c: shared resources without ownership transfers, NVIDIA only
+    p->keep_l2 = (uint8_t)radv_rdna123(f);     // vk_rec.c l2_kept: RADV empties the L2 cache at every memory barrier
 
     // pipelines
     p->dyn_vertex = !p->intel_legacy;          // vk_pipeline.c: Intel's older integrated GPUs draw nothing with it
@@ -45,6 +93,12 @@ void hw_policy_decide(const HwFacts *f, HwPolicy *p) {
     p->cache_fresh = p->nvidia;                // vk_pipeline.c: only NVIDIA's own disk cache holds what was skipped
     p->warm_no_app_cache = p->nvidia;          // vk_pipeline.c: the entry step's variants in the driver's cache only
     p->cache_reset_mb = p->amd ? 768 : 0;      // vk_pipeline.c: AMD's driver stops at about 850 MiB of cache file
+    // vk_pipeline.c gmem_cache_mode: the range cache of the kernels' global memory loads halved the light-grid kernel
+    // on an RTX 5070 and saved ~7 % of it on an RTX 3080 Ti, but on a GTX 1650 the kernel took longer with it: 0.92-1.05
+    // ms a dispatch against 0.64-0.71 without (medians of four benchmark runs, a tester's, 2.0.11-rc.18; the whole runs
+    // came out within a frame of each other). Turing compiles that kernel to 167 registers already, and the cache's
+    // state adds to them.
+    p->gmem_cache_off = p->nvidia && turing(f->device);
 
     // draws, memory, textures
     p->pred_wait = 0;                          // vk_exec_xfer.c pred_flush: an unavailable query counts as visible, on
@@ -52,6 +106,21 @@ void hw_policy_decide(const HwFacts *f, HwPolicy *p) {
     p->foliage_shadow_off = p->nvidia;         // vk_exec_draw.c foliage_shadow_default: no frame time bought there
     p->shadow_noclamp = p->amd_llpc;           // vk_exec_draw.c shadow_clamp_mode: the device clamp warps cascades
     p->mesh_task_cond = !p->amd_prop;          // vk_exec_draw.c mesh_task_cond: lost devices under a condition
+    // vk_exec_draw.c mesh_emu_tasks: the native mesh path of Navi 21 to 23 hangs at the foliage's indirect mesh draws,
+    // on AMD's Windows driver (2026-11-26) and on RADV as well: an RX 6800 under Mesa 26.3.1 lost the device twice in
+    // 2.0.2 at the same draw marks (program 4047, ms 26b35affbec03a57 finished, the next mesh draw not; 2026-11-29).
+    // Intel's Windows driver drew the grass, leaves and rocks of the mesh draws in one flat colour (an Arc B570,
+    // driver 101.9175, from rc.1 to 2.0.3); through the compute emulation they had their textures again (the same
+    // player's run with REKARINA_MESH_EMULATE=1, 2026-11-29).
+    // RADV below RDNA 4 as a whole: the RDNA 3 chips hung the same way, at a plain mesh draw of the light tile pass
+    // (ms 9a3732bd78b6f9c4, fs b0f07a8664212c17, the draw marks of both losses): a Steam Machine (RADV NAVI33, Mesa
+    // 26.2, 2.0.6, the machine rebooted; a player's report, 2026-12-02) and a Phoenix APU (RADV PHOENIX, Mesa 25.2.4,
+    // rc.25). Another port of the same game (Longshot, gpu/vk/device_policy.h) draws every mesh draw on RADV through
+    // compute: RADV's native task and mesh path deadlocked its graphics and compute rings on Navi 2x and the RDNA 3
+    // APUs, with no Mesa version known to end it. The reports of two RX 9070 XTs under RADV (RDNA 4, 2.0.4 to 2.0.8)
+    // hold no loss at a mesh draw, so RDNA 4 keeps the native path. REKARINA_MESH_EMULATE=0 gives it back to the others.
+    p->mesh_task_emu = (p->amd_prop && navi21_23(f->device)) || (f->driver_id == HW_DRV_MESA_RADV && !rdna4(f)) ||
+                       p->intel_win;
     p->color_tail_refused = p->amd_prop;       // vk_texture.c color_tail_refused: its 64 KiB alignment
     p->mirror_sparse = p->nvidia && !p->mesa;  // vk_memory.c: sparse buffers measured on NVIDIA's driver only
     p->import_grace_s = p->amd_prop || p->intel_win ? 30 : 0;   // vk_memory.c: imports slow on those Windows drivers
@@ -62,11 +131,11 @@ size_t hw_policy_line(const HwPolicy *p, char *out, size_t n) {
         "nvidia=%u amd=%u intel=%u amd_prop=%u amd_sc=%u amd_llpc=%u mesa=%u intel_win=%u intel_legacy=%u rtx=%u rtx_fg=%u "
         "gpl=%u coop_khr_allowed=%u fsr4_exts=%u feedback_layout=%u nonuniform=%u mesh_whole=%u gather_bias=%u "
         "async_compute=%u dyn_vertex=%u dyn_a2c=%u mesh_noopt=%u mesh_gpl=%u cache_fresh=%u warm_no_app_cache=%u "
-        "cache_reset_mb=%u pred_wait=%u foliage_shadow_off=%u shadow_noclamp=%u mesh_task_cond=%u color_tail_refused=%u "
+        "gmem_cache_off=%u keep_l2=%u cache_reset_mb=%u pred_wait=%u foliage_shadow_off=%u shadow_noclamp=%u mesh_task_cond=%u mesh_task_emu=%u color_tail_refused=%u "
         "mirror_sparse=%u import_grace_s=%u",
         p->nvidia, p->amd, p->intel, p->amd_prop, p->amd_sc, p->amd_llpc, p->mesa, p->intel_win, p->intel_legacy, p->rtx,
         p->rtx_fg, p->gpl, p->coop_khr_allowed, p->fsr4_exts, p->feedback_layout, p->nonuniform, p->mesh_whole,
         p->gather_bias, p->async_compute, p->dyn_vertex, p->dyn_a2c, p->mesh_noopt, p->mesh_gpl, p->cache_fresh,
-        p->warm_no_app_cache, p->cache_reset_mb, p->pred_wait, p->foliage_shadow_off, p->shadow_noclamp,
-        p->mesh_task_cond, p->color_tail_refused, p->mirror_sparse, p->import_grace_s);
+        p->warm_no_app_cache, p->gmem_cache_off, p->keep_l2, p->cache_reset_mb, p->pred_wait, p->foliage_shadow_off, p->shadow_noclamp,
+        p->mesh_task_cond, p->mesh_task_emu, p->color_tail_refused, p->mirror_sparse, p->import_grace_s);
 }

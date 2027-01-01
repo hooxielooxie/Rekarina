@@ -54,16 +54,19 @@ from pathlib import Path
 from . import components, eta, mods, net
 from . import state as statefile
 from .events import Reporter
+from .progress_lines import ProgressLines
 from .runner import Context, InstallError, Step, run_steps
 
-EXIT = {'ok': 0, 'failed': 1, 'cancelled': 3}
+EXIT = {'ok': 0, 'failed': 1, 'cancelled': 3, 'busy': 4}   # busy: another run has the folder's background work
 WIN = os.name == 'nt'
 EXE = '.exe' if WIN else ''
 GAME_EXE = 'Rekarina' + EXE
 INI = 'rekarina.ini'      # the settings file beside the game
 OLD_INI = 'totk.ini'      # its name in a folder made before 1.0.0: the game and package_oot.py rename it
 SHIM = 'rekarina_dlssg.dll'   # our library between the game and Streamline, as the game folder and a release name it
-RENHDRUM = 'renhdrum.dll'     # RenHDrum's controller haptics library (tools/build_renhdrum.py, runtime/rumble_rh.c)
+RENHDRUM = 'renhdrum.dll' if WIN else 'renhdrum.so'   # RenHDrum's controller haptics library (tools/build_renhdrum.py, runtime/rumble_rh.c)
+# AMD FSR 3.1 frame generation for Linux (tools/build_ffx_linux.py, runtime/vk_ffx.cpp vk_ffx_fg_load); Windows takes AMD's own
+FFX_FG = 'libamd_fidelityfx_vk.so'
 STYLES = (('switch', 'switch'), ('xbox', 'xbox'), ('xbox-label', 'xbox-label'))   # shared-fonts-<folder>, --style
 # Libraries the game loads when they lie beside it (DLSS, FSR 3.1, frame generation). They are not ours to ship: the
 # components step downloads them from their vendors; --dlls names a folder with the player's own copies, which then
@@ -289,26 +292,50 @@ def free_bytes(path):
     return shutil.disk_usage(p).free
 
 
-def kill_tree(proc, tree=()):
-    """Kill proc and the processes below it. tree: their pids, listed while proc was still alive (on Linux a child
-    whose parent dies moves to the first process, and no walk from proc finds it afterwards; a proc that was not
-    started as the leader of its own process group takes no group kill either)."""
-    if proc.poll() is not None and not tree:
+def wake_threads(pid):
+    """Windows: the process's threads at normal priority at least; how many were below. A killed process ends each of its
+    threads on that thread's own time, and one at idle priority (the background build's workers, some of the display
+    driver's) gets none while other programs hold every processor: the process stays in the list with its memory."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Entry(ctypes.Structure):   # THREADENTRY32
+        _fields_ = [('size', wintypes.DWORD), ('usage', wintypes.DWORD), ('thread', wintypes.DWORD),
+                    ('owner', wintypes.DWORD), ('base', wintypes.LONG), ('delta', wintypes.LONG), ('flags', wintypes.DWORD)]
+
+    k = ctypes.WinDLL('kernel32')
+    k.CreateToolhelp32Snapshot.restype = k.OpenThread.restype = wintypes.HANDLE
+    k.Thread32First.argtypes = k.Thread32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry)]
+    k.GetThreadPriority.argtypes = k.CloseHandle.argtypes = [wintypes.HANDLE]
+    k.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+    snap = k.CreateToolhelp32Snapshot(4, 0)   # TH32CS_SNAPTHREAD
+    if snap in (None, wintypes.HANDLE(-1).value):
+        return 0
+    low, e = 0, Entry(size=ctypes.sizeof(Entry))
+    more = k.Thread32First(snap, ctypes.byref(e))
+    while more:
+        if e.owner == pid:
+            t = k.OpenThread(0x0060, False, e.thread)   # THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION
+            if t:
+                if k.GetThreadPriority(t) < 0:
+                    low += bool(k.SetThreadPriority(t, 0))
+                k.CloseHandle(t)
+        more = k.Thread32Next(snap, ctypes.byref(e))
+    k.CloseHandle(snap)
+    return low
+
+
+def kill_tree(proc):
+    if proc.poll() is not None:
         return
     if WIN:
-        if proc.poll() is None:
-            subprocess.run(['taskkill', '/T', '/F', '/PID', str(proc.pid)], capture_output=True)
+        wake_threads(proc.pid)
+        subprocess.run(['taskkill', '/T', '/F', '/PID', str(proc.pid)], capture_output=True)
         return
-    if proc.poll() is None:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            proc.kill()
-    for pid in tree:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass   # already gone
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        proc.kill()
 
 
 def extra_python_path(ctx):
@@ -331,9 +358,14 @@ def run_tool(ctx, step, script, args, parse=None, env=None):
     command = [str(ctx.layout.python), '-X', 'faulthandler', '-c', RUN_SCRIPT, str(script), *map(str, args)]
     ctx.reporter.log('run ' + ' '.join(command[5:]))
     env = dict(os.environ, PYTHONUNBUFFERED='1', PYTHONIOENCODING='utf-8', **extra_python_path(ctx), **(env or {}))
+    # Below-normal priority, inherited by everything the tool starts (ninja, clang, the translator): an update that
+    # compiles the game code again keeps every core busy for about 15 minutes, and at normal priority whatever else the
+    # player runs meanwhile waits behind it (a report of 100 % CPU while updating, 2.0.10-rc.12). With nothing else
+    # running the steps take as long as before.
+    low = dict(creationflags=0x00004000) if WIN else dict(preexec_fn=lambda: os.nice(5))   # BELOW_NORMAL_PRIORITY_CLASS
     with open(log, 'w', encoding='utf-8', newline='\n') as out:
         proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=ctx.layout.root, env=env,
-                                text=True, encoding='utf-8', errors='replace', bufsize=1, start_new_session=not WIN)
+                                text=True, encoding='utf-8', errors='replace', bufsize=1, start_new_session=not WIN, **low)
         try:
             for line in proc.stdout:
                 out.write(line)
@@ -360,6 +392,26 @@ def last_line(log):
     except OSError:
         return ''
     return lines[-1] if lines else ''
+
+
+# Windows refusing to start a program by a policy: Python's "[WinError 4551]" (an Application Control policy, Smart App
+# Control among them) or "[WinError 1260]" (a software restriction policy) when the game itself is refused, and the
+# game's own FATAL line when it is the shader translator (runtime/gfx_shader.c child_start).
+APP_CONTROL = re.compile(r'\[WinError (4551|1260)\]|Windows does not let the shader translator run \(error (\d+)\)')
+
+
+def app_control(log):
+    """After a failed step: InstallError oot.app_control when Windows refused to run one of its programs by a policy.
+    Why: Smart App Control refused the shader translator on a Windows 11 PC, and the shader step tried each of its
+    72621 translations, ~10 s a refusal, for 17 hours before the player gave up (2.0.10, 2026-12-14)."""
+    try:
+        text = Path(log).read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return
+    m = APP_CONTROL.search(text)
+    if m:
+        which = 'rekarina_xlate.exe' if m.group(2) else GAME_EXE
+        raise InstallError('oot.app_control', file=which, code=m.group(1) or m.group(2))
 
 
 class Unstable(Exception):
@@ -489,6 +541,12 @@ class OotLayout:
         return self.root / 'build' / 'oot' / RENHDRUM if self.dev else self.root / 'bin' / RENHDRUM
 
     @property
+    def ffx_fg(self):
+        """AMD FSR 3.1 frame generation for Linux (tools/build_ffx_linux.py): a Linux release carries it in bin/, a
+        checkout has it where that build put it."""
+        return self.root / 'build' / 'oot' / FFX_FG if self.dev else self.root / 'bin' / FFX_FG
+
+    @property
     def patches(self):
         return self.recomp / 'patches-oot-v111.txt'
 
@@ -521,9 +579,13 @@ def find_layout(root=None, toolchain=None, temp=None):
     version = (root / 'VERSION').read_text(encoding='utf-8').strip() if (root / 'VERSION').is_file() else 'unknown'
     bundled = root / 'python' / ('python.exe' if WIN else 'bin/python3')
     if bundled.is_file():   # a release folder
+        # The working files go to the release's temp/ on Windows. On Linux the release is the AppImage, mounted read-only
+        # (rc.9 and rc.10 stopped at once: "Read-only file system: '/tmp/.mount_.../temp'"), so they go to the game
+        # folder's .setup-work (work_folder with no default), as TotK's layout does on Linux (installer/layout.py).
         return OotLayout(root=root, dev=False, release=version, python=bundled, tools=root / 'tools', recomp=root / 'recomp',
                          llvm=root / 'llvm', ninja=root / 'bin' / ('ninja' + EXE), deps=root / 'runtime' / 'deps',
-                         xlate=root / 'bin' / ('rekarina_xlate' + EXE), temp=Path(temp) if temp else root / 'temp',
+                         xlate=root / 'bin' / ('rekarina_xlate' + EXE),
+                         temp=Path(temp) if temp else (root / 'temp' if WIN else None),
                          pgo=root / 'data' / 'pgo-oot.profdata',
                          sysroot=None if WIN else root / 'llvm' / 'sysroot',
                          libs=() if WIN else (root / 'bin' / 'libSDL3.so.0',))
@@ -760,15 +822,51 @@ def lift_base_key(ctx):
     code patches still has, so nothing is built again for it."""
     # (by code since 1.2.8: an edited comment of the patch file or the lifter lifts nothing again; 'oot-lift-2' held the
     # bytes)
-    return fingerprint('oot-lift-4', ctx.keys['oot_extract'], code_stamp(ctx.layout.patches), code_stamp(ctx.layout.recomp))
+    lists = [f for f in (run_list_file(ctx.layout), call_list_file(ctx.layout)) if f]   # (a setup without them keeps the key it had)
+    return fingerprint('oot-lift-4', ctx.keys['oot_extract'], code_stamp(ctx.layout.patches), code_stamp(ctx.layout.recomp), *lists)
+
+
+def run_list_file(layout):
+    """The functions the release's execution profile saw run (tools/run_list.py), for recomp/gen.py --run-list: the
+    others go into chunks of their own that the compile builds at a cheaper level (tools/build_game.py
+    REKARINA_COLD_CHUNKS). None when the setup has no such file."""
+    p = layout.tools / 'data' / 'run-oot-v111.txt.gz'
+    return p if p.is_file() else None
+
+
+def call_list_file(layout):
+    """Where the game's indirect calls nearly always go (tools/call_targets.py), for recomp/gen.py --call-list. None when the
+    setup has no such file."""
+    p = layout.tools / 'data' / 'calls-oot-v111.txt.gz'
+    return p if p.is_file() else None
+
+
+# recomp/gen.py --slim: a guest register crosses a function's boundary only where the other side reads it
+# (recomp-rs/src/slim.rs). The release's execution profile is trained on this lift.
+SLIM = '1'
+
+
+def lift_rs_exe(layout):
+    """rekarina-lift (recomp-rs, tools/build_lift_rs.py) for recomp/gen.py --rust: the release's bin/ copy, a checkout's
+    build/oot one; None without it or with REKARINA_LIFT_RS=0 (the Python workers). It alone writes the slim lift
+    (SLIM). The Python workers' C does the same and is slower, so they stay the way out when it fails, and the lift's
+    key does not name it."""
+    if os.environ.get('REKARINA_LIFT_RS') == '0':
+        return None
+    p = layout.root / ('build/oot' if layout.dev else 'bin') / ('rekarina-lift' + EXE)
+    return p if p.is_file() else None
+
+
+def build_stamp(layout):
+    """What the compile step builds with, besides the lifted C and the profiles."""
+    return tree_stamp(layout.root / 'runtime', layout.tools / 'build_game.py', layout.tools / 'coff_split.py')
 
 
 def compile_base_key(ctx):
     """The compile step's key for the lift without mods. The shaders are prepared for the game's code, not for the
     few sites a mod patches, so the shader step stands on this key and a mod costs no second preparation."""
     layout = ctx.layout
-    return fingerprint('oot-compile-2', lift_base_key(ctx), tree_stamp(layout.root / 'runtime', layout.tools / 'build_game.py'),
-                       tree_stamp(layout.pgo) if layout.pgo and layout.pgo.is_file() else 'no profile', cpu_level())
+    return fingerprint('oot-compile-2', lift_base_key(ctx), build_stamp(layout), profile_stamp(layout.pgo), cpu_level())
 
 
 class Lift(Step):
@@ -824,7 +922,20 @@ class Lift(Step):
             else:
                 patches = ctx.temp / out
         args = ['--exefs', ctx.temp / 'exefs', '--out', gen]
-        code, log = run_tool(ctx, self.id, ctx.layout.recomp / 'gen.py', args + ['--patches', patches], parse)
+        rl = run_list_file(ctx.layout)
+        if rl:
+            args += ['--run-list', rl]
+        cl = call_list_file(ctx.layout)
+        if cl:
+            args += ['--call-list', cl]
+        rs = lift_rs_exe(ctx.layout)
+        if rs:   # the Rust emitter; the Python workers when it fails
+            code, log = run_tool(ctx, self.id, ctx.layout.recomp / 'gen.py',
+                                 args + ['--rust', rs, '--slim', SLIM, '--patches', patches], parse)
+            if code:
+                code, log = run_tool(ctx, self.id, ctx.layout.recomp / 'gen.py', args + ['--patches', patches], parse)
+        else:
+            code, log = run_tool(ctx, self.id, ctx.layout.recomp / 'gen.py', args + ['--patches', patches], parse)
         if code and patches != plain:   # the lift does not take the mods' sets: without them
             for tool, out, status, warn in stages:
                 status.unlink(missing_ok=True)
@@ -839,13 +950,27 @@ class Lift(Step):
         return {}
 
 
+def toolchain_link(build, llvm):
+    """Linux: build/toolchain, a link to the running AppImage's compiler, made anew at every start. llvm itself where the
+    file system takes no links (a memory card formatted for Windows): its path changes with every start, so everything is
+    compiled again there."""
+    link = build / 'toolchain'
+    try:
+        build.mkdir(parents=True, exist_ok=True)
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(llvm, target_is_directory=True)
+        return link
+    except OSError:
+        return llvm
+
+
 class Compile(Step):
     id = 'oot_compile'
 
     def key(self, ctx):   # (compile_base_key is this for the lift without mods: the two stay alike)
         layout = ctx.layout
-        return fingerprint('oot-compile-2', ctx.keys['oot_lift'], tree_stamp(layout.root / 'runtime', layout.tools / 'build_game.py'),
-                           tree_stamp(layout.pgo) if layout.pgo and layout.pgo.is_file() else 'no profile', cpu_level())
+        return fingerprint('oot-compile-2', ctx.keys['oot_lift'], build_stamp(layout), profile_stamp(layout.pgo), cpu_level())
 
     def current(self, ctx, record):
         exe = ctx.temp / 'build' / ('rekarina' + EXE)
@@ -854,6 +979,29 @@ class Compile(Step):
     def run(self, ctx):
         layout, rep, build = ctx.layout, ctx.reporter, ctx.temp / 'build'
         phase = ['compile']
+        # Linux: the toolchain lives in the AppImage's mount, a new /tmp/.mount_... at every start, and every compile
+        # command and ninja's .ninja_deps (the headers of the build before) name it. So it goes by a link in the build
+        # folder, whose own path stays (toolchain_link); named by the mount, every update compiled the whole game again,
+        # 15 to 20 minutes on a handheld (until 2.0.12-rc.46). Where the path does change (no link possible, a build from
+        # before the link), the dependency log goes first: when the old mount was left behind broken, ninja stopped at its
+        # first look at a header there ("stat(/tmp/.mount_.../llvm/lib/clang/23/include/stddef.h): Transport endpoint is
+        # not connected", a tester's Deck after an update).
+        llvm = layout.llvm
+        if not WIN:
+            llvm = toolchain_link(build, layout.llvm)
+            stamp = build / '.toolchain-path'
+            now = str(llvm)
+            try:
+                was = stamp.read_text(encoding='utf-8').strip() if stamp.is_file() else None
+            except OSError:
+                was = None
+            if was != now:
+                (build / '.ninja_deps').unlink(missing_ok=True)
+            try:
+                build.mkdir(parents=True, exist_ok=True)
+                stamp.write_text(now + '\n', encoding='utf-8')
+            except OSError:
+                pass
 
         def parse(line):
             m = NINJA_LINE.match(line)
@@ -878,7 +1026,7 @@ class Compile(Step):
         else:
             os.environ.pop('REKARINA_HOT_OBJS', None)
         code, log = run_tool(ctx, self.id, layout.tools / 'build_game.py', [
-            '--version', 'oot', '--gen', ctx.temp / 'gen', '--out', build, '--toolchain', layout.llvm, '--ninja', layout.ninja,
+            '--version', 'oot', '--gen', ctx.temp / 'gen', '--out', build, '--toolchain', llvm, '--ninja', layout.ninja,
             '--deps', layout.deps, '--exefs', ctx.dest / 'exefs', '--no-romfs', *(['--pgo', pgo] if pgo else []),
             *(['--sysroot', layout.sysroot] if layout.sysroot else []),
             *(['--cpu', 'v2'] if cpu_level() == 'v2' else [])], parse)
@@ -898,12 +1046,41 @@ def components_failure(failed, untrusted=()):
             {'files': ', '.join(n for n in failed if n != '*') or '-', 'detail': failed[first][:300]})
 
 
+# --vendor-library: which publishers' libraries the components step may download. RecompLauncher's setup screen shows
+# each as a tick with its license (recomplauncher.json, prepare.options), and its setup step passes "none" first and
+# then one argument per ticked publisher. Without the option (the launcher's own setup) every group the card can use.
+VENDOR_GROUPS = {'fsr': ('fsr',), 'nvidia': ('dlss', 'dlssg')}
+
+
+def vendor_groups(ctx):
+    asked = getattr(ctx.options, 'vendor_library', None)
+    if not asked:
+        return None
+    return {g for name in asked for g in VENDOR_GROUPS.get(name, ())}
+
+
+# fsr4up-vk's sources (MIT), which the Linux setup builds FSR 4 from (components.build_linux_fsr)
+FSR4UP = ('vendor', 'fsr4up-vk')
+
+
 class Components(Step):
     """The upscaler libraries for this machine's graphics card, beside the game (components.py: which, from where,
-    under which license). Never fails the setup: without them the game runs in its base mode, the record says what
-    is missing, and the next run (or the launcher's Retry) downloads only that."""
+    under which license); on Linux FSR 4 is built here instead (components.build_linux_fsr). Never fails the setup:
+    without them the game runs in its base mode, the record says what is missing, and the next run (or the launcher's
+    Retry) downloads only that."""
 
     id = 'oot_components'
+
+    def linux_ffx_fg(self, ctx):
+        """Linux, when the release carries AMD frame generation and the launcher's setup did not leave AMD's group out
+        (--vendor-library)."""
+        allowed, lib = vendor_groups(ctx), getattr(ctx.layout, 'ffx_fg', None)
+        return not WIN and (allowed is None or 'fsr' in allowed) and lib is not None and lib.is_file()
+
+    def linux_fsr(self, ctx):
+        """Linux, unless the launcher's setup left AMD's library out (--vendor-library): FSR 4 built beside the game."""
+        allowed = vendor_groups(ctx)
+        return not WIN and (allowed is None or 'fsr' in allowed) and (ctx.layout.tools.joinpath(*FSR4UP) / 'src').is_dir()
 
     def key(self, ctx):
         # (our DLSS Frame Generation library, when the release carries it and the card runs DLSS Frame Generation:
@@ -913,7 +1090,14 @@ class Components(Step):
         # (RenHDrum's library for any card, when the release carries it: 1.2.9 and older carried none, and a folder
         # they set up gets it at its next update)
         ours += [(RENHDRUM, ctx.layout.renhdrum)] if ctx.layout.renhdrum.is_file() else []
-        return fingerprint('oot-components-1', components.pins_digest(), components.gpu_key(gpu), *ours)
+        # (Linux: AMD frame generation, when the release carries it: 2.0.10-rc.24 and older carried none)
+        ours += [(FFX_FG, ctx.layout.ffx_fg)] if self.linux_ffx_fg(ctx) else []
+        # (Linux: FSR 4 built from fsr4up-vk's sources, so a folder set up before 2.0.10-rc.23 builds it at its update,
+        # and again when the sources change)
+        linux_fsr = ['linux-fsr4-1', code_stamp(ctx.layout.tools.joinpath(*FSR4UP))] if self.linux_fsr(ctx) else []
+        return fingerprint('oot-components-1', components.pins_digest(), components.gpu_key(gpu), *ours,
+                           *(['vendors', *sorted(vendor_groups(ctx))] if vendor_groups(ctx) is not None else []),
+                           *linux_fsr)
 
     def current(self, ctx, record):
         return not record.get('failed') and all((ctx.dest / n).is_file() for n in record.get('files') or [])
@@ -932,12 +1116,30 @@ class Components(Step):
             if ctx.layout.renhdrum.is_file():   # ours too, bundled: the Vibration setting plays pads through it
                 shutil.copy2(ctx.layout.renhdrum, ctx.dest / RENHDRUM)
                 ours.append(RENHDRUM)
-            result = components.install(ctx.dest, gpu, ctx.temp / 'components', log=rep.log,
+            if self.linux_ffx_fg(ctx):   # bundled on Linux: AMD frame generation (Windows downloads AMD's own)
+                shutil.copy2(ctx.layout.ffx_fg, ctx.dest / FFX_FG)
+                ours.append(FFX_FG)
+            allowed = vendor_groups(ctx)
+            files = components.FILES if allowed is None else [f for f in components.FILES if f.group in allowed]
+            if allowed is not None:
+                rep.log(f'components: the libraries asked for: {", ".join(sorted(allowed)) or "none"} (--vendor-library)')
+            result = components.install(ctx.dest, gpu, ctx.temp / 'components', log=rep.log, files=files,
                                         progress=lambda group, done, total: rep.progress(self.id, group, done, total, 'bytes'))
             failed, untrusted = result['failed'], result.get('untrusted', [])
             files = result['installed'] + result['present'] + result['kept'] + ours
             for name in result['kept']:
                 rep.log(f'components: {name} in the game folder is not the pinned version: kept as it is')
+            if self.linux_fsr(ctx):
+                layout = ctx.layout
+                why = components.build_linux_fsr(
+                    ctx.dest, ctx.temp / 'components', layout.tools.joinpath(*FSR4UP), layout.llvm, layout.deps / 'include',
+                    layout.python, sysroot=layout.sysroot, log=rep.log, cancel=getattr(ctx, 'cancel', None),
+                    progress=lambda group, done, total: rep.progress(self.id, group, done, total, 'bytes'))
+                if why:
+                    rep.log(f'components: no FSR 4 for Linux: {why}')
+                    failed[components.LINUX_FSR] = why
+                elif (ctx.dest / components.LINUX_FSR).is_file():
+                    files.append(components.LINUX_FSR)
         except net.Cancelled:
             raise KeyboardInterrupt from None
         except Exception as e:   # anything else is ours to survive: the libraries are optional
@@ -962,10 +1164,12 @@ class Prompts(Step):
     TOOLS = ('make_oot_prompts.py', 'oot_hint_layout.py', 'button_icons.py', 'make_ext_font.py')
     # the System page's controller pictures (prompts-pads.bin): the tool and our drawings
     PAD_TOOLS = ('make_oot_pads.py', 'data/pads')
+    # the outlines button_icons.py takes from Kenney's Input Prompts (the triggers, Create)
+    SHAPE_DATA = ('data/prompt_shapes.json',)
 
     def key(self, ctx):
         return fingerprint('oot-prompts-3', ctx.keys['oot_extract'],
-                           code_stamp(*(ctx.layout.tools / n for n in self.TOOLS + self.PAD_TOOLS)))
+                           code_stamp(*(ctx.layout.tools / n for n in self.TOOLS + self.PAD_TOOLS + self.SHAPE_DATA)))
 
     def adopts(self, ctx, record):
         """A record of the key's form before 1.2.8 ('oot-prompts-2': the tools by their bytes) stands when those bytes
@@ -1163,6 +1367,7 @@ class Prepare(Step):
         except Unstable as e:
             raise e.error() from None
         if code:
+            app_control(log)
             dump_damage(ctx, self.id, log, '--shaders')
         if code or not (build / 'shader-prepared.bin').is_file():
             raise InstallError('oot.shaders_failed', code=code, log=str(log))
@@ -1261,6 +1466,11 @@ def has_loose_shader_files(cache):
     return any_in(cache, LOOSE_SHADER_FILE.match) or any_in(cache / 'in', lambda n: n.endswith('.in'))
 
 
+# The pipeline key seeds tools/package_oot.py unpacks into the game folder (tools/make_seed_keys.py writes them).
+SEED_FILES = ('pipeline-keys-oot.bin.gz', 'pipeline-keys-mesh-oot.bin.gz', 'compute-used-oot.bin.gz',
+              'pipeline-places-oot.bin.gz')
+
+
 class Package(Step):
     id = 'oot_package'
 
@@ -1271,10 +1481,14 @@ class Package(Step):
         # (the texture step's tool and choice: a folder set up before it gets its textures prepared once)
         # (the compile key through compile_base_key: the shader key no longer holds it, and a new exe must be copied and
         # its driver cache warmed; the pack tool: a changed pack layout is converted here)
+        # (the release's pipeline key seeds this step unpacks into the folder: a release that changes only them, with the
+        # same code, must still bring them; until 2026-11-27 such an update kept the old seeds)
+        seeds = [ctx.layout.tools / 'data' / n for n in SEED_FILES]
         return fingerprint('oot-package-4', ctx.keys['oot_prepare'], ctx.keys.get('oot_prompts', ''), compile_base_key(ctx),
                            ctx.layout.tools / 'package_oot.py', ctx.layout.tools / 'pack_shader_cache.py',
+                           ctx.layout.tools / 'oot_places.py',
                            ctx.layout.tools / 'oot_prepare_textures.py', 'textures-no' if getattr(opt, 'no_textures', False) else '',
-                           str(opt.dlls or ''), *([built] if built != compile_base_key(ctx) else []))
+                           str(opt.dlls or ''), *([built] if built != compile_base_key(ctx) else []), *seeds)
 
     def current(self, ctx, record):
         exe = ctx.dest / GAME_EXE
@@ -1306,6 +1520,7 @@ class Package(Step):
         preset_args = ['--preset-note', f'{components.describe(gpu) or "graphics card not detected"}: preset {chosen["id"]}']
         for k, v in chosen['settings'].items():
             preset_args += ['--set', f'{k}={v}']
+        stop_leftover_preparations(ctx)
         code, log = run_tool(ctx, self.id, layout.tools / 'package_oot.py', [
             '--nup', ctx.nup, '--build', build, '--exefs', ctx.dest / 'exefs', '--xlate', layout.xlate, '--out', ctx.dest,
             '--prompts', opt.prompts or 'auto', '--lang', opt.lang or 'en-US', *preset_args,
@@ -1383,6 +1598,7 @@ def write_rebuild_command(ctx):
 # tex_prepare_entry_start: the walk through --scan-textures as its child); this only gives it a head start.
 BACKGROUND_FILE = Path('build-cache') / 'background.json'
 BACKGROUND_STOP = Path('build-cache') / 'background.stop'   # its appearance stops the job (REKARINA_WARM_STOP)
+BACKGROUND_LOCK = Path('build-cache') / 'background.lock'   # held by the one background run of the folder (background_lock)
 BACKGROUND_WORK = ('warm', 'textures')   # in this order: missing libraries cost stutter, a missing texture far less
 BACKGROUND_TRIES = 2       # failures under one key before the job leaves the work alone (another key tries again)
 BACKGROUND_GRACE = 1.5     # closing the launcher: seconds the job has before its tree is killed (with half a second
@@ -1394,6 +1610,15 @@ BACKGROUND_CHILD_WAIT = BACKGROUND_STOP_WAIT - 2   # the job's own wait for its 
 TEXTURE_SOURCES = ('tex_prepare.c', 'tex_astc.c', 'tex_astc_mt.c', 'tex_deswizzle.c', 'vk_texture.c', 'vk_astc.c',
                    'bc3_encode_spv.h', 'astc_decode_spv.h')   # what a texture cache file follows from (runtime/)
 TEXTURE_ARCHIVES = re.compile(r'^textures: (\d+) of (\d+) archives')   # runtime/tex_prepare.c scan_rows
+
+
+def profile_stamp(pgo):
+    """What the compile step's profiles are: the whole game's and the runtime's own beside it (tools/build_game.py
+    runtime_profile)."""
+    if not pgo or not pgo.is_file():
+        return 'no profile'
+    own = pgo.with_name(pgo.stem + '-rt.profdata')
+    return tree_stamp(pgo) + (tree_stamp(own) if own.is_file() else '')
 
 
 def background_state(dest):
@@ -1413,13 +1638,20 @@ def save_background(dest, data):
     os.replace(tmp, path)
 
 
+# The game leaves this file when a start of it found most of the prepared shaders missing in the graphics driver's cache
+# (a driver update, a cache emptied; runtime/vk_pipeline.c warm_again_note): the background build runs once more.
+WARM_AGAIN = 'warm-again'
+
+
 def background_pending(dest):
     """The work the launcher still has to do for the game in dest, in order (BACKGROUND_WORK); [] when the folder has no
     game or nothing is left. Cheap: one small file read (the window asks once a second)."""
     if not (Path(dest) / GAME_EXE).is_file():
         return []
     data = background_state(dest)
-    return [w for w in BACKGROUND_WORK if isinstance(data.get(w), dict) and data[w].get('state') == 'pending']
+    again = (Path(dest) / WARM_AGAIN).is_file()
+    return [w for w in BACKGROUND_WORK if isinstance(data.get(w), dict) and
+            (data[w].get('state') == 'pending' or (again and w == 'warm' and data[w].get('state') == 'done'))]
 
 
 # The game's first start without the background work (the setup's finish screen says it): the entry step's recorded
@@ -1503,7 +1735,7 @@ def stop_background(dest, proc=None, grace=BACKGROUND_GRACE + 0.5):
         if not ended:
             from . import shaderjob
             tree = shaderjob.descendants(shaderjob.process_table(), proc.pid)
-            kill_tree(proc, tree)
+            kill_tree(proc)
             try:
                 proc.wait(timeout=10)
             except (subprocess.TimeoutExpired, OSError):
@@ -1519,6 +1751,47 @@ def stop_background(dest, proc=None, grace=BACKGROUND_GRACE + 0.5):
     return ended
 
 
+def stop_leftover_preparations(ctx, wait=BACKGROUND_STOP_WAIT):
+    """Before the package step replaces the game exe: a preparation run of it that a launcher left behind (the launcher
+    updated itself, or an older one still open, while its background work had a library in the driver's hands) is
+    asked to stop as the launcher asks it (BACKGROUND_STOP), given `wait` seconds, then ended with what it started. A
+    player's Rekarina.exe is never touched: only runs with a preparation switch on their command line count
+    (shaderjob.preparations_running), and the package step still reports a game that holds the file. Seen 2026-11-29:
+    the 2.0.1 launcher's warm-up on an Arc A380 (minutes a shader) kept going under the 2.0.2 setup, whose copy then
+    stopped with "Rekarina.exe is in use"."""
+    from . import shaderjob
+    exe = ctx.dest / GAME_EXE
+    if not exe.is_file():
+        return
+    try:
+        pids = shaderjob.preparations_running(exe)
+    except OSError:
+        return
+    if not pids:
+        return
+    ctx.reporter.log(f'{GAME_EXE}: a preparation run left behind is still going (pid {", ".join(map(str, pids))}): '
+                     f'asked to stop, {wait:.0f} s at most')
+    stop = ctx.dest / BACKGROUND_STOP
+    try:
+        stop.parent.mkdir(parents=True, exist_ok=True)
+        stop.write_bytes(b'')   # (the setup's end removes it with the background work's new state)
+    except OSError:
+        pass
+    until = time.monotonic() + wait
+    while pids and time.monotonic() < until:
+        time.sleep(0.25)
+        pids = shaderjob.preparations_running(exe)
+    if pids:
+        shaderjob.kill_pids(pids)
+        until = time.monotonic() + 5
+        while shaderjob.preparations_running(exe) and time.monotonic() < until:
+            time.sleep(0.1)
+        (ctx.dest / 'shader-prepare-journal.bin').unlink(missing_ok=True)   # (a killed build is no suspect: stop_background)
+        ctx.reporter.log(f'{GAME_EXE}: the preparation run did not stop in {wait:.0f} s and was ended')
+    else:
+        ctx.reporter.log(f'{GAME_EXE}: the preparation run stopped')
+
+
 def wait_child(proc, stopped, poll=0.2):
     """Wait for proc in short slices, so that Ctrl+Break (KeyboardInterrupt) and the stop file reach this process:
     Popen.wait() without a timeout is one WaitForSingleObject that no signal handler interrupts on Windows (a setup's
@@ -1532,14 +1805,50 @@ def wait_child(proc, stopped, poll=0.2):
                 return None
 
 
+def background_lock(dest):
+    """The game folder's background work is one run's: an exclusive lock on BACKGROUND_LOCK, held until this process
+    ends (the system lets go of it then, for a killed process too). The open file while it is this run's, None when
+    another run holds it, True when the lock cannot be had at all (the run goes on as before). Every launcher window
+    runs its own job, and with two windows open on one folder each took the other's preparation run for a game and
+    stopped its own, then started it again: a tester's log had five starts within 20 s, two in the same second, each
+    removing the other's stop file (2026-12-09)."""
+    path = dest / BACKGROUND_LOCK
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        f = open(path, 'a+b')
+    except OSError:
+        return True
+    try:
+        if WIN:
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
+
+
 def background_main(args):
     """`--background`: the pending work of the game folder (background.json), in order, with events on stdout for the
     launcher (step "background", phases "libraries" and "textures" with their counts) and a log in the game folder's
-    logs/launcher-background.log. Exit code 0 when everything pending is done, 3 when stopped, 1 when a work failed."""
+    logs/launcher-background.log. Exit code 0 when everything pending is done, 3 when stopped, 1 when a work failed, 4
+    when another run has the folder's background work (background_lock)."""
     dest = args.dest.resolve()
     layout = find_layout(args.root, args.toolchain)
     logs = dest / 'logs'
     log = logs / 'launcher-background.log'
+    held = background_lock(dest)
+    if held is None:
+        rep = Reporter(log_path=log)
+        rep.log(f'---- {time.strftime("%Y-%m-%d %H:%M:%S")} background work, setup {layout.release}: another '
+                f'launcher window runs it for this folder; left to that one')
+        rep.emit('end', result='busy', seconds=round(rep.elapsed(), 1))
+        rep.close()
+        return EXIT['busy']
     try:
         if log.is_file() and log.stat().st_size > (1 << 20):
             log.replace(log.with_name('launcher-background.1.log'))
@@ -1575,6 +1884,8 @@ def background_main(args):
         entry = data.get(work) if isinstance(data.get(work), dict) else None
         if entry is None:
             break
+        if work == 'warm' and outcome != 'stopped':
+            (dest / WARM_AGAIN).unlink(missing_ok=True)
         if outcome == 'done':
             entry['state'] = 'done'
         elif outcome == 'stopped':
@@ -1627,7 +1938,10 @@ def background_child(rep, command, cwd, env, stop, parse, journal=None):
             code = None
         if code is None:
             kill_tree(proc)
-            proc.wait(timeout=10)
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:   # still in the driver: it ends by itself; the stop is what counts here
+                rep.log(f'{Path(command[0]).name}: still running 10 s after the kill')
             if journal is not None:   # a killed build's journal names innocent variants (stop_background)
                 Path(journal).unlink(missing_ok=True)
             rep.log(f'{Path(command[0]).name}: stopped, killed after {BACKGROUND_CHILD_WAIT} s')
@@ -1644,6 +1958,13 @@ def background_child(rep, command, cwd, env, stop, parse, journal=None):
     return 'done' if code == 0 else f'failed: exit code {code}'
 
 
+# The warm run's lines that say why it starts where it does, kept in launcher-background.log: the run's own log
+# (logs/rekarina-warm-libraries.log) is written anew by every run, and a tester's report held only the last of seven
+# (2026-12-09), not the one whose list of handed variants had stopped matching (runtime/vk_pipeline.c wd_open, wd_probe).
+WARM_LOGGED = ('no longer matches (', 'prepared variants have not been handed', "the done list's check",
+               'written by another device or driver')
+
+
 def background_warm(rep, dest, exe, stop):
     env = dict(os.environ, REKARINA_WARM_STOP=str(stop))
 
@@ -1651,6 +1972,8 @@ def background_warm(rep, dest, exe, stop):
         m = LIBRARIES.search(line)
         if m:
             rep.progress('background', 'libraries', int(m.group(1)), int(m.group(2)), 'shaders')
+        elif any(s in line for s in WARM_LOGGED):
+            rep.log('  ' + line.strip()[:500])
 
     rep.progress('background', 'libraries', force=True)
     return background_child(rep, [str(exe), '--warm-libraries'], dest, env, stop, parse,
@@ -1698,15 +2021,17 @@ def desktop_folder():
     return shell_folder(0x10)
 
 
-def write_shortcut(link, target, workdir, description):
+def write_shortcut(link, target, workdir, description, args=''):
     """A Windows shortcut written by the shell's own writer (WScript.Shell through PowerShell), so no module is needed.
     The paths reach PowerShell in environment variables, not in its command, so no character of theirs can change the
-    command. The icon is the target's first one. (ok, what PowerShell said)."""
+    command. The icon is the target's first one; args are the target's command line arguments. (ok, what PowerShell
+    said)."""
     script = ('$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:REKARINA_LNK); '
-              '$s.TargetPath = $env:REKARINA_LNK_TARGET; $s.WorkingDirectory = $env:REKARINA_LNK_DIR; '
+              '$s.TargetPath = $env:REKARINA_LNK_TARGET; $s.Arguments = $env:REKARINA_LNK_ARGS; '
+              '$s.WorkingDirectory = $env:REKARINA_LNK_DIR; '
               '$s.IconLocation = $env:REKARINA_LNK_TARGET + ",0"; $s.Description = $env:REKARINA_LNK_TEXT; $s.Save()')
     env = dict(os.environ, REKARINA_LNK=str(link), REKARINA_LNK_TARGET=str(target), REKARINA_LNK_DIR=str(workdir),
-               REKARINA_LNK_TEXT=description)
+               REKARINA_LNK_TEXT=description, REKARINA_LNK_ARGS=args)
     proc = subprocess.run(['powershell', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
                           env=env, capture_output=True, text=True, timeout=60,
                           creationflags=subprocess.CREATE_NO_WINDOW if WIN else 0)
@@ -1718,23 +2043,31 @@ def launcher_shortcuts(ctx):
     alone, which players took for the launcher and then could not find where to update), "Rekarina" in the player's
     Start menu, and "Rekarina Launcher" on the desktop unless the form's desktop row says no (--no-desktop-shortcut).
     All point at the launcher of the setup that runs, in its own folder, so they are written again at every run: a
-    setup downloaded anew (another <home>/setup/<version>) moves them to its launcher. Windows only (the Linux setup has
-    no launcher executable); a source checkout has no launcher and gets none. A shortcut that cannot be written costs
+    setup downloaded anew (another <home>/setup/<version>) moves them to its launcher. The game folder's one opens the
+    launcher on that folder (--dest, folder_args), so two game folders each have a launcher shortcut of their own; the
+    Start menu's and the desktop's open the folder used last. On Linux the AppImage's entries instead
+    (linux_shortcuts); a source checkout has no launcher and gets none. A shortcut that cannot be written costs
     nothing but itself: it is logged. Returns the shortcuts written."""
     launcher = ctx.layout.root / LAUNCHER_EXE
-    if not WIN or not launcher.is_file():
+    if not WIN:
+        return linux_shortcuts(ctx.layout, not getattr(getattr(ctx, 'options', None), 'no_desktop_shortcut', False),
+                               ctx.reporter.log)
+    if not launcher.is_file():
         return []
     made = []
-    start, desk = start_menu_folder(), desktop_folder()
+    from . import update
+    start, desk = (None, None) if update.portable_home(ctx.layout.root) else (start_menu_folder(), desktop_folder())
     if getattr(getattr(ctx, 'options', None), 'no_desktop_shortcut', False):
         desk = None
     for link in [ctx.dest / LAUNCHER_LINK] + ([start / START_LINK] if start else []) + ([desk / LAUNCHER_LINK] if desk else []):
         try:
             link.parent.mkdir(parents=True, exist_ok=True)
-            ok, said = write_shortcut(link, launcher, ctx.layout.root, 'Rekarina launcher: build, update and start the game')
+            args = folder_args(ctx.dest) if link.parent == ctx.dest else ''
+            ok, said = write_shortcut(link, launcher, ctx.layout.root, 'Rekarina launcher: build, update and start the game',
+                                      args=args)
         except (OSError, subprocess.SubprocessError) as e:
             ok, said = False, str(e)
-        ctx.reporter.log(f'shortcut {link} -> {launcher}: ' + ('written' if ok else f'not written ({said})'))
+        ctx.reporter.log(f'shortcut {link} -> {launcher} {args}'.rstrip() + ': ' + ('written' if ok else f'not written ({said})'))
         if ok:
             made.append(link)
     # The uninstaller beside the game and the Windows "Apps & features" entry (installer/uninstall.py), at every run:
@@ -1746,6 +2079,88 @@ def launcher_shortcuts(ctx):
         except (OSError, subprocess.SubprocessError) as e:
             ctx.reporter.log(f'uninstaller: not set up ({e})')
     return made
+
+
+LINUX_ENTRY = 'rekarina-launcher.desktop'   # in the player's applications folder and, when asked for, on the desktop
+
+
+def linux_desktop_folder():
+    """The desktop as the session names it (xdg-user-dir), ~/Desktop when it does not say; None without one."""
+    try:
+        said = subprocess.run(['xdg-user-dir', 'DESKTOP'], capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        said = ''
+    folder = Path(said) if said else Path.home() / 'Desktop'
+    return folder if folder.is_dir() and folder != Path.home() else None
+
+
+def desktop_entry(program, icon):
+    """A freedesktop entry that starts program: its path as one quoted Exec argument (the specification's two levels of
+    escapes: the argument's own, then the value's backslashes), % doubled."""
+    arg = ''.join('\\' + c if c in '"`$\\' else c for c in str(program)).replace('%', '%%')
+    value = lambda s: str(s).replace('\\', '\\\\').replace('\n', ' ')   # noqa: E731
+    return ('[Desktop Entry]\nType=Application\nName=Rekarina Launcher\n'
+            'Comment=Build, update and start the game\n'
+            f'Exec="{value(arg)}"\n' + (f'Icon={value(icon)}\n' if icon else '') +
+            f'Path={value(Path(program).parent)}\nTerminal=false\nCategories=Game;\n')
+
+
+def linux_shortcuts(layout, desktop=None, log=print):
+    """Linux: "Rekarina Launcher" in the application menu and on the desktop, for the AppImage this launcher was started
+    from (update.appimage; without one, none: a setup folder is started by its own script). A Steam Deck's player had to
+    find the AppImage in Downloads again for every update (unclenuggets, 2026-12-21); Steam's own "Add to Steam" takes
+    either entry. desktop: True makes the desktop's one, False leaves it alone, None (the launcher's start) keeps one
+    that is there pointed at this AppImage, as an update renames nothing but a new download is another file. Written only
+    when it differs. Returns the entries written."""
+    from . import update
+    image = update.appimage()
+    if WIN or not image:
+        return []
+    data = Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local' / 'share')
+    icon = data / 'icons' / 'rekarina.png'
+    made = []
+    try:
+        src = next((p for p in (layout.runtime / 'rekarina.png', layout.runtime / 'totk.png') if p.is_file()), None)
+        if src and (not icon.is_file() or icon.stat().st_size != src.stat().st_size):
+            icon.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, icon)
+    except OSError as e:
+        log(f'icon {icon}: not written ({e})')
+    text = desktop_entry(image, icon if icon.is_file() else None)
+    desk = linux_desktop_folder() if desktop is not False else None
+    for entry in [data / 'applications' / LINUX_ENTRY] + ([desk / LINUX_ENTRY] if desk else []):
+        try:
+            if desktop is None and desk and entry.parent == desk and not entry.is_file():
+                continue
+            if entry.is_file() and entry.read_text(encoding='utf-8', errors='replace') == text:
+                continue
+            entry.parent.mkdir(parents=True, exist_ok=True)
+            entry.write_text(text, encoding='utf-8', newline='\n')
+            entry.chmod(0o755)   # a desktop starts only an entry that may be executed
+            made.append(entry)
+            log(f'shortcut {entry} -> {image}: written')
+        except OSError as e:
+            log(f'shortcut {entry} -> {image}: not written ({e})')
+    return made
+
+
+def folder_args(dest):
+    """The launcher's arguments that open it on a game folder (installer/gui_oot.py main, --dest), quoted the way the
+    launcher's Python reads its command line. A player who keeps two game folders (a copy for test builds) opens each
+    with its own folder's shortcut; before, every shortcut opened the folder used last."""
+    return subprocess.list2cmdline(['--dest', os.path.abspath(str(dest))])
+
+
+def shortcut_args(link):
+    """A Windows shortcut's arguments (the shell's own reader through PowerShell), None when it cannot be read."""
+    script = '(New-Object -ComObject WScript.Shell).CreateShortcut($env:REKARINA_LNK).Arguments'
+    try:
+        proc = subprocess.run(['powershell', '-NoProfile', '-NonInteractive', '-Command', script],
+                              env=dict(os.environ, REKARINA_LNK=str(link)), capture_output=True, text=True, timeout=60,
+                              creationflags=subprocess.CREATE_NO_WINDOW if WIN else 0)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return proc.stdout.strip() if proc.returncode == 0 else None
 
 
 def shortcut_target(link):
@@ -1773,13 +2188,20 @@ def ensure_shortcuts(layout, dest, log=print):
     Start menu are written when they are missing, when their launcher is gone, or when it is older than this one (a
     newer setup downloaded and started, whose setup has not run yet; a setup run cancelled after an update). The
     desktop one only when it exists: whether there is one was the player's choice. A shortcut to the same launcher or
-    a newer one stays. The uninstaller's parts (installer/uninstall.py) are written when the game folder lacks its
-    script. Returns the links written."""
+    a newer one stays. The game folder's one is also written again when its arguments do not open this folder
+    (folder_args): written before they did, or a copy of another game folder (it opened the folder it was copied from,
+    a tester's two game folders). The uninstaller's parts (installer/uninstall.py) are written when the game folder
+    lacks its script. Returns the links written."""
     launcher = layout.root / LAUNCHER_EXE
-    if not WIN or not launcher.is_file() or not (Path(dest) / GAME_EXE).is_file():
+    if not WIN:
+        return linux_shortcuts(layout, None, log)
+    if not launcher.is_file() or not (Path(dest) / GAME_EXE).is_file():
         return []
     dest = Path(dest)
-    start, desk = start_menu_folder(), desktop_folder()
+    from . import update
+    # a portable Rekarina (update.portable_home) keeps to its own game folder's shortcut: the Start menu's and the
+    # desktop's open the player's usual install
+    start, desk = (None, None) if update.portable_home(layout.root) else (start_menu_folder(), desktop_folder())
     links = [dest / LAUNCHER_LINK] + ([start / START_LINK] if start else [])
     if desk and (desk / LAUNCHER_LINK).is_file():
         links.append(desk / LAUNCHER_LINK)
@@ -1787,24 +2209,26 @@ def ensure_shortcuts(layout, dest, log=print):
     same = lambda a, b: os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))   # noqa: E731
     made = []
     for link in links:
+        want = folder_args(dest) if link.parent == dest else ''
         target = shortcut_target(link) if link.is_file() else None
+        use = launcher
         if target is not None and target.is_file():
-            if same(target, launcher):
-                continue
             version = target.parent / 'VERSION'
             theirs = version_key(version.read_text(encoding='utf-8', errors='replace')) if version.is_file() else None
-            if theirs and mine and theirs >= mine:
-                continue
+            if same(target, launcher) or (theirs and mine and theirs >= mine):
+                if not want or shortcut_args(link) == want:
+                    continue
+                use = target   # the same or a newer launcher, opening another folder
         try:
             link.parent.mkdir(parents=True, exist_ok=True)
-            ok, said = write_shortcut(link, launcher, layout.root, 'Rekarina launcher: build, update and start the game')
+            ok, said = write_shortcut(link, use, use.parent, 'Rekarina launcher: build, update and start the game', args=want)
         except (OSError, subprocess.SubprocessError) as e:
             ok, said = False, str(e)
-        log(f'shortcut {link} -> {launcher}: ' + ('written at the launcher\'s start' if ok else f'not written ({said})'))
+        log(f'shortcut {link} -> {use} {want}'.rstrip() + ': ' + ('written at the launcher\'s start' if ok else f'not written ({said})'))
         if ok:
             made.append(link)
     from . import uninstall
-    if not (dest / uninstall.GAME_SCRIPT).is_file():
+    if uninstall.stale(dest):
         try:
             uninstall.install(dest, getattr(layout, 'release', ''), setup=layout.root, log=log)
         except (OSError, subprocess.SubprocessError) as e:
@@ -1860,6 +2284,12 @@ def main(argv=None):
     ap.add_argument('--no-textures', action='store_true',
                     help='do not prepare the textures for play (about 12 GiB on the disk; the game then prepares each one '
                          'at its first use)')
+    ap.add_argument('--progress-lines', action='store_true',
+                    help='"progress <0-1> <text>" lines on stdout in place of the JSON events, the reason of a failure '
+                         "last (RecompLauncher's setup step; progress_lines.py)")
+    ap.add_argument('--vendor-library', action='append', choices=('none', 'fsr', 'nvidia'),
+                    help="the publishers whose libraries the components step may download, once per publisher; 'none' "
+                         'alone: none (default: every one the graphics card can use)')
     ap.add_argument('--background', action='store_true',
                     help="the launcher's work after the setup for the game in --dest: the driver's shader libraries and "
                          'the texture cache (background_main); nothing else runs')
@@ -1875,7 +2305,7 @@ def main(argv=None):
         layout = find_layout(args.root, args.toolchain)
         temp, moved = work_folder(layout.temp, args.temp, dest)
         log = temp / 'logs' / time.strftime('install-%Y%m%d-%H%M%S.log')
-        rep = TimedReporter(log_path=log)
+        rep = TimedReporter(log_path=log, out=ProgressLines() if args.progress_lines else None)
         if moved:
             rep.log(f'The disk of the setup has {moved} GiB free and the working files need about {NEED_TEMP >> 30}: '
                     f'they go into the game folder, {temp}')
@@ -1906,13 +2336,26 @@ def main(argv=None):
             rep.cases['oot_prepare'] = shader_case(ctx)
         rep.emit('eta', **eta.estimates(rep.cases))
         result = run_steps(steps, ctx)
-        if result != 'cancelled' and (ctx.dest / GAME_EXE).is_file():
-            launcher_shortcuts(ctx)   # at every run, so they follow the setup that ran last
+        # at every run, so they follow the setup that ran last; not under RecompLauncher, whose page starts the game
+        # and whose games write nothing outside their folder (its docs/DEVELOPERS.md, "Where your game writes")
+        if result != 'cancelled' and (ctx.dest / GAME_EXE).is_file() and os.environ.get('RECOMPLAUNCHER') != '1':
+            launcher_shortcuts(ctx)
+        # Under RecompLauncher the game folder is its data folder's game, which the player never chose: a folder with no
+        # save there gets a copy of the newest save of the Rekarina folder the player played before (saves.own_folders;
+        # a player found an empty save after an update, 2026-12-16). The other folder is left as it was.
+        if result == 'ok' and os.environ.get('RECOMPLAUNCHER') == '1':
+            try:
+                from . import saves
+                came = saves.adopt_earlier_save(ctx.dest)
+                if came:
+                    rep.log(f'saves: the game folder had no save; the newest earlier one was copied in from {came}')
+            except Exception as e:   # (never a reason to fail the setup)
+                rep.log(f'saves: looking for an earlier save failed: {e}')
     except Exception as e:
         # A failure outside the steps (run_steps reports its own): the traceback goes to the log, and the window gets
         # an error and the end of the run instead of a process that ended without either ("stopped unexpectedly").
         if rep is None:   # no log yet: stderr, which the window reads with stdout
-            rep = TimedReporter()
+            rep = TimedReporter(out=ProgressLines() if getattr(args, 'progress_lines', False) else None)
             traceback.print_exc()
         rep.log(traceback.format_exc())
         rep.error('internal', {'exception': type(e).__name__, 'detail': str(e)})

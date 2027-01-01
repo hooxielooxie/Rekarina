@@ -103,14 +103,17 @@ class Module:
     def import_plts(self, names):
         """Absolute addresses of the PLT stubs (adrp x16; ldr x17, [x16, #o]; add x16, x16, #o; br x17) whose GOT slot
         the dynamic linker fills with one of the imported symbols names."""
-        n, img = self.nso, self.image
+        n = self.nso
         slots = {off for off, typ, sym, _ in n.relocs
                  if typ in (1025, 1026, 257) and sym < len(n.syms) and n.syms[sym][0] in names}
-        if not slots:
-            return set()
+        return {a for a, slot in self.plt_stubs(slots)} if slots else set()
+
+    def plt_stubs(self, slots):
+        """[(absolute address, GOT slot)] of the PLT stubs that jump through one of the slots."""
+        n = self.nso
         w = self.words
         t0 = n.text[0]
-        out = set()
+        out = []
         for i in np.nonzero(((w & 0x9F00001F) == 0x90000010) & (np.roll(w, -3) == 0xD61F0220))[0]:
             i = int(i)
             w0, w1 = int(w[i]), int(w[i + 1])
@@ -119,7 +122,7 @@ class Module:
             imm -= (1 << 21) if imm & (1 << 20) else 0
             slot = (pc & ~0xFFF) + (imm << 12) + ((w1 >> 10) & 0xFFF) * 8
             if slot in slots:
-                out.add(self.base + pc)
+                out.append((self.base + pc, slot))
         return out
 
     def seeds(self):

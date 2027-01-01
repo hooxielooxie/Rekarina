@@ -3,9 +3,11 @@ drawings, made here as vectors and written to tools/data/pads/ as the setup's in
 
 Each picture is drawn on the canvas of the game's own picture (1160x680) from positions measured on a front view of the
 real controller (the body's outline, sticks, direction pad, face and shoulder buttons, small buttons, touch pads or
-screen), in the four greys the game's own picture is drawn in (body 51, buttons 100, outlines 0, symbols 203), then
-given the page's brown by the table the game's own pair of pictures shows (TINT: each grey's colour in the tinted
-picture). No logos. Each picture also lists the points its guide lines end on (parts.json): the sticks, the direction
+screen), in greys (body 70, buttons 124, outlines 0, symbols 236, a button's rim 176), then given the page's browns
+by TINT: darker browns for body and buttons, the menu text's cream for letters and symbols (the game's own pair of
+pictures keeps everything in its darker browns, where the buttons' letters were hard to read: owner, 2026-11-28). The
+middle buttons carry their makers' marks: data/pads/mark_xbox.png (Kenney's Input Prompts, CC0: THIRD_PARTY_NOTICES.md)
+and data/pads/mark_ps.png, as on the real controllers. Each picture also lists the points its guide lines end on (parts.json): the sticks, the direction
 pad, the face buttons (their centre, and ABXY_R: their distance from it and their radius), the small buttons and the
 shoulder buttons' letters.
 
@@ -13,7 +15,7 @@ shoulder buttons' letters.
 
 Writes tools/data/pads/<pad>.png (RGBA, the tinted picture, unfiltered rows so tools/make_oot_pads.py reads it with
 zlib alone) and tools/data/pads/parts.json. The pads: xbox (Xbox Wireless Controller), ps5 (DualSense), ps4 (DualShock
-4), deck (Steam Deck), sc (Steam Controller, 2026), sc1 (Steam Controller, 2015).
+4), deck (Steam Deck), sc (Steam Controller, 2026), sc1 (Steam Controller, 2015), elite (Xbox Elite Series 2).
 """
 import json
 import math
@@ -25,7 +27,8 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 OUT_DIR = Path(__file__).resolve().parent / 'data' / 'pads'
-BODY, BTN, OUT, SYM, RECESS, PAD = 51, 100, 0, 203, 40, 58
+BODY, BTN, OUT, SYM, RECESS, PAD = 70, 124, 0, 236, 40, 58
+RIM, LOW = 176, 92          # a round button's lit upper rim and its darker lower edge
 
 W, H, SS = 1160, 680, 4
 LINE = 2.4          # outline width at 1160 wide (the game's is ~2 px)
@@ -70,6 +73,20 @@ class Pic:
     def circle(self, cx, cy, r, fill, width=LINE, outline=OUT):
         b = [(cx - r) * SS, (cy - r) * SS, (cx + r) * SS, (cy + r) * SS]
         self.d.ellipse(b, fill=(fill, 255), outline=(outline, 255) if width else None, width=round(width * SS) if width else 0)
+        if fill == BTN and r >= 9:   # a button: its bevel, the upper rim lit, the lower edge darker
+            k = r * 0.86
+            e = [(cx - k) * SS, (cy - k) * SS, (cx + k) * SS, (cy + k) * SS]
+            self.d.arc(e, 200, 340, fill=(RIM, 255), width=max(1, round(1.6 * SS)))
+            self.d.arc(e, 20, 160, fill=(LOW, 255), width=max(1, round(1.6 * SS)))
+
+    def mark(self, name, cx, cy, height, shade=SYM):
+        """A maker's mark (data/pads/mark_<name>.png, an alpha mask) height tall, its ink centred on (cx, cy)."""
+        m = Image.open(OUT_DIR / f'mark_{name}.png').convert('L')
+        h = round(height * SS)
+        w = round(m.size[0] * h / m.size[1])
+        m = m.resize((w, h), Image.LANCZOS)
+        x, y = round(cx * SS - w / 2), round(cy * SS - h / 2)
+        self.img.paste((shade, 255), (x, y, x + w, y + h), m)
 
     def ring(self, cx, cy, r, width, shade):
         b = [(cx - r) * SS, (cy - r) * SS, (cx + r) * SS, (cy + r) * SS]
@@ -142,10 +159,11 @@ class Pic:
 
 
 
-# the game's tint of each grey, measured on its own Pro Controller pair (Controller_Pro -> Controller_Pro1, the median
-# tinted colour of the opaque pixels of each grey): blended between the greys it drew
-TINT = [(0, (26, 19, 10)), (31, (26, 19, 10)), (51, (13, 10, 9)), (100, (84, 73, 53)), (119, (90, 78, 57)),
-        (186, (137, 115, 90)), (203, (147, 123, 99)), (255, (178, 150, 122))]
+# Each grey's colour in the picture the page shows, blended between them: the page's browns for body, fields and
+# buttons, and for letters and symbols the cream of the menu's own text. (The game's own pair, Controller_Pro ->
+# Controller_Pro1, puts every grey in darker browns: 51 (13, 10, 9), 100 (84, 73, 53), 203 (147, 123, 99).)
+TINT = [(0, (14, 11, 8)), (70, (44, 37, 28)), (82, (54, 46, 35)), (92, (63, 54, 42)), (104, (72, 62, 48)),
+        (124, (98, 85, 65)), (176, (152, 133, 104)), (236, (238, 226, 198)), (255, (250, 242, 218))]
 
 
 def tint(img_la):
@@ -166,10 +184,10 @@ def tint(img_la):
 
 
 CX = 580
-SEAM = 84          # panel lines on the body
-FIELD = 63         # round fields, stick wells
-GLASS = 72         # touch pads, the screen
-MID = 60           # the DualSense's middle piece
+SEAM = 104         # panel lines on the body
+FIELD = 82         # round fields, stick wells
+GLASS = 92         # touch pads, the screen
+MID = 80           # the DualSense's middle piece
 
 
 class Map:
@@ -259,7 +277,10 @@ def pill(p, name, cx, cy, w, h, tilt=0.0, fill=BTN):
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-def xbox():
+def xbox(elite=False):
+    """The Xbox Wireless Controller; elite: the Elite Series 2 on the same body (owner, 2026-11-28, a player's request):
+    the faceted metal dish with its tick ring in place of the cross, the profile button and its three lights where the
+    newer pad has its share button, the grips' rubber panels and the sticks' wider metal rims."""
     p = Pic()
     m = Map(axis=414, ytop=117, sx=1.449, sy=1.449, y0=66)
     for tr in m.both([(108, 112), (116, 96), (140, 90), (164, 93), (180, 104), (190, 122), (150, 114)]):
@@ -272,31 +293,55 @@ def xbox():
                    (249, 260), (265, 320), (276, 380), (280, 430), (276, 468), (263, 492), (243, 504), (222, 503),
                    (204, 490), (186, 468), (166, 442), (148, 422), (130, 410), (108, 405), (62, 403.5), (0, 403)])
     p.shape(body, BODY)
+    if elite:   # the grips' rubber panels
+        seam_pair(p, m, [(206, 232), (230, 290), (248, 360), (256, 430), (252, 478)], width=2.0)
     # the face plate's lower edge: a panel line from each side across under the pad and the stick
     p.parts['LB'], p.parts['RB'] = m.d(-150, 112), m.d(150, 112)
     p.parts['LT'], p.parts['RT'] = m.d(-140, 110), m.d(140, 110)
     # home, small buttons
     hx, hy = m.d(0, 156)
     p.circle(hx, hy, m.r(24), BTN)
-    p.ring(hx, hy, m.r(15), 2.2, SYM)
+    p.mark('xbox', hx, hy, m.r(24) * 1.5)
     p.parts['HOME'] = (hx, hy)
     vx, vy = m.d(-46, 214)
     p.small('VIEW', vx, vy, m.r(14), 'view')
     p.small('MENU', 2 * CX - vx, vy, m.r(14), 'menu')
     sx, sy = m.d(0, 250)
-    pill(p, 'SHARE', sx, sy, m.r(34), m.r(19))
-    k = m.r(5)
-    p.poly_line([(sx - k * 1.5, sy - k * 0.1), (sx - k * 1.5, sy + k * 1.0), (sx + k * 1.5, sy + k * 1.0),
-                 (sx + k * 1.5, sy - k * 0.1)], SYM, 1.8)
-    p.poly_line([(sx, sy + k * 0.4), (sx, sy - k * 1.1)], SYM, 1.8)
-    p.poly_line([(sx - k * 0.7, sy - k * 0.5), (sx, sy - k * 1.2), (sx + k * 0.7, sy - k * 0.5)], SYM, 1.8)
+    if elite:   # the profile button, its three lights in a row under it
+        p.circle(sx, sy - m.r(4), m.r(9), BTN, width=2.0)
+        for j in (-1, 0, 1):
+            p.circle(sx + j * m.r(9), sy + m.r(12), 2.8, SYM, width=0)
+    else:
+        pill(p, 'SHARE', sx, sy, m.r(34), m.r(19))
+        k = m.r(5)
+        p.poly_line([(sx - k * 1.5, sy - k * 0.1), (sx - k * 1.5, sy + k * 1.0), (sx + k * 1.5, sy + k * 1.0),
+                     (sx + k * 1.5, sy - k * 0.1)], SYM, 1.8)
+        p.poly_line([(sx, sy + k * 0.4), (sx, sy - k * 1.1)], SYM, 1.8)
+        p.poly_line([(sx - k * 0.7, sy - k * 0.5), (sx, sy - k * 1.2), (sx + k * 0.7, sy - k * 0.5)], SYM, 1.8)
     # left stick up, direction pad low; face buttons up, right stick low
     lx, ly = m.d(-162, 214)
-    stick(p, 'LS', lx, ly, m.r(35), m.r(44))
-    stick(p, 'RS', *m.d(87, 316), m.r(35), m.r(44))
+    rim = m.r(35) * 0.86 if elite else None
+    stick(p, 'LS', lx, ly, m.r(35), m.r(44), ring=rim)
+    stick(p, 'RS', *m.d(87, 316), m.r(35), m.r(44), ring=rim)
     dx, dy = m.d(-85, 320)
-    p.circle(dx, dy, m.r(50), FIELD, width=2.0)
-    cross(p, 'DPAD', dx, dy, arm=m.r(31), length=m.r(42))
+    if elite:
+        r = m.r(46)
+        p.circle(dx, dy, r, BTN, width=2.0)   # the dish
+        a, ln = r * 0.34, r * 0.84            # the cross of facets on it, and its centre square
+        pts = [(dx - a, dy - ln), (dx + a, dy - ln), (dx + a, dy - a), (dx + ln, dy - a), (dx + ln, dy + a), (dx + a, dy + a),
+               (dx + a, dy + ln), (dx - a, dy + ln), (dx - a, dy + a), (dx - ln, dy + a), (dx - ln, dy - a), (dx - a, dy - a)]
+        p.poly_line(pts + pts[:1], RIM, 1.8)
+        for s in (-1, 1):
+            p.poly_line([(dx + s * a, dy - a), (dx + s * a, dy + a)], RIM, 1.4)
+            p.poly_line([(dx - a, dy + s * a), (dx + a, dy + s * a)], RIM, 1.4)
+        for k in range(16):                    # the tick ring around the dish
+            t = math.radians(k * 22.5)
+            p.poly_line([(dx + math.cos(t) * r * 1.13, dy + math.sin(t) * r * 1.13),
+                         (dx + math.cos(t) * r * 1.25, dy + math.sin(t) * r * 1.25)], SYM, 1.4)
+        p.parts['DPAD'] = (dx, dy)
+    else:
+        p.circle(dx, dy, m.r(50), FIELD, width=2.0)
+        cross(p, 'DPAD', dx, dy, arm=m.r(31), length=m.r(42))
     fx, fy = m.d(160, 219)
     p.face('ABXY', fx, fy, m.r(38.5), m.r(20.5), ('Y', 'B', 'A', 'X'))
     p.parts['ABXY_R'] = (m.r(38.5), m.r(20.5))
@@ -351,8 +396,14 @@ def dualsense():
     stick(p, 'RS', *m.d(95, 250), m.r(31), m.r(44), ring=m.r(20))
     dots(p, *m.d(0, 219), 5, 2, m.r(10.5), m.r(2.6))
     hx, hy = m.d(0, 257)
-    p.circle(hx, hy, m.r(11), BTN, width=2.0)
+    p.mark('ps', hx, hy, 40)   # the button is the mark itself
     p.parts['HOME'] = (hx, hy)
+    cx, cy = m.d(-139, 123)
+    for dx, dy in ((-6, -7), (0, -9), (6, -7)):   # create: three rays
+        p.poly_line([(cx + dx * 0.35, cy - 24 + dy * 0.35), (cx + dx, cy - 24 + dy)], SYM, 1.6)
+    ox, oy = m.d(139, 123)
+    for k in (-3.2, 0, 3.2):                      # options: three lines
+        p.poly_line([(ox - 5, oy - 30 + k), (ox + 5, oy - 30 + k)], SYM, 1.5)
     pill(p, 'MUTE', *m.d(0, 291), m.r(28), m.r(8.5))
     for s, lb, lt in ((-1, 'L1', 'L2'), (1, 'R1', 'R2')):
         p.text(*m.d(s * 196, 100.3), lb, 12)
@@ -396,7 +447,11 @@ def dualshock4():
     dots(p, *m.d(0, 266), 5, 3, m.r(6.5), m.r(1.9))
     hx, hy = m.d(0, 300)
     p.circle(hx, hy, m.r(11), BTN, width=2.0)
+    p.mark('ps', hx, hy, m.r(11) * 1.25)
     p.parts['HOME'] = (hx, hy)
+    for part, word in (('SHARE', 'SHARE'), ('OPTIONS', 'OPTIONS')):
+        bx, by = p.parts[part]
+        p.text(bx, by - 30, word, 10)
     # the grips' seams
     seam_pair(p, m, [(208, 262), (196, 300), (176, 322), (150, 336), (120, 344)], width=1.6)
     for s, lb, lt in ((-1, 'L1', 'L2'), (1, 'R1', 'R2')):
@@ -585,7 +640,7 @@ def steam_controller_2015():
 
 
 PADS = (('xbox', xbox), ('ps5', dualsense), ('ps4', dualshock4), ('deck', deck), ('sc', steam_controller),
-        ('sc1', steam_controller_2015))
+        ('sc1', steam_controller_2015), ('elite', lambda: xbox(elite=True)))
 
 
 def write_png(path, rgba):

@@ -294,13 +294,37 @@ function Size-Text([int64]$n) {
     return ('{0:N0} KB' -f [math]::Ceiling($n / 1KB))
 }
 
+function Interactive { return -not ($Quiet -or ($Yes -and -not $WaitPid)) }
+
+# Started from Windows' Settings (the "Apps & features" entry), this script's PowerShell has no window of its own and
+# may not take the foreground, so a plain message box or form could open behind Settings and the uninstall look like it
+# did nothing (a player: "it just won't go"). An invisible topmost form owns every window shown here.
+$script:Owner = $null
+function Top-Owner {
+    if (-not $script:Owner) {
+        Add-Type -AssemblyName System.Windows.Forms
+        $script:Owner = New-Object System.Windows.Forms.Form
+        $script:Owner.TopMost = $true; $script:Owner.ShowInTaskbar = $false; $script:Owner.Opacity = 0
+        $script:Owner.StartPosition = 'Manual'; $script:Owner.Left = -32000; $script:Owner.Top = -32000
+        $script:Owner.Width = 1; $script:Owner.Height = 1
+        $script:Owner.Show(); $script:Owner.Activate()
+    }
+    return $script:Owner
+}
+
 function Say([string]$text, [string]$icon = 'Information') {
-    if ($Quiet -or ($Yes -and -not $WaitPid)) { Write-Output $text; return }
-    Add-Type -AssemblyName System.Windows.Forms
-    [void][System.Windows.Forms.MessageBox]::Show($text, 'Rekarina', 'OK', $icon)
+    if (-not (Interactive)) { Write-Output $text; return }
+    [void][System.Windows.Forms.MessageBox]::Show((Top-Owner), $text, 'Rekarina', 'OK', $icon)
 }
 
 if (-not $items.Count) {
+    # Nothing left beside the game folder (deleted or moved by hand, a common way to free space) while the "Apps &
+    # features" entry still names it: the entry goes, or it would stay in Windows' list for good with its old size.
+    if ($reg -and -not $List) {
+        try { Remove-Item -LiteralPath $RegKey -Recurse -Force } catch { }
+        Say (T ("Rekarina's folders are already gone from {0} (removed or moved by hand), so there was nothing left to delete. Its entry in Windows' installed apps is removed now." -f $GameDir) ("Папок Rekarina в {0} уже нет (их удалили или перенесли вручную), удалять нечего. Её запись в списке установленных приложений Windows теперь удалена." -f $GameDir))
+        exit 0
+    }
     Say (T "Nothing of Rekarina was found to remove beside $GameDir." "Рядом с $GameDir не найдено ничего от Rekarina.") 'Warning'
     exit 1
 }
@@ -343,12 +367,13 @@ if (-not $Yes) {
     $cancelBtn.DialogResult = 'Cancel'
     $form.Controls.AddRange(@($label, $box, $note, $keepBtn, $allBtn, $cancelBtn))
     $form.AcceptButton = $keepBtn; $form.CancelButton = $cancelBtn
-    $form.Add_Shown({ $keepBtn.Focus() })
-    $answer = $form.ShowDialog()
+    $form.TopMost = $true
+    $form.Add_Shown({ $form.Activate(); $keepBtn.Focus() })
+    $answer = $form.ShowDialog((Top-Owner))
     if ($answer -eq 'Cancel') { exit 2 }
     $keep = $answer -eq 'Yes'
     if (-not $keep) {
-        $sure = [System.Windows.Forms.MessageBox]::Show(
+        $sure = [System.Windows.Forms.MessageBox]::Show((Top-Owner),
             (T ("Delete everything also deletes your saves in`r`n{0}`r`n`r`nThis cannot be undone. Delete everything?" -f $saves) ("«Удалить всё» удалит и ваши сохранения в`r`n{0}`r`n`r`nЭто нельзя отменить. Удалить всё?" -f $saves)),
             'Rekarina', 'YesNo', 'Warning', 'Button2')
         if ($sure -ne 'Yes') { exit 2 }   # stops at the first no: nothing is removed
@@ -366,7 +391,27 @@ foreach ($i in $items) {
     }
 }
 $failed = @()
+# A small window while the folders go: a build's working files make tens of GB, which take a while to delete, and
+# without it nothing showed until the last message.
+$progress = $null
+if (Interactive) {
+    Add-Type -AssemblyName System.Windows.Forms
+    $progress = New-Object System.Windows.Forms.Form
+    $progress.Text = T 'Uninstall Rekarina' 'Удаление Rekarina'
+    $progress.Width = 560; $progress.Height = 130; $progress.StartPosition = 'CenterScreen'; $progress.FormBorderStyle = 'FixedDialog'
+    $progress.MaximizeBox = $false; $progress.MinimizeBox = $false; $progress.ControlBox = $false; $progress.TopMost = $true
+    $plabel = New-Object System.Windows.Forms.Label
+    $plabel.Left = 16; $plabel.Top = 18; $plabel.Width = 512; $plabel.Height = 60
+    $progress.Controls.Add($plabel)
+    $progress.Show((Top-Owner))
+}
+$n = 0
 foreach ($i in @($items | Where-Object { $_.kind -ne 'appdata' }) + @($items | Where-Object { $_.kind -eq 'appdata' })) {
+    $n++
+    if ($progress) {
+        $plabel.Text = (T ('Removing {0} of {1}: {2} ({3})' -f $n, $items.Count, $i.path, (Size-Text $i.bytes)) ('Удаляется {0} из {1}: {2} ({3})' -f $n, $items.Count, $i.path, (Size-Text $i.bytes)))
+        $progress.Refresh(); [System.Windows.Forms.Application]::DoEvents()
+    }
     try {
         if ($i.kind -eq 'appdata') { Remove-Appdata $i.path; [void](Remove-If-Empty (Join-Path $i.path 'setup')); [void](Remove-If-Empty $i.path) }
         else { Remove-Ours $i.path $i.kind }
@@ -375,6 +420,7 @@ foreach ($i in @($items | Where-Object { $_.kind -ne 'appdata' }) + @($items | W
 foreach ($l in $links) { try { Remove-Item -LiteralPath $l -Force } catch { $failed += ('{0}: {1}' -f $l, $_.Exception.Message) } }
 if ($reg) { try { Remove-Item -LiteralPath $RegKey -Recurse -Force } catch { $failed += ('{0}: {1}' -f $RegKey, $_.Exception.Message) } }
 if ($homeDir) { [void](Remove-If-Empty (Join-Path $homeDir 'setup')); [void](Remove-If-Empty $homeDir) }
+if ($progress) { $progress.Close() }
 
 $msg = T 'Rekarina is removed.' 'Rekarina удалена.'
 if ($keep -and $savesBytes -gt 0) { $msg += ' ' + (T "Your saves stay in $saves." "Ваши сохранения остались в $saves.") }

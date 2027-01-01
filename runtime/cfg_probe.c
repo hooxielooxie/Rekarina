@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "deck_haptics.h"
 #include "host.h"
 #include "input.h"
 #include "input_map.h"
@@ -14,6 +15,12 @@
 static int fails;
 #define CHECK(c, what) do { if (!(c)) { fails++; fprintf(stderr, "FAIL cfg: %s\n", what); } } while (0)
 #define EQ(a, b) ((a) && !strcmp((a), (b)))
+
+// The key at a US key's place on a French keyboard (input_key_placed there).
+static int azerty_at(int key) {
+    return key == KEY_Q ? KEY_A : key == KEY_A ? KEY_Q : key == KEY_W ? KEY_Z : key == KEY_Z ? KEY_W
+         : key == KEY_M ? KEY_COMMA : key == KEY_SEMICOLON ? KEY_M : key;
+}
 
 int probe_cfg(void) {
     char path[1024];
@@ -34,6 +41,7 @@ int probe_cfg(void) {
         "trace = a\r\n"
         "trace = b\r\n"
         "no_such_setting = 1\r\n"
+        "vk_present = Immediate\r\n"
         "no equals sign\r\n"
         "last = no newline at the end";
     plat_setenv("REKARINA_LOCALE", NULL);
@@ -49,6 +57,7 @@ int probe_cfg(void) {
     CHECK(cfg_get("REKARINA_CLOTH_REALTIME") == NULL, "absent key is NULL");
     CHECK(cfg_get("REKARINA_comment") == NULL, "comment is not a key");
     CHECK(EQ(cfg_get("REKARINA_NO_SUCH_SETTING"), "1"), "unknown key is still readable");
+    CHECK(EQ(cfg_get("REKARINA_VK_PRESENT"), "immediate"), "a listed value in another case reads as the row lists it");
     plat_setenv("REKARINA_FPS60", "1");
     CHECK(EQ(cfg_get("REKARINA_FPS60"), "1"), "environment overrides the file");
     plat_setenv("REKARINA_FPS60", NULL);
@@ -250,6 +259,19 @@ int probe_cfg(void) {
         }
         CHECK(rising && last == 100, "HD rumble: the amplitude step rises with the amplitude up to 100");
     }
+    {   // The Steam Deck's trackpad tones (deck_haptics.c): never over 0 dB, the stronger band's pitch, silence
+        int db = 1, hz = 0;
+        uint8_t b[DECK_HAPTICS_REPORT];
+        CHECK(!deck_haptics_tone(&(InputVibration){0, 160, 0, 320}, &db, &hz) && !deck_haptics_tone(&(InputVibration){0.02f, 160, NAN, 320}, &db, &hz),
+              "Deck haptics: neutral and values under -30 dB are silent");
+        CHECK(deck_haptics_tone(&(InputVibration){3, 160, 3, 320}, &db, &hz) && db == 0 && hz == 160, "Deck haptics: 0 dB is the top");
+        CHECK(deck_haptics_tone(&(InputVibration){0.1f, 160, 0.5f, 5000}, &db, &hz) && db == -6 && hz == 1000,
+              "Deck haptics: the stronger band's frequency, kept to 1000 Hz");
+        deck_haptics_report(1, &(InputVibration){0.5f, 300, 0, 320}, b);
+        CHECK(!memcmp(b, (uint8_t[]){0, 0xea, 8, 1, 3, 0, 0xfa, 0x2c, 0x01, 150, 0, 0}, 12), "Deck haptics: the tone's report");
+        deck_haptics_report(0, NULL, b);
+        CHECK(!memcmp(b, (uint8_t[]){0, 0xea, 8, 0, 3, 0, 0x80, 0, 0, 0, 0x80, 0}, 12), "Deck haptics: the report that ends a tone");
+    }
     // Keyboard and mouse bindings (input_map.c)
     uint8_t dn[KEY_COUNT] = {0};
     int32_t st[2];
@@ -306,6 +328,24 @@ int probe_cfg(void) {
           "pad stick: a square gate's corner stays on the unit circle");
     input_pad_stick(0, 32767 / 2 + 1, 0.2f, st);
     CHECK(abs(st[1] - 32767 * 3 / 8) <= 3, "pad stick: half deflection past a 20% zone is (0.5 - 0.2) / 0.8 of full");
+    {
+        float rim[INPUT_RIM_SECTORS] = {0};
+        double c = 2 * M_PI * 10.5 / INPUT_RIM_SECTORS;   // the middle of sector 10: toward back-left
+        int32_t bx = (int32_t)(0.9 * cos(c) * 32767), by = (int32_t)(0.9 * sin(c) * 32767);   // a stick stopped at 0.9
+        input_pad_stick_rim(bx / 2, by / 2, 0.1f, rim, st);
+        double l = sqrt((double)st[0] * st[0] + (double)st[1] * st[1]) / 32767;
+        CHECK(fabs(l - (0.45 - 0.1) / 0.9) < 0.005, "pad stick rim: before the rim is seen a direction reads as without it");
+        input_pad_stick_rim(bx, by, 0.1f, rim, st);
+        CHECK((int64_t)st[0] * st[0] + (int64_t)st[1] * st[1] >= 32700ll * 32700, "pad stick rim: a stick stopped at 0.9 reads full there");
+        input_pad_stick_rim(bx / 2, by / 2, 0.1f, rim, st);
+        l = sqrt((double)st[0] * st[0] + (double)st[1] * st[1]) / 32767;
+        CHECK(fabs(l - (0.5 - 0.1) / 0.9) < 0.005, "pad stick rim: half of the rim is half past the dead zone");
+        input_pad_stick_rim(32767, 0, 0.1f, rim, st);
+        input_pad_stick_rim(32767 / 2, 0, 0.1f, rim, st);
+        CHECK(abs(st[0] - (int32_t)lrint((0.5 - 0.1) / 0.9 * 32767)) <= 40, "pad stick rim: a stick that reaches the circle reads as without the rim");
+        input_pad_stick_rim(1000, 1000, 0.1f, rim, st);
+        CHECK(st[0] == 0 && st[1] == 0, "pad stick rim: the dead zone stays");
+    }
     plat_setenv("REKARINA_STICK_DEADZONE", "12");
     plat_setenv("REKARINA_LSTICK_DEADZONE", NULL);
     plat_setenv("REKARINA_RSTICK_DEADZONE", NULL);
@@ -367,8 +407,9 @@ int probe_cfg(void) {
     CHECK(input_pad_picture_of_ids(0x28de, 0x1205) == PAD_PIC_DECK && input_pad_picture_of_ids(0x28de, 0x1302) == PAD_PIC_SC &&
               input_pad_picture_of_ids(0x28de, 0x1305) == PAD_PIC_SC && input_pad_picture_of_ids(0x28de, 0x1102) == PAD_PIC_SC1 &&
               input_pad_picture_of_ids(0x28de, 0x1142) == PAD_PIC_SC1 && input_pad_picture_of_ids(0x28de, 0x11ff) < 0 &&
-              input_pad_picture_of_ids(0x054c, 0x0ce6) < 0,
-          "pad picture: Valve's controllers by their ids, Steam's virtual pad and others not");
+              input_pad_picture_of_ids(0x054c, 0x0ce6) < 0 && input_pad_picture_of_ids(0x045e, 0x0b00) == PAD_PIC_ELITE &&
+              input_pad_picture_of_ids(0x045e, 0x0b22) == PAD_PIC_ELITE && input_pad_picture_of_ids(0x045e, 0x0b12) < 0,
+          "pad picture: Valve's controllers and the Xbox Elite by their ids, Steam's virtual pad and others not");
     CHECK(EQ(input_pad_picture_pick("nintendo", PAD_PIC_PS5, 1), "nintendo") &&
               EQ(input_pad_picture_pick("playstation-label", PAD_PIC_PS4, 1), "ps4") &&
               EQ(input_pad_picture_pick("playstation", PAD_PIC_XBOX, 0), "ps5") &&
@@ -416,6 +457,24 @@ int probe_cfg(void) {
               input_map_pad_buttons((uint8_t[PAD_COUNT]){[PAD_RPADDLE1] = 1}, PAD_LAYOUT_NINTENDO) == 1ull << B_ZL &&
               input_map_pad_buttons((uint8_t[PAD_COUNT]){[PAD_ZL] = 1}, PAD_LAYOUT_NINTENDO) == 1ull << B_ZL,
           "bind: pad:rpaddle1 adds a back paddle, pad:default keeps the trigger");
+    // A French keyboard: the default keys keep their places, M its letter, and nothing reads as changed
+    input_map_place(azerty_at);
+    input_map_reset();
+    memset(dn, 0, sizeof dn);
+    dn[KEY_Z] = dn[KEY_Q] = 1;
+    input_map_stick(dn, 0, st);
+    CHECK(st[1] > 0 && st[0] < 0 && !input_map_buttons(dn), "places: Z and Q move on a French keyboard");
+    memset(dn, 0, sizeof dn);
+    dn[KEY_A] = dn[KEY_W] = dn[KEY_M] = 1;
+    CHECK(input_map_buttons(dn) == (1ull << B_L | 1ull << B_ZL | 1ull << B_MINUS), "places: A is L, W is ZL, M stays the map");
+    {
+        char none[64];
+        InputMap fr = input_map;
+        input_map_line(&fr, B_SL_UP, none, sizeof none);
+        CHECK(!none[0], "places: the moved keys are the defaults there, no line is written");
+    }
+    memset(dn, 0, sizeof dn);
+    input_map_place(NULL);
     input_map_reset();
     // Bind lines for stick directions and default parts; the remapping rows' edits (input_map.c)
     memset(dn, 0, sizeof dn);
@@ -473,6 +532,13 @@ int probe_cfg(void) {
     plat_setenv("REKARINA_FREE_CORES", NULL);
     CHECK(cfg_bool("REKARINA_FPS60") == 1, "default: unset FPS60 is on");
     CHECK(EQ(cfg_value("REKARINA_VK_PRESENT"), "mailbox") && cfg_int("REKARINA_SPLIT_DRAWS") == 16, "default: text and integer");
+    plat_setenv("REKARINA_VK_PRESENT", " FIFO ");
+    CHECK(EQ(cfg_value("REKARINA_VK_PRESENT"), "fifo"), "environment: blanks trimmed and the listed spelling taken");
+    plat_setenv("REKARINA_VK_PRESENT", "Immediate");
+    CHECK(EQ(cfg_value("REKARINA_VK_PRESENT"), "immediate"), "environment: a changed variable is read again");
+    plat_setenv("REKARINA_VK_PRESENT", "Bogus");
+    CHECK(EQ(cfg_value("REKARINA_VK_PRESENT"), "Bogus"), "environment: a value the row does not list stays as typed");
+    plat_setenv("REKARINA_VK_PRESENT", NULL);
     plat_setenv("REKARINA_MOUSE_SENS", "2.5");
     CHECK(cfg_double("REKARINA_MOUSE_SENS") == 2.5, "double: the environment value");
     plat_setenv("REKARINA_MOUSE_SENS", "fast");

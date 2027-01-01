@@ -23,6 +23,8 @@ int report_last_run_failed(void);
 void report_last_run_os_events(void);   // a run before that ended without a word: what Windows recorded (a thread)
 // 1 when that log says the graphics device was lost (vk_crumbs.c turns the pass marks on for this run). Read once.
 int report_last_run_lost_device(void);
+// 1..runs: the run that many starts back lost the graphics device (1: the previous one); 0: none of them did.
+int report_recent_run_lost_device(int runs);
 // `rekarina --make-report`: makes the report without starting the game, prints its path, shows the folder; exit code.
 int report_main(void);
 // At the end of a crash or a fatal error of a game run that writes logs/rekarina.log (a player's run, not a test run

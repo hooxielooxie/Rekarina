@@ -11,6 +11,7 @@
 #include <string.h>
 #include <windows.h>
 #include <imm.h>
+#include <dwmapi.h>
 
 #include "cfg.h"
 #include "flight.h"
@@ -26,6 +27,7 @@
 #include "platform/platform.h"
 #include <vulkan/vulkan_win32.h>
 #include "vk_dlssg.h"
+#include "hw_policy.h"
 
 // ---- window state
 static HWND g_hwnd;
@@ -66,8 +68,47 @@ const void *gfx_window_swapchain_next(int has_fse) {
 #define WM_APP_FULLSCREEN (WM_APP + 2)   // the fullscreen setting, held back until the window is first activated
 
 static WINDOWPLACEMENT g_saved_place = {sizeof g_saved_place};   // the window behind fullscreen (window thread)
+static int g_fs;          // window thread: the window covers its monitor (F11 or the setting)
+static int g_fs_framed;   // window thread: and keeps the caption's style bits with no frame area (fs_framed_on)
 
-static int is_fullscreen(HWND h) { return !(GetWindowLongW(h, GWL_STYLE) & WS_OVERLAPPEDWINDOW); }
+static int is_fullscreen(HWND h) { (void)h; return g_fs; }
+int gfx_window_fullscreen(void) { return __atomic_load_n(&g_fs, __ATOMIC_RELAXED); }
+
+// The fullscreen window's style. A borderless window the size of its monitor with no frame style bits at all makes AMD's
+// Windows driver rest the GPU clock at about half its speed in play: an RX 9070 XT ran ~1,600 MHz fullscreen against
+// ~3,060 MHz in a window, 81 against 104 fps in the Market at 5120x1440 (the Longshot project found and measured this).
+// The same window that keeps the caption's bits (WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX) and gives its frame no area
+// (WM_NCCALCSIZE answered with the whole window as the client area) is the same picture at the same size, still flipped
+// by the hardware without composition, and the clock stays up. The sizing frame and the maximize box stay off, so the
+// Windows key's snap shortcuts leave the window alone, and the window menu's Move, Size, Maximize and Restore are refused
+// while it is fullscreen (wnd_proc's WM_SYSCOMMAND: Alt+Space would move it off the monitor). The desktop's rounded
+// corners and border line are turned off for it (fs_frame_plain). Only AMD's driver rests its clock so, and only AMD's
+// cards were measured with the framed window, so it is theirs alone: on this PC's RTX the framed window's first run was
+// 93 against 97 fps in the Market. REKARINA_FULLSCREEN_FRAMED: auto (the default: an AMD GPU, hw_policy.c), 1 every GPU,
+// 0 none (the plain window, as before 2.0.9-rc.13). The Vulkan device is made before the window (gfx_present.c
+// gfx_window_start), so the GPU is known here.
+#define FS_FRAMED_BITS (WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX)
+static int fs_framed_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = cfg_get("REKARINA_FULLSCREEN_FRAMED");
+        int forced = e && *e && strcmp(e, "auto");
+        on = forced ? atoi(e) > 0 : hw_pol.amd;
+        rt_log("gfx: fullscreen is %s (REKARINA_FULLSCREEN_FRAMED=%s)",
+               on ? "a window with the caption's style and no frame area" : "the plain borderless window",
+               forced ? e : hw_pol.amd ? "auto: an AMD GPU" : "auto: not an AMD GPU");
+    }
+    return on;
+}
+// The desktop draws a captioned window with rounded corners and a border line on Windows 11; the fullscreen one gets
+// square corners and none, as the plain window has, and Windows' own back when it is a window again. Windows before 11
+// have neither attribute and refuse both calls, which changes nothing.
+static void fs_frame_plain(HWND h, int on) {
+    DWORD corner = on ? 1 : 0;                       // DWMWCP_DONOTROUND : DWMWCP_DEFAULT
+    DWORD border = on ? 0xFFFFFFFEu : 0xFFFFFFFFu;   // DWMWA_COLOR_NONE : DWMWA_COLOR_DEFAULT
+    DwmSetWindowAttribute(h, 33, &corner, sizeof corner);   // DWMWA_WINDOW_CORNER_PREFERENCE
+    DwmSetWindowAttribute(h, 34, &border, sizeof border);   // DWMWA_BORDER_COLOR
+}
 
 #define cfg_fullscreen gfx_cfg_fullscreen
 #define cfg_window_size gfx_cfg_window_size
@@ -99,16 +140,24 @@ static void keep_awake(int on) {
 // user's windows and takes no focus.
 static void toggle_fullscreen(HWND h) {
     LONG style = GetWindowLongW(h, GWL_STYLE);
-    if (style & WS_OVERLAPPEDWINDOW) {
+    if (!g_fs) {
         MONITORINFO mi = {sizeof mi};
         if (!GetWindowPlacement(h, &g_saved_place) || !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTOPRIMARY), &mi))
             return;
-        SetWindowLongW(h, GWL_STYLE, (style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP);
+        int framed = fs_framed_on();
+        // set before the move: its WM_NCCALCSIZE already gives the framed window no frame area, and a WM_DPICHANGED
+        // inside it covers the monitor instead of taking a window's suggested rectangle
+        g_fs = 1, g_fs_framed = framed;
+        SetWindowLongW(h, GWL_STYLE, (style & ~(WS_OVERLAPPEDWINDOW | WS_POPUP)) | (framed ? FS_FRAMED_BITS : WS_POPUP));
+        if (framed) fs_frame_plain(h, 1);
         SetWindowPos(h, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
                      mi.rcMonitor.bottom - mi.rcMonitor.top,
                      SWP_NOOWNERZORDER | SWP_FRAMECHANGED | (g_background ? SWP_NOZORDER | SWP_NOACTIVATE : 0));
     } else {
+        int framed = g_fs_framed;
+        g_fs = 0, g_fs_framed = 0;   // the frame has its area again from the style change on
         SetWindowLongW(h, GWL_STYLE, (style & ~WS_POPUP) | WND_STYLE);
+        if (framed) fs_frame_plain(h, 0);
         if (g_background) g_saved_place.showCmd = SW_SHOWNOACTIVATE;
         SetWindowPlacement(h, &g_saved_place);
         SetWindowPos(h, NULL, 0, 0, 0, 0,
@@ -274,18 +323,42 @@ int gfx_window_monitor_size(int *w, int *h) {
 static int g_presented;   // the first frame reached the swapchain (gfx_window_presented)
 void gfx_window_presented(void) { __atomic_store_n(&g_presented, 1, __ATOMIC_RELEASE); }
 
+// The Pause key (REKARINA_PAUSE_KEY: pause, the Pause/Break key, by default; f5, f6, f7 for keyboards without one;
+// none: off) as a virtual key; 0 when off. Read at each key press: the menu's row takes effect at once.
+static WPARAM pause_key_vk(void) {
+    const char *k = cfg_value("REKARINA_PAUSE_KEY");
+    return !strcmp(k, "pause") ? VK_PAUSE : !strcmp(k, "f5") ? VK_F5 : !strcmp(k, "f6") ? VK_F6 : !strcmp(k, "f7") ? VK_F7 : 0;
+}
+#ifdef GAME_OOT
+// The key that hides and shows the game's interface in play (REKARINA_HUD_KEY, oot_hud_hide.c); 0 when off.
+void oot_hud_key(void);
+static WPARAM hud_key_vk(void) {
+    const char *k = cfg_value("REKARINA_HUD_KEY");
+    return !strcmp(k, "f5") ? VK_F5 : !strcmp(k, "f6") ? VK_F6 : !strcmp(k, "f7") ? VK_F7 : 0;
+}
+#endif
+// The game paused or going on (kernel.c kern_pause_set, the window thread): the title says it, as the picture stands
+// still with the game's threads.
+void gfx_window_paused(int on) {
+    if (g_hwnd) SetWindowTextW(g_hwnd, on ? L"" RT_WINDOW_TITLE L" \x2014 Paused" : L"" RT_WINDOW_TITLE);
+}
+
 static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     LRESULT input_res;
     if (input_window_msg(h, m, w, l, &input_res)) return input_res;
     if (menu_window_msg(h, m, w, l, &input_res)) return input_res;
     switch (m) {
     case WM_KEYDOWN:
+        if (!(l & (1 << 30)) && w == pause_key_vk()) kern_pause_toggle(KERN_PAUSE_KEY);   // the game stops or goes on
+#ifdef GAME_OOT
+        if (!(l & (1 << 30)) && w == hud_key_vk()) oot_hud_key();
+#endif
         if (w == VK_F11 && !(l & (1 << 30))) {   // bit 30: auto-repeat
             input_cursor_suspend(1);
             toggle_fullscreen(h);
             input_cursor_suspend(0);
             cfg_set("REKARINA_FULLSCREEN", is_fullscreen(h) ? "1" : "0");   // the menu shows it; the next start keeps it
-            cfg_save();
+            cfg_save_soon();
             note_applied();   // what cfg_get reads now (the environment may still override it)
         }
         break;
@@ -352,6 +425,15 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     }
+    case WM_NCCALCSIZE:   // the framed fullscreen window: no frame area, the client area is the whole window (fs_framed_on)
+        if (g_fs && g_fs_framed && !IsIconic(h)) return 0;
+        break;
+    case WM_SYSCOMMAND:   // the framed fullscreen window keeps its window menu: moving or sizing it is refused
+        if (g_fs && g_fs_framed) {
+            WPARAM sc = w & 0xFFF0;
+            if (sc == SC_MOVE || sc == SC_SIZE || sc == SC_MAXIMIZE || (sc == SC_RESTORE && !IsIconic(h))) return 0;
+        }
+        break;
     case WM_CLOSE:
         gfx_window_closed();
         return 1;
@@ -479,6 +561,12 @@ void wsys_client_size(int *w, int *h) {
 }
 
 int wsys_minimized(void) { return IsIconic(g_hwnd) != 0; }
+const char *wsys_place(void) {
+    if (!g_hwnd) return "none";
+    if (IsIconic(g_hwnd)) return "minimised";
+    HWND f = GetForegroundWindow();
+    return !f ? "the desktop has no window in front (locked?)" : f == g_hwnd ? "in front" : "behind another one";
+}
 
 void wsys_resize(int cw, int ch) {
     int ow, oh;

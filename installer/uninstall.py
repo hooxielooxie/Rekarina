@@ -39,6 +39,28 @@ def command_line(game_script):
     return subprocess.list2cmdline([powershell()] + script_args(game_script))
 
 
+def ps_quote(text):
+    """text as a single-quoted PowerShell string (a quote inside is doubled)."""
+    return "'" + str(text).replace("'", "''") + "'"
+
+
+def entry_command(game_script, key=REG_PATH):
+    """The "Apps & features" entry's uninstall command: the game folder's script when it is there. A player who freed
+    space by deleting the game folder by hand left an entry whose script was gone: Settings' Uninstall then ran nothing
+    (PowerShell failed in its hidden window) and the entry stayed in the list for good with its old size (a player on
+    Reddit, 2026-12-06: "it just won't go"). Without the script the command removes the entry itself and says so.
+    REKARINA_UNINSTALL_TEST (tests/uninstall_test.py) leaves the message out."""
+    msg = ("Rekarina's game folder is already gone, so there was nothing left to delete. "
+           "Its entry in Windows' installed apps is removed now.")
+    text = (f"$s = {ps_quote(game_script)}; if (Test-Path -LiteralPath $s) {{ & $s }} else {{ "
+            f"Remove-Item -LiteralPath {ps_quote('HKCU:' + chr(92) + key)} -Recurse -Force -ErrorAction SilentlyContinue; "
+            "if (-not $env:REKARINA_UNINSTALL_TEST) { Add-Type -AssemblyName System.Windows.Forms; "
+            "$o = New-Object System.Windows.Forms.Form; $o.TopMost = $true; "
+            f"[void][System.Windows.Forms.MessageBox]::Show($o, {ps_quote(msg)}, 'Rekarina') }} }}")
+    return subprocess.list2cmdline([powershell(), '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+                                    '-Command', text])
+
+
 def write_link(link, target, args, workdir, icon, description):
     """A shortcut with arguments, written by the shell's own writer as installer/oot.py write_shortcut does (the
     values in the environment, not in the command). (ok, what PowerShell said)."""
@@ -78,7 +100,7 @@ def register(game, version, setup=None, key=REG_PATH):
         'Publisher': 'Rekarina',
         'DisplayIcon': str(game / 'Rekarina.exe'),
         'InstallLocation': str(game),
-        'UninstallString': command_line(game / GAME_SCRIPT),
+        'UninstallString': entry_command(game / GAME_SCRIPT, key),
         'URLInfoAbout': 'https://rekarina.dev/',
     }
     dwords = {'NoModify': 1, 'NoRepair': 1,
@@ -89,6 +111,26 @@ def register(game, version, setup=None, key=REG_PATH):
         for name, value in dwords.items():
             winreg.SetValueEx(k, name, 0, winreg.REG_DWORD, value)
     return dict(values, **dwords)
+
+
+def stale(game, key=REG_PATH):
+    """True when the game folder's uninstaller or the "Apps & features" entry is missing or not this setup's: the
+    launcher's start (installer/oot.py ensure_shortcuts) then writes them again, so a fixed uninstaller reaches the
+    players who installed before it without a setup run. Cheap (one file compared, one registry value read)."""
+    game = Path(game)
+    try:
+        if (game / GAME_SCRIPT).read_bytes() != SCRIPT.read_bytes():
+            return True
+    except OSError:
+        return True
+    if not WIN:
+        return False
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+            return winreg.QueryValueEx(k, 'UninstallString')[0] != entry_command(game / GAME_SCRIPT, key)
+    except OSError:
+        return True
 
 
 def install(game, version, setup=None, key=REG_PATH, log=None):

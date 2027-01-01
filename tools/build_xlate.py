@@ -2,7 +2,7 @@
 
 Copies tools/vendor/ryujinx to build/xlate/ryujinx, applies tools/xlate/patches/*.patch there (tools/vendor stays
 byte-identical; 0001-0004 are MNG's, 0005-0013, 0015 and 0016 are ours; 0017-0020, the Ampere / NVN2 frontend for
-Switch 2 games, are MNG's and seedds/nxnative's, 0021-0046 ours), then runs `dotnet publish`. Needs the .NET 10 SDK, the MSVC build
+Switch 2 games, are MNG's and seedds/nxnative's, 0021-0047 ours), then runs `dotnet publish`. Needs the .NET 10 SDK, the MSVC build
 tools and vswhere.exe (docs/building.md). Run with .venv. On Linux it builds build/xlate/totk_xlate for linux-x64, which
 NativeAOT links with the system's clang (no MSVC); NativeAOT builds for the OS it runs on only.
 
@@ -44,7 +44,7 @@ BUILD = ROOT / "build" / "xlate"
 WIN = os.name == "nt"
 EXE = "totk_xlate.exe" if WIN else "totk_xlate"
 VSWHERE_DIR = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft Visual Studio" / "Installer"
-PATCH_COUNT = 45   # tools/xlate/patches/*.patch: a missing or stray file stops the build
+PATCH_COUNT = 50   # tools/xlate/patches/*.patch: a missing or stray file stops the build
 
 
 def find_dotnet() -> str | None:
@@ -178,7 +178,8 @@ def prepare_sources() -> Path:
 # MOVM only in compute shaders translated for subgroups wider than 32 lanes (AMD GCN); patch 0045 changes only the
 # mesh emulation kernels (the buffer's address from push constants), which runtime/gfx_shader.c MESHC_REVISION re-keys;
 # patch 0046 changes only mesh programs with per-primitive outputs and their emulation kernels (12 of OoT's 1,085 mesh
-# programs; a whole corpus translated with both builds came out the same elsewhere);
+# programs; a whole corpus translated with both builds came out the same elsewhere), and patch 0047 only the jobs that
+# ask for "coop_matrix": "khr" (REKARINA_COOP_MATRIX=khr, whose host option gives them cache keys of their own);
 # runtime/gfx_shader.c build_code_hash gives exactly those a program hash of their own, so every other cache
 # entry made under the earlier identity is what this build would write. A change to any source gives another left
 # side and the entry stops applying by itself; then it is removed, or made anew with the same care (translate a
@@ -186,8 +187,39 @@ def prepare_sources() -> Path:
 # them): comment lines only, checked by applying the patches and comparing the patched tree with the one the built
 # translator came from.
 SAME_AS = {
-    "3e5008d4f81ee58778e4b09417965592fc163e730bd9426ed1afee08b692a812":
+    # Patch 0048 changes only shaders that read global memory through the memory pool table (a storage buffer at
+    # cb_slot 255, about one in twenty of OoT's), and Program.cs marks exactly those with "gmem_rev": 3;
+    # runtime/gfx_shader.c gmem_rev_stale translates a cached one without that mark again. A corpus of OoT shaders
+    # translated with both builds: the ones without the table came out the same to the byte (42,851 shaders, the 29,370 without it; 2026-12-05).
+    # Patch 0049 changes only the mesh emulation kernels (one 16-byte store an attribute), whose cached copies from
+    # before runtime/gfx_shader.c meshc_old finds by their stores; the corpus check of the same 2026-12-05 shaders
+    # against the 0048 build: identical.
+    "0b7447f42876b56d601929f65f7c25ab17849a49f07a565a03d09c60794491d9":
         "b9d1309569a87e96595514e3e1eccb56e907a0b67a1bac3577ae00acd9c8e726",
+    # The same sources as the Linux build hashes them: sorted() orders the vendored tree without case on Windows and
+    # with it on Linux, so the hash differs there, and 2.0.10-rc.23's Linux translator wrote under its own raw hash
+    # (2d67c14c). Without this entry every Linux cache would go stale; the shaders with the table translate again
+    # through their missing mark as on Windows.
+    "2375a855b3f6b8792c9ee4ea1fb46b3ce59c3d0639184fa64c3a931edcf82178":
+        "2d67c14c1eb1b2955c9e8203adbee3db9d87b6695bbf174cd7986e41a9e0d00e",
+    # Patch 0050 (points in the mesh emulation kernels) and Program.cs's acceptance of them change only the kernels of mesh
+    # shaders of points, which the translator refused before ("only triangles"), so no cache holds one: a kernel of
+    # triangles is the same words (vec4s, the index counts and the index loop come out as before), and every other shader
+    # never reaches that code. Windows, then Linux (the same sources in the other order).
+    "86536e7268e7c88f541c7f85560de5e8a808d8999e3a083c6c69593af4946231":
+        "b9d1309569a87e96595514e3e1eccb56e907a0b67a1bac3577ae00acd9c8e726",
+    "ae2dea54c8610771127c9072c1df72f63e506cb7a83325029e0ed1512afe1389":
+        "2d67c14c1eb1b2955c9e8203adbee3db9d87b6695bbf174cd7986e41a9e0d00e",
+    # Patch 0051 (a float add every lane makes to one word summed over the subgroup) and Program.cs's "fadd_rev" mark act only
+    # where the job says "subgroup_arith", which runtime/gfx_shader.c sends only without float atomics; a cached translation
+    # with a compare-and-swap is translated again there by its missing mark (gfx_shader.c fadd_rev_stale). A corpus of 51,381
+    # OoT shaders translated with the 0050 build and this one (2026-12-21, scratch kcorp2.py): as kept (float atomics on) and
+    # with float atomics off, every file the same to the byte; with "subgroup_arith", 12 compute shaders summed, 1,303 with
+    # the same words and the mark added, nothing else. Windows, then Linux.
+    "39a5448ac5407bef68b9e6c00276d37da5a2998821995ac215e2dcd05602f55c":
+        "b9d1309569a87e96595514e3e1eccb56e907a0b67a1bac3577ae00acd9c8e726",
+    "ed403a8e2722d15c4b30ecf35247d5fb8dd03fee8ed0af68edf9e3ba6d9aec0b":
+        "2d67c14c1eb1b2955c9e8203adbee3db9d87b6695bbf174cd7986e41a9e0d00e",
 }   # same-as-end
 
 

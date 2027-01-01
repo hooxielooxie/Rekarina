@@ -1,0 +1,88 @@
+#version 450
+// The Sharpness row on DLSS's picture before the HUD is drawn over it (vk_dlaa.c sharpen_out), ported from Longshot's
+// sharpen.comp (https://git.magicbean.dev/MagicBeanDev/Longshot @ 7a014436, gpu/vk/shaders/sharpen.comp, GPL-3.0):
+// AMD's RCAS (FidelityFX FSR 1, ffx_fsr1.h FsrRcasF, MIT) on the upscaled 3D scene in its linear light. RCAS wants 0 to
+// 1 as the eye sees steps, so the light is square-root encoded and squared back after, with 1 at the paper white or,
+// where HDR light around the pixel is past it, at the brightest of the five: under the paper white HDR is sharpened as
+// SDR is, and no light is made brighter than it found. As AMD's: the cross of five, the strongest lobe that cannot
+// clip, the noise limiter (FSR_RCAS_DENOISE); the limiters count the pixel itself, as in AMD's FidelityFX-FSR repository.
+// By distance (pc.deep): the sky is left alone (the picture's few bits there would show as bands), what is far is
+// sharpened less (distant leaves shimmer), and so is an outline against something much farther (a halo around the
+// hero). The distances are this frame's (dlaa_mv.comp depth_out: view distance at the render size, 0 for the sky); they
+// are smaller than the picture and moved by the jitter, so each rule is by the five around, not by the one under it.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D src;
+layout(binding = 1, rgba16f) uniform writeonly image2D dst;
+layout(binding = 2, r32f) uniform readonly image2D dist;
+layout(push_constant) uniform P {
+    ivec2 size;       // the picture's
+    ivec2 rsize;      // the distances' (the render size)
+    vec2 jitter;      // this frame's jitter in render pixels, as the scene was drawn (x right, y down)
+    float amount;     // the row's strength, 0 to 1 of the strongest lobe
+    float far;        // the far plane's distance (the sky's); 0: an infinite far plane, the sky is 0 alone
+    int deep;         // 1: the distances are there
+} pc;
+const float kMaxLobe = 0.25 - 1.0 / 16.0;   // (FSR_RCAS_LIMIT)
+const float kNearFade = 30.0, kFarFade = 200.0;   // (full strength to here, kFarShare from here on)
+const float kFarShare = 0.4, kOutlineShare = 0.5;
+const float kSky = 1e9;
+vec3 rcas(vec3 c, vec3 n, vec3 s, vec3 w, vec3 e, float amount) {
+    const vec3 lo4 = min(min(n, s), min(w, e)), hi4 = max(max(n, s), max(w, e));
+    const vec3 to_black = min(lo4, c) / max(4.0 * hi4, vec3(1.0 / 4096.0));
+    const vec3 to_white = max(1.0 - max(hi4, c), vec3(0.0)) / max(4.0 - 4.0 * lo4, vec3(1.0 / 4096.0));
+    const vec3 room = min(to_black, to_white);
+    // (the noise limiter: half strength on a pixel that stands out from all four, full on an edge)
+    const vec3 luma = vec3(0.5, 1.0, 0.5);
+    const float cl = dot(c, luma), nl = dot(n, luma), sl = dot(s, luma), wl = dot(w, luma), el = dot(e, luma);
+    const float top = max(cl, max(max(nl, sl), max(wl, el))), bottom = min(cl, min(min(nl, sl), min(wl, el)));
+    const float noise = clamp(abs(0.25 * (nl + sl + wl + el) - cl) / max(top - bottom, 1.0 / 4096.0), 0.0, 1.0);
+    const float lobe = -clamp(min(min(room.r, room.g), room.b), 0.0, kMaxLobe) * amount * (1.0 - 0.5 * noise);
+    return max((c + lobe * (n + s + w + e)) / (1.0 + 4.0 * lobe), vec3(0.0));
+}
+// The distance at a render pixel, kSky for the sky
+float distance_at(ivec2 at) {
+    const float v = imageLoad(dist, clamp(at, ivec2(0), pc.rsize - 1)).r;
+    return !(v > 0.0) || (pc.far > 0.0 && v >= pc.far * 0.999) ? kSky : v;
+}
+float is_sky(float v) { return v >= kSky ? 1.0 : 0.0; }
+// How much of the strength the distances leave: near and far the nearest and farthest of the five, sky the share of
+// them that is sky
+float depth_share(float near, float far, float sky) {
+    const float away = mix(1.0, kFarShare, smoothstep(kNearFade, kFarFade, near));
+    const float outline = smoothstep(0.2, 1.0, (min(far, 1e6) - near) / max(near, 0.1));
+    return away * mix(1.0, kOutlineShare, outline) * (1.0 - sky);
+}
+// The picture's light, without its sign (an overshoot below zero at an edge shows about as bright as the same light
+// above it; taken as 0 such edges were black)
+vec3 signed_light(ivec2 at) { return texelFetch(src, clamp(at, ivec2(0), pc.size - 1), 0).rgb; }
+vec3 light(ivec2 at) { return abs(signed_light(at)); }
+float top_of(vec3 l) { return max(l.r, max(l.g, l.b)); }
+// The light 1 stands for around a pixel
+float range_of(vec3 c, vec3 n, vec3 s, vec3 w, vec3 e) {
+    return max(1.0, max(top_of(c), max(max(top_of(n), top_of(s)), max(top_of(w), top_of(e)))));
+}
+void main() {
+    const ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(g, pc.size))) return;
+    const vec3 c = light(g);
+    float amount = pc.amount;
+    if (pc.deep != 0) {
+        // (render pixel p holds the surface at p + 0.5 - jitter: the one at u is floor(u + jitter))
+        const ivec2 at = ivec2(floor((vec2(g) + 0.5) / vec2(pc.size) * vec2(pc.rsize) + pc.jitter));
+        const float v = distance_at(at);
+        const float a = distance_at(at + ivec2(-1, 0)), b = distance_at(at + ivec2(1, 0));
+        const float u = distance_at(at + ivec2(0, -1)), d = distance_at(at + ivec2(0, 1));
+        const float sky = 0.2 * (is_sky(v) + is_sky(a) + is_sky(b) + is_sky(u) + is_sky(d));
+        amount *= depth_share(min(v, min(min(a, b), min(u, d))), max(v, max(max(a, b), max(u, d))), sky);
+    }
+    vec3 o = c;
+    if (amount > 0.0) {
+        const vec3 n = light(g + ivec2(0, -1)), s = light(g + ivec2(0, 1)), w = light(g + ivec2(-1, 0)), e = light(g + ivec2(1, 0));
+        const float range = range_of(c, n, s, w, e);
+        const vec3 r = rcas(sqrt(c / range), sqrt(n / range), sqrt(s / range), sqrt(w / range), sqrt(e / range), amount);
+        o = min(r * r, vec3(1.0)) * range;
+        if (any(isnan(o)) || any(isinf(o))) o = c;
+    }
+    // (and its own sign back: what is not sharpened stays as it was)
+    imageStore(dst, g, vec4(mix(o, -o, lessThan(signed_light(g), vec3(0.0))), 1.0));
+}

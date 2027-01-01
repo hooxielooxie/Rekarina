@@ -40,13 +40,7 @@ static int readable(uint64_t a, uint64_t n) { return plat_mem_readable(a, n); }
 void kern_backtrace(const Cpu *c) {
     char d[160];
     rt_logf("  lr %s\n", ldr_describe(c->x[30], d, sizeof d));
-    uint64_t fp = c->x[29];
-    for (int n = 0; n < 32 && fp && !(fp & 7) && readable(fp, 16); n++) {
-        uint64_t next = LD64(fp), lr = LD64(fp + 8);
-        rt_logf("  guest frame %2d: %s\n", n, ldr_describe(lr, d, sizeof d));
-        if (next <= fp || next - fp > (64u << 20)) break;
-        fp = next;
-    }
+    rt_log_guest_stack((uint64_t)(uintptr_t)__builtin_frame_address(0));
 }
 
 static const struct { uint32_t imm; const char *name; } unimplemented[] = {
@@ -121,7 +115,7 @@ static void get_info(Cpu *c, uint64_t pc) {
         return;
     }
     switch (id) {
-    case 0: v = APP_CORE_MASK; break;           // core mask
+    case 0: v = kern_app_core_mask(); break;    // core mask: APP_CORE_MASK, or more cores (kernel.c kern_core_count)
     case 1: v = 0x0ffffffff0000000ull; break;   // priority mask
     case 8: v = 0; break;                       // debugger attached
     case 10: v = 0; break;                      // idle tick count
@@ -212,7 +206,7 @@ static void svc_body(Cpu *c, uint32_t imm, uint64_t pc) {
         RtMemoryInfo mi;
         uint32_t r = mem_query(x[2], &mi);
         main_stack_query(x[2], &mi);
-        if (!r && x[0]) memcpy((void *)(uintptr_t)x[0], &mi, sizeof mi);
+        if (!r && x[0]) rk_gmemcpy(x[0], &mi, sizeof mi);
         x[0] = r;
         x[1] = 0;
         return;

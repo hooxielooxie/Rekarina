@@ -108,6 +108,7 @@ static struct {
     VkPipeline bc_pipe;           // the BC3 or BC7 encoder (REKARINA_ASTC_BC): the decoder's layout, bindings 0 and 1
     int bc7;                      // 1: the encoder writes BC7 (REKARINA_ASTC_BC7), images are BC7
     int bc;                       // 1: ASTC images are BC3 (vk_astc_bc)
+    int bc_spare;                 // the encoder built with REKARINA_ASTC_BC=0, for video memory running short (bc_spare_check)
     PFN_vkCmdPushDescriptorSetKHR push;
     VkBuffer tab;                 // device-local copy of the tables
     VmaAllocation tab_alloc;
@@ -319,12 +320,13 @@ static int create_bc_pipeline(VkCtx *c) {
     if (!(e && *e))
         rt_log("vk: REKARINA_ASTC_BC unset: BC3 %s (largest device-local heap %llu MiB)", on ? "on" : "off",
                (unsigned long long)(vram >> 20));
-    if (!on) return 0;
+    // Off, the encoder is built all the same and waits: ASTC stays RGBA8 while video memory has room, and the textures
+    // made once it runs short are encoded (bc_spare_check).
     VkFormatProperties p;
     vkGetPhysicalDeviceFormatProperties(c->phys, VK_FORMAT_BC3_SRGB_BLOCK, &p);
     VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     if ((p.optimalTilingFeatures & need) != need) {
-        rt_log("vk: REKARINA_ASTC_BC: the device does not sample BC3; ASTC stays RGBA8");
+        if (on) rt_log("vk: REKARINA_ASTC_BC: the device does not sample BC3; ASTC stays RGBA8");
         return 0;
     }
     // REKARINA_ASTC_BC7 = auto (default) | 0 | 1: BC7 instead of BC3, the same 8 bits a texel. BC3's colour has four
@@ -337,8 +339,8 @@ static int create_bc_pipeline(VkCtx *c) {
     VkFormatProperties p7;
     vkGetPhysicalDeviceFormatProperties(c->phys, VK_FORMAT_BC7_SRGB_BLOCK, &p7);
     G.bc7 = want7 && (p7.optimalTilingFeatures & need) == need;
-    rt_log("vk: ASTC textures are encoded to %s (REKARINA_ASTC_BC7%s)", G.bc7 ? "BC7" : "BC3",
-           want7 && !G.bc7 ? ": the device does not sample BC7" : "");
+    rt_log("vk: ASTC textures are encoded to %s%s (REKARINA_ASTC_BC7%s)", G.bc7 ? "BC7" : "BC3",
+           on ? "" : " once video memory runs short", want7 && !G.bc7 ? ": the device does not sample BC7" : "");
     VkShaderModuleCreateInfo mi = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
                                    .codeSize = G.bc7 ? sizeof bc7_encode_spv : sizeof bc3_encode_spv,
                                    .pCode = G.bc7 ? bc7_encode_spv : bc3_encode_spv};
@@ -355,8 +357,38 @@ static int create_bc_pipeline(VkCtx *c) {
         rt_log("vk: REKARINA_ASTC_BC: the BC3 encoder pipeline failed (%d); ASTC stays RGBA8", (int)r);
         return 0;
     }
+    if (!on) {
+        G.bc_spare = 1;
+        rt_log("vk: ASTC textures stay RGBA8 (REKARINA_ASTC_BC=0) while video memory has room");
+        return 0;
+    }
     rt_log("vk: ASTC textures are encoded to BC3 after the decode (REKARINA_ASTC_BC)");
     return 1;
+}
+
+// With REKARINA_ASTC_BC=0, ASTC textures are RGBA8: four times the video memory of BC7 or BC3. Entering a place that
+// loads two thousand textures at once took a 12 GiB card from its budget to 13.7 GiB within a second, nothing was old
+// enough to evict, and the device was lost a few seconds later (2.0.8, a player's report, 2026-12-03). So once the
+// card's memory in use passes nine tenths of its budget, the encoder built for this waits no longer: every ASTC texture
+// made from then on is encoded as with the setting on, for the rest of the run (the switch stays, so a texture's format
+// never depends on the moment it is asked; the RGBA8 ones made before keep theirs). Looked at every 50 ms at most, by
+// the threads that make textures (vk_formats.c tex_vk_format). Nothing changes with the setting on, the default.
+static void bc_spare_check(void) {
+    static volatile uint64_t next_ns;
+    uint64_t now = plat_now_ns();
+    if (now < __atomic_load_n(&next_ns, __ATOMIC_RELAXED)) return;
+    __atomic_store_n(&next_ns, now + 50000000ull, __ATOMIC_RELAXED);
+    uint64_t used, budget;
+    int exact;
+    if (!vk_mem_vram(&used, &budget, &exact) || !exact || used < budget / 10 * 9) return;
+    plat_mutex_lock(&g_lock);
+    int flip = G.bc_spare && !G.bc;
+    if (flip) G.bc = 1;
+    plat_mutex_unlock(&g_lock);
+    if (flip)
+        rt_log("vk: video memory runs short (%llu of %llu MiB in use): ASTC textures made from now on are %s, as with "
+               "REKARINA_ASTC_BC on", (unsigned long long)(used >> 20), (unsigned long long)(budget >> 20),
+               G.bc7 ? "BC7" : "BC3");
 }
 
 static int native_device(VkCtx *c) { return c->has_astc_ldr; }
@@ -437,6 +469,27 @@ int vk_astc_bc(void) {
     return on;
 }
 
+// vk_formats.c's question for a texture it makes now: vk_astc_bc, after the waiting encoder's look at the memory
+int vk_astc_bc_new(void) {
+    VkCtx *c = vk_ctx();
+    if (!c || vk_astc_mode() != VK_ASTC_GPU) return 0;
+    plat_mutex_lock_shared(&g_lock);
+    int spare = G.dev == c->device && G.bc_spare && !G.bc;
+    plat_mutex_unlock_shared(&g_lock);
+    if (spare) bc_spare_check();
+    return vk_astc_bc();
+}
+
+// REKARINA_BC1_GPU=0|1 (default 1): the decoder also fills a BC1 image (vk_astc_record bc 2). The BC3 encoder's colour
+// half of each block is a BC1 block that decodes the same (four-colour mode: its endpoints are ordered c0 > c1, or
+// every index is 0), the bytes vk_texture_bc3_to_bc1 keeps for a .bc1 file; the image copy takes those halves with a
+// row length of twice the blocks, one region per column of blocks. BC3 mode only: with BC7 no image is BC1.
+int vk_astc_bc1_gpu(void) {
+    static int on = -1;
+    if (on < 0) on = rt_knob("BC1_GPU", "1") != 0;
+    return on && vk_astc_bc() && !vk_astc_bc7();
+}
+
 static void mem_barrier(VkCommandBuffer cb, VkPipelineStageFlags2 src, VkAccessFlags2 sa, VkPipelineStageFlags2 dst,
                         VkAccessFlags2 da) {
     VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = src, .srcAccessMask = sa,
@@ -488,6 +541,7 @@ static int astc_record_(VkCommandBuffer cb, VkBuffer src, VkDeviceSize src_size,
     VkPipeline pipe = G.dev == c->device ? G.pipe : VK_NULL_HANDLE, bc_pipe = G.dev == c->device ? G.bc_pipe : VK_NULL_HANDLE;
     plat_mutex_unlock_shared(&g_lock);
     if (!pipe || (bc && !bc_pipe)) return 0;
+    if (bc == 2 && G.bc7) return 0;   // a BC1 image takes the BC3 encoder's colour halves (vk_astc_bc1_gpu)
     if (bc) {
         readback = VK_NULL_HANDLE;
         for (int i = 0; i < n; i++)   // a BC copy starts on a block corner; a WriteTexels region of a 5x5 or 6x6 footprint may not
@@ -639,7 +693,28 @@ static int astc_record_(VkCommandBuffer cb, VkBuffer src, VkDeviceSize src_size,
         }
         mem_barrier(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                     VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-        vkCmdCopyBufferToImage(cb, sb, img, VK_IMAGE_LAYOUT_GENERAL, (uint32_t)(i1 - i0), copies);
+        if (bc == 2) {   // a BC1 image: each region's BC3 blocks, one column of blocks at a time, their colour halves
+            uint32_t ncol = 0;
+            for (int i = i0; i < i1; i++) ncol += (rg[i].w + 3) / 4;
+            VkBufferImageCopy *col = calloc(ncol ? ncol : 1, sizeof *col);
+            if (!col) rt_fatal("vk: out of memory (BC1 columns)");
+            uint32_t m = 0;
+            for (int i = i0; i < i1; i++) {
+                const VkAstcRegion *r = &rg[i];
+                const VkBufferImageCopy *cp = &copies[i - i0];   // its BC3 blocks: rows of bx4 blocks of 16 bytes
+                uint32_t bx4 = (r->w + 3) / 4, by4 = (r->h + 3) / 4;
+                for (uint32_t x = 0; x < bx4; x++)
+                    col[m++] = (VkBufferImageCopy){.bufferOffset = cp->bufferOffset + 16ull * x + 8,
+                                                   .bufferRowLength = 8 * bx4, .bufferImageHeight = by4 * 4,
+                                                   .imageSubresource = cp->imageSubresource,
+                                                   .imageOffset = {r->offset.x + (int32_t)(4 * x), r->offset.y, r->offset.z},
+                                                   .imageExtent = {r->w - 4 * x < 4 ? r->w - 4 * x : 4, r->h, r->slices}};
+            }
+            vkCmdCopyBufferToImage(cb, sb, img, VK_IMAGE_LAYOUT_GENERAL, m, col);
+            free(col);
+        } else {
+            vkCmdCopyBufferToImage(cb, sb, img, VK_IMAGE_LAYOUT_GENERAL, (uint32_t)(i1 - i0), copies);
+        }
         if (bc_copy && bc_chunk) {   // the same blocks for the texture cache
             VkBufferCopy rc = {cap_in + cap_out, bc_off, bc_chunk};
             vkCmdCopyBuffer(cb, sb, bc_copy, 1, &rc);
@@ -691,6 +766,7 @@ void vk_astc_release(void) {
     if (c && G.dev == c->device) {
         if (G.pipe) vkDestroyPipeline(c->device, G.pipe, NULL);
         if (G.bc_pipe) vkDestroyPipeline(c->device, G.bc_pipe, NULL);
+        G.bc_spare = 0;
         if (G.layout) vkDestroyPipelineLayout(c->device, G.layout, NULL);
         if (G.dsl) vkDestroyDescriptorSetLayout(c->device, G.dsl, NULL);
         if (G.tab) vmaDestroyBuffer(c->vma, G.tab, G.tab_alloc);

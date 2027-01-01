@@ -1,0 +1,60 @@
+TOTK: the mesh-as-compute kernel (MeshStageWrapper.GenerateAsCompute, patch 0043) writes each vertex attribute of the
+emulation buffer with one 16-byte store instead of four 4-byte ones. A thread writes one vertex, so neighbouring threads' stores
+lie vec4s x 16 bytes apart: each scalar store touched a 32-byte sector of its own for 4 bytes, four times per attribute. The
+buffer's bytes are the same as before (the vertex shader that reads them is unchanged). The runtime finds a kernel cached from the
+scalar stores by its stores (runtime/gfx_shader.c meshc_old: no store aligned to 16) and translates it again under the same key.
+No other shader changes.
+
+--- a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/MeshStageWrapper.cs
++++ b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/MeshStageWrapper.cs
+@@ -436,10 +436,12 @@
+             SpvInstruction u64 = context.TypeInt(64, 0);
+             SpvInstruction uvec2 = context.TypeVector(u32, 2);
+             SpvInstruction uvec3 = context.TypeVector(u32, 3);
++            SpvInstruction uvec4 = context.TypeVector(u32, 4);
+             SpvInstruction boolType = context.TypeBool();
+             SpvInstruction voidType = context.TypeVoid();
+             SpvInstruction sharedPtr = context.TypePointer(StorageClass.Workgroup, u32);
+             SpvInstruction physPtr = context.TypePointer(StorageClass.PhysicalStorageBuffer, u32);
++            SpvInstruction physPtr4 = context.TypePointer(StorageClass.PhysicalStorageBuffer, uvec4);
+             SpvInstruction C(int v) => context.Constant(u32, v);
+ 
+             // component index in the attribute area of attribute a (-1: the position), x..w (as Generate)
+@@ -521,6 +523,16 @@
+                 store.AddOperand((SpvLiteralInteger)4);
+             }
+ 
++            // four 32-bit words of the emulation buffer in one store, from a word number that is a multiple of 4: the buffer's
++            // address and every region and slot the runtime gives a draw lie on 256 bytes (runtime vk.h VK_MESH_EMU_*,
++            // vk_exec_draw.c), and a vertex is vec4s whole vec4s
++            void Put4(SpvInstruction word, SpvInstruction value)
++            {
++                SpvInstruction address = context.IAdd(u64, baseAddress, context.UConvert(u64, context.IMul(u32, word, C(4))));
++                SpvInstruction store = context.Store(context.ConvertUToPtr(physPtr4, address), value, MemoryAccessMask.Aligned);
++                store.AddOperand((SpvLiteralInteger)16);
++            }
++
+             void Barrier()
+             {
+                 context.ControlBarrier(
+@@ -722,13 +734,18 @@
+                             from = primitiveBlock;
+                         }
+ 
++                        // one 16-byte store an attribute: four scalar ones made each thread's stores land vec4s x 16 bytes
++                        // from its neighbours', one 32-byte sector a word, which GPUs without mesh shaders (GTX 10) pay for
++                        SpvInstruction[] value = new SpvInstruction[4];
++
+                         for (int k = 0; k < 4; k++)
+                         {
+-                            SpvInstruction value = slots[k] < 0
++                            value[k] = slots[k] < 0
+                                 ? C(k == 3 ? 0x3f800000 : 0)
+                                 : context.Load(u32, Shared(context.IAdd(u32, from, C(slots[k] * MeshStage.Block))));
+-                            Put(context.IAdd(u32, at, C(a * 4 + k)), value);
+                         }
++
++                        Put4(context.IAdd(u32, at, C(a * 4)), context.CompositeConstruct(uvec4, value[0], value[1], value[2], value[3]));
+                     }
+                 }
+ 

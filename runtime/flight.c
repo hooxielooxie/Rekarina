@@ -2,7 +2,8 @@
 // render-thread blocked time per perf kind, event counts) and a 320x180 thumbnail each (gfx_present.c, blitted on the
 // GPU by the present thread). A dump goes to <dir>/<YYYYMMDD-HHMMSS>-f<frame>/: frames.tsv and f<frame>.png per
 // thumbnail, written by a background thread. Triggers: F8 while the game window has focus, a frame interval over
-// REKARINA_FLIGHT_SPIKE_MS (100; 0 off; at most one dump per 10 s), and REKARINA_FLIGHT_AT=<frame>[,<frame>...]. A dump holds
+// REKARINA_FLIGHT_SPIKE_MS (100; 0 off; at most one dump per 10 s), and REKARINA_FLIGHT_AT=<frame>[,<frame>...] (t<tick>: the
+// first present at or past that 60 Hz tick of game time, frame_step_ticks, the clock of the input scripts). A dump holds
 // the frames up to FLIGHT_POST presents after the trigger, so the aftermath is in it too. tools/flight_view.py reads it.
 //
 // Records come from perf_present (prof_win.c) on the render thread; the counts are differences of the REKARINA_TRACE=perf
@@ -57,6 +58,7 @@ static uint64_t spike_ns, t0_ns;
 static uint64_t dump_at, trig_frame, trig_interval_us, last_spike_ns;
 static const char *trig_why;
 static uint64_t at_frames[16];
+static uint8_t at_tick[16];   // at_frames[i] is a tick (t<tick>), done once it fired
 static int n_at;
 static char base_dir[PLAT_PATH_MAX];
 static uint64_t prev_cnt[PERF_CNT_N], prev_xlated;
@@ -94,9 +96,10 @@ void flight_init(void) {
     spike_ns = (uint64_t)cfg_int("REKARINA_FLIGHT_SPIKE_MS") * 1000000ull;
     for (const char *p = cfg_get("REKARINA_FLIGHT_AT"); p && *p && n_at < 16;) {
         char *end;
-        unsigned long long f = strtoull(p, &end, 10);
-        if (end == p) break;
-        at_frames[n_at++] = f;
+        int tick = *p == 't';
+        unsigned long long f = strtoull(p + tick, &end, 10);
+        if (end == p + tick) break;
+        at_tick[n_at] = (uint8_t)tick, at_frames[n_at++] = f;
         p = *end == ',' ? end + 1 : end;
     }
     const char *d = cfg_get("REKARINA_FLIGHT_DIR");
@@ -157,10 +160,13 @@ static const uint16_t dbase[30] = {1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 
 static const uint8_t dext[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
 
 #define HBITS 15
-// zlib stream of src: one fixed-Huffman block, greedy matches through a hash of the last position of each 3-byte key.
-static size_t deflate_fixed(const uint8_t *src, size_t n, uint8_t *out, int32_t *head) {
+// A deflate stream of src: one fixed-Huffman block, greedy matches through a hash of the last position of each 3-byte
+// key; with zlib its header and Adler-32 around it (PNG), else raw (a ZIP member, report.c). out holds at least
+// flight_deflate_bound(n) bytes, head 1 << 15 entries.
+size_t flight_deflate_bound(size_t n) { return n + n / 8 + 16; }
+size_t flight_deflate(const uint8_t *src, size_t n, uint8_t *out, int32_t *head, int zlib) {
     Bits b = {out, 0, 0, 0};
-    b.p[b.n++] = 0x78, b.p[b.n++] = 0x01;
+    if (zlib) b.p[b.n++] = 0x78, b.p[b.n++] = 0x01;
     put(&b, 1, 1), put(&b, 1, 2);
     for (int i = 0; i < 1 << HBITS; i++) head[i] = -1;
     size_t i = 0;
@@ -194,6 +200,7 @@ static size_t deflate_fixed(const uint8_t *src, size_t n, uint8_t *out, int32_t 
     }
     put_sym(&b, 256);
     if (b.nb) put(&b, 0, 8 - b.nb);
+    if (!zlib) return b.n;
     uint32_t a = 1, s2 = 0;
     for (size_t k = 0; k < n; k++) a = (a + src[k]) % 65521, s2 = (s2 + a) % 65521;
     uint32_t ad = s2 << 16 | a;
@@ -239,7 +246,7 @@ static int write_png(const char *path, const uint8_t *rgba, PngBufs *pb) {
                 o[1 + 3 * x + (uint32_t)c] = (uint8_t)(v - paeth(a, up, ul));
             }
     }
-    size_t zn = deflate_fixed(pb->raw, (size_t)row * h, pb->z, pb->head);
+    size_t zn = flight_deflate(pb->raw, (size_t)row * h, pb->z, pb->head, 1);
     FILE *f = fopen(path, "wb");
     if (!f) return 0;
     static const uint8_t sig[8] = {0x89, 'P', 'N', 'G', 13, 10, 26, 10};
@@ -274,9 +281,25 @@ static void dump_main(void *arg) {
         size_t raw_n = (size_t)(1 + 3 * FLIGHT_THUMB_W) * FLIGHT_THUMB_H;
         PngBufs pb = {malloc(raw_n), malloc(raw_n * 9 / 8 + 64), malloc(sizeof(int32_t) << HBITS)};
         uint8_t *px = malloc((size_t)FLIGHT_THUMB_W * FLIGHT_THUMB_H * 4);
-        // Oldest first: each slot is copied out long before the presents that go on meanwhile reach it again. The newest
-        // few complete only when their present fence has been waited for, so they get a second try.
-        for (int pass = 0; pass < 2 && pb.raw && pb.z && pb.head && px; pass++) {
+        // Every thumbnail is copied out of the ring first, oldest first, and the PNGs are written from the copies. A
+        // 1280x720 PNG takes some 50 ms to write, and written straight from the ring one by one the presents that went on
+        // meanwhile reached the slots first: one thumbnail in five was left (2026-11-26, a dump of 480 frames kept 98).
+        // The copy takes ~1 ms a thumbnail, so only the very oldest can be lost. Without room for the copies, as before.
+        size_t tb = (size_t)FLIGHT_THUMB_W * FLIGHT_THUMB_H * 4;
+        uint8_t *all = malloc(tb * (size_t)j->n), *got = calloc((size_t)j->n, 1);
+        // The newest few complete only when their present fence has been waited for, so they get a second try.
+        for (int pass = 0; pass < 2 && all && got; pass++) {
+            if (pass) plat_sleep_ms(200);
+            for (int i = pass ? (j->n > 8 ? j->n - 8 : 0) : 0; i < j->n; i++)
+                if (!got[i] && vk_thumbs_read(j->r[i].frame, all + tb * (size_t)i)) got[i] = 1;
+        }
+        for (int i = 0; all && got && i < j->n && pb.raw && pb.z && pb.head; i++) {
+            if (!got[i]) continue;
+            char path[PLAT_PATH_MAX + 32];
+            snprintf(path, sizeof path, "%s/f%06llu.png", j->dir, (unsigned long long)j->r[i].frame);
+            if (write_png(path, all + tb * (size_t)i, &pb)) have[i] = 1, n_thumbs++;
+        }
+        for (int pass = 0; pass < 2 && !(all && got) && pb.raw && pb.z && pb.head && px; pass++) {
             if (pass) plat_sleep_ms(200);
             for (int i = pass ? (j->n > 8 ? j->n - 8 : 0) : 0; i < j->n; i++) {
                 if (have[i] || !vk_thumbs_read(j->r[i].frame, px)) continue;
@@ -285,6 +308,7 @@ static void dump_main(void *arg) {
                 if (write_png(path, px, &pb)) have[i] = 1, n_thumbs++;
             }
         }
+        free(all), free(got);
         free(px), free(pb.raw), free(pb.z), free(pb.head);
     }
     char path[PLAT_PATH_MAX + 32];
@@ -382,7 +406,8 @@ void flight_frame(uint64_t frame, uint64_t now_ns, uint64_t interval_ns, const u
     if (key && !key_was) trigger(frame, interval_ns, "F8");
     key_was = key;
     for (int i = 0; i < n_at; i++)
-        if (at_frames[i] == frame) trigger(frame, interval_ns, "REKARINA_FLIGHT_AT");
+        if (at_tick[i] == 1 && frame_step_ticks() >= at_frames[i]) at_tick[i] = 2, trigger(frame, interval_ns, "REKARINA_FLIGHT_AT");
+        else if (!at_tick[i] && at_frames[i] == frame) trigger(frame, interval_ns, "REKARINA_FLIGHT_AT");
     if (spike_ns && interval_ns > spike_ns && recorded > 30 && (!last_spike_ns || now_ns - last_spike_ns >= FLIGHT_SPIKE_GAP_NS)) {
         if (!dump_at) last_spike_ns = now_ns;
         trigger(frame, interval_ns, "spike");

@@ -33,6 +33,8 @@ void rt_register_host(uint64_t addr, GuestFn fn);
 // the lifted one, which fn may call itself). Only before rt_dispatch_init; addr must be a lifted function start.
 void rt_dispatch_replace(uint64_t addr, GuestFn fn);
 int rt_dispatch_replaced(uint64_t addr);   // 1 when a host function takes the place of the lifted one at addr
+// While the game runs: calls of the host functions at addrs go to fns themselves (hostfn.c hostfn_go_direct). Returns how many.
+int rt_dispatch_rebind(const uint64_t *addrs, const GuestFn *fns, int n);
 
 // Build the table from the modules (kept by pointer; they must outlive the process). Call it once, before any guest
 // thread starts: thread creation publishes the table to the threads. Fatal on a malformed table:

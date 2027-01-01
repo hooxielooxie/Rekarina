@@ -14,6 +14,7 @@
 // (https://github.com/Revivedx/SavageWindRecomp @ 575ad88e02f9a89a9a885d90039d48af33c982f4, MIT, Copyright (c) 2026
 // Revivedx and the Savage Wind Recomp contributors, Copyright (c) 2026 Peiikai); the pages are rows of option_rows.cpp.
 #include <atomic>
+#include <errno.h>
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
@@ -38,15 +39,18 @@ static int g_font_bad;
 #include "ui/menu_pictures.h"
 #include "ui/option_rows.h"
 #include "ui/prep_screen.h"
+#include "ui/achievements_page.h"
 
 extern "C" {
 #include "amiibo.h"
 #include "cheats.h"
 #include "cfg.h"
+#include "mic.h"
 #include "fs.h"
 #include "input.h"
 #include "input_map.h"
 #include "mods.h"
+#include "oot_tools.h"
 #include "perfmon.h"
 #include "report.h"
 #include "platform/platform.h"
@@ -59,20 +63,28 @@ extern "C" {
 void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void vk_queue_lock(void);
 void vk_queue_unlock(void);
+int vk_reflex_offered(void);    // vk_reflex.h: an NVIDIA card (VK_NV_low_latency2)
+int vk_antilag_offered(void);   // vk_reflex.h: an AMD card (VK_AMD_anti_lag)
 void res_sizes(unsigned out[2], unsigned scene[2]);
 double frame_step_limit_hz(void);
+int frame_step_realtime(void);   // host.h: the real-time step is on (fast forward scales it)
+const char *ov_language(void);   // ov.h: the game's language, a Switch language code
 extern const int rt_game_version;
 extern "C" const char *rt_game_version_text(void);
 extern const char rt_port_version[];
 void cheats_frame(uint64_t frame);   // cheats.c
 #ifdef GAME_OOT
 int oot_place_log_now(char *out, size_t n);   // oot_warp.c: the hero's latest place into the log
+int oot_place_name(const char *map, char *out, size_t n);   // oot_place_names.c: an area's name in the game's language
+int oot_map_loading(void);                    // oot_warp.c: 1 while the game loads a map
+int oot_bench_running(void);                  // oot_warp.c: 1 while a benchmark tour runs in this process
+void oot_bench_stop(void);                    // oot_warp.c: ends a running tour without results, back to play
 #endif
-bool tab_cheats(float scale);        // ui/cheats_tab.cpp; true: restart into the rebuild
+int tab_cheats(float scale);         // ui/cheats_tab.cpp; 1: restart into the rebuild, 2: close the menu
 const char *vk_dlssg_off_why(void);  // vk_dlssg.c: why DLSS Frame Generation asked at start is not running
 const char *vk_fg_off_why(void);     // vk_fg.cpp: the same for AMD FSR frame generation
 int vk_dlssg_offered(const char **why);   // vk_dlssg.c: DLSS Frame Generation can run here
-int vk_dlssg_active(void);                // vk_dlssg.c: it runs on the swapchain
+int vk_dlssg_running(void);               // vk_dlssg.c: it runs, through Streamline or NGX
 int vk_dlssg_mult_caps(void);             // vk_dlssg.c: the most frames shown per drawn one (0: not running)
 int vk_fg_offered(const char **why);      // vk_fg.cpp: AMD FSR frame generation can run here
 int vk_fg_instead(void);                  // vk_fg.cpp: AMD's runs in place of DLSS's
@@ -80,11 +92,20 @@ int vk_fg_active(void);
 int rt_patch_set(const char *name);       // host.h: index of a set of the generated patches.h, -1 if absent
 }
 
-// Roboto Medium (Apache-2.0, ui/fonts/LICENSE-Roboto.txt) with Latin and Cyrillic glyphs.
+// The launcher's faces (SIL Open Font License, ui/fonts/LICENSE-Alegreya.txt), Latin and Cyrillic: Alegreya Sans
+// Medium for the text, Alegreya SC ExtraBold for the tabs and the headings (menu_title_font). Their digits are the
+// lining figures (tools/font_lining_figures.py): the old-style ones they draw by default made a frame rate uneven.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wc23-extensions"   // #embed in C++
-static const unsigned char roboto_ttf[] = {
-#embed "fonts/Roboto-Medium.ttf"
+static const unsigned char text_ttf[] = {
+#embed "fonts/AlegreyaSans-Medium.ttf"
+};
+static const unsigned char title_ttf[] = {
+#embed "fonts/AlegreyaSC-ExtraBold.ttf"
+};
+// The frame rate's digits (menu_rate_text): Alegreya Sans Bold.
+static const unsigned char bold_ttf[] = {
+#embed "fonts/AlegreyaSans-Bold.ttf"
 };
 // The grain of the menu's surfaces: GRAIN x GRAIN bytes, tileable (tools/make_menu_textures.py). It rides in the font
 // atlas as the alpha of a white square (fonts_up) and is drawn in a dark tint over flat fills (opt_grain).
@@ -320,45 +341,47 @@ static float menu_scale(uint32_t h) {
     return ((float)h >= least ? (float)h : least) / 1080.0f;
 }
 
-// The game's menu colours for everything ImGui draws itself: confirmations, the performance panel, the Amiibo and
-// Cheats pages. Square corners, as every plate of the game's menus has.
+// The 2.0 look for everything ImGui draws itself (confirmations, the performance panel, the Amiibo and Cheats pages):
+// dark glass with rounded corners, cream text, amber for what is chosen; what the cursor is on is lit, not framed.
 static void style_init(ImGuiStyle &s) {
     ImGui::StyleColorsDark(&s);
-    s.WindowRounding = 0; s.FrameRounding = 0; s.GrabRounding = 0; s.TabRounding = 0; s.ChildRounding = 0; s.PopupRounding = 0;
+    s.WindowRounding = 14; s.FrameRounding = 8; s.GrabRounding = 6; s.TabRounding = 8; s.ChildRounding = 10; s.PopupRounding = 12;
     s.WindowPadding = ImVec2(28, 22); s.FramePadding = ImVec2(14, 8); s.ItemSpacing = ImVec2(14, 12);
     s.WindowBorderSize = 1; s.ScrollbarSize = 10; s.ScrollbarRounding = 5;
     ImVec4 *c = s.Colors;
-    const ImVec4 amber(0.85f, 0.58f, 0.12f, 1), khaki(0.435f, 0.353f, 0.208f, 1), khaki_hot(0.486f, 0.400f, 0.243f, 1);
-    c[ImGuiCol_WindowBg] = ImVec4(0.165f, 0.114f, 0.071f, 0.97f);
-    c[ImGuiCol_PopupBg] = ImVec4(0.165f, 0.114f, 0.071f, 0.98f);
+    const ImVec4 amber(0.933f, 0.643f, 0.227f, 1), amber_hot(0.965f, 0.710f, 0.325f, 1);
+    const ImVec4 row(0.094f, 0.129f, 0.102f, 1), row_hot(0.133f, 0.188f, 0.141f, 1), edge(0.212f, 0.275f, 0.227f, 1);
+    c[ImGuiCol_WindowBg] = ImVec4(0.055f, 0.078f, 0.059f, 0.97f);
+    c[ImGuiCol_PopupBg] = ImVec4(0.055f, 0.078f, 0.059f, 0.98f);
     c[ImGuiCol_ChildBg] = ImVec4(0, 0, 0, 0);
-    c[ImGuiCol_Border] = ImVec4(0.549f, 0.463f, 0.282f, 1);
-    c[ImGuiCol_Text] = ImVec4(0.965f, 0.937f, 0.839f, 1);
-    c[ImGuiCol_TextDisabled] = ImVec4(0.74f, 0.70f, 0.58f, 1);
-    c[ImGuiCol_Button] = khaki;
-    c[ImGuiCol_ButtonHovered] = khaki_hot;
+    c[ImGuiCol_Border] = edge;
+    c[ImGuiCol_Text] = ImVec4(0.910f, 0.859f, 0.741f, 1);
+    c[ImGuiCol_TextDisabled] = ImVec4(0.616f, 0.604f, 0.518f, 1);
+    c[ImGuiCol_Button] = row;
+    c[ImGuiCol_ButtonHovered] = row_hot;
     c[ImGuiCol_ButtonActive] = amber;
-    c[ImGuiCol_FrameBg] = ImVec4(0.118f, 0.102f, 0.071f, 1);
-    c[ImGuiCol_FrameBgHovered] = ImVec4(0.18f, 0.15f, 0.10f, 1);
-    c[ImGuiCol_FrameBgActive] = ImVec4(0.22f, 0.18f, 0.11f, 1);
-    c[ImGuiCol_Header] = ImVec4(0.435f, 0.353f, 0.208f, 0.7f);
-    c[ImGuiCol_HeaderHovered] = khaki_hot;
+    c[ImGuiCol_FrameBg] = ImVec4(0.031f, 0.043f, 0.035f, 1);
+    c[ImGuiCol_FrameBgHovered] = ImVec4(0.075f, 0.102f, 0.082f, 1);
+    c[ImGuiCol_FrameBgActive] = ImVec4(0.110f, 0.150f, 0.120f, 1);
+    c[ImGuiCol_Header] = ImVec4(0.094f, 0.129f, 0.102f, 0.8f);
+    c[ImGuiCol_HeaderHovered] = row_hot;
     c[ImGuiCol_HeaderActive] = amber;
     c[ImGuiCol_CheckMark] = amber;
     c[ImGuiCol_SliderGrab] = amber;
-    c[ImGuiCol_SliderGrabActive] = amber;
+    c[ImGuiCol_SliderGrabActive] = amber_hot;
     c[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0.25f);
-    c[ImGuiCol_ScrollbarGrab] = ImVec4(0.48f, 0.35f, 0.13f, 1);
-    c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.60f, 0.44f, 0.16f, 1);
+    c[ImGuiCol_ScrollbarGrab] = ImVec4(0.30f, 0.33f, 0.28f, 1);
+    c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.40f, 0.43f, 0.36f, 1);
     c[ImGuiCol_ScrollbarGrabActive] = amber;
-    c[ImGuiCol_Tab] = khaki;
-    c[ImGuiCol_TabHovered] = khaki_hot;
-    c[ImGuiCol_TabSelected] = ImVec4(0.54f, 0.43f, 0.24f, 1);
+    c[ImGuiCol_Tab] = row;
+    c[ImGuiCol_TabHovered] = row_hot;
+    c[ImGuiCol_TabSelected] = ImVec4(0.170f, 0.230f, 0.180f, 1);
     c[ImGuiCol_TabSelectedOverline] = amber;
-    c[ImGuiCol_NavCursor] = ImVec4(1, 1, 1, 1);
-    c[ImGuiCol_Separator] = ImVec4(0.36f, 0.29f, 0.18f, 1);
-    c[ImGuiCol_PlotLines] = ImVec4(0.965f, 0.937f, 0.839f, 1);
-    c[ImGuiCol_ModalWindowDimBg] = ImVec4(0.02f, 0.01f, 0.0f, 0.6f);
+    // no frame round what the keys or the pad are on: ImGui draws such an item as hovered, which lights it
+    c[ImGuiCol_NavCursor] = ImVec4(0, 0, 0, 0);
+    c[ImGuiCol_Separator] = edge;
+    c[ImGuiCol_PlotLines] = ImVec4(0.910f, 0.859f, 0.741f, 1);
+    c[ImGuiCol_ModalWindowDimBg] = ImVec4(0.02f, 0.03f, 0.02f, 0.6f);
 }
 
 static void make_context(void) {
@@ -380,11 +403,13 @@ static void vk_down(void) {
     g_font_scale = 0;
 }
 
+static VkDevice g_device;
 static int vk_up(const MenuTarget *t) {
+    g_device = t->device;
     if (g_vk_ok && g_vk_fmt == t->format) return 1;
     if (g_vk_ok) {   // the swapchain changed format: pipelines for the new one
         vk_queue_lock();
-        vkQueueWaitIdle(t->queue);
+        vkDeviceWaitIdle(t->device);   // the window's copy may be on another queue (vk_sync.c vk_sync_present_sems)
         vk_queue_unlock();
         vk_down();
     }
@@ -395,7 +420,7 @@ static int vk_up(const MenuTarget *t) {
     ii.Device = t->device;
     ii.QueueFamily = t->queue_family;
     ii.Queue = t->queue;
-    ii.DescriptorPoolSize = 16;
+    ii.DescriptorPoolSize = 64;   // the font atlas and the achievements' textures (ui/achievements_page.cpp)
     ii.MinImageCount = 2;
     ii.ImageCount = 4;   // vertex buffers rotate per recorded frame: more than gfx_present.c's 2 frames in flight
     ii.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
@@ -409,12 +434,13 @@ static int vk_up(const MenuTarget *t) {
     return 1;
 }
 
-// Roboto Medium (Latin, Cyrillic, dashes and quotes) at 26 px per 1080 lines, with the glyphs of the Japanese, Korean
-// and Chinese language names merged in from a system font when there is one (each language is named in its own script).
+// Alegreya Sans Medium (Latin, Cyrillic, dashes and quotes) at kTextPx per 1080 lines, with the glyphs of the Japanese,
+// Korean and Chinese language names merged in from a system font when there is one (each language is named in its own
+// script).
 // The menu language's own font goes in first with every string of its catalog row: a merge keeps the glyphs the atlas
 // already has, and the four scripts share Han characters, so a Chinese menu behind the Japanese font would show a third
 // of its characters in the Japanese forms. The other three give only their names. Made again when the window height or
-// the menu language changes; the old texture goes after the queue is idle (CreateFontsTexture).
+// the menu language changes; the old texture goes once nothing on the GPU draws with it (fonts_up).
 static const ImWchar kRanges[] = {0x0020, 0x00FF, 0x0152, 0x0153, 0x0400, 0x052F, 0x2010, 0x2027, 0};
 static const struct { const char *lang; UiTextId name; } kCjk[] = {
     {"ja", UI_MENU_LANGNAME_JA}, {"ko", UI_MENU_LANGNAME_KO}, {"zh-Hans", UI_MENU_LANGNAME_ZH_HANS},
@@ -443,15 +469,15 @@ static int font_usable(const uint8_t *d, uint64_t n) {
 }
 
 extern "C" int menu_font_check(void) {
-    uint64_t n = sizeof roboto_ttf;
+    uint64_t n = sizeof text_ttf;
     uint8_t *bad = (uint8_t *)malloc(n);
     if (!bad) return 0;
-    memcpy(bad, roboto_ttf, n);
+    memcpy(bad, text_ttf, n);
     uint32_t tables = (uint32_t)bad[4] << 8 | bad[5];
     for (uint32_t i = 0; i < tables; i++)
         if (!memcmp(bad + 12 + 16 * i, "cmap", 4)) memset(bad + 12 + 16 * i, 0, 4);   // no character map
-    int ok = font_usable(roboto_ttf, n) && !font_usable(roboto_ttf, 4096) && !font_usable(roboto_ttf, 100) &&
-             !font_usable(bad, n);
+    int ok = font_usable(text_ttf, n) && !font_usable(text_ttf, 4096) && !font_usable(text_ttf, 100) &&
+             !font_usable(bad, n) && font_usable(title_ttf, sizeof title_ttf);
     memset(bad, 0, 4);             // an unknown font tag
     ok = ok && !font_usable(bad, n);
     free(bad);
@@ -489,7 +515,88 @@ void opt_grain(ImDrawList *dl, ImVec2 a, ImVec2 b, int alpha) {
 }
 
 static char g_font_lang[16];   // the menu language the uploaded atlas was made for
-static ImFont *g_font_big;     // the overlay's large frame rate: digits at their own size; NULL before the atlas is made
+static ImFont *g_font_big;     // the overlay's large frame rate: bold digits at their own size; NULL before the atlas is made
+static ImFont *g_font_num;     // the other frame rates' bold digits (the counter, the performance picture); NULL before
+static ImFont *g_font_title;   // Alegreya SC for the tabs and headings; NULL before the atlas is made
+// The text's size at 1080 lines: Alegreya draws smaller than Roboto did at the same size, so a little more.
+static const float kTextPx = 28.0f;
+
+// Text whose digits stand in cells of one width, the widest digit's: a number that changes from frame to frame keeps
+// its place and its length (the overlay's values jumped sideways with every change of digits, the owner's video, 2.0).
+// Other characters keep their own advance; Dear ImGui 1.91 has no kerning, so the sum is the text's width.
+static float digit_cell(ImFont *f, float size) {
+    float w = 0;
+    for (ImWchar c = '0'; c <= '9'; c++)
+        if (const ImFontGlyph *g = f->FindGlyph(c)) w = fmaxf(w, g->AdvanceX);
+    return w * size / f->FontSize;
+}
+
+static float tab_width(ImFont *f, float size, const char *s, const char *end = NULL) {
+    const float cell = digit_cell(f, size);
+    float w = 0;
+    for (const char *p = s; end ? p < end : *p != 0;) {
+        unsigned int c = 0;
+        int n = ImTextCharFromUtf8(&c, p, end);
+        if (n <= 0) break;
+        w += c >= '0' && c <= '9' ? cell : f->CalcTextSizeA(size, FLT_MAX, 0, p, p + n).x;
+        p += n;
+    }
+    return w;
+}
+
+static void tab_text(ImDrawList *dl, ImFont *f, float size, ImVec2 pos, ImU32 col, const char *s,
+                     const char *end = NULL) {
+    const float cell = digit_cell(f, size);
+    float x = pos.x;
+    for (const char *p = s; end ? p < end : *p != 0;) {
+        unsigned int c = 0;
+        int n = ImTextCharFromUtf8(&c, p, end);
+        if (n <= 0) break;
+        float adv = f->CalcTextSizeA(size, FLT_MAX, 0, p, p + n).x;
+        if (c >= '0' && c <= '9') {   // the digit in the middle of its cell
+            dl->AddText(f, size, ImVec2(floorf(x + (cell - adv) * 0.5f), pos.y), col, p, p + n);
+            x += cell;
+        } else {
+            dl->AddText(f, size, ImVec2(floorf(x), pos.y), col, p, p + n);
+            x += adv;
+        }
+        p += n;
+    }
+}
+
+float menu_rate_text(ImDrawList *dl, float x, float base, float num_px, ImU32 num_col, float txt_px, ImU32 txt_col,
+                     const char *s, float edge_px) {
+    ImFont *text = ImGui::GetFont();
+    // the bold face nearest above the size (a glyph drawn smaller stays sharp, one drawn larger shows its pixels)
+    ImFont *num = g_font_num && num_px <= g_font_num->FontSize * 1.05f ? g_font_num : g_font_big ? g_font_big : text;
+    const char *n_end = s;
+    while (*n_end == '-' || *n_end == '.' || (*n_end >= '0' && *n_end <= '9')) n_end++;
+    if (n_end == s) num = text, num_px = txt_px;   // no leading number: all of it as text
+    float nw = tab_width(num, num_px, s, n_end), gap = n_end > s && *n_end == ' ' ? floorf(txt_px * 0.3f) : 0;
+    const char *rest = n_end;
+    while (*rest == ' ') rest++;
+    float rw = *rest ? text->CalcTextSizeA(txt_px, FLT_MAX, 0, rest).x : 0;
+    if (dl) {
+        float ny = floorf(base - num->Ascent * num_px / num->FontSize), ty = floorf(base - text->Ascent * txt_px / text->FontSize);
+        float rx = floorf(x + nw + gap);
+        for (int pass = edge_px > 0 ? 0 : 1; pass < 2; pass++)
+            for (int dy = -1; dy <= 1; dy++)
+                for (int dx = -1; dx <= 1; dx++) {
+                    if (pass == 1 ? dx || dy : !(dx || dy)) continue;
+                    float ox = dx * edge_px, oy = dy * edge_px;
+                    ImU32 nc = pass ? num_col : IM_COL32(8, 11, 9, 160), tc = pass ? txt_col : IM_COL32(8, 11, 9, 160);
+                    if (n_end > s) tab_text(dl, num, num_px, ImVec2(floorf(x) + ox, ny + oy), nc, s, n_end);
+                    if (*rest) dl->AddText(text, txt_px, ImVec2(rx + ox, ty + oy), tc, rest);
+                }
+    }
+    return nw + gap + rw;
+}
+
+ImFont *menu_title_font(void) {
+    const char *l = menu_text_lang();
+    bool cjk = !strcmp(l, "ja") || !strcmp(l, "ko") || !strncmp(l, "zh", 2);   // no such letters in Alegreya SC
+    return g_font_title && !cjk ? g_font_title : ImGui::GetFont();
+}
 
 // The pictures of the prompt sets (romfs_prompt_previews): each button's mask is a square of the atlas, white with
 // the mask as its alpha, like the grain. g_pv_uv: a button's corners in the atlas; g_pv_sets 0 when the game folder
@@ -514,7 +621,7 @@ static float prompts_preview(ImDrawList *dl, float x, float y, float width, floa
         float bx = x + k * (size + gap);
         int key = romfs_prompt_preview_key(set, k);   // the keyboard set: the key bound to this button now
         const ImVec2 *uv = key >= 0 && key < g_pk_count ? g_pk_uv[key] : g_pv_uv[set][k];
-        dl->AddImage(tex, ImVec2(bx, y), ImVec2(bx + size, y + size), uv[0], uv[1], IM_COL32(246, 239, 214, 255));
+        dl->AddImage(tex, ImVec2(bx, y), ImVec2(bx + size, y + size), uv[0], uv[1], IM_COL32(232, 219, 189, 255));   // the cream of the 2.0 look (kMenuCream)
     }
     return size;
 }
@@ -532,10 +639,13 @@ static int fonts_up(float scale) {
     fa->Clear();
     ImFontConfig fc;
     fc.FontDataOwnedByAtlas = false;
-    fa->AddFontFromMemoryTTF((void *)roboto_ttf, (int)sizeof roboto_ttf, 26.0f * scale, &fc, kRanges);
+    fa->AddFontFromMemoryTTF((void *)text_ttf, (int)sizeof text_ttf, kTextPx * scale, &fc, kRanges);
     uint8_t *data[N] = {};
     ImVector<ImWchar> ranges[N];
     int merged = 0;
+    // the foes' names and captions in the game's language (Japanese, Korean, Chinese): its system font gets their glyphs,
+    // whatever the menu's language (the achievements' toast and page draw them)
+    const char *foe_words = ach_page_foe_words(), *game_lang = ov_language();
     for (int o = 0; o < N; o++) {
         int i = order[o];
         char path[512];
@@ -552,6 +662,7 @@ static int fonts_up(float scale) {
         ImFontGlyphRangesBuilder b;
         b.AddText(ui_text_in("en", kCjk[i].name));
         if (i == first) ui_text_visit(kCjk[i].lang, add_row_glyphs, &b);
+        if (foe_words && game_lang && !strcmp(kCjk[i].lang, game_lang)) b.AddText(foe_words);
         // Text the menu shows that no catalog row holds: a mod's cheat names and its folder name,
         // both read from disk at runtime. Their glyphs would otherwise fall back to the missing-glyph box.
         for (int k = 0; k < cheats_count(); k++)
@@ -562,14 +673,22 @@ static int fonts_up(float scale) {
         ImFontConfig mc;
         mc.MergeMode = true;
         mc.FontDataOwnedByAtlas = false;
-        fa->AddFontFromMemoryTTF(data[i], (int)size, 26.0f * scale, &mc, ranges[i].Data);
+        fa->AddFontFromMemoryTTF(data[i], (int)size, kTextPx * scale, &mc, ranges[i].Data);
     }
-    {   // The overlay's large frame rate (perf_full_draw): the digits at the size they are drawn. Enlarged from the
-        // text font's glyphs they showed their pixels.
+    ach_page_fonts(fa, scale, menu_lang);   // the game's own faces for the Achievements screen and toast
+    {   // the headings' face, a font of its own (added after the merged ones, which go into the text font)
+        ImFontConfig tc;
+        tc.FontDataOwnedByAtlas = false;
+        g_font_title = fa->AddFontFromMemoryTTF((void *)title_ttf, (int)sizeof title_ttf, kTextPx * scale, &tc, kRanges);
+    }
+    {   // The frame rates' bold digits at the sizes they are drawn (enlarged from smaller glyphs they showed their
+        // pixels): the full overlay's large number (perf_full_draw), and the counter's and the performance picture's
+        // (menu_rate_text). "-" to "9": the minus, the point and the digits.
         static const ImWchar digits[] = {0x002D, 0x0039, 0};
         ImFontConfig bc;
         bc.FontDataOwnedByAtlas = false;
-        g_font_big = fa->AddFontFromMemoryTTF((void *)roboto_ttf, (int)sizeof roboto_ttf, floorf(26.0f * scale * 1.75f), &bc, digits);
+        g_font_big = fa->AddFontFromMemoryTTF((void *)bold_ttf, (int)sizeof bold_ttf, floorf(kTextPx * scale * 1.75f), &bc, digits);
+        g_font_num = fa->AddFontFromMemoryTTF((void *)bold_ttf, (int)sizeof bold_ttf, floorf(kTextPx * scale * 1.3f), &bc, digits);
     }
     {   // the grain: a square of the atlas, white with the grain as its alpha
         g_grain_ok = false;
@@ -590,6 +709,19 @@ static int fonts_up(float scale) {
         unsigned char *px = nullptr;
         int tw = 0, th = 0;
         fa->GetTexDataAsRGBA32(&px, &tw, &th);   // builds the atlas; the upload below takes these pixels
+        if (foe_words && px && !fa->Fonts.empty()) {   // the foes' letters the atlas still lacks (0 when it took them all)
+            int letters = 0, missing = 0;
+            for (const char *p = foe_words; *p;) {
+                unsigned c = 0;
+                int n = ImTextCharFromUtf8(&c, p, nullptr);
+                if (n <= 0) break;
+                p += n;
+                if (c < 0x80) continue;
+                letters++;
+                missing += !fa->Fonts[0]->FindGlyphNoFallback((ImWchar)c);
+            }
+            rt_log("menu: the foes' words in %s: %d letters, %d without a glyph in the atlas", game_lang, letters, missing);
+        }
         g_logo_ok = false;
         if (const ImFontAtlasCustomRect *lr = logo_rect >= 0 ? fa->GetCustomRectByIndex(logo_rect) : nullptr;
             px && lr && lr->IsPacked()) {
@@ -649,12 +781,13 @@ static int fonts_up(float scale) {
         }
     }
     vk_queue_lock();   // the upload submits on the queue and waits for it
+    vkDeviceWaitIdle(g_device);   // a frame shown from another queue may still draw with the old texture (vk_up)
     int ok = ImGui_ImplVulkan_CreateFontsTexture();
     vk_queue_unlock();
     fa->ClearInputData();   // the glyphs are in the texture: the font files and the pixels are not needed again
     fa->ClearTexData();
     for (uint8_t *d : data) free(d);
-    rt_log("menu: font atlas at %.1f px for %s, language names from %d of %d system fonts", 26.0f * scale, menu_lang,
+    rt_log("menu: font atlas at %.1f px for %s, language names from %d of %d system fonts", kTextPx * scale, menu_lang,
            merged, (int)N);
     g_font_scale = ok ? scale : 0;
     snprintf(g_font_lang, sizeof g_font_lang, "%s", menu_lang);
@@ -662,6 +795,7 @@ static int fonts_up(float scale) {
 }
 
 extern "C" void menu_vk_release(void) {
+    ach_page_vk_release();
     if (g_ctx_ok) vk_down();
 }
 
@@ -673,13 +807,24 @@ extern "C" void menu_vk_release(void) {
 // optional) at that presented frame; changes live settings with no input, menu open or not. rekarina.ini is written only by
 // the pseudo-key SAVE=1 (cfg_save, as a row change does; a failed write shows the menu's save note). The pseudo-key
 // FOCUS=<setting> puts the cursor on that setting's row of the open tab (opt_focus_key), for a shot of its description.
-enum { TAB_SCREEN, TAB_GAME, TAB_SOUND, TAB_CONTROLS, TAB_AMIIBO, TAB_MENU, TAB_ADVANCED, TAB_MODS, TAB_CHEATS, TAB_COUNT };
-// The tabs this game's menu shows, in the band's order. OoT: the game has its own amiibo settings and the
-// cheat files are TotK's, so those two pages stay out.
+enum { TAB_SCREEN, TAB_GAME, TAB_SOUND, TAB_CONTROLS, TAB_AMIIBO, TAB_MENU, TAB_ADVANCED, TAB_MODS, TAB_CHEATS,
+       TAB_ACHIEVEMENTS, TAB_COUNT };
+// The tabs this game's menu shows, in the band's order. OoT shows the Amiibo page (the game asks for an amiibo through
+// nfp:user like any other, nfp.c; the amiibo key taps the dump the page tapped last) and the Cheats page (players put
+// cheat files for OoT in their mods: the Mods page counts them and sends them there; the cheat engine is the game's
+// memory, not TotK's). Both were left out while OoT had no cheat files and no amiibo key.
+// Both games in the order a player looks for things (2.0): the picture, the game, its controls and its sound; then
+// what is added to it (mods, cheats, amiibo); the menu itself and the advanced keys last.
+// OoT's Achievements tab after all of them, behind a line, marked with the medal diamond and the count (the owner's
+// choice, 2026-12-01): a screen in the game's own look (ui/achievements_page.cpp), not a page of settings.
+static const int kTabs[] = {TAB_SCREEN, TAB_GAME, TAB_CONTROLS, TAB_SOUND, TAB_MODS, TAB_CHEATS, TAB_AMIIBO, TAB_MENU,
+                            TAB_ADVANCED,
 #ifdef GAME_OOT
-static const int kTabs[] = {TAB_SCREEN, TAB_GAME, TAB_SOUND, TAB_CONTROLS, TAB_MENU, TAB_MODS, TAB_ADVANCED};
-#else
-static const int kTabs[] = {TAB_SCREEN, TAB_GAME, TAB_SOUND, TAB_CONTROLS, TAB_AMIIBO, TAB_MENU, TAB_ADVANCED, TAB_MODS, TAB_CHEATS};
+                            TAB_ACHIEVEMENTS,
+#endif
+};
+#ifdef GAME_OOT
+extern "C" void ach_totals(int *got, int *total);   // oot_achievements.c: the tab's count
 #endif
 enum { TABS = sizeof kTabs / sizeof *kTabs };
 enum { TEST_PAGE_FRAMES = 30, TEST_SETS = 16 };
@@ -829,6 +974,7 @@ static void script_frame(uint64_t frame, const MenuTarget *t, const char **shot)
             if (eq) {
                 char key[80];
                 snprintf(key, sizeof key, "%s%.*s", strncmp(s.arg, "REKARINA_", 9) ? "REKARINA_" : "", (int)(eq - s.arg), s.arg);
+                opt_restart_track(key);   // as a row's change: a setting read at start shows "Restart now"
                 cfg_set(key, eq + 1);
             }
         } else if (!strcmp(s.op, "shot")) {
@@ -941,7 +1087,14 @@ static void test_apply_sets(uint64_t frame) {
         rt_log("menu: test hook: frame %llu: %s=%s", (unsigned long long)frame, t.key, t.value);
         if (!strcmp(t.key, "REKARINA_SAVE")) rt_log("menu: test hook: cfg_save %s", cfg_save() ? "wrote" : "failed");
         else if (!strcmp(t.key, "REKARINA_FOCUS")) opt_focus_key(t.value);
-        else cfg_set(t.key, t.value);
+        else {   // the environment's value would hold over the setting's (cfg_get): a test run sets its start values there
+#ifdef _WIN32
+            _putenv_s(t.key, "");
+#else
+            unsetenv(t.key);
+#endif
+            cfg_set(t.key, t.value);
+        }
     }
 }
 
@@ -1043,6 +1196,20 @@ static void row_render_scale(void) {
     }
     opt_choice_list("REKARINA_RENDER_SCALE", UI_MENU_RENDER_SCALE, vals, names, N, UI_MENU_RENDER_SCALE_DESC);
 }
+
+#ifdef GAME_OOT   // the scene's size follows the card's time, down to this share (frame_rate.c dyn_present)
+static void row_dynamic_scale(void) {
+    static const char *const vals[] = {"off", "90", "80", "70", "60", "50"};
+    enum { N = sizeof vals / sizeof *vals };
+    char shown[N][64];
+    const char *names[N] = {menu_text(UI_MENU_OFF)};
+    for (int i = 1; i < N; i++) {
+        snprintf(shown[i], sizeof shown[i], menu_text(UI_MENU_DYNAMIC_SCALE_DOWN), vals[i]);
+        names[i] = shown[i];
+    }
+    opt_choice_list("REKARINA_DYNAMIC_SCALE", UI_MENU_DYNAMIC_SCALE, vals, names, N, UI_MENU_DYNAMIC_SCALE_DESC);
+}
+#endif
 
 [[maybe_unused]] static void row_shadow_res(void) {
     static const char *const vals[] = {"game", "256", "512", "768", "1024", "1536", "2048"};
@@ -1151,18 +1318,25 @@ static void row_game_lang(void) {
 // The frame limit (frame_rate.c): unset, the older fps60 = 0 still means 30. The monitor choice shows the rate it gives.
 static void row_fps_limit() {
     // 40 and 45: the Steam Deck's screen runs at 40 to 60 Hz (the OLED to 90); 40 divides 40 and 120 Hz evenly
-    // 240: the most the game's physics takes (frame_rate.c LIMIT_MAX_HZ), "no limit" for every monitor up to 240 Hz
-    static const char *const vals[] = {"30", "40", "45", "60", "90", "120", "144", "240", "display"};
-    static const UiTextId ids[] = {UI_MENU_FPS_30,  UI_MENU_FPS_40,  UI_MENU_FPS_45,       UI_MENU_FPS_60,     UI_MENU_FPS_90,
-                                   UI_MENU_FPS_120, UI_MENU_FPS_144, UI_MENU_FPS_UNLIMITED, UI_MENU_FPS_DISPLAY};
+    // none: no limit (frame_rate.c LIMIT_MAX_HZ)
+    // half: the monitor's rate halved, two refreshes a frame with V-Sync (frame_rate.c limit_div)
+    // 35 and 50: what a handheld holds in a town or the open (a Deck player's wish, 2026-12-23). Any other whole number
+    // from 30 up can be written into rekarina.ini; the row shows it and steps on from it.
+    static const char *const vals[] = {"30", "35", "40", "45", "50", "60", "75", "90", "120", "144", "165", "240", "none", "half", "display"};
     enum { N = sizeof vals / sizeof *vals };
     const char *names[N];
-    for (int i = 0; i < N; i++) names[i] = menu_text(ids[i]);
-    static char display[64];
+    static char rate[N][16];
+    for (int i = 0; i < N - 3; i++) snprintf(rate[i], sizeof rate[i], "%s FPS", vals[i]), names[i] = rate[i];   // as every language writes it
+    names[N - 3] = menu_text(UI_MENU_FPS_UNLIMITED);
+    names[N - 2] = menu_text(UI_MENU_FPS_HALF);
+    names[N - 1] = menu_text(UI_MENU_FPS_DISPLAY);
+    static char display[64], half[96];
     double hz = gfx_window_refresh_hz();
     if (hz > 0) {
         snprintf(display, sizeof display, menu_text(UI_MENU_FPS_DISPLAY_HZ), hz);
         names[N - 1] = display;
+        snprintf(half, sizeof half, menu_text(UI_MENU_FPS_HALF_HZ), hz / 2 < 30 ? 30.0 : hz / 2);
+        names[N - 2] = half;
     }
     const char *set = cfg_get("REKARINA_FPS_LIMIT"), *old = cfg_get("REKARINA_FPS60");
     int cur = (!set || !*set) && old && !strcmp(old, "0") ? 0 : -1;
@@ -1204,7 +1378,7 @@ static void rows_color(void) {
             if (!strcmp(p, e.name)) {
                 cfg_set("REKARINA_COLOR_BRIGHTNESS", e.b), cfg_set("REKARINA_COLOR_CONTRAST", e.c);
                 cfg_set("REKARINA_COLOR_SATURATION", e.s), cfg_set("REKARINA_COLOR_GAMMA", e.g);
-                cfg_save();
+                cfg_save_soon();
             }
     }
     bool moved = opt_slider("REKARINA_COLOR_BRIGHTNESS", UI_MENU_COLOR_BRIGHTNESS, -30, 30, UI_MENU_COLOR_BRIGHTNESS_DESC, 1,
@@ -1215,24 +1389,57 @@ static void rows_color(void) {
     moved |= opt_slider("REKARINA_COLOR_GAMMA", UI_MENU_COLOR_GAMMA, 0.8f, 1.2f, UI_MENU_COLOR_GAMMA_DESC, 0.02f, "%.2f");
     if (moved && strcmp(cfg_value("REKARINA_COLOR_PRESET"), "custom")) {
         cfg_set("REKARINA_COLOR_PRESET", "custom");
-        cfg_save();
+        cfg_save_soon();
     }
+    // the colour vision correction (vk_color.c vision_matrix): apart from the profile, which leaves it as it is
+    static const UiTextId kinds[] = {UI_MENU_OFF, UI_MENU_COLOR_VISION_PROTAN, UI_MENU_COLOR_VISION_DEUTAN,
+                                     UI_MENU_COLOR_VISION_TRITAN};
+    opt_choice("REKARINA_COLOR_VISION", UI_MENU_COLOR_VISION, kinds, 4, UI_MENU_COLOR_VISION_DESC);
+    if (strcmp(cfg_value("REKARINA_COLOR_VISION"), "off"))
+        opt_slider("REKARINA_COLOR_VISION_STRENGTH", UI_MENU_COLOR_VISION_STRENGTH, 0, 100,
+                   UI_MENU_COLOR_VISION_STRENGTH_DESC, 5, "%.0f %%");
 }
 
 extern "C" int wide_available(void);
 extern "C" const char *vk_ffx_versions(void);   // vk_ffx.cpp: "" until AMD's library is loaded
 extern "C" const char *vk_ffx_running(void);    // vk_ffx.cpp: the version of the newest FSR context, "" before one
 extern "C" int vk_ffx_fsr4_offered(int *why);   // vk_ffx.cpp: FSR 4.1 can run here; *why 1 card or driver, 2 old library
+extern "C" int vk_ffx_fsr4_lite(void);          // vk_ffx.cpp: FSR 4.1 runs on AMD's Lite model (another maker's card)
 extern "C" int vk_dlaa_dlss_offered(void);      // vk_dlaa.c: NVIDIA DLSS can run on this device
+extern "C" int pad_speaker_playing(void);       // pad_speaker.c: the cabled DualSense plays its sounds
+extern "C" int vk_dlss5_offered(void);          // vk_dlss5.inc: DLSS 5 can run (its file, NGX, DLSS)
+extern "C" const char *vk_dlss5_note(void);     // ... why not, or what it does; NULL for none
+extern "C" int vk_dlss5_missing(void);          // ... an RTX 40 or 50 card without NVIDIA's file
 
 // The upscaler REKARINA_TAA gives on this device at the next start (vk_dlaa.c fsr3, fsr1, vk_dlaa_init): "dlss",
 // "fsr3" or "fsr1". dlss, unset (the device's own) and a value the runtime does not know take DLSS where it runs and AMD
 // FSR in its place elsewhere; fsr1 with frame generation asked takes FSR 3.1, whose motion vectors the generation needs.
+// On Linux AMD ships no FSR 3 (vk_ffx.cpp vk_ffx_load): a Linux build of FSR 4 beside the game (or named by fsr_lib)
+// that this card runs is the temporal choice and the device's own; else FSR 3.1 runs as the runtime's own passes
+// (vk_fsr3own.c) when chosen (and for frame generation), and the device's own stays FSR 1, the cheaper one, as before
+// those passes existed (vk_dlaa.c vk_dlaa_init).
+extern "C" int vk_ffx_sdk2(void);   // vk_ffx.cpp: AMD's library (or the Linux FSR 4 one) is loaded and usable
+extern "C" int vk_fsr3own_ready(void);   // vk_fsr3own.c: AMD FSR 3.1 as the runtime's own passes can run here
+static bool fsr3_here_now(void) {
+#ifdef _WIN32
+    return true;
+#else
+    return vk_ffx_sdk2() != 0 || vk_fsr3own_ready() != 0;
+#endif
+}
+static bool fsr3_is_default(void) {   // the temporal FSR is the device's own where DLSS does not run
+#ifdef _WIN32
+    return true;
+#else
+    return vk_ffx_sdk2() != 0;
+#endif
+}
 static const char *taa_in_effect(bool dlss_here, bool fg) {
     const char *v = cfg_value("REKARINA_TAA");
-    if (!strcmp(v, "fsr1")) return fg ? "fsr3" : "fsr1";
-    if (!strcmp(v, "fsr3")) return "fsr3";
-    return dlss_here ? "dlss" : "fsr3";
+    const char *fsr = fsr3_here_now() ? "fsr3" : "fsr1";
+    if (!strcmp(v, "fsr1")) return fg ? fsr : "fsr1";
+    if (!strcmp(v, "fsr3")) return fsr;
+    return dlss_here ? "dlss" : fg || fsr3_is_default() ? fsr : "fsr1";
 }
 
 // The upscaling group. The rows offer what runs on this device and show the setting as what it runs here; a row that
@@ -1240,6 +1447,7 @@ static const char *taa_in_effect(bool dlss_here, bool fg) {
 // Where DLSS cannot run (an AMD or Intel card, a GeForce GTX, no DLSS model beside the game: vk_dlaa_dlss_offered) the
 // switch, the mode row and their texts carry AMD's names, Native AA being AMD's for its upscaler at the scene's own
 // size; an RTX card keeps NVIDIA's. Nothing here writes rekarina.ini but a step of a row.
+
 static void rows_upscale(void) {
     const bool dlss_here = vk_dlaa_dlss_offered() != 0;
     const char *fg_now = cfg_value("REKARINA_FRAMEGEN");
@@ -1254,15 +1462,22 @@ static void rows_upscale(void) {
         const char *values[3], *names[3];
         int n = 0, cur = -1;
         if (dlss_here) values[n] = "dlss", names[n++] = "NVIDIA DLSS";
-        values[n] = "fsr3", names[n++] = "AMD FSR";
-        if (!fg) values[n] = "fsr1", names[n++] = "AMD FSR 1";
+        if (fsr3_here_now()) values[n] = "fsr3", names[n++] = "AMD FSR";
+        if (!fg || !fsr3_here_now()) values[n] = "fsr1", names[n++] = "AMD FSR 1";
         for (int i = 0; i < n; i++)
             if (!strcmp(values[i], taa)) cur = i;
         const char *note = fg && !strcmp(cfg_value("REKARINA_TAA"), "fsr1") ? menu_text(UI_MENU_TAA_FSR_FOR_FG) : nullptr;
         if (!on) opt_disable_next(needs_on);
-        opt_default_next(dlss_here ? "dlss" : "fsr3");   // the device's own (cfg.c: taa has no fixed default)
+        opt_default_next(dlss_here ? "dlss" : fsr3_is_default() ? "fsr3" : "fsr1");   // the device's own (cfg.c: taa has no fixed default)
         opt_choice_list("REKARINA_TAA", UI_MENU_TAA, values, names, n, dlss_here ? UI_MENU_TAA_DESC : UI_MENU_TAA_DESC_FSR,
                         cur, note);
+    }
+    {   // Edge smoothing without an upscaler (vk_dlaa.c plain_dispatch, vk_fsr.c vk_fsr_fxaa and vk_fsr_smaa): FXAA or
+        // SMAA over the game's own anti-aliased picture before its scaler. DLSS, DLAA and FSR replace that scaler, so
+        // there it does nothing.
+        static const UiTextId edge[] = {UI_MENU_DLSS_CHARS_OFF, UI_MENU_EDGE_AA_FXAA, UI_MENU_EDGE_AA_SMAA};
+        if (on) opt_disable_next(UI_MENU_EDGE_AA_BASE_ONLY);
+        opt_choice("REKARINA_EDGE_AA", UI_MENU_EDGE_AA, edge, 3, UI_MENU_EDGE_AA_DESC);
     }
     // Frame generation: Off, NVIDIA DLSS (an RTX 40 or 50 card with its libraries, vk_dlssg_offered) and AMD FSR 3.1
     // (any card with AMD's libraries, vk_fg_offered); the row lists only what can run here and says why a kind is
@@ -1294,15 +1509,13 @@ static void rows_upscale(void) {
         }
     }
     {   // The multiplier (vk_dlssg.c REKARINA_FRAMEGEN_MULT, live): frames shown for each the game draws while DLSS
-        // generates. 3x and 4x only where the card runs them (RTX 50); AMD's generation shows two, and DLSS's that
+        // generates. 3x to 6x only where the card runs them (RTX 50); AMD's generation shows two, and DLSS's that
         // is not running yet (it starts with the game) lists 2x alone. No automatic choice: the player sets it.
         int most = vk_dlssg_mult_caps();
-        const char *values[3], *names[3];
-        int n = 0;
-        values[n] = "2", names[n++] = "2\xc3\x97";
-        if (most >= 3) values[n] = "3", names[n++] = "3\xc3\x97";
-        if (most >= 4) values[n] = "4", names[n++] = "4\xc3\x97";
-        if (strcmp(fg_now, "dlss") || !vk_dlssg_active()) opt_disable_next(UI_MENU_FG_MULT_ONLY_DLSS);
+        static const char *const values[] = {"2", "3", "4", "5", "6"};
+        static const char *const names[] = {"2\xc3\x97", "3\xc3\x97", "4\xc3\x97", "5\xc3\x97", "6\xc3\x97"};
+        int n = most < 2 ? 1 : most > 6 ? 5 : most - 1;
+        if (strcmp(fg_now, "dlss") || !vk_dlssg_running()) opt_disable_next(UI_MENU_FG_MULT_ONLY_DLSS);
         opt_choice_list("REKARINA_FRAMEGEN_MULT", UI_MENU_FG_MULT, values, names, n, UI_MENU_FG_MULT_DESC);
     }
     {   // the mode: the scene's share for every upscaler; FSR 1 has nothing to scale at the full-size one
@@ -1333,7 +1546,7 @@ static void rows_upscale(void) {
         const char *values[3], *names[3];
         int n = 0, cur = -1;
         values[n] = "auto", names[n++] = menu_text(UI_MENU_DLSS_PRESET_DEFAULT);
-        if (fsr4) values[n] = "4", names[n++] = "FSR 4.1";
+        if (fsr4) values[n] = "4", names[n++] = vk_ffx_fsr4_lite() ? "FSR 4.1 Lite" : "FSR 4.1";
         values[n] = "3", names[n++] = "FSR 3.1";
         const char *v = cfg_value("REKARINA_FSR_VERSION");
         if (!fsr4 && v[0] == '4') v = "3";
@@ -1353,49 +1566,140 @@ static void rows_upscale(void) {
     if (!on) opt_disable_next(needs_on);
     else if (!dlss_runs) opt_disable_next(UI_MENU_ONLY_DLSS);
     opt_choice("REKARINA_DLSS_CHAR_MASK", UI_MENU_DLSS_CHARS, chars, 4, UI_MENU_DLSS_CHARS_DESC);
+    // DLSS 5 (vk_dlss5.inc): its rows where NVIDIA's model file is beside the game and DLSS runs. A file NGX does not
+    // run here, or a model that stopped, greys the switch with the reason. An RTX 40 or 50 card without the file gets
+    // the switch greyed with where the file goes, and a button that opens that folder; other cards see nothing.
+    const char *nr_note = vk_dlss5_note();
+    const bool nr_missing = !vk_dlss5_offered() && !nr_note && vk_dlss5_missing();
+    if (dlss_runs && (vk_dlss5_offered() || nr_note || nr_missing)) {
+        if (!vk_dlss5_offered()) opt_disable_next_text(nr_missing ? menu_text(UI_MENU_DLSS5_NO_FILE) : nr_note);
+        opt_toggle("REKARINA_DLSS5", UI_MENU_DLSS5, UI_MENU_DLSS5_DESC);
+        if (nr_missing && opt_button("##dlss5_folder", UI_MENU_DLSS5_FOLDER, UI_MENU_DLSS5_FOLDER_DESC)) {
+            char dir[PLAT_PATH_MAX];
+            int n = plat_exe_path(dir, sizeof dir);
+            char *cut = n ? plat_last_sep(dir) : nullptr;
+            if (cut) *cut = 0, plat_open_folder(dir);
+        }
+        if (vk_dlss5_offered() && cfg_bool("REKARINA_DLSS5")) {
+            opt_slider("REKARINA_DLSS5_SCALE", UI_MENU_DLSS5_SCALE, 25, 100, UI_MENU_DLSS5_SCALE_DESC, 5, "%.0f %%", nr_note);
+            opt_slider("REKARINA_DLSS5_DETAIL", UI_MENU_DLSS5_DETAIL, 0, 300, UI_MENU_DLSS5_DETAIL_DESC, 2, "%.0f %%");
+            opt_slider("REKARINA_DLSS5_COLOR", UI_MENU_DLSS5_COLOR, 0, 200, UI_MENU_DLSS5_COLOR_DESC, 2, "%.0f %%");
+            static const UiTextId styles[] = {UI_MENU_DLSS5_STANDARD, UI_MENU_DLSS5_NATURAL, UI_MENU_DLSS5_CINEMATIC};
+            opt_choice("REKARINA_DLSS5_STYLE", UI_MENU_DLSS5_STYLE, styles, 3, UI_MENU_DLSS5_STYLE_DESC);
+        }
+    }
+}
+
+// The Screen tab in the order a player looks for things: the window first, then the picture (its size and shape, the
+// 3D scene's share, sharpness, the field of view), the textures and shadows, the upscalers and frame generation, the
+// colour and HDR. The performance overlay is on the Game tab, with the screenshots.
+static void restart_confirm(void);
+// "Restart now" at the top of a tab while a setting read at start was changed in this menu (Controls keeps its own
+// for the prompts); the tab opens the confirmation after opt_end, at the level BeginPopupModal looks it up.
+static bool restart_row(void) {
+    return opt_restart_pending() && opt_button("##restart_settings", UI_MENU_RESTART, UI_MENU_RESTART_SETTINGS_DESC);
+}
+static void restart_after(bool ask) {
+    if (ask) ImGui::OpenPopup("##restart_confirm");
+    restart_confirm();
 }
 
 static void tab_screen(float scale) {
     opt_begin("##screen", scale);
+    bool restart = restart_row();
+    opt_group(UI_MENU_GROUP_WINDOW);
     opt_toggle("REKARINA_FULLSCREEN", UI_MENU_FULLSCREEN, UI_MENU_FULLSCREEN_DESC);
     row_window_size();
     static const UiTextId present[] = {UI_MENU_PRESENT_MAILBOX, UI_MENU_PRESENT_VSYNC, UI_MENU_PRESENT_IMMEDIATE};
     opt_choice("REKARINA_VK_PRESENT", UI_MENU_PRESENT, present, 3, UI_MENU_PRESENT_DESC, present_note());
+    if (vk_reflex_offered()) {   // NVIDIA Reflex (vk_reflex.c; Streamline's with DLSS Frame Generation, vk_dlssg.c)
+        static const char *const vals[] = {"0", "1", "2"};
+        const char *names[] = {menu_text(UI_MENU_OFF), menu_text(UI_MENU_ON), menu_text(UI_MENU_REFLEX_BOOST)};
+        opt_choice_list("REKARINA_REFLEX", UI_MENU_REFLEX, vals, names, 3, UI_MENU_REFLEX_DESC);
+    }
+    if (vk_antilag_offered()) opt_toggle("REKARINA_ANTILAG", UI_MENU_ANTILAG, UI_MENU_ANTILAG_DESC);   // AMD Anti-Lag 2
+    static const UiTextId aspect[] = {UI_MENU_ASPECT_FIT, UI_MENU_ASPECT_STRETCH};
+    opt_choice("REKARINA_ASPECT", UI_MENU_ASPECT, aspect, 2, UI_MENU_ASPECT_DESC);
+    static const UiTextId up[] = {UI_MENU_UPSCALER_FSR, UI_MENU_UPSCALER_BILINEAR, UI_MENU_UPSCALER_NEAREST};
+    opt_choice("REKARINA_UPSCALER", UI_MENU_UPSCALER, up, 3, UI_MENU_UPSCALER_DESC);
     row_gpu();
-    static const UiTextId perf[] = {UI_MENU_PERF_OFF, UI_MENU_PERF_FPS, UI_MENU_PERF_FULL};
-    opt_choice("REKARINA_PERF_OVERLAY", UI_MENU_PERF_OVERLAY, perf, 3, UI_MENU_PERF_OVERLAY_DESC);
     opt_group(UI_MENU_GRAPHICS);
-#ifdef GAME_OOT   // OoT: the picture's size is the game resolution row below; the scene scale applies at once
-    row_render_scale();
+#ifndef GAME_OOT
+    row_output_res();
+#endif
+    if (wide_available()) {   // the generated C has the widescreen patch sets (widescreen.c)
+        // 800: the Steam Deck's own 1280x800 with the 16:10 shape (720 there is 1152x720, stretched to the screen)
+        static const char *const pic_res[] = {"720", "800", "900", "1080", "1440", "1800", "2160", "2880", "window"};
+        const char *pic_res_names[] = {"720p", "800p", "900p", "1080p", "1440p", "1800p", "2160p (4K)", "2880p (5K)",
+                                       menu_text(UI_MENU_GAME_RES_NATIVE)};
+        // A picture taller than the window is drawn in full and shrunk to it, which costs a small card its frame rate, and
+        // nothing on the page said so. In handheld mode the game shows three quarters of the picture's height (widescreen.c
+        // wide_picture_is): 1440 there is a screen of 1080 lines exactly.
+        const float win_h = ImGui::GetIO().DisplaySize.y;
+        float pic_h = (float)atoi(cfg_value("REKARINA_GAME_RES"));
+        if (!strcmp(cfg_value("REKARINA_OPERATION_MODE"), "handheld")) pic_h *= 0.75f;
+        const bool larger = win_h > 0 && pic_h > win_h * 1.1f;
+        opt_choice_list("REKARINA_GAME_RES", UI_MENU_GAME_RES, pic_res, pic_res_names, 9, UI_MENU_GAME_RES_DESC, -1,
+                        larger ? menu_text(UI_MENU_GAME_RES_LARGER) : nullptr);
+        static const char *const shape[] = {"16:9", "window", "16:10", "21:9", "32:9"};
+        const char *shape_names[] = {"16:9", menu_text(UI_MENU_GAME_RES_NATIVE), "16:10", "21:9", "32:9"};
+        opt_choice_list("REKARINA_GAME_ASPECT", UI_MENU_GAME_ASPECT, shape, shape_names, 5, UI_MENU_GAME_ASPECT_DESC);
+#ifdef GAME_OOT   // the HUD's groups at the picture's edges (oot_hud_edges.c)
+        opt_toggle("REKARINA_HUD_EDGES", UI_MENU_HUD_EDGES, UI_MENU_HUD_EDGES_DESC);
+#endif
+    }
+    row_render_scale();   // OoT: the picture's size is the game resolution row above; the scene scale applies at once
+#ifdef GAME_OOT
+    row_dynamic_scale();
+#endif
+    opt_slider("REKARINA_SHARPNESS", UI_MENU_SHARPNESS, 0, 100, UI_MENU_SHARPNESS_DESC, 5, "%.0f %%");
+#ifndef GAME_OOT   // the field of view and the shadow settings are patches of TotK
+    opt_slider("REKARINA_FOV", UI_MENU_FOV, 50, 140, UI_MENU_FOV_DESC, 5, "%.0f %%");
+#else   // OoT's field of view: the set fov of recomp/patches-oot-v111.txt, when the generated C has it
+    if (rt_patch_set("fov") >= 0) {
+        opt_slider("REKARINA_FOV", UI_MENU_FOV, 50, 140, UI_MENU_FOV_DESC_OOT, 5, "%.0f %%");
+        // the area the hero is in, by the name the game gives it (resolution.c fov_area_tick)
+        char map[64];
+        static char place[80];
+        int child = 0;
+        opt_toggle("REKARINA_FOV_PER_AREA", UI_MENU_FOV_PER_AREA, UI_MENU_FOV_PER_AREA_DESC);
+        const bool areas = atoi(cfg_value("REKARINA_FOV_PER_AREA")) != 0;
+        if (areas && oot_place_current(map, sizeof map, &child)) {
+            if (!oot_place_name(map, place, sizeof place)) place[0] = 0;
+            opt_slider("REKARINA_FOV_HERE", UI_MENU_FOV_HERE, 50, 140, UI_MENU_FOV_HERE_DESC, 5, "%.0f %%", *place ? place : nullptr,
+                       "REKARINA_FOV");
+        }
+        if (const int n = areas ? res_fov_areas_count() : 0) {
+            static char count[12];
+            snprintf(count, sizeof count, "%d", n);
+            if (opt_button("##fov_areas_reset", UI_MENU_FOV_RESET, UI_MENU_FOV_RESET_DESC, count)) res_fov_areas_reset();
+        }
+    }
+#endif
+    opt_group(UI_MENU_GROUP_DETAIL);
+#ifdef GAME_OOT
     {
         static const UiTextId texq[] = {UI_MENU_TEX_QUALITY_AUTO, UI_MENU_TEX_QUALITY_FULL, UI_MENU_TEX_QUALITY_HALF,
                                         UI_MENU_TEX_QUALITY_QUARTER};
         opt_choice("REKARINA_TEX_QUALITY", UI_MENU_TEX_QUALITY, texq, 4, UI_MENU_TEX_QUALITY_DESC);
     }
-    if (rt_patch_set("sunfit") >= 0) row_sun_shadow();
-#else
-    row_output_res();
-    row_render_scale();
-    row_shadow_res();
-#endif
-    static const UiTextId up[] = {UI_MENU_UPSCALER_FSR, UI_MENU_UPSCALER_BILINEAR};
-    opt_choice("REKARINA_UPSCALER", UI_MENU_UPSCALER, up, 2, UI_MENU_UPSCALER_DESC);
-    opt_slider("REKARINA_SHARPNESS", UI_MENU_SHARPNESS, 0, 100, UI_MENU_SHARPNESS_DESC, 5, "%.0f %%");
-    static const UiTextId aspect[] = {UI_MENU_ASPECT_FIT, UI_MENU_ASPECT_STRETCH};
-    opt_choice("REKARINA_ASPECT", UI_MENU_ASPECT, aspect, 2, UI_MENU_ASPECT_DESC);
-    if (wide_available()) {   // the generated C has the widescreen patch sets (widescreen.c)
-        static const char *const shape[] = {"16:9", "window", "16:10", "21:9", "32:9"};
-        const char *shape_names[] = {"16:9", menu_text(UI_MENU_GAME_RES_NATIVE), "16:10", "21:9", "32:9"};
-        opt_choice_list("REKARINA_GAME_ASPECT", UI_MENU_GAME_ASPECT, shape, shape_names, 5, UI_MENU_GAME_ASPECT_DESC);
-        static const char *const pic_res[] = {"720", "900", "1080", "1440", "1800", "2160", "2880", "window"};
-        const char *pic_res_names[] = {"720p", "900p", "1080p", "1440p", "1800p", "2160p (4K)", "2880p (5K)",
-                                       menu_text(UI_MENU_GAME_RES_NATIVE)};
-        opt_choice_list("REKARINA_GAME_RES", UI_MENU_GAME_RES, pic_res, pic_res_names, 8, UI_MENU_GAME_RES_DESC);
+    if (rt_patch_set("sunfit") >= 0) {
+        row_sun_shadow();
+        opt_toggle("REKARINA_SUN_STEADY_FAR", UI_MENU_SUN_STEADY_FAR, UI_MENU_SUN_STEADY_FAR_DESC);
     }
-#ifndef GAME_OOT   // the field of view and the shadow settings are patches of TotK
-    opt_slider("REKARINA_FOV", UI_MENU_FOV, 70, 140, UI_MENU_FOV_DESC, 5, "%.0f %%");
-#else   // OoT's field of view: the set fov of recomp/patches-oot-v111.txt, when the generated C has it
-    if (rt_patch_set("fov") >= 0) opt_slider("REKARINA_FOV", UI_MENU_FOV, 70, 140, UI_MENU_FOV_DESC_OOT, 5, "%.0f %%");
+    if (rt_patch_set("grassreach") >= 0) {   // the short grass blades' reach (oot_grass.c)
+        static const char *const vals[] = {"0.5", "1", "2", "3", "4"};
+        const char *names[] = {"0.5x", menu_text(UI_MENU_GRASS_DISTANCE_GAME), "2x", "3x", "4x"};
+        opt_choice_list("REKARINA_GRASS_DISTANCE", UI_MENU_GRASS_DISTANCE, vals, names, 5, UI_MENU_GRASS_DISTANCE_DESC);
+    }
+    if (rt_patch_set("treereach") >= 0) {   // oot_options.c
+        static const char *const vals[] = {"0.6", "0.8", "1", "1.25", "1.5"};
+        const char *names[] = {"0.6x", "0.8x", menu_text(UI_MENU_GRASS_DISTANCE_GAME), "1.25x", "1.5x"};
+        opt_choice_list("REKARINA_TREE_DISTANCE", UI_MENU_TREES, vals, names, 5, UI_MENU_TREES_DESC);
+    }
+    if (rt_patch_set("dofoff") >= 0) opt_toggle("REKARINA_DEPTH_OF_FIELD", UI_MENU_DOF, UI_MENU_DOF_DESC);   // oot_options.c
+#else
+    row_shadow_res();
 #endif
     static const char *const aniso[] = {"game", "2", "4", "8", "16"};
     const char *aniso_names[] = {menu_text(UI_MENU_ANISO_GAME), "2x", "4x", "8x", "16x"};
@@ -1406,12 +1710,12 @@ static void tab_screen(float scale) {
     opt_slider("REKARINA_PCSS", UI_MENU_PCSS, 0, 200, UI_MENU_PCSS_DESC, 10, "%.0f %%");
     opt_slider("REKARINA_CONTACT_SHADOWS", UI_MENU_CONTACT_SHADOWS, 0, 100, UI_MENU_CONTACT_SHADOWS_DESC, 10, "%.0f %%");
 #endif
-    rows_color();   // with the picture's rows: the group below is the upscalers'
     opt_group(UI_MENU_UPSCALE_GROUP);
     rows_upscale();
 #ifndef GAME_OOT
     opt_toggle("REKARINA_FXAA", UI_MENU_FXAA, UI_MENU_FXAA_DESC);
 #endif
+    rows_color();   // its own group heading
     opt_group(UI_MENU_HDR_GROUP);
     opt_toggle("REKARINA_HDR", UI_MENU_HDR, UI_MENU_HDR_DESC);
 #ifdef GAME_OOT
@@ -1431,11 +1735,45 @@ static void tab_screen(float scale) {
 #endif
     opt_slider("REKARINA_HDR_HUE", UI_MENU_HDR_HUE, 0, 100, UI_MENU_HDR_HUE_DESC, 5, "%.0f %%");
     opt_end();
+    restart_after(restart);
 }
 
+// The Game tab in groups: how fast it runs and when it stops, its text and voices, what shows on screen (the
+// performance overlay, the screenshots), its saves.
 static void tab_game(float scale) {
     opt_begin("##game", scale);
+    bool restart = restart_row();
+    opt_group(UI_MENU_GROUP_PLAY);
     row_fps_limit();
+    static const UiTextId mode[] = {UI_MENU_MODE_DOCKED, UI_MENU_MODE_HANDHELD};
+    opt_choice("REKARINA_OPERATION_MODE", UI_MENU_OPERATION_MODE, mode, 2, UI_MENU_OPERATION_MODE_DESC);
+    {   // the Pause key (kernel.c kern_pause_set, read by the window thread): the whole game stops, cutscenes too
+        static const char *const keys[] = {"none", "pause", "f7", "f6", "f5"};
+        const char *names[] = {menu_text(UI_MENU_OFF), "Pause", "F7", "F6", "F5"};
+        opt_choice_list("REKARINA_PAUSE_KEY", UI_MENU_PAUSE_KEY, keys, names, 5, UI_MENU_PAUSE_KEY_DESC);
+    }
+    if (frame_step_realtime()) {   // held, the game runs faster (frame_rate.c ff_live); it scales the real-time step
+        static const char *const keys[] = {"off", "f2", "f3", "zlzr"};
+        const char *names[] = {menu_text(UI_MENU_OFF), "F2", "F3", menu_text(UI_MENU_FAST_FORWARD_TRIGGERS)};
+        opt_choice_list("REKARINA_FAST_FORWARD", UI_MENU_FAST_FORWARD, keys, names, 4, UI_MENU_FAST_FORWARD_DESC);
+        static const char *const speeds[] = {"150", "200", "300", "400"};
+        const char *speed_names[] = {"150 %", "200 %", "300 %", "400 %"};
+        opt_choice_list("REKARINA_FAST_FORWARD_SPEED", UI_MENU_FAST_FORWARD_SPEED, speeds, speed_names, 4,
+                        UI_MENU_FAST_FORWARD_SPEED_DESC);
+    }
+    opt_toggle("REKARINA_ASSUME_FOCUS", UI_MENU_ASSUME_FOCUS, UI_MENU_ASSUME_FOCUS_DESC);
+#ifdef GAME_OOT
+    if (rt_patch_set("damage") >= 0) {   // the hero's damage scaled, live (oot_options.c damage_taken)
+        static const char *const vals[] = {"0", "50", "100", "200", "400"};
+        const char *names[] = {menu_text(UI_MENU_DAMAGE_NONE), menu_text(UI_MENU_DAMAGE_HALF),
+                               menu_text(UI_MENU_DAMAGE_NORMAL), menu_text(UI_MENU_DAMAGE_DOUBLE),
+                               menu_text(UI_MENU_DAMAGE_QUAD)};
+        opt_choice_list("REKARINA_DAMAGE_TAKEN", UI_MENU_DAMAGE_TAKEN, vals, names, 5, UI_MENU_DAMAGE_TAKEN_DESC);
+    }
+    if (rt_patch_set("cinematic") >= 0)   // story cutscenes skipped, live (oot_options.c skip_cinematics)
+        opt_toggle("REKARINA_SKIP_CINEMATICS", UI_MENU_SKIP_CINEMATICS, UI_MENU_SKIP_CINEMATICS_DESC);
+#endif
+    opt_group(UI_MENU_GROUP_TEXT_VOICE);
     row_game_lang();
 #ifdef GAME_OOT
     opt_toggle("REKARINA_FAST_TEXT", UI_MENU_FAST_TEXT, UI_MENU_FAST_TEXT_DESC);
@@ -1443,6 +1781,9 @@ static void tab_game(float scale) {
         static const char *const vals[] = {"normal", "2", "4", "instant"};
         const char *names[] = {menu_text(UI_MENU_TEXT_SPEED_NORMAL), "2\xc3\x97", "4\xc3\x97", menu_text(UI_MENU_TEXT_SPEED_INSTANT)};
         opt_choice_list("REKARINA_TEXT_SPEED", UI_MENU_TEXT_SPEED, vals, names, 4, UI_MENU_TEXT_SPEED_DESC);
+        static const char *const sizes[] = {"100", "110", "125", "150", "175"};   // the same set (oot_options.c text_size)
+        const char *size_names[] = {menu_text(UI_MENU_TEXT_SIZE_ORIGINAL), "110 %", "125 %", "150 %", "175 %"};
+        opt_choice_list("REKARINA_TEXT_SIZE", UI_MENU_TEXT_SIZE, sizes, size_names, 5, UI_MENU_TEXT_SIZE_DESC);
     }
     {   // the voice files' language whatever the text's (voice_lang.c, read at start); Automatic: the game's own option
         static const char *const vals[] = {"game", "en", "ja", "de", "fr", "it", "es", "es-419", "pt-BR", "fr-CA"};
@@ -1456,25 +1797,90 @@ static void tab_game(float scale) {
         opt_choice_list("REKARINA_VOICE_LANG", UI_MENU_VOICE_LANG, vals, names, N, UI_MENU_VOICE_LANG_DESC);
     }
 #endif
-    static const UiTextId mode[] = {UI_MENU_MODE_DOCKED, UI_MENU_MODE_HANDHELD};
-    opt_choice("REKARINA_OPERATION_MODE", UI_MENU_OPERATION_MODE, mode, 2, UI_MENU_OPERATION_MODE_DESC);
-    opt_toggle("REKARINA_ASSUME_FOCUS", UI_MENU_ASSUME_FOCUS, UI_MENU_ASSUME_FOCUS_DESC);
+    opt_group(UI_MENU_GROUP_ON_SCREEN);
+    static const UiTextId perf[] = {UI_MENU_PERF_OFF, UI_MENU_PERF_FPS, UI_MENU_PERF_FULL};
+    opt_choice("REKARINA_PERF_OVERLAY", UI_MENU_PERF_OVERLAY, perf, 3, UI_MENU_PERF_OVERLAY_DESC);
+#ifdef GAME_OOT
+    if (rt_patch_set("menumouse") >= 0) {   // the game's interface in play, live (oot_hud_hide.c), and its key
+        static const char *const vals[] = {"full", "no_map", "hidden"};
+        const char *names[] = {menu_text(UI_MENU_HUD_FULL), menu_text(UI_MENU_HUD_NO_MAP), menu_text(UI_MENU_HUD_HIDDEN)};
+        opt_choice_list("REKARINA_HUD", UI_MENU_HUD, vals, names, 3, UI_MENU_HUD_DESC);
+        static const char *const keys[] = {"none", "f7", "f6", "f5"};
+        const char *key_names[] = {menu_text(UI_MENU_OFF), "F7", "F6", "F5"};
+        opt_choice_list("REKARINA_HUD_KEY", UI_MENU_HUD_KEY, keys, key_names, 4, UI_MENU_HUD_KEY_DESC);
+    }
+#endif
     {   // our own screenshot key (input.c screenshot_key): a PNG into screenshots/ beside the game
         static const char *const keys[] = {"none", "f12", "f9", "f7", "f6", "f5"};
         const char *names[] = {menu_text(UI_MENU_OFF), "F12", "F9", "F7", "F6", "F5"};
         opt_choice_list("REKARINA_SCREENSHOT_KEY", UI_MENU_SHOT_KEY, keys, names, 6, UI_MENU_SHOT_KEY_DESC);
         opt_toggle("REKARINA_SCREENSHOT_OVERLAY", UI_MENU_SHOT_OVERLAY, UI_MENU_SHOT_OVERLAY_DESC);
     }
+    opt_group(UI_MENU_GROUP_SAVES);
+    {   // the committed saves the game keeps in save-backup, read at every save (fs_host.c save_backups); a count set
+        // by hand in rekarina.ini (7) shows as it is and steps to the listed ones
+        static const char *const counts[] = {"1", "2", "3", "5", "10", "20", "50"};
+        opt_choice_list("REKARINA_SAVE_BACKUPS", UI_MENU_SAVE_BACKUPS, counts, counts, 7, UI_MENU_SAVE_BACKUPS_DESC);
+    }
+#ifdef GAME_OOT
+    opt_toggle("REKARINA_SKIP_TITLE", UI_MENU_SKIP_TITLE, UI_MENU_SKIP_TITLE_DESC);   // read at start (oot_title_skip.c)
+#endif
     opt_end();
+    restart_after(restart);
+}
+
+// The Microphone row (REKARINA_MIC, mic.c): Off, the system's default and the PC's recording devices now; a device the
+// setting names that is not plugged in now stays listed, so the row shows the setting. The game takes a change the
+// next time it starts to listen. The list follows the system while the tab is shown (mic.c asks it once a second).
+static void row_microphone(void) {
+    const char *devs[13];
+    int ndev = mic_device_names(devs, 13);
+    const char *values[16], *names[16];
+    int k = 0, cur = -1;
+    values[k] = "off", names[k++] = menu_text(UI_MENU_OFF);
+    values[k] = "default", names[k++] = menu_text(UI_MENU_MIC_DEFAULT);
+    for (int i = 0; i < ndev && k < 15; i++) values[k] = devs[i], names[k++] = devs[i];
+    const char *now = cfg_value("REKARINA_MIC");
+    for (int i = 0; i < k; i++)
+        if (!strcmp(values[i], now)) cur = i;
+    if (cur < 0 && strcmp(now, "none")) values[k] = now, names[k] = now, cur = k++;   // a device not plugged in now
+    opt_default_next("default");
+    opt_choice_list("REKARINA_MIC", UI_MENU_MIC, values, names, k, UI_MENU_MIC_DESC, cur, nullptr);
 }
 
 static void tab_sound(float scale) {
     opt_begin("##sound", scale);
+    bool restart = restart_row();
     opt_slider("REKARINA_VOLUME", UI_MENU_VOLUME, 0, 100, UI_MENU_VOLUME_DESC, 5, "%.0f %%");
+#ifdef GAME_OOT
+    opt_slider("REKARINA_MUSIC_VOLUME", UI_MENU_MUSIC_VOLUME, 0, 100, UI_MENU_MUSIC_VOLUME_DESC, 5, "%.0f %%");
+#endif
     static const UiTextId channels[] = {UI_MENU_CHANNELS_AUTO, UI_MENU_CHANNELS_STEREO, UI_MENU_CHANNELS_51};
     opt_choice("REKARINA_AUDIO_CHANNELS", UI_MENU_AUDIO_CHANNELS, channels, 3, UI_MENU_AUDIO_CHANNELS_DESC);
     opt_toggle("REKARINA_BG_MUTE", UI_MENU_BG_MUTE, UI_MENU_BG_MUTE_DESC);
+    opt_toggle("REKARINA_BG_PAUSE", UI_MENU_BG_PAUSE, UI_MENU_BG_PAUSE_DESC);
+    row_microphone();
+#ifdef GAME_OOT
+    opt_toggle("REKARINA_LOW_HEALTH_ALARM", UI_MENU_PAD_HEALTH, UI_MENU_LOW_HEALTH_ALARM_DESC);
+    opt_toggle("REKARINA_COMPANION_VOICE", UI_MENU_PAD_VOICE, UI_MENU_COMPANION_VOICE_DESC);
+    // the controller speaker (pad_speaker.c): a cabled DualSense plays the kinds of sound its rows send there
+    opt_group(UI_MENU_GROUP_PAD_SPEAKER);
+    opt_toggle("REKARINA_PAD_SPEAKER", UI_MENU_PAD_SPEAKER, UI_MENU_PAD_SPEAKER_DESC);
+    if (cfg_bool("REKARINA_PAD_SPEAKER")) {
+        if (!pad_speaker_playing()) opt_text(UI_MENU_PAD_SPEAKER_IDLE);
+        opt_slider("REKARINA_PAD_SPEAKER_VOLUME", UI_MENU_PAD_SPEAKER_VOLUME, 0, 200, UI_MENU_PAD_SPEAKER_VOLUME_DESC, 10, "%.0f %%");
+        static const UiTextId modes[] = {UI_MENU_OFF, UI_MENU_PAD_ROUTE_PAD, UI_MENU_PAD_ROUTE_BOTH};
+        static const struct { const char *key; UiTextId label; } rows[] = {
+            {"REKARINA_PAD_SPEAKER_VOICE", UI_MENU_PAD_VOICE},   {"REKARINA_PAD_SPEAKER_COMPANION", UI_MENU_PAD_COMPANION},
+            {"REKARINA_PAD_SPEAKER_TARGET", UI_MENU_PAD_TARGET}, {"REKARINA_PAD_SPEAKER_MUSIC", UI_MENU_PAD_MUSIC},
+            {"REKARINA_PAD_SPEAKER_PICKUP", UI_MENU_PAD_PICKUP}, {"REKARINA_PAD_SPEAKER_ITEMS", UI_MENU_PAD_ITEMS},
+            {"REKARINA_PAD_SPEAKER_CUES", UI_MENU_PAD_CUES},     {"REKARINA_PAD_SPEAKER_HEALTH", UI_MENU_PAD_HEALTH},
+            {"REKARINA_PAD_SPEAKER_MENU", UI_MENU_PAD_MENU}};
+        for (const auto &r : rows) opt_choice(r.key, r.label, modes, 3, UI_MENU_PAD_ROUTE_DESC);
+    }
+#endif
     opt_end();
+    restart_after(restart);
 }
 
 // A confirmation is open (Controls: restart, Advanced: reset): B and Esc close it, not the menu; L / R stay on the page.
@@ -1543,7 +1949,27 @@ static void row_dash_key(void) {
     if (!cfg_bool("REKARINA_STICK_DASH")) opt_disable_next(UI_MENU_STICK_DASH);
     opt_choice_list("REKARINA_DASH_KEY", UI_MENU_DASH_KEY, keys, names, sizeof keys / sizeof *keys, UI_MENU_DASH_KEY_DESC,
                     -1, n);
+    // a press of the key turns the dash on and off (input.c dash_apply)
+    if (!cfg_bool("REKARINA_STICK_DASH")) opt_disable_next(UI_MENU_STICK_DASH);
+    else if (!strcasecmp(cur, "none")) opt_disable_next(UI_MENU_DASH_KEY);
+    opt_toggle("REKARINA_DASH_TOGGLE", UI_MENU_DASH_TOGGLE, UI_MENU_DASH_TOGGLE_DESC);
 }
+
+#ifdef GAME_OOT
+// The instrument's note and bend keys (input.c note_layer, the patch set notekeys). Notes: the bindings' own, a straight
+// row under the left hand (the default), or the right Ctrl and the arrows; bends: the bindings' own or the arrows (the
+// default). No preset takes a key the game's prompts name for a note or a bend. rekarina.ini takes any key names.
+static void row_note_keys(void) {
+    if (rt_patch_set("notekeys") < 0) return;
+    static const char *const vals[] = {"none", "z,x,c,v,b", "rctrl,down,right,left,up"};
+    const char *names[3] = {menu_text(UI_MENU_NOTE_KEYS_GAME), menu_text(UI_MENU_NOTE_KEYS_ROW),
+                            menu_text(UI_MENU_NOTE_KEYS_ARROWS)};
+    opt_choice_list("REKARINA_NOTE_KEYS", UI_MENU_NOTE_KEYS, vals, names, 3, UI_MENU_NOTE_KEYS_DESC);
+    static const char *const bvals[] = {"none", "down,left,right,up"};
+    const char *bnames[2] = {menu_text(UI_MENU_NOTE_KEYS_GAME), menu_text(UI_MENU_NOTE_BENDS_ARROWS)};
+    opt_choice_list("REKARINA_NOTE_BENDS", UI_MENU_NOTE_BENDS, bvals, bnames, 2, UI_MENU_NOTE_BENDS_DESC);
+}
+#endif
 
 // The note under the prompts. The settings name a folder of prompts (input_prompts_folder: the prompts and the pad
 // layout, as a layout that puts A on the right button needs the face buttons named the other way round), but the game
@@ -1582,11 +2008,39 @@ static const char *prompts_note(bool *restart) {
     }
 }
 
+// The text of a confirmation over the menu (Restart's, the benchmark's, Reset's): the question and, while a save is
+// written or the last write of rekarina.ini failed (save_note), the warning under it, each centred in the width of the
+// widest of them and the two buttons (opt_center). *bw: the buttons' width, one for both; returned: the width, for the
+// buttons' row.
+static float confirm_text(const char *ask, const char *yes, const char *no, bool save_note, bool saving, float *bw) {
+    const ImGuiStyle &st = ImGui::GetStyle();
+    *bw = fmaxf(ImGui::CalcTextSize(yes).x, ImGui::CalcTextSize(no).x) + st.FramePadding.x * 4;
+    const char *warn = save_note && (saving || !cfg_last_save_ok())
+                           ? menu_text(saving ? UI_MENU_RESTART_SAVING : UI_MENU_SAVE_FAILED) : nullptr;
+    float width = fmaxf(*bw * 2 + st.ItemSpacing.x, ImGui::CalcTextSize(ask).x);
+    if (warn) width = fmaxf(width, ImGui::CalcTextSize(warn).x);
+    opt_center_text(ask, width);
+    if (warn) opt_center_text(warn, width, ImVec4(0.95f, 0.45f, 0.35f, 1));
+    return width;
+}
+
 // The confirmation of "Restart now", over the menu; Cancel has the cursor first. Restart writes rekarina.ini, then closes
 // the game as Quit does and starts it again (gfx_window_request_restart). It waits while the game writes a save, and
 // the game stays when rekarina.ini cannot be written, as the new prompts would not come back. From the Cheats tab
 // (restart_rebuild) Restart also lets the next start rebuild for cheats whose last rebuild failed (cheats_rebuild_allow).
+// In play the new process goes straight back into the newest save (REKARINA_RESUME, read and taken off by romfs.c
+// title_skip_overlay), whatever Skip title screen says: a restart for a setting is not a new session. From the title
+// screen it shows the title screen again.
 static bool restart_rebuild;
+static bool restart_resumes(void) {
+#ifdef GAME_OOT
+    char map[64];
+    int child;
+    return oot_place_current(map, sizeof map, &child) != 0;
+#else
+    return false;
+#endif
+}
 static void restart_confirm(void) {
     g_modal = false;
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
@@ -1594,21 +2048,20 @@ static void restart_confirm(void) {
                                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize))
         return;
     g_modal = true;
-    ImGui::TextUnformatted(menu_text(UI_MENU_RESTART_CONFIRM));
     bool saving = fs_save_busy() != 0;
-    if (saving || !cfg_last_save_ok())
-        ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.35f, 1), "%s",
-                           menu_text(saving ? UI_MENU_RESTART_SAVING : UI_MENU_SAVE_FAILED));
-    ImGui::Spacing();
     const char *yes = menu_text(UI_MENU_RESTART_YES), *no = menu_text(UI_MENU_RESET_NO);
-    const ImGuiStyle &st = ImGui::GetStyle();
-    float bw = fmaxf(ImGui::CalcTextSize(yes).x, ImGui::CalcTextSize(no).x) + st.FramePadding.x * 4;
+    bool resumes = restart_resumes();
+    float bw, width = confirm_text(menu_text(resumes ? UI_MENU_RESTART_RESUME_CONFIRM : UI_MENU_RESTART_CONFIRM), yes, no,
+                                   true, saving, &bw);
+    ImGui::Spacing();
+    opt_center(bw * 2 + ImGui::GetStyle().ItemSpacing.x, width);
     bool close = ImGui::Button(no, ImVec2(bw, 0));
     if (ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
     ImGui::SameLine();
     ImGui::BeginDisabled(saving);
     if (ImGui::Button(yes, ImVec2(bw, 0)) && cfg_save()) {
         if (restart_rebuild) cheats_rebuild_allow();
+        if (resumes) plat_setenv("REKARINA_RESUME", "1");   // the new process inherits it
         gfx_window_request_restart();
     }
     ImGui::EndDisabled();
@@ -1622,8 +2075,11 @@ static void restart_confirm(void) {
     ImGui::EndPopup();
 }
 
+// The Controls tab in groups: the controller (its layout and prompts, which one is read, its gyro), the vibration,
+// the mouse and keyboard, the sticks, then the bindings (binds_rows).
 static void tab_controls(float scale) {
     opt_begin("##controls", scale);
+    opt_group(UI_MENU_GROUP_CONTROLLER);
     static const UiTextId layout[] = {UI_MENU_PAD_LAYOUT_AUTO, UI_MENU_PAD_LAYOUT_NINTENDO, UI_MENU_PAD_LAYOUT_XBOX};
     opt_choice("REKARINA_PAD_LAYOUT", UI_MENU_PAD_LAYOUT, layout, 3, UI_MENU_PAD_LAYOUT_DESC, pad_layout_note());
     static const UiTextId prompts[] = {UI_MENU_PROMPTS_NINTENDO, UI_MENU_PROMPTS_XBOX, UI_MENU_PROMPTS_PC, UI_MENU_PROMPTS_PS,
@@ -1650,7 +2106,6 @@ static void tab_controls(float scale) {
         static const UiTextId drivers[] = {UI_MENU_PAD_DRIVER_AUTO, UI_MENU_PAD_DRIVER_COMPAT};
         opt_choice("REKARINA_PAD_DRIVER", UI_MENU_PAD_DRIVER, drivers, 2, UI_MENU_PAD_DRIVER_DESC);
     }
-    opt_toggle("REKARINA_KBM_OFF", UI_MENU_KBM_OFF, UI_MENU_KBM_OFF_DESC);
     opt_toggle("REKARINA_STICK_DASH", UI_MENU_STICK_DASH, UI_MENU_STICK_DASH_DESC);   // input.c dash_apply
     opt_toggle("REKARINA_MENU_GUIDE", UI_MENU_MENU_GUIDE, UI_MENU_MENU_GUIDE_DESC);
     opt_toggle("REKARINA_MOTION", UI_MENU_MOTION, UI_MENU_MOTION_DESC);
@@ -1666,6 +2121,7 @@ static void tab_controls(float scale) {
         if (opt_button("##gyro_calibrate", UI_MENU_GYRO_CALIBRATE, UI_MENU_GYRO_CALIBRATE_DESC, status))
             input_motion_calibrate();
     }
+    opt_group(UI_MENU_GROUP_VIBRATION);
     {   // how the vibration plays (input.c input_vibration_mode): RenHDrum where it plays the pad, two motors, or none
         static const UiTextId vib[] = {UI_MENU_VIBRATION_AUTO, UI_MENU_VIBRATION_BASIC, UI_MENU_VIBRATION_OFF};
         opt_choice("REKARINA_VIBRATION", UI_MENU_VIBRATION, vib, 3, UI_MENU_VIBRATION_DESC);
@@ -1676,6 +2132,8 @@ static void tab_controls(float scale) {
     opt_slider("REKARINA_RUMBLE_CURVE", UI_MENU_RUMBLE_CURVE, 0.2f, 1.5f, UI_MENU_RUMBLE_CURVE_DESC, 0.05f, "%.2f", nullptr, nullptr,
                true);   // an exponent: logarithmic, the 0.6 default near the middle
     opt_toggle("REKARINA_RUMBLE_TRIGGERS", UI_MENU_RUMBLE_TRIGGERS, UI_MENU_RUMBLE_TRIGGERS_DESC);
+    opt_group(UI_MENU_GROUP_MOUSE_KEYS);
+    opt_toggle("REKARINA_KBM_OFF", UI_MENU_KBM_OFF, UI_MENU_KBM_OFF_DESC);
     {   // the direct mouse camera needs the patch set mouse_direct (mouse_direct.c direct_mode): TotK 1.4.3 and OoT have it
         // (off: input.c mouse_sens_get reads 0, as the speed's 0 does: no camera, the cursor never captured)
         static const UiTextId mouse_modes[] = {UI_MENU_MOUSE_STICK, UI_MENU_MOUSE_DIRECT, UI_MENU_MOUSE_OFF};
@@ -1706,6 +2164,9 @@ static void tab_controls(float scale) {
     }
     row_walk_key();
     row_dash_key();
+#ifdef GAME_OOT
+    row_note_keys();
+#endif
     opt_slider("REKARINA_WALK_SCALE", UI_MENU_WALK_SCALE, 0.2f, 0.9f, UI_MENU_WALK_SCALE_DESC, 0.01f, "%.2f");
     // Analog sticks: one dead zone row per stick, falling back to REKARINA_STICK_DEADZONE (both sticks) while unset. With
     // a gamepad connected each row shows its stick's deflection now, before the dead zone: a drifting stick's resting
@@ -1720,12 +2181,16 @@ static void tab_controls(float scale) {
                pad ? stick_note[0] : nullptr, "REKARINA_STICK_DEADZONE");
     opt_slider("REKARINA_RSTICK_DEADZONE", UI_MENU_RSTICK_DEADZONE, 0, 50, UI_MENU_STICK_DEADZONE_DESC, 1, "%.0f %%",
                pad ? stick_note[1] : nullptr, "REKARINA_STICK_DEADZONE");
+    opt_toggle("REKARINA_PAD_INVERT_X", UI_MENU_PAD_INVERT_X, UI_MENU_PAD_INVERT_X_DESC);
+    opt_toggle("REKARINA_PAD_INVERT_Y", UI_MENU_PAD_INVERT_Y, UI_MENU_PAD_INVERT_Y_DESC);
 #ifndef GAME_OOT   // multiplies TotK's camera pack (camera_speed.c, romfs.c camera_overlay); a Switch 2 game has no such file
     opt_slider("REKARINA_STICK_SENS", UI_MENU_STICK_SENS, 0.1f, 3, UI_MENU_STICK_SENS_DESC, 0.05f, "%.2f");
 #else   // multiplies the stick camera's turn speeds through the patch set camspeed, live (oot_options.c)
     if (rt_patch_set("camspeed") >= 0)
         opt_slider("REKARINA_STICK_SENS", UI_MENU_STICK_SENS, 0.1f, 3, UI_MENU_STICK_SENS_DESC_OOT, 0.05f, "%.2f", nullptr,
                    nullptr, true);   // a multiplier: logarithmic, the default 1 near the middle
+    if (rt_patch_set("camcenter") >= 0)   // the patch set camcenter, live (oot_options.c)
+        opt_toggle("REKARINA_NO_CAMERA_CENTERING", UI_MENU_NO_CAMERA_CENTERING, UI_MENU_NO_CAMERA_CENTERING_DESC);
 #endif
     binds_rows(scale);
     opt_end();
@@ -1735,6 +2200,10 @@ static void tab_controls(float scale) {
 }
 
 static void row_report(void);
+#ifdef GAME_OOT
+static bool row_benchmark(void);
+static void bench_confirm(void);
+#endif
 
 static void tab_menu(float scale) {
     opt_begin("##menu", scale);
@@ -1747,12 +2216,23 @@ static void tab_menu(float scale) {
     opt_choice("REKARINA_MENU_LANG", UI_MENU_MENU_LANG, langs, sizeof langs / sizeof *langs, UI_MENU_MENU_LANG_DESC);
     opt_toggle("REKARINA_DISCORD_RPC", UI_MENU_DISCORD_RPC, UI_MENU_DISCORD_RPC_DESC);
 #ifdef GAME_OOT
+    // the achievements (oot_achievements.c): the reader, the toast and its sound
+    opt_toggle("REKARINA_ACHIEVEMENTS", UI_MENU_ACH, UI_MENU_ACH_DESC);
+    opt_toggle("REKARINA_ACHIEVEMENT_TOASTS", UI_MENU_ACH_TOASTS, UI_MENU_ACH_TOASTS_DESC);
+    opt_toggle("REKARINA_ACHIEVEMENT_SOUND", UI_MENU_ACH_SOUND, UI_MENU_ACH_SOUND_DESC);
     // switched on in the running game: the check runs now rather than at the next start
     if (opt_toggle("REKARINA_UPDATE_CHECK", UI_MENU_UPDATE_CHECK, UI_MENU_UPDATE_CHECK_DESC) && cfg_bool("REKARINA_UPDATE_CHECK"))
         update_note_start();
+    bool bench_ask = row_benchmark();
 #endif
     row_report();
     opt_end();
+#ifdef GAME_OOT
+    // after opt_end, at the level BeginPopupModal looks it up: opened inside the rows' child window the popup had
+    // another id and never showed (the button did nothing, 2026-12-04)
+    if (bench_ask) ImGui::OpenPopup("##bench_confirm");
+    bench_confirm();
+#endif
 }
 
 // ---- Advanced: the testing and troubleshooting keys, the bug report helpers and the reset of every setting
@@ -1773,18 +2253,23 @@ static void row_set_or_not(const char *key, UiTextId label, UiTextId desc, const
     opt_choice_list(key, label, vals, names, 2, desc, *cfg_value(key) ? 1 : 0);
 }
 
+// Whether the Vulkan validation layer is installed; true until the answer is there. The loader reads every layer's file
+// for it, 10 ms and more, so a thread of its own asks, once.
+static std::atomic<int> g_validation_layer{-1};   // 1 there, 0 not, -1 not known yet
+static void validation_layer_main(void *) {
+    uint32_t n = 0;
+    int have = 0;
+    vkEnumerateInstanceLayerProperties(&n, nullptr);
+    VkLayerProperties *l = (VkLayerProperties *)calloc(n ? n : 1, sizeof *l);
+    if (l && vkEnumerateInstanceLayerProperties(&n, l) >= 0)
+        for (uint32_t i = 0; i < n && !have; i++) have = !strcmp(l[i].layerName, "VK_LAYER_KHRONOS_validation");
+    free(l);
+    g_validation_layer.store(have);
+}
 static bool validation_layer_present(void) {
-    static int have = -1;
-    if (have < 0) {
-        uint32_t n = 0;
-        vkEnumerateInstanceLayerProperties(&n, nullptr);
-        VkLayerProperties *l = (VkLayerProperties *)calloc(n ? n : 1, sizeof *l);
-        if (l && vkEnumerateInstanceLayerProperties(&n, l) >= 0)
-            for (uint32_t i = 0; i < n && have <= 0; i++) have = !strcmp(l[i].layerName, "VK_LAYER_KHRONOS_validation");
-        free(l);
-        if (have < 0) have = 0;
-    }
-    return have != 0;
+    static bool asked;
+    if (!asked) asked = true, plat_thread_spawn(validation_layer_main, nullptr, "vulkan layers", 256 * 1024);
+    return g_validation_layer.load() != 0;
 }
 
 // Every setting the menu shows back to its default (the environment's keys stay), written to rekarina.ini.
@@ -1829,17 +2314,100 @@ static void row_report(void) {
     const char *value = st == 1 ? "\xe2\x80\xa6" : action_value(note, UI_MENU_REPORT_DONE);   // an ellipsis while it runs
     if (!opt_button("##report", UI_MENU_REPORT, UI_MENU_REPORT_DESC, value) || st == 1) return;
     g_report_state.store(1);
-    if (!plat_thread_spawn(report_thread, NULL, "report", 256 * 1024)) g_report_state.store(3);
+    // a megabyte of stack: report_make keeps several paths of PLAT_PATH_MAX * 3 bytes (12 KiB each on Linux) on it.
+    // Where the thread cannot start (a tester's Linux PC in the middle of play, rc.30 and rc.31) the report is made on
+    // this thread instead: a pause of a second or two in place of no report. REKARINA_REPORT_SAME_THREAD=1 tests that.
+    const char *test = cfg_get("REKARINA_REPORT_SAME_THREAD");   // a test knob: no row in the settings table
+    const bool same = test && atoi(test) != 0;
+    if (same || !plat_thread_spawn(report_thread, NULL, "report", 1024 * 1024)) {
+        rt_log("report: its thread could not start (%s): made on this thread instead",
+               same ? "REKARINA_REPORT_SAME_THREAD" : strerror(errno));
+        report_thread(NULL);
+    }
 }
+
+#ifdef GAME_OOT
+// "Run the benchmark" (oot_warp.c bench_tick): the row writes `benchmark = 1` into rekarina.ini and restarts the game,
+// which then skips the title, tours four places at noon and writes logs/rekarina-benchmark.txt; the line leaves the file
+// as the tour begins and the game starts again for play at its end. The row shows the last run's mean fps from that
+// file. While a tour runs it is "Stop the benchmark" (oot_warp.c oot_bench_stop: no results, back to play); greyed out
+// where a .bat's REKARINA_BENCHMARK runs one at every start anyway.
+static const char *bench_last_value(void) {
+    static char value[64];
+    static bool read;
+    if (read) return value;
+    read = true;   // once per run: the file changes only in a tour, which restarts the game
+    char dir[512], path[600];
+    if (!sysinfo_log_folder(dir, sizeof dir)) return value;
+    snprintf(path, sizeof path, "%s/rekarina-benchmark.txt", dir);   // the OoT build's names (host.h RT_FILE_STEM)
+    uint64_t n = 0;
+    char *text = (char *)plat_file_read(path, &n);
+    if (!text) return value;
+    const char *all = strstr(text, "\nall: "), *mean = all ? strstr(all, "mean ") : nullptr;
+    const char *eol = all ? strchr(all + 1, '\n') : nullptr;
+    double fps = 0;
+    if (mean && (!eol || mean < eol) && sscanf(mean, "mean %lf fps", &fps) == 1 && fps > 0)
+        snprintf(value, sizeof value, menu_text(UI_MENU_BENCH_LAST), fps);
+    free(text);
+    return value;
+}
+
+static bool row_benchmark(void) {   // true: pressed (the caller opens the confirmation after opt_end)
+    if (cfg_from_env("REKARINA_BENCHMARK")) opt_disable_next(UI_MENU_SET_BY_ENV);
+    else if (oot_bench_running()) {
+        if (opt_button("##benchmark", UI_MENU_BENCH_STOP, UI_MENU_BENCH_STOP_DESC, "")) oot_bench_stop();
+        return false;
+    }
+    return opt_button("##benchmark", UI_MENU_BENCH, UI_MENU_BENCH_DESC, bench_last_value());
+}
+
+// The confirmation over the menu, as Restart's (restart_confirm): Cancel has the cursor first; Run waits while the game
+// writes a save, and the game stays when rekarina.ini cannot be written (the tour would not start).
+static void bench_confirm(void) {
+    g_modal = false;
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    if (!ImGui::BeginPopupModal("##bench_confirm", nullptr,
+                                ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize))
+        return;
+    g_modal = true;
+    bool saving = fs_save_busy() != 0;
+    const char *yes = menu_text(UI_MENU_BENCH_YES), *no = menu_text(UI_MENU_RESET_NO);
+    float bw, width = confirm_text(menu_text(UI_MENU_BENCH_CONFIRM), yes, no, true, saving, &bw);
+    ImGui::Spacing();
+    opt_center(bw * 2 + ImGui::GetStyle().ItemSpacing.x, width);
+    bool close = ImGui::Button(no, ImVec2(bw, 0));
+    if (ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(saving);
+    if (ImGui::Button(yes, ImVec2(bw, 0))) {
+        cfg_set("REKARINA_BENCHMARK", "1");
+        if (cfg_save()) {
+            rt_log("menu: the benchmark runs at the restart (benchmark = 1 in rekarina.ini)");
+            gfx_window_request_restart();
+        } else {   // not written: the value leaves this run too (the day clock reads it: oot_fps.c day_clock)
+            static const char *const key[] = {"BENCHMARK"};
+            cfg_reset(key, 1);
+        }
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))
+        close = true;
+    if (close) {
+        ImGui::CloseCurrentPopup();
+        opt_focus_key("##benchmark");   // back on the row it came from
+    }
+    ImGui::EndPopup();
+}
+#endif
 
 static void tab_advanced(float scale) {
     static ActionNote copy_note, log_note;
     opt_begin("##advanced", scale);
+    bool restart = restart_row();
     opt_text(UI_MENU_ADV_WARNING, true);
 
     opt_group(UI_MENU_GROUP_SCHED);
-    static const UiTextId preempt[] = {UI_MENU_PREEMPT_OFF, UI_MENU_PREEMPT_ON, UI_MENU_PREEMPT_INHERIT};   // 0|1|2
-    opt_choice("REKARINA_ASYNC_PREEMPT", UI_MENU_ASYNC_PREEMPT, preempt, 3, UI_MENU_ASYNC_PREEMPT_DESC);
+    // (no row for the virtual cores' preemption any more: the game stands still without it, kernel.c ap_init)
     opt_toggle("REKARINA_REPLAY_ASYNC", UI_MENU_REPLAY_ASYNC, UI_MENU_REPLAY_ASYNC_DESC);
     opt_toggle("REKARINA_TIMER_1MS", UI_MENU_TIMER_1MS, UI_MENU_TIMER_1MS_DESC);
 
@@ -1874,7 +2442,9 @@ static void tab_advanced(float scale) {
 #endif
 
     opt_group(UI_MENU_GROUP_FIXES);
+#ifndef GAME_OOT   // the wait stands at an address of TotK's code (nvn_api_core.c obs_release_read)
     opt_toggle("REKARINA_LOD_GUARD", UI_MENU_LOD_GUARD, UI_MENU_LOD_GUARD_DESC);
+#endif
     opt_toggle("REKARINA_FIX_C0", UI_MENU_FIX_C0, UI_MENU_FIX_C0_DESC);
     opt_toggle("REKARINA_FIX_ZERO", UI_MENU_FIX_ZERO, UI_MENU_FIX_ZERO_DESC);
     opt_toggle("REKARINA_BIND_SKIP", UI_MENU_BIND_SKIP, UI_MENU_BIND_SKIP_DESC);
@@ -1927,6 +2497,7 @@ static void tab_advanced(float scale) {
     row_report();
     bool ask = opt_button("##reset", UI_MENU_RESET, UI_MENU_RESET_DESC);
     opt_end();
+    restart_after(restart);
     if (ask) ImGui::OpenPopup("##reset_confirm");   // at the level BeginPopupModal looks it up
 
     // the confirmation, over the menu; Cancel has the cursor first
@@ -1935,11 +2506,10 @@ static void tab_advanced(float scale) {
     if (ImGui::BeginPopupModal("##reset_confirm", nullptr,
                                ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize)) {
         g_modal = true;
-        ImGui::TextUnformatted(menu_text(UI_MENU_RESET_CONFIRM));
-        ImGui::Spacing();
         const char *yes = menu_text(UI_MENU_RESET_YES), *no = menu_text(UI_MENU_RESET_NO);
-        const ImGuiStyle &st = ImGui::GetStyle();
-        float bw = fmaxf(ImGui::CalcTextSize(yes).x, ImGui::CalcTextSize(no).x) + st.FramePadding.x * 4;
+        float bw, width = confirm_text(menu_text(UI_MENU_RESET_CONFIRM), yes, no, false, false, &bw);
+        ImGui::Spacing();
+        opt_center(bw * 2 + ImGui::GetStyle().ItemSpacing.x, width);
         bool close = false;
         if (ImGui::Button(no, ImVec2(bw, 0))) close = true;
         if (ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
@@ -1960,7 +2530,8 @@ static void tab_advanced(float scale) {
 
 static const UiTextId kTabNames[TAB_COUNT] = {UI_MENU_TAB_SCREEN,   UI_MENU_TAB_GAME,   UI_MENU_TAB_SOUND,
                                               UI_MENU_TAB_CONTROLS, UI_MENU_TAB_AMIIBO, UI_MENU_TAB_MENU,
-                                              UI_MENU_TAB_ADVANCED, UI_MENU_TAB_MODS,   UI_MENU_TAB_CHEATS};
+                                              UI_MENU_TAB_ADVANCED, UI_MENU_TAB_MODS,   UI_MENU_TAB_CHEATS,
+                                              UI_ACH_TAB};
 static int g_tab;               // the tab shown
 static int g_tab_request = -1;  // select this tab at the next layout; -1 none
 static int g_focus_page = -1;   // this tab's first row takes the cursor once it is shown; -1 none
@@ -1976,7 +2547,8 @@ static void request_tab(int tab) { g_tab_request = tab; }
 static int tab_of_name(const char *name) {
     static const struct { const char *name; int tab; } names[] = {
         {"screen", TAB_SCREEN}, {"game", TAB_GAME}, {"sound", TAB_SOUND}, {"controls", TAB_CONTROLS},
-        {"amiibo", TAB_AMIIBO}, {"menu", TAB_MENU}, {"advanced", TAB_ADVANCED}, {"mods", TAB_MODS}, {"cheats", TAB_CHEATS}};
+        {"amiibo", TAB_AMIIBO}, {"menu", TAB_MENU}, {"advanced", TAB_ADVANCED}, {"mods", TAB_MODS}, {"cheats", TAB_CHEATS},
+        {"achievements", TAB_ACHIEVEMENTS}};
     for (const auto &n : names)
         if (!strcmp(n.name, name))
             for (int t : kTabs)
@@ -1984,25 +2556,28 @@ static int tab_of_name(const char *name) {
     return -1;
 }
 
+#ifndef GAME_OOT
 // A row of another tab: that tab opens with the row under the cursor.
 static void go_to(int tab, const char *key) {
     g_tab_request = tab;
     opt_focus_key(key);
 }
+#endif
 
 // ---- Mods: the mods folder (mods.c) with switches and the load order, then the port's own patches. The folder was
 // read at start; the rows change the order and switches for the next start.
 static void mods_builtin_rows(void) {
     opt_group(UI_MENU_MODS_BUILTIN);
+#ifdef GAME_OOT   // OoT: the real-time step is its only built-in patch with a switch (no 60 fps patch: the limit is on the Game tab)
+    opt_toggle("REKARINA_REALTIME", UI_MENU_REALTIME, UI_MENU_REALTIME_DESC);
+#else
     char fps[64], res[64];
     const char *lim = cfg_value("REKARINA_FPS_LIMIT");
     if (!strcmp(lim, "display")) snprintf(fps, sizeof fps, "%s", menu_text(UI_MENU_FPS_DISPLAY));
+    else if (!strcmp(lim, "none")) snprintf(fps, sizeof fps, "%s", menu_text(UI_MENU_FPS_UNLIMITED));
+    else if (!strcmp(lim, "half")) snprintf(fps, sizeof fps, "%s", menu_text(UI_MENU_FPS_HALF));
     else snprintf(fps, sizeof fps, "%s FPS", lim);
     if (opt_button("##mods_fps60", UI_MENU_MODS_FPS60, UI_MENU_MODS_FPS60_DESC, fps)) go_to(TAB_GAME, "REKARINA_FPS_LIMIT");
-#ifdef GAME_OOT   // OoT: the real-time step is its only built-in patch with a switch
-    (void)res;
-    opt_toggle("REKARINA_REALTIME", UI_MENU_REALTIME, UI_MENU_REALTIME_DESC);
-#else
     int w = 0, h = 0;
     sscanf(cfg_value("REKARINA_OUTPUT_RES"), "%dx%d", &w, &h);
     snprintf(res, sizeof res, "%d × %d", w, h);   // U+00D7, as row_output_res shows it
@@ -2048,6 +2623,9 @@ static void tab_mods(float scale) {
         case MOD_EXEFS_UNSUPPORTED:
             snprintf(problem, sizeof problem, menu_text(UI_MENU_MODS_EXEFS_UNSUPPORTED), m->note);
             break;
+        case MOD_CODELESS_CRASHED:
+            snprintf(problem, sizeof problem, menu_text(UI_MENU_MODS_CODELESS), m->note);
+            break;
         case MOD_EXEFS_OTHER: snprintf(problem, sizeof problem, "%s", menu_text(UI_MENU_MODS_EXEFS_OTHER)); break;
         case MOD_BAD_NAME: snprintf(problem, sizeof problem, "%s", menu_text(UI_MENU_MODS_BAD_NAME)); break;
         default: break;
@@ -2056,7 +2634,8 @@ static void tab_mods(float scale) {
         const char *parts[] = {over, other, cheat, code, problem, menu_text(UI_MENU_MODS_MOVE_HINT)};
         for (const char *part : parts)
             if (*part && k >= 0 && k < (int)sizeof desc) k += snprintf(desc + k, sizeof desc - k, "\n\n%s", part);
-        const char *note = m->enabled && m->problem != MOD_OK ? menu_text(UI_MENU_MODS_UNUSED) : after;
+        const char *note = m->enabled && m->problem != MOD_OK && m->problem != MOD_EXEFS_UNSUPPORTED   // (its files used)
+                               ? menu_text(UI_MENU_MODS_UNUSED) : after;
         int s = opt_text_row(id, m->name, menu_text(m->enabled ? UI_MENU_ON : UI_MENU_OFF), note, desc, true);
         if (s == 2 || s == -1 || s == 1) {
             mods_set_enabled(i, !m->enabled);
@@ -2090,9 +2669,13 @@ static void tab_mods(float scale) {
 // ---- the screen: the band with the tabs (L / R or Q / E switch), the panel with the page's rows, the live picture and
 // the selected row's description beside it, "Continue" and "Quit game" under the panel, the button hints at the bottom
 // right. B on the gamepad and Esc close it.
-static const ImU32 kMenuCream = IM_COL32(246, 239, 214, 255), kMenuDim = IM_COL32(217, 207, 174, 255);
-static const ImU32 kMenuInset = IM_COL32(30, 26, 18, 255), kMenuEdge = IM_COL32(140, 118, 72, 255);
-static const ImU32 kMenuNote = IM_COL32(255, 210, 122, 255);
+// the launcher's colours (installer/gui_oot.py; its test compares them): cream, its softer shade, the near-black cell,
+// the rows' edge, amber. The cell and the edge are drawn by the rows (ui/option_rows.cpp) and stay here as the palette.
+static const ImU32 kMenuCream = IM_COL32(232, 219, 189, 255), kMenuDim = IM_COL32(207, 200, 174, 255);
+[[maybe_unused]] static const ImU32 kMenuInset = IM_COL32(8, 11, 9, 255), kMenuEdge = IM_COL32(54, 70, 58, 255);
+static const ImU32 kMenuNote = IM_COL32(238, 164, 58, 255);
+static const ImU32 kMenuAmberHot = IM_COL32(246, 181, 83, 255), kMenuOnAmber = IM_COL32(31, 20, 6, 255);
+static const ImU32 kMenuGlass = IM_COL32(10, 14, 11, 214), kMenuRule = IM_COL32(232, 219, 189, 30);
 
 // The live picture's place in the window, for the present (gfx_present.c copies the game picture into it under the
 // menu): {x, y, w, h} in pixels while the menu shows it.
@@ -2132,6 +2715,35 @@ static const char *pad_hint(const InputMap &m, int action, const char *sw) {
     return sw;
 }
 
+// Wrapped text drawn line by line down to `bottom`: a line that would cross it is left out with the ones after it (a
+// line cut through its letters reads as a fault). The wrap is ImGui's own (ImFont::RenderText).
+static void text_whole_lines(ImDrawList *dl, ImFont *font, float size, float x, float y, float wrap, float bottom, ImU32 col,
+                             const char *t) {
+    const float scale = size / font->FontSize;
+    const char *s = t, *end = t + strlen(t);
+    while (s < end && y + size <= bottom + 0.5f) {
+        const char *nl = (const char *)memchr(s, '\n', (size_t)(end - s)), *line_end = nl ? nl : end;
+        if (line_end == s) {   // an empty line: a paragraph's gap
+            y += size, s++;
+            continue;
+        }
+        const char *cut = font->CalcWordWrapPositionA(scale, s, line_end, wrap);
+        if (cut <= s) {   // a word wider than the pane: one character at least, whole in UTF-8
+            cut = s + 1;
+            while (cut < line_end && (*cut & 0xC0) == 0x80) cut++;
+        }
+        dl->AddText(font, size, ImVec2(x, y), col, s, cut);
+        y += size;
+        s = cut;
+        if (s < end && *s == '\n') s++;
+        else while (s < line_end && (*s == ' ' || *s == '\t')) s++;   // the blanks a wrap leaves at a line's start
+    }
+}
+
+// Where a line of text at `size` starts for its letters' middle to be at `mid`. Alegreya Sans's letters sit at 0.53 of
+// its line (the capitals' middle at 0.48, the small letters' at 0.56); the small capitals of Alegreya SC at 0.55.
+static float mid_top(float mid, float size, bool small_caps = false) { return floorf(mid - size * (small_caps ? 0.55f : 0.53f)); }
+
 // A key or button name in a small cap, as the game draws its button hints: a light disc (or a rounded plate for a
 // longer name) with dark text. Returns its width.
 static float key_cap(ImDrawList *dl, ImVec2 p, float h, const char *name, bool draw = true) {
@@ -2144,17 +2756,17 @@ static float key_cap(ImDrawList *dl, ImVec2 p, float h, const char *name, bool d
         if (left || right) {
             float cx = p.x + w * 0.5f, cy = p.y + h * 0.5f, r = h * 0.24f, d = left ? -1.0f : 1.0f;
             dl->AddTriangleFilled(ImVec2(cx + d * r, cy), ImVec2(cx - d * r * 0.8f, cy - r), ImVec2(cx - d * r * 0.8f, cy + r),
-                                  IM_COL32(27, 18, 11, 255));
+                                  IM_COL32(11, 16, 12, 255));
         } else {
-            dl->AddText(font, fs, ImVec2(p.x + (w - tw) * 0.5f, p.y + (h - fs) * 0.5f), IM_COL32(27, 18, 11, 255), name);
+            dl->AddText(font, fs, ImVec2(p.x + (w - tw) * 0.5f, p.y + (h - fs) * 0.5f), IM_COL32(11, 16, 12, 255), name);
         }
     }
     return w;
 }
 
-// A plate button of the game's system menu ("Save", "Load"): khaki, its label centred; the cursor darkens it and frames
-// it in white. Navigable.
-static bool plate_button(const char *id, const char *label, ImVec2 size, float scale) {
+// A plate button under the panel: amber for the one thing to press ("Continue"), dark glass for the other ("Quit
+// game"); the pointer or the cursor lights it, with no frame round it. Its label in the menu's small capitals. Navigable.
+static bool plate_button(const char *id, const char *label, ImVec2 size, float scale, bool amber = false) {
     ImVec2 p = ImGui::GetCursorScreenPos();
     ImGui::PushStyleColor(ImGuiCol_NavCursor, ImVec4(0, 0, 0, 0));
     bool clicked = ImGui::InvisibleButton(id, size, ImGuiButtonFlags_EnableNav);
@@ -2162,13 +2774,14 @@ static bool plate_button(const char *id, const char *label, ImVec2 size, float s
     bool hot = ImGui::IsItemHovered() || (ImGui::IsItemFocused() && ImGui::GetCurrentContext()->NavCursorVisible);
     ImDrawList *dl = ImGui::GetWindowDrawList();
     ImVec2 q(p.x + size.x, p.y + size.y);
-    dl->AddRectFilled(p, q, hot ? kMenuInset : IM_COL32(111, 90, 53, 255));
-    if (!hot) opt_grain(dl, p, q, 46);
-    dl->AddRect(p, q, kMenuEdge, 0, 0, 1.0f);
-    ImFont *font = ImGui::GetFont();
+    float r = floorf(11 * scale);
+    if (amber) dl->AddRectFilled(p, q, hot ? kMenuAmberHot : kMenuNote, r);
+    else dl->AddRectFilled(p, q, hot ? IM_COL32(34, 48, 36, 245) : IM_COL32(18, 25, 20, 235), r);
+    dl->AddRect(p, q, hot ? IM_COL32(255, 236, 200, 150) : amber ? IM_COL32(245, 192, 106, 255) : IM_COL32(232, 219, 189, 56), r, 0, 1.0f);
+    ImFont *font = menu_title_font();
     float fs = ImGui::GetFontSize(), tw = font->CalcTextSizeA(fs, FLT_MAX, 0, label).x;
-    dl->AddText(font, fs, ImVec2(p.x + (size.x - tw) * 0.5f, p.y + (size.y - fs) * 0.5f), kMenuCream, label);
-    if (hot) opt_select_frame(dl, p, q, scale);
+    dl->AddText(font, fs, ImVec2(floorf(p.x + (size.x - tw) * 0.5f), mid_top(p.y + size.y * 0.5f, fs, true)),
+                amber ? kMenuOnAmber : kMenuCream, label);
     return clicked;
 }
 
@@ -2179,6 +2792,7 @@ static int tab_index(int tab) {
 }
 
 extern "C" double gfx_output_fps(void);
+extern "C" double gfx_game_fps(void);
 
 static void layout_menu(const MenuTarget *t, float scale) {
     const float W = (float)t->width, H = (float)t->height;
@@ -2192,6 +2806,25 @@ static void layout_menu(const MenuTarget *t, float scale) {
     if (pad) input_map_snapshot(&pad_map);
     const char *hint_l = pad ? pad_hint(pad_map, B_L, "L") : "Q", *hint_r = pad ? pad_hint(pad_map, B_R, "R") : "E";
     if (tab_index(g_tab) == 0 && kTabs[0] != g_tab) g_tab = kTabs[0];   // a tab this game does not show
+    {   // the Achievements tab: a whole screen of its own in the game's look, with its own two lists between L and R
+        int k = g_tab_request >= 0 ? g_tab_request : g_tab;
+        if (k == TAB_ACHIEVEMENTS) {
+            // the tab B / Esc goes back to: the one the player came from, else the one before this screen
+            static int from = -1;
+            if (g_tab != TAB_ACHIEVEMENTS) from = g_tab;
+            if (from < 0 || from == TAB_ACHIEVEMENTS) from = kTabs[(tab_index(k) + TABS - 1) % TABS];
+            g_tab = k, g_tab_request = -1;
+            g_preview_on.store(0, std::memory_order_relaxed), g_pic_shown = PIC_NONE;
+            AchHints h = {hint_l, hint_r, pad ? pad_hint(pad_map, B_B, "B") : "Esc",
+                          menu_text(kTabNames[kTabs[(tab_index(k) + TABS - 1) % TABS]]),
+                          menu_text(kTabNames[kTabs[(tab_index(k) + 1) % TABS]]), menu_text(UI_MENU_HINT_TAB),
+                          menu_text(UI_MENU_TAB_MENU)};
+            int ask = ach_page_frame(t, scale, h);
+            if (ask == ACH_BACK) g_tab_request = from;
+            else if (ask != ACH_STAY) g_tab_request = kTabs[(tab_index(k) + (ask == ACH_NEXT_TAB ? 1 : -1) + TABS) % TABS];
+            return;
+        }
+    }
 
     // ---- the places
     const float band_h = floorf(H * 0.072f), top = floorf(H * 0.094f), bottom = floorf(H * 0.905f);
@@ -2207,24 +2840,20 @@ static void layout_menu(const MenuTarget *t, float scale) {
 
     // ---- behind everything: the game dimmed, but for the live picture
     ImDrawList *bg = ImGui::GetBackgroundDrawList();
-    const ImU32 veil = IM_COL32(6, 3, 2, 224);
+    const ImU32 veil = IM_COL32(8, 11, 9, 226);
     bg->AddRectFilled(ImVec2(0, 0), ImVec2(W, va.y), veil);
     bg->AddRectFilled(ImVec2(0, vb.y), ImVec2(W, H), veil);
     bg->AddRectFilled(ImVec2(0, va.y), ImVec2(va.x, vb.y), veil);
     bg->AddRectFilled(ImVec2(vb.x, va.y), ImVec2(W, vb.y), veil);
 
-    // ---- the band: darker at its top, warm at its bottom, a dark line and a soft shadow under it
-    bg->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(W, band_h), IM_COL32(84, 66, 44, 255), IM_COL32(84, 66, 44, 255),
-                                IM_COL32(122, 99, 62, 255), IM_COL32(122, 99, 62, 255));
-    opt_grain(bg, ImVec2(0, 0), ImVec2(W, band_h), 70);
-    bg->AddRectFilled(ImVec2(0, band_h), ImVec2(W, band_h + fmaxf(2, floorf(2 * scale))), IM_COL32(26, 17, 10, 255));
-    bg->AddRectFilledMultiColor(ImVec2(0, band_h + 2 * scale), ImVec2(W, band_h + 14 * scale), IM_COL32(0, 0, 0, 120),
-                                IM_COL32(0, 0, 0, 120), IM_COL32(0, 0, 0, 0), IM_COL32(0, 0, 0, 0));
+    // ---- the band: a darker glass over the veil and a hairline under it
+    bg->AddRectFilled(ImVec2(0, 0), ImVec2(W, band_h), IM_COL32(8, 11, 9, 150));
+    bg->AddLine(ImVec2(0, band_h), ImVec2(W, band_h), IM_COL32(232, 219, 189, 22), 1.0f);
 
-    // ---- the panel
-    bg->AddRectFilled(pa, pb, IM_COL32(42, 29, 18, 255));
-    opt_grain(bg, pa, pb, 90);
-    bg->AddRect(pa, pb, IM_COL32(70, 52, 31, 255), 0, 0, 1.0f);
+    // ---- the panel: dark glass with rounded corners and a fine edge
+    const float panel_r = floorf(18 * scale);
+    bg->AddRectFilled(pa, pb, kMenuGlass, panel_r);
+    bg->AddRect(pa, pb, kMenuRule, panel_r, 0, 1.0f);
 
     // ---- the tabs, in a window of their own over the band (mouse only; L / R and Q / E switch them)
     int step = g_modal || binds_modal() || opt_pick_open()                                               ? 0
@@ -2241,17 +2870,58 @@ static void layout_menu(const MenuTarget *t, float scale) {
                                         ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus);
     {
         ImDrawList *dl = ImGui::GetWindowDrawList();
-        const float tfs = floorf(fs * 0.94f), tab_pad = floorf(fs * 1.05f), cap_h = floorf(fs * 0.86f), cap_gap = floorf(fs * 0.9f);
+        const float tfs = floorf(fs * 0.86f), tab_pad = floorf(fs * 0.62f), cap_h = floorf(fs * 0.86f), cap_gap = floorf(fs * 0.7f);
+        ImFont *tfont = menu_title_font();
         const char *lk = hint_l, *rk = hint_r;
         float widths[TABS], total = 0;
+        // OoT's Achievements tab: behind a line (sep), the medal diamond before its name in gold and the count after it
+        const float sep = cap_gap, dia = floorf(tfs * 0.36f), dgap = floorf(fs * 0.34f), cfs = floorf(fs * 0.7f);
+        char ach_count[32] = "";
+#ifdef GAME_OOT
+        {
+            int got = 0, all = 0;
+            ach_totals(&got, &all);
+            if (all > 0) snprintf(ach_count, sizeof ach_count, "%d/%d", got, all);
+        }
+#endif
         for (int k = 0; k < TABS; k++) {
-            widths[k] = floorf(font->CalcTextSizeA(tfs, FLT_MAX, 0, menu_text(kTabNames[kTabs[k]])).x + tab_pad * 2);
+            widths[k] = floorf(tfont->CalcTextSizeA(tfs, FLT_MAX, 0, menu_text(kTabNames[kTabs[k]])).x + tab_pad * 2);
+            if (kTabs[k] == TAB_ACHIEVEMENTS) {
+                widths[k] += dia * 2 + dgap;
+                if (ach_count[0]) widths[k] += dgap + floorf(font->CalcTextSizeA(cfs, FLT_MAX, 0, ach_count).x);
+                total += sep;
+            }
             total += widths[k];
         }
         float capw = key_cap(dl, ImVec2(0, 0), cap_h, lk, false);
         float x = floorf((W - total) * 0.5f);
+        {   // centred, or further right while the logo and the version at the left would be cut (the marked Achievements
+            // tab made the row wider: a test build's "2.0.7-rc.12, game 1.1.1" lost its end)
+            char g0[16], v0[96];
+            snprintf(g0, sizeof g0, "%s", rt_game_version_text());
+            snprintf(v0, sizeof v0, menu_text(UI_MENU_VERSION), rt_port_version, g0);
+#ifdef GAME_OOT
+            const size_t pn = strlen("Rekarina ");
+            const bool logo = g_logo_ok && !strncmp(v0, "Rekarina ", pn);
+#else
+            const size_t pn = 0;
+            const bool logo = false;
+#endif
+            float lh0 = floorf(band_h * 0.5f);
+            float need = logo ? floorf(lh0 * g_logo_aspect) + floorf(fs * 0.6f) + font->CalcTextSizeA(floorf(fs * 0.66f), FLT_MAX, 0, v0 + pn).x
+                              : font->CalcTextSizeA(floorf(fs * 0.74f), FLT_MAX, 0, v0).x;
+            float want = floorf(W * 0.016f + need + fs * 0.8f + cap_gap * 2 + capw);
+            if (x < want && want + total + cap_gap * 2 + capw <= W * 0.984f) x = want;
+        }
+        const float row_x = x;
         key_cap(dl, ImVec2(x - cap_gap - capw, (band_h - cap_h) * 0.5f), cap_h, lk);
         for (int k = 0; k < TABS; k++) {
+            const bool medal = kTabs[k] == TAB_ACHIEVEMENTS;
+            if (medal) {   // the line before it
+                float lx = floorf(x + sep * 0.5f) + 0.5f;
+                dl->AddLine(ImVec2(lx, floorf(band_h * 0.28f)), ImVec2(lx, floorf(band_h * 0.72f)), IM_COL32(232, 219, 189, 46), 1);
+                x += sep;
+            }
             ImVec2 a(x, 0), q(x + widths[k], band_h);
             ImGui::SetCursorScreenPos(a);
             ImGui::PushID(k);
@@ -2259,18 +2929,25 @@ static void layout_menu(const MenuTarget *t, float scale) {
             bool hov = ImGui::IsItemHovered();
             ImGui::PopID();
             bool on = kTabs[k] == g_tab;
-            if (on) {   // the open tab: a lighter block the height of the band
-                dl->AddRectFilledMultiColor(a, q, IM_COL32(150, 121, 66, 255), IM_COL32(150, 121, 66, 255),
-                                            IM_COL32(132, 104, 56, 255), IM_COL32(132, 104, 56, 255));
-                opt_grain(dl, a, q, 50);
-            } else if (hov) {
-                dl->AddRectFilled(a, q, IM_COL32(255, 240, 200, 26));
-            }
+            // the open tab on a light pill, the one under the pointer on a fainter one (the launcher's pages)
+            float ph = floorf(band_h * 0.6f), py = floorf((band_h - ph) * 0.5f);
+            if (on || hov)
+                dl->AddRectFilled(ImVec2(a.x, py), ImVec2(q.x, py + ph), IM_COL32(232, 219, 189, on ? 36 : 18), ph * 0.5f);
             const char *name = menu_text(kTabNames[kTabs[k]]);
-            float tw = font->CalcTextSizeA(tfs, FLT_MAX, 0, name).x;
-            ImVec2 tp(floorf(x + (widths[k] - tw) * 0.5f), floorf((band_h - tfs) * 0.5f));
-            dl->AddText(font, tfs, ImVec2(tp.x + 1, tp.y + 1), IM_COL32(30, 20, 10, 170), name);
-            dl->AddText(font, tfs, tp, on ? IM_COL32(255, 255, 255, 255) : IM_COL32(239, 230, 200, 255), name);
+            float tw = tfont->CalcTextSizeA(tfs, FLT_MAX, 0, name).x;
+            if (medal) {   // the diamond, the name in the medals' gold, the count
+                const ImU32 gold = on || hov ? IM_COL32(250, 216, 122, 255) : IM_COL32(232, 190, 88, 255);
+                float cx = x + tab_pad + dia, cy = floorf(py + ph * 0.5f);
+                dl->AddQuadFilled(ImVec2(cx, cy - dia), ImVec2(cx + dia, cy), ImVec2(cx, cy + dia), ImVec2(cx - dia, cy), gold);
+                float tx = cx + dia + dgap;
+                dl->AddText(tfont, tfs, ImVec2(tx, mid_top(py + ph * 0.5f, tfs, true)), gold, name);
+                if (ach_count[0])
+                    dl->AddText(font, cfs, ImVec2(tx + tw + dgap, mid_top(py + ph * 0.5f, cfs, false)), kMenuDim, ach_count);
+                x += widths[k];
+                continue;
+            }
+            ImVec2 tp(floorf(x + (widths[k] - tw) * 0.5f), mid_top(py + ph * 0.5f, tfs, true));
+            dl->AddText(tfont, tfs, tp, on ? kMenuCream : hov ? kMenuCream : IM_COL32(170, 166, 144, 255), name);
             x += widths[k];
         }
         key_cap(dl, ImVec2(x + cap_gap, (band_h - cap_h) * 0.5f), cap_h, rk);
@@ -2279,7 +2956,7 @@ static void layout_menu(const MenuTarget *t, float scale) {
         snprintf(game, sizeof game, "%s", rt_game_version_text());
         snprintf(version, sizeof version, menu_text(UI_MENU_VERSION), rt_port_version, game);
         float sfs = floorf(fs * 0.74f);
-        float left_room = floorf((W - total) * 0.5f) - cap_gap * 2 - capw - W * 0.016f;
+        float left_room = row_x - cap_gap * 2 - capw - W * 0.016f;
         ImVec4 lclip(W * 0.016f, 0, W * 0.016f + left_room, band_h);
         float vx = floorf(W * 0.016f);
         const char *vtext = version;
@@ -2295,7 +2972,7 @@ static void layout_menu(const MenuTarget *t, float scale) {
         if (g_logo_ok && name_len && lw + fs * 0.5f < left_room && !strncmp(version, port, name_len)) {
             float ly = floorf((band_h - lh) * 0.5f);
             dl->AddImage(ImGui::GetIO().Fonts->TexID, ImVec2(vx, ly), ImVec2(vx + lw, ly + lh), g_logo_uv[0], g_logo_uv[1],
-                         IM_COL32(246, 239, 214, 255));
+                         kMenuCream);
             vx += lw + floorf(fs * 0.6f);
             vtext = version + name_len;
             sfs = floorf(fs * 0.66f);
@@ -2348,13 +3025,17 @@ static void layout_menu(const MenuTarget *t, float scale) {
         case TAB_CONTROLS: tab_controls(scale); break;
         case TAB_AMIIBO: tab_amiibo(scale); break;
         case TAB_MENU: tab_menu(scale); break;
-        case TAB_CHEATS:
-            if (tab_cheats(scale)) {
+        case TAB_CHEATS: {
+            int c = tab_cheats(scale);
+            if (c == 1) {
                 restart_rebuild = true;
                 ImGui::OpenPopup("##restart_confirm");
+            } else if (c == 2) {
+                set_open(0);   // a tool's trip (the Tools): the loading and the arrival show
             }
             restart_confirm();
             break;
+        }
         case TAB_ADVANCED: tab_advanced(scale); break;
         }
         const char *row = opt_focus_row();
@@ -2362,9 +3043,10 @@ static void layout_menu(const MenuTarget *t, float scale) {
     }
     // "Continue" and "Quit game", plates under the panel
     const char *cont = menu_text(UI_MENU_CONTINUE), *quit = menu_text(UI_MENU_QUIT);
-    float bw = floorf(fmaxf(ImGui::CalcTextSize(cont).x, ImGui::CalcTextSize(quit).x) + fs * 2.4f);
+    ImFont *pfont = menu_title_font();
+    float bw = floorf(fmaxf(pfont->CalcTextSizeA(fs, FLT_MAX, 0, cont).x, pfont->CalcTextSizeA(fs, FLT_MAX, 0, quit).x) + fs * 2.4f);
     ImGui::SetCursorScreenPos(ImVec2(pa.x + inner, btn_y));
-    if (plate_button("##continue", cont, ImVec2(bw, btn_h), scale)) set_open(0);
+    if (plate_button("##continue", cont, ImVec2(bw, btn_h), scale, true)) set_open(0);
     ImGui::SameLine(0, floorf(fs * 0.7f));
     if (plate_button("##quit", quit, ImVec2(bw, btn_h), scale)) gfx_window_request_close();
     if (!cfg_last_save_ok()) {   // stays until a save succeeds; the settings hold for the session
@@ -2373,7 +3055,9 @@ static void layout_menu(const MenuTarget *t, float scale) {
         ImGui::TextColored(ImVec4(1.0f, 0.62f, 0.45f, 1), "%s", menu_text(UI_MENU_SAVE_FAILED));
     }
     bool was_modal = g_modal || binds_modal() || opt_pick_open();
-    if (g_tab != TAB_ADVANCED && g_tab != TAB_CONTROLS) g_modal = false;
+    // (tabs that draw a confirmation keep the flag: it says whether theirs is open)
+    if (g_tab != TAB_ADVANCED && g_tab != TAB_CONTROLS && g_tab != TAB_SCREEN && g_tab != TAB_GAME && g_tab != TAB_SOUND)
+        g_modal = false;
     if (!was_modal && (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)))
         set_open(0);
     ImGui::End();
@@ -2381,33 +3065,38 @@ static void layout_menu(const MenuTarget *t, float scale) {
 
     // ---- the side column: the live picture's frame and tags, then the description
     ImDrawList *fg = bg;
-    fg->AddRect(ImVec2(va.x - 1, va.y - 1), ImVec2(vb.x + 1, vb.y + 1), kMenuEdge, 0, 0, 1.0f);
+    fg->AddRect(ImVec2(va.x - 1, va.y - 1), ImVec2(vb.x + 1, vb.y + 1), IM_COL32(232, 219, 189, 46), 0, 0, 1.0f);
     {
         float sfs = floorf(fs * 0.72f), tp = floorf(sfs * 0.45f);
         const char *live = menu_text(UI_MENU_PREVIEW);
         float lw = font->CalcTextSizeA(sfs, FLT_MAX, 0, live).x;
-        fg->AddRectFilled(va, ImVec2(va.x + lw + tp * 2, va.y + sfs + tp * 2), kMenuInset);
+        fg->AddRectFilled(va, ImVec2(va.x + lw + tp * 2, va.y + sfs + tp * 2), IM_COL32(8, 11, 9, 210), floorf(6 * scale),
+                          ImDrawFlags_RoundCornersBottomRight);
         fg->AddText(font, sfs, ImVec2(va.x + tp, va.y + tp), kMenuDim, live);
         // the picture's size and the frame rate, bottom right
         char info[96];
         double fps = gfx_output_fps();
+        if (fps <= 0) fps = gfx_game_fps();   // the game's presents: ImGui's rate is the menu's own drawing
         if (fps <= 0 && io.Framerate > 1) fps = io.Framerate;
         snprintf(info, sizeof info, "%d \xc3\x97 %d  \xc2\xb7  %.0f fps", t->image_w, t->image_h, fps);
         float iw = font->CalcTextSizeA(sfs, FLT_MAX, 0, info).x;
-        fg->AddRectFilled(ImVec2(vb.x - iw - tp * 2, vb.y - sfs - tp * 2), vb, kMenuInset);
+        fg->AddRectFilled(ImVec2(vb.x - iw - tp * 2, vb.y - sfs - tp * 2), vb, IM_COL32(8, 11, 9, 210), floorf(6 * scale),
+                          ImDrawFlags_RoundCornersTopLeft);
         fg->AddText(font, sfs, ImVec2(vb.x - iw - tp, vb.y - sfs - tp), kMenuDim, info);
     }
     {
         ImVec2 da(sx0, vb.y + floorf(14 * scale)), db(sx1, bottom);
-        fg->AddRectFilled(da, db, IM_COL32(49, 35, 24, 240));
+        fg->AddRectFilled(da, db, IM_COL32(14, 20, 15, 236), panel_r);
+        fg->AddRect(da, db, kMenuRule, panel_r, 0, 1.0f);
         float px = floorf(22 * scale), py = floorf(18 * scale), wrap = db.x - da.x - px * 2;
         const char *label = opt_desc_label(), *text = opt_desc_text();
         float y = da.y + py;
         fg->PushClipRect(da, db, true);
-        if (label[0]) {
-            fg->AddText(font, fs, ImVec2(da.x + px, y), kMenuCream, label, NULL, wrap);
-            y += font->CalcTextSizeA(fs, FLT_MAX, wrap, label).y + floorf(8 * scale);
-            fg->AddLine(ImVec2(da.x + px, y), ImVec2(db.x - px, y), IM_COL32(92, 74, 46, 255), 1.0f);
+        if (label[0]) {   // the row's name in the menu's small capitals, a hairline under it
+            ImFont *lf = menu_title_font();
+            fg->AddText(lf, fs, ImVec2(da.x + px, y), kMenuCream, label, NULL, wrap);
+            y += lf->CalcTextSizeA(fs, FLT_MAX, wrap, label).y + floorf(8 * scale);
+            fg->AddLine(ImVec2(da.x + px, y), ImVec2(db.x - px, y), kMenuRule, 1.0f);
             y += floorf(10 * scale);
         }
         // the prompts row shows the chosen set's buttons as the game will draw them; other rows a picture of what they
@@ -2422,10 +3111,22 @@ static void layout_menu(const MenuTarget *t, float scale) {
             if (ph > 0) y += ph + floorf(16 * scale);
         }
         float dfs = floorf(fs * 0.86f);
+        // the setting's default at the pane's foot, under a hairline, so a player sees what it was before a change
+        char def_line[160] = "";
+        if (const char *d = opt_desc_default(); d[0]) snprintf(def_line, sizeof def_line, menu_text(UI_MENU_DEFAULT_IS), d);
+        float ffs = floorf(fs * 0.74f), foot = def_line[0] ? floorf(ffs * 1.9f) : 0;
+        // A description that would reach the foot even at its smallest size keeps the room: the default's line is left
+        // out for it (the two never overlap).
+        if (foot > 0 && font->CalcTextSizeA(floorf(fs * 0.6f), FLT_MAX, wrap, text).y > db.y - py - y - foot) foot = 0, def_line[0] = 0;
         // a long description at a smaller size, down to 70 %, so it stays inside the box
-        float room = db.y - py - y, need = font->CalcTextSizeA(dfs, FLT_MAX, wrap, text).y;
+        float room = db.y - py - y - foot, need = font->CalcTextSizeA(dfs, FLT_MAX, wrap, text).y;
         if (need > room && room > 0) dfs = floorf(fmaxf(dfs * sqrtf(room / need), fs * 0.6f));
-        fg->AddText(font, dfs, ImVec2(da.x + px, y), kMenuDim, text, NULL, wrap);
+        text_whole_lines(fg, font, dfs, da.x + px, y, wrap, db.y - py - foot, kMenuDim, text);   // never into the default's line
+        if (def_line[0]) {
+            float fy = db.y - py - ffs;
+            fg->AddLine(ImVec2(da.x + px, fy - floorf(ffs * 0.6f)), ImVec2(db.x - px, fy - floorf(ffs * 0.6f)), kMenuRule, 1.0f);
+            fg->AddText(font, ffs, ImVec2(da.x + px, fy), IM_COL32(157, 154, 132, 255), def_line, NULL, wrap);
+        }
         fg->PopClipRect();
     }
 
@@ -2448,7 +3149,7 @@ static void layout_menu(const MenuTarget *t, float scale) {
             x -= w0;
             key_cap(fg, ImVec2(x, y), cap_h, hn.k0);
             x -= gap + tw;
-            fg->AddText(font, hfs, ImVec2(x, y + (cap_h - hfs) * 0.5f), kMenuCream, text);
+            fg->AddText(font, hfs, ImVec2(x, mid_top(y + cap_h * 0.5f, hfs)), kMenuDim, text);
             x -= between;
         }
     }
@@ -2479,9 +3180,10 @@ extern "C" void menu_perf_cycle(void) {
 // is the frame thread's copy and is not touched; a frame that runs after this finds nothing left to write.
 extern "C" void menu_settings_flush(void) {
     int row = opt_save_pending(), f10 = g_perf_save.exchange(0);
+    cfg_save_settle();   // a write on its own thread would end with the process
     if (!row && !f10) return;
     rt_log("menu: the window closes with a changed setting not written yet: written now");
-    opt_save_tick(1);
+    opt_save_tick(2);
     if (f10) cfg_save();   // writes only what is still changed
 }
 
@@ -2552,7 +3254,7 @@ extern "C" int vk_dlaa_available(void);
 extern "C" int vk_dlaa_fsr1(void);
 extern "C" int vk_dlaa_fsr3(void);
 // Fills labels and v (room for 7 rows of 64 bytes) and returns the number of rows.
-static int perf_picture(const MenuTarget *t, const UiTextId **labels_out, char v[7][64]) {
+static int perf_picture(const MenuTarget *t, double own_fps, const UiTextId **labels_out, char v[7][64]) {
     unsigned out[2], scene[2];
     res_sizes(out, scene);
     snprintf(v[0], 64, menu_text(UI_MENU_OV_FMT_SIZE), t->width, t->height);
@@ -2575,11 +3277,13 @@ static int perf_picture(const MenuTarget *t, const UiTextId **labels_out, char v
         int down = t->scaler == 1 && !strcmp(cfg_value("REKARINA_UPSCALER"), "fsr") &&
                    (t->image_w > (int)t->width || t->image_h > (int)t->height);
         snprintf(v[3], 64, "%s",
-                 menu_text(down ? UI_MENU_OV_SCALE_DOWN : t->scaler ? UI_MENU_OV_SCALE_BILINEAR : UI_MENU_OV_SCALE_NONE));
+                 menu_text(down ? UI_MENU_OV_SCALE_DOWN
+                           : !t->scaler ? UI_MENU_OV_SCALE_NONE
+                           : !strcmp(cfg_value("REKARINA_UPSCALER"), "nearest") ? UI_MENU_OV_SCALE_NEAREST
+                                                                              : UI_MENU_OV_SCALE_BILINEAR));
     }
-    double hz = frame_step_limit_hz();
-    snprintf(v[4], 64, "%s", menu_text(UI_MENU_OV_NONE));
-    if (hz > 0) snprintf(v[4], 64, menu_text(UI_MENU_OV_FPS), hz);
+    if (frame_step_limit_hz() > 0) menu_limit_text(v[4], 64, own_fps);
+    else snprintf(v[4], 64, "%s", menu_text(UI_MENU_OV_NONE));
     const char *pm = present_name(gfx_window_present_mode());
     snprintf(v[5], 64, "%s", pm ? pm : menu_text(UI_MENU_OV_NONE));
     static const UiTextId labels[7] = {UI_MENU_OV_WINDOW, UI_MENU_OV_OUTPUT, UI_MENU_OV_SCENE,
@@ -2600,16 +3304,17 @@ static int perf_picture(const MenuTarget *t, const UiTextId **labels_out, char v
 static void perf_full_draw(const MenuTarget *t, float scale) {
     PerfStats s;
     perfmon_snapshot(&s);
-    // with the menu open: under its window (the settings stay readable), else over everything
-    ImDrawList *dl = g_open.load(std::memory_order_relaxed) ? ImGui::GetBackgroundDrawList() : ImGui::GetForegroundDrawList();
+    ImDrawList *dl = ImGui::GetForegroundDrawList();   // over everything (the menu is closed: perf_draw)
     ImFont *font = ImGui::GetFont();
     ImFont *bigf = g_font_big ? g_font_big : font;   // the frame rate's own digits
     const float fs = floorf(ImGui::GetFontSize() * 0.7f), sfs = floorf(fs * 0.86f);
     const float big = g_font_big ? g_font_big->FontSize : floorf(fs * 2.5f);
-    auto big_w = [&](const char *text) { return bigf->CalcTextSizeA(big, FLT_MAX, 0, text).x; };
-    const ImU32 cream = IM_COL32(246, 239, 214, 255), dim = IM_COL32(201, 192, 165, 255), label = IM_COL32(176, 162, 128, 255),
-                amber = IM_COL32(217, 149, 31, 255), inset = IM_COL32(24, 20, 14, 150), line = IM_COL32(110, 90, 58, 170);
-    auto width = [&](float size, const char *text) { return font->CalcTextSizeA(size, FLT_MAX, 0, text).x; };
+    // every number in digit cells of one width (tab_width, tab_text): the values no longer shift as their digits change
+    auto big_w = [&](const char *text) { return tab_width(bigf, big, text); };
+    // the menu's colours (2.0): cream, its softer shades, amber, the near-black cell, a fine cream rule
+    const ImU32 cream = IM_COL32(232, 219, 189, 255), dim = IM_COL32(207, 200, 174, 255), label = IM_COL32(157, 154, 132, 255),
+                amber = IM_COL32(238, 164, 58, 255), inset = IM_COL32(8, 11, 9, 170), line = IM_COL32(232, 219, 189, 40);
+    auto width = [&](float size, const char *text) { return tab_width(font, size, text); };
     auto fmt = [&](char *out, size_t n, UiTextId id, float v) {
         if (v < 0) snprintf(out, n, "%s", menu_text(UI_MENU_OV_NONE));
         else snprintf(out, n, menu_text(id), v);
@@ -2619,8 +3324,10 @@ static void perf_full_draw(const MenuTarget *t, float scale) {
     char fps[16], low[2][48], frame[2][64];
     // With frame generation the large number is what the display gets, marked FG, and the frames the game renders
     // stand beside it with the factor between the two.
+    // A multiplier of 1 is no generation: DLSS's swapchain stays after the menu turns generation off and counts each
+    // present as one shown frame, so the mark and "x 1" stayed on (the owner's screenshot, 2026-12-18).
     const double shown = gfx_output_fps();
-    const bool generated = shown > 0 && s.fps > 0;
+    const bool generated = shown > 0 && s.fps > 0 && floor(shown / s.fps + 0.5) >= 2;
     char rendered[48] = "";
     fmt(fps, sizeof fps, UI_MENU_OV_FMT_FPS, generated ? (float)shown : s.fps);
     if (generated) snprintf(rendered, sizeof rendered, "%.0f FPS × %.0f", s.fps, floor(shown / s.fps + 0.5));
@@ -2632,19 +3339,30 @@ static void perf_full_draw(const MenuTarget *t, float scale) {
         snprintf(frame[0], sizeof frame[0], "%s %s", menu_text(UI_MENU_OV_FRAME_LABEL), ms);
         fmt(frame[1], sizeof frame[1], UI_MENU_OV_MAX_MS, s.frame_ms_max);
     }
-    struct Meter { UiTextId name; float share; char value[32], extra[32]; } meters[4] = {
-        {UI_MENU_OV_GPU, s.gpu_pct / 100, "", ""},
-        {UI_MENU_OV_VRAM, s.vram_total_mb > 0 ? s.vram_used_mb / s.vram_total_mb : -1, "", ""},
-        {UI_MENU_OV_CPU, s.cpu_total_pct / 100, "", ""},
-        {UI_MENU_OV_RAM, s.ram_total_mb > 0 ? s.ram_used_mb / s.ram_total_mb : -1, "", ""}};
-    fmt(meters[0].value, 32, UI_MENU_OV_FMT_PCT, s.gpu_pct);
+    // Each bar: the whole machine's use in a paler amber, the game's own share of it in full amber over it (-1: not
+    // known), so what other programs take shows (oke's idea, 2026-12-05). VRAM and RAM say the game's share beside the
+    // used and total amounts, as the CPU line says its own.
+    const float vram_game = s.vram_total_mb > 0 && s.vram_game_mb >= 0 ? s.vram_game_mb / s.vram_total_mb : -1,
+                ram_game = s.ram_total_mb > 0 && s.ram_game_mb >= 0 ? s.ram_game_mb / s.ram_total_mb : -1;
+    struct Meter { UiTextId name; float share, game; char value[48], extra[32]; } meters[4] = {
+        {UI_MENU_OV_GPU, s.gpu_pct / 100, -1, "", ""},
+        {UI_MENU_OV_VRAM, s.vram_total_mb > 0 ? s.vram_used_mb / s.vram_total_mb : -1, vram_game, "", ""},
+        {UI_MENU_OV_CPU, s.cpu_total_pct / 100, s.cpu_game_pct >= 0 ? s.cpu_game_pct / 100 : -1, "", ""},
+        {UI_MENU_OV_RAM, s.ram_total_mb > 0 ? s.ram_used_mb / s.ram_total_mb : -1, ram_game, "", ""}};
+    auto amounts = [&](char *out, float used, float total) {   // "9.8 GB / 12.0 GB"
+        char a[24], b[24];
+        fmt(a, sizeof a, UI_MENU_OV_FMT_GB, perf_gb(used));
+        if (total < 0) snprintf(out, 48, "%s", a);
+        else fmt(b, sizeof b, UI_MENU_OV_FMT_GB_OF, perf_gb(total)), snprintf(out, 48, "%s %s", a, b);
+    };
+    fmt(meters[0].value, 48, UI_MENU_OV_FMT_PCT, s.gpu_pct);
     fmt(meters[0].extra, 32, UI_MENU_OV_FMT_TEMP, s.gpu_temp_c);
-    fmt(meters[1].value, 32, UI_MENU_OV_FMT_GB, perf_gb(s.vram_used_mb));
-    fmt(meters[1].extra, 32, UI_MENU_OV_FMT_GB_OF, perf_gb(s.vram_total_mb));
-    fmt(meters[2].value, 32, UI_MENU_OV_FMT_PCT, s.cpu_total_pct);
+    amounts(meters[1].value, s.vram_used_mb, s.vram_used_mb >= 0 ? s.vram_total_mb : -1);
+    fmt(meters[1].extra, 32, UI_MENU_OV_GAME_PCT, vram_game >= 0 ? vram_game * 100 : -1);
+    fmt(meters[2].value, 48, UI_MENU_OV_FMT_PCT, s.cpu_total_pct);
     fmt(meters[2].extra, 32, UI_MENU_OV_GAME_PCT, s.cpu_game_pct);
-    fmt(meters[3].value, 32, UI_MENU_OV_FMT_GB, perf_gb(s.ram_used_mb));
-    fmt(meters[3].extra, 32, UI_MENU_OV_FMT_GB_OF, perf_gb(s.ram_total_mb));
+    amounts(meters[3].value, s.ram_used_mb, s.ram_used_mb >= 0 ? s.ram_total_mb : -1);
+    fmt(meters[3].extra, 32, UI_MENU_OV_GAME_PCT, ram_game >= 0 ? ram_game * 100 : -1);
     enum { TIMES = 5, ROWS = TIMES + 7 + 1 };   // the times, the picture's rows (7 with frame generation), the version
     static const UiTextId time_labels[TIMES] = {UI_MENU_OV_REPLAY, UI_MENU_OV_GPU_TIME, UI_MENU_OV_PIPE_WAIT,
                                                 UI_MENU_OV_SHADER_WAIT, UI_MENU_OV_TEX_UPLOADS};
@@ -2656,7 +3374,7 @@ static void perf_full_draw(const MenuTarget *t, float scale) {
         fmt(row_value[i], 64, i == TIMES - 1 ? UI_MENU_OV_PER_FRAME : UI_MENU_OV_FMT_MS, times[i]);
     }
     const UiTextId *pic_labels;
-    int pics = perf_picture(t, &pic_labels, row_value + TIMES);
+    int pics = perf_picture(t, s.fps, &pic_labels, row_value + TIMES);
     for (int i = 0; i < pics; i++) row_label[TIMES + i] = menu_text(pic_labels[i]);
     int rows = TIMES + pics;
     char foot[192], game[16], power[32] = "";
@@ -2671,7 +3389,7 @@ static void perf_full_draw(const MenuTarget *t, float scale) {
         snprintf(row_value[rows], 64, "%s", "");
         // the panel's width: the widest row (label, a gap, value), the meters with a bar at least 5 em wide, the header
         const float pad = floorf(16 * scale), gap = floorf(fs * 1.4f), lh = floorf(fs * 1.34f);
-        float inner = fmaxf(big_w(fps) + width(sfs, " FPS FG  ") + gap +
+        float inner = fmaxf(fmaxf(big_w(fps), big_w("000")) + width(sfs, " FPS FG  ") + gap +
                                 fmaxf(fmaxf(width(sfs, low[0]), width(sfs, low[1])), generated ? width(sfs, rendered) : 0),
                             fmaxf(width(sfs, foot), width(sfs, ver)));
         for (int i = 0; i < rows; i++) inner = fmaxf(inner, width(fs, row_label[i]) + gap + width(fs, row_value[i]));
@@ -2684,25 +3402,40 @@ static void perf_full_draw(const MenuTarget *t, float scale) {
         const float mgap = floorf(fs * 0.6f);
         inner = fmaxf(inner, name_w + value_w + extra_w + mgap * 3 + fs * 5);
         inner = floorf(inner);
+        {   // the panel keeps its widest width of the last 3 s: a value one digit longer for a moment widened it and
+            // its left edge, and everything in it, jumped (the owner's video, 2.0)
+            static float held;
+            static uint64_t held_ns;
+            const uint64_t now = plat_now_ns();
+            if (inner >= held || now - held_ns > 3000000000ull) held = inner, held_ns = now;
+            inner = held;
+        }
         const float graph_h = floorf(64 * scale), sep = floorf(9 * scale);
         float h = pad + big + sep + graph_h + floorf(4 * scale) + lh + sep * 0.5f + 4 * lh + sep + TIMES * lh + sep * 2 + pics * lh +
                   sep + floorf(sfs * 1.3f) * 2 + pad;
         ImVec2 b((float)t->width - floorf(12 * scale), floorf(12 * scale) + floorf(h)), a(b.x - inner - pad * 2, floorf(12 * scale));
-        dl->AddRectFilled(a, b, IM_COL32(49, 35, 24, 150));
-        dl->AddRect(a, b, IM_COL32(140, 118, 72, 190), 0, 0, 1.0f);
+        const float pr = floorf(12 * scale);   // dark glass with rounded corners and a fine edge, as the menu's panes
+        dl->AddRectFilled(a, b, IM_COL32(10, 14, 11, 195), pr);
+        dl->AddRect(a, b, IM_COL32(232, 219, 189, 40), pr, 0, 1.0f);
         const float x0 = a.x + pad, x1 = b.x - pad;
         float y = a.y + pad;
-        auto text = [&](float size, float x, float ty, ImU32 col, const char *str) { dl->AddText(font, size, ImVec2(floorf(x), floorf(ty)), col, str); };
+        auto text = [&](float size, float x, float ty, ImU32 col, const char *str) { tab_text(dl, font, size, ImVec2(floorf(x), floorf(ty)), col, str); };
         auto right = [&](float size, float xr, float ty, ImU32 col, const char *str) { text(size, xr - width(size, str), ty, col, str); };
 
-        // ---- the frame rate, the lows at its right
-        dl->AddText(bigf, big, ImVec2(x0, floorf(y - big * 0.08f)), cream, fps);
-        float after = x0 + big_w(fps) + fs * 0.35f;
-        text(sfs, after, y + big - sfs * 1.32f, label, "FPS");
-        if (generated) {   // the FG mark: an amber plate with dark letters, as a switch's lit half
-            float tw = width(sfs, "FG"), bx = after + width(sfs, "FPS") + fs * 0.4f, by = floorf(y + big - sfs * 1.42f);
-            dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + tw + sfs * 0.7f, by + sfs * 1.25f), amber);
-            text(sfs, bx + sfs * 0.35f, by + sfs * 0.1f, IM_COL32(30, 22, 12, 255), "FG");
+        // ---- the frame rate, the lows at its right; the number right-aligned in room for three digits, so "FPS" beside
+        // it stays put from 99 to 100 and back
+        const float big_top = floorf(y - big * 0.08f), base = big_top + bigf->Ascent * (big / bigf->FontSize);
+        const float fps_room = fmaxf(big_w(fps), big_w("000"));
+        tab_text(dl, bigf, big, ImVec2(floorf(x0 + fps_room - big_w(fps)), big_top), cream, fps);
+        float after = x0 + fps_room + fs * 0.35f;
+        // "FPS" on the digits' baseline: both are Alegreya Sans, whose ascent is the same share of every size
+        const float fps_top = floorf(base - font->Ascent * (sfs / font->FontSize));
+        text(sfs, after, fps_top, label, "FPS");
+        if (generated) {   // the FG mark: an amber pill with dark letters, as a switch that is on, on the capitals' middle
+            float tw = width(sfs, "FG"), bx = after + width(sfs, "FPS") + fs * 0.4f, ph = floorf(sfs * 1.25f);
+            float mid = fps_top + sfs * 0.48f, by = floorf(mid - ph * 0.5f);
+            dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + tw + sfs * 0.8f, by + ph), amber, ph * 0.5f);
+            text(sfs, bx + sfs * 0.4f, floorf(by + ph * 0.5f - sfs * 0.48f), IM_COL32(31, 20, 6, 255), "FG");
             right(sfs, x1, y + big * 0.5f - sfs * 1.7f, cream, rendered);
             right(sfs, x1, y + big * 0.5f - sfs * 0.55f, dim, low[0]);
             right(sfs, x1, y + big * 0.5f + sfs * 0.6f, dim, low[1]);
@@ -2717,7 +3450,7 @@ static void perf_full_draw(const MenuTarget *t, float scale) {
         // stands out as a spike.
         {
             ImVec2 ga(x0, y), gb(x1, y + graph_h);
-            dl->AddRectFilled(ga, gb, inset);
+            dl->AddRectFilled(ga, gb, inset, floorf(6 * scale));
             const float top = s.frame_ms_max > 50 ? s.frame_ms_max : 50;
             auto gy = [&](float ms) { return gb.y - fminf(ms / top, 1) * (graph_h - 4) - 2; };
             float ly = floorf(gy(16.7f)) + 0.5f;   // 60 frames a second, the game's own rate
@@ -2726,12 +3459,16 @@ static void perf_full_draw(const MenuTarget *t, float scale) {
                 char g[24];
                 snprintf(g, sizeof g, menu_text(UI_MENU_OV_FRAME_MS), 16.7f);
                 float gfs = floorf(sfs * 0.82f);
-                right(gfs, gb.x - 4 * scale, ly - gfs - 2, IM_COL32(176, 162, 128, 210), g);
+                right(gfs, gb.x - 6 * scale, ly - gfs - 2, IM_COL32(157, 154, 132, 220), g);
             }
+            // the frames there are: a history still filling starts at its first frame, not as a flat line before it
+            int first = 0;
+            while (first < PERF_HISTORY - 1 && s.frame_ms[first] <= 0) first++;
             const float step = (gb.x - ga.x - 2) / (PERF_HISTORY - 1);
             ImVec2 pts[PERF_HISTORY];
-            for (int i = 0; i < PERF_HISTORY; i++) pts[i] = ImVec2(ga.x + 1 + i * step, gy(s.frame_ms[i]));
-            dl->AddPolyline(pts, PERF_HISTORY, amber, 0, fmaxf(1.0f, 1.2f * scale));
+            int n = 0;
+            for (int i = first; i < PERF_HISTORY; i++) pts[n++] = ImVec2(ga.x + 1 + i * step, gy(s.frame_ms[i]));
+            if (n > 1) dl->AddPolyline(pts, n, amber, 0, fmaxf(1.0f, 1.2f * scale));
             y += graph_h + floorf(4 * scale);
         }
         text(sfs, x0, y, dim, frame[0]);
@@ -2740,16 +3477,24 @@ static void perf_full_draw(const MenuTarget *t, float scale) {
 
         // ---- the machine: a bar each
         {
-            const float bx0 = x0 + name_w + mgap, bx1 = x1 - value_w - extra_w - mgap * 2, bh = floorf(fs * 0.62f);
+            // thin bars as the menu's sliders: a faint track and the amber share, rounded, on the middle of the
+            // letters beside them (Alegreya's letters stand a little below the middle of the font's line)
+            const float bx0 = x0 + name_w + mgap, bx1 = x1 - value_w - extra_w - mgap * 2, bh = fmaxf(4, floorf(6 * scale));
             for (const Meter &m : meters) {
+                const float cy = floorf(y + fs * 0.53f);
                 text(fs, x0, y, label, menu_text(m.name));
-                float by = floorf(y + (fs - bh) * 0.5f) + 1;
-                dl->AddRectFilled(ImVec2(bx0, by), ImVec2(bx1, by + bh), inset);
-                if (m.share > 0)
-                    dl->AddRectFilledMultiColor(ImVec2(bx0 + 1, by + 1), ImVec2(bx0 + 1 + (bx1 - bx0 - 2) * fminf(m.share, 1), by + bh - 1),
-                                                amber, amber, IM_COL32(196, 130, 27, 255), IM_COL32(196, 130, 27, 255));
+                ImVec2 ba(bx0, floorf(cy - bh * 0.5f)), bb(bx1, floorf(cy - bh * 0.5f) + bh);
+                dl->AddRectFilled(ba, bb, IM_COL32(232, 219, 189, 36), bh * 0.5f);
+                if (m.game < 0) {   // no share of its own known: the bar as before
+                    if (m.share > 0) dl->AddRectFilled(ba, ImVec2(bx0 + fmaxf(bh, (bx1 - bx0) * fminf(m.share, 1)), bb.y), amber, bh * 0.5f);
+                } else {   // the machine's use paler, the game's share over it (never longer than the machine's)
+                    const float all = fmaxf(m.share, m.game), own = fminf(m.game, all);
+                    if (all > 0) dl->AddRectFilled(ba, ImVec2(bx0 + fmaxf(bh, (bx1 - bx0) * fminf(all, 1)), bb.y),
+                                                   IM_COL32(238, 164, 58, 95), bh * 0.5f);
+                    if (own > 0) dl->AddRectFilled(ba, ImVec2(bx0 + fmaxf(bh, (bx1 - bx0) * fminf(own, 1)), bb.y), amber, bh * 0.5f);
+                }
                 right(fs, x1 - extra_w - mgap, y, cream, m.value);
-                right(sfs, x1, y + (fs - sfs) * 0.6f, dim, m.extra);
+                right(sfs, x1, floorf(cy - sfs * 0.53f), dim, m.extra);
                 y += lh;
             }
         }
@@ -2785,10 +3530,42 @@ static void vram_notice_draw(const MenuTarget *t, float scale) {
     ImVec2 a = ImGui::CalcTextSize(line[0]), b = ImGui::CalcTextSize(line[1]);
     float pad = 10 * scale, w = (a.x > b.x ? a.x : b.x) + pad * 2, h = a.y + b.y + pad * 2 + 4 * scale;
     ImVec2 p(((float)t->width - w) / 2, 14 * scale);
-    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), IM_COL32(20, 12, 0, 215), 6 * scale);
-    dl->AddRect(p, ImVec2(p.x + w, p.y + h), IM_COL32(240, 190, 84, 230), 6 * scale, 0, 1.5f * scale);
-    dl->AddText(ImVec2(p.x + (w - a.x) / 2, p.y + pad), IM_COL32(255, 214, 120, 255), line[0]);
-    dl->AddText(ImVec2(p.x + (w - b.x) / 2, p.y + pad + a.y + 4 * scale), IM_COL32(240, 236, 216, 255), line[1]);
+    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), IM_COL32(14, 20, 15, 230), 10 * scale);
+    dl->AddRect(p, ImVec2(p.x + w, p.y + h), IM_COL32(238, 164, 58, 200), 10 * scale, 0, 1.5f * scale);
+    dl->AddText(ImVec2(p.x + (w - a.x) / 2, p.y + pad), IM_COL32(238, 164, 58, 255), line[0]);
+    dl->AddText(ImVec2(p.x + (w - b.x) / 2, p.y + pad + a.y + 4 * scale), IM_COL32(232, 219, 189, 255), line[1]);
+}
+
+// The notice while the game's saves cannot be kept (fs_host.c fs_save_write_refused: the save folder refused a test
+// file at start, or a Commit failed): the video memory notice's plate, below it when both show, for SAVE_NOTICE_S
+// seconds each time a refusal is counted (every save that fails), whatever the overlay setting. Windows only: the
+// texts name Windows' folder protection, the cause there (fs_host.c commit_run).
+enum { SAVE_NOTICE_S = 30 };
+static uint64_t g_save_since;   // plat_now_ns when the latest refusal was seen
+static int g_save_seen;         // fs_save_write_refused at that moment
+
+static bool save_notice_active(void) {
+#ifdef _WIN32
+    int n = fs_save_write_refused();
+    if (!n) return g_save_seen = 0, false;
+    uint64_t now = plat_now_ns();
+    if (n != g_save_seen) g_save_seen = n, g_save_since = now;
+    return now - g_save_since < SAVE_NOTICE_S * 1000000000ull;
+#else
+    return false;
+#endif
+}
+
+static void save_notice_draw(const MenuTarget *t, float scale) {
+    const char *l0 = menu_text(UI_SAVE_REFUSED), *l1 = menu_text(UI_SAVE_REFUSED_HINT);
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    ImVec2 a = ImGui::CalcTextSize(l0), b = ImGui::CalcTextSize(l1);
+    float pad = 10 * scale, w = (a.x > b.x ? a.x : b.x) + pad * 2, h = a.y + b.y + pad * 2 + 4 * scale;
+    ImVec2 p(((float)t->width - w) / 2, 14 * scale + (g_vram_short ? h + 10 * scale : 0));
+    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), IM_COL32(14, 20, 15, 230), 10 * scale);
+    dl->AddRect(p, ImVec2(p.x + w, p.y + h), IM_COL32(238, 164, 58, 200), 10 * scale, 0, 1.5f * scale);
+    dl->AddText(ImVec2(p.x + (w - a.x) / 2, p.y + pad), IM_COL32(238, 164, 58, 255), l0);
+    dl->AddText(ImVec2(p.x + (w - b.x) / 2, p.y + pad + a.y + 4 * scale), IM_COL32(232, 219, 189, 255), l1);
 }
 
 // The update notice (update_note.c): two lines on a plate at the top left for the first seconds after the check found a
@@ -2814,10 +3591,10 @@ static void update_notice_draw(float scale) {
     ImVec2 s0 = ImGui::CalcTextSize(line[0]), s1 = ImGui::CalcTextSize(line[1]);
     float pad = 12 * scale, w = (s0.x > s1.x ? s0.x : s1.x) + pad * 2, h = s0.y + s1.y + pad * 2 + 4 * scale;
     ImVec2 p(18 * scale, 18 * scale);
-    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), IM_COL32(49, 35, 24, (int)(240 * a)));
-    dl->AddRect(p, ImVec2(p.x + w, p.y + h), IM_COL32(140, 118, 72, (int)(255 * a)), 0, 0, 1.0f);
-    dl->AddText(ImVec2(p.x + pad, p.y + pad), IM_COL32(255, 210, 122, (int)(255 * a)), line[0]);
-    dl->AddText(ImVec2(p.x + pad, p.y + pad + s0.y + 4 * scale), IM_COL32(246, 239, 214, (int)(255 * a)), line[1]);
+    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), IM_COL32(14, 20, 15, (int)(235 * a)), 10 * scale);
+    dl->AddRect(p, ImVec2(p.x + w, p.y + h), IM_COL32(232, 219, 189, (int)(60 * a)), 10 * scale, 0, 1.0f);
+    dl->AddText(ImVec2(p.x + pad, p.y + pad), IM_COL32(238, 164, 58, (int)(255 * a)), line[0]);
+    dl->AddText(ImVec2(p.x + pad, p.y + pad + s0.y + 4 * scale), IM_COL32(232, 219, 189, (int)(255 * a)), line[1]);
 }
 
 // After a run that ended with an error (report.c report_last_run_failed): two lines on a plate at the top left for
@@ -2839,27 +3616,29 @@ static void report_notice_draw(float scale) {
     ImVec2 s0 = ImGui::CalcTextSize(l0), s1 = ImGui::CalcTextSize(l1);
     float pad = 12 * scale, w = (s0.x > s1.x ? s0.x : s1.x) + pad * 2, h = s0.y + s1.y + pad * 2 + 4 * scale;
     ImVec2 p(18 * scale, 18 * scale + (update_notice_active() ? h + 12 * scale : 0));
-    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), IM_COL32(49, 35, 24, (int)(240 * a)));
-    dl->AddRect(p, ImVec2(p.x + w, p.y + h), IM_COL32(140, 118, 72, (int)(255 * a)), 0, 0, 1.0f);
-    dl->AddText(ImVec2(p.x + pad, p.y + pad), IM_COL32(255, 196, 120, (int)(255 * a)), l0);
-    dl->AddText(ImVec2(p.x + pad, p.y + pad + s0.y + 4 * scale), IM_COL32(246, 239, 214, (int)(255 * a)), l1);
+    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), IM_COL32(14, 20, 15, (int)(235 * a)), 10 * scale);
+    dl->AddRect(p, ImVec2(p.x + w, p.y + h), IM_COL32(232, 219, 189, (int)(60 * a)), 10 * scale, 0, 1.0f);
+    dl->AddText(ImVec2(p.x + pad, p.y + pad), IM_COL32(238, 180, 100, (int)(255 * a)), l0);
+    dl->AddText(ImVec2(p.x + pad, p.y + pad + s0.y + 4 * scale), IM_COL32(232, 219, 189, (int)(255 * a)), l1);
 }
 
 static void perf_draw(const MenuTarget *t, float scale) {
+    // Not while the menu is open: drawn after its panes on the same layer, the overlay lay over the description pane
+    // (the full one) and the title line (the frame rate). The menu shows the numbers itself: the live picture's frame
+    // rate, and the Game tab's performance picture.
+    if (g_open.load(std::memory_order_relaxed)) return;
     if (g_perf_mode == 2) return perf_full_draw(t, scale);
     float w = (float)t->width;
     if (!g_perf_mode || !g_perf_text[0]) return;
-    // with the menu open: under its window, over the dimming layout_menu drew before
-    ImDrawList *dl = g_open.load(std::memory_order_relaxed) ? ImGui::GetBackgroundDrawList() : ImGui::GetForegroundDrawList();
-    // no plate: cream text over the picture with a dark edge around it, so it reads on a bright sky too
-    ImFont *font = ImGui::GetFont();
-    float fs = floorf(ImGui::GetFontSize() * 0.92f), e = fmaxf(1, floorf(1.5f * scale));
-    ImVec2 sz = font->CalcTextSizeA(fs, FLT_MAX, 0, g_perf_text);
-    ImVec2 p(floorf(w - 16 * scale - sz.x), floorf(12 * scale));   // the top right corner: the game's HUD leaves it empty
-    for (int dy = -1; dy <= 1; dy++)
-        for (int dx = -1; dx <= 1; dx++)
-            if (dx || dy) dl->AddText(font, fs, ImVec2(p.x + dx * e, p.y + dy * e), IM_COL32(20, 13, 6, 150), g_perf_text);
-    dl->AddText(font, fs, p, IM_COL32(246, 239, 214, 255), g_perf_text);
+    ImDrawList *dl = ImGui::GetForegroundDrawList();   // over everything (the menu is closed: above)
+    // No plate: the number large and bold in cream, "fps" small on its baseline, a dark edge round both so they read
+    // on a bright sky too. The top right corner: the game's HUD leaves it empty.
+    const float np = g_font_num ? g_font_num->FontSize : floorf(ImGui::GetFontSize() * 1.3f), tp = floorf(np * 0.5f);
+    const float e = fmaxf(1, floorf(1.5f * scale));
+    float tw = menu_rate_text(NULL, 0, 0, np, 0, tp, 0, g_perf_text);
+    float base = floorf(12 * scale + np * 0.8f);
+    menu_rate_text(dl, floorf(w - 16 * scale - tw), base, np, IM_COL32(232, 219, 189, 255), tp, IM_COL32(207, 200, 174, 255),
+                   g_perf_text, e);
 }
 
 // The performance and system pictures read perfmon's numbers: while one shows, its sampling runs as in the overlay's full
@@ -2896,13 +3675,25 @@ static int prep_frame(const MenuTarget *t) {
     return ImGui::GetDrawData()->TotalVtxCount > 0;
 }
 
+// A frame the menu's own code held for 8 ms or more, with the page it was on: the game stands still behind the menu, but
+// its picture and the pointer do not. At most 40 lines a session.
+static void slow_frame(uint64_t ns, bool open) {
+    static const char *const names[TAB_COUNT] = {"Screen", "Game", "Sound", "Controls", "Amiibo", "Menu", "Advanced", "Mods",
+                                                 "Cheats", "Achievements"};
+    static int said;
+    if (ns < 8000000 || said >= 40) return;
+    said++;
+    rt_log("menu: a frame of the menu took %.1f ms on the processor (%s page%s)", ns / 1e6, names[g_tab],
+           open ? "" : ", menu closed: a notice or the overlay");
+}
+
 extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const char **shot) {
     *shot = NULL;
     if (prep_screen_active()) return prep_frame(t);
     cheats_frame(frame);   // the data cheats and the buttons of the cheats that need them held
     if (!g_test.parsed) test_parse();
     if (g_test.next_set < g_test.n_sets && frame >= g_test.sets[g_test.next_set].frame) test_apply_sets(frame);
-    if (g_perf_save.exchange(0)) cfg_save();
+    if (g_perf_save.exchange(0)) cfg_save_soon();
     script_frame(frame, t, shot);
     perf_tick(plat_now_ns(), t);
     amiibo_tick();
@@ -2912,6 +3703,14 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
         g_vram_short = vk_mem_vram_short(&used, &budget) != 0 && cfg_bool("REKARINA_VRAM_NOTICE");
     }
     bool open = g_open.load(std::memory_order_relaxed);
+    bool atlas_now = false;
+#ifdef GAME_OOT
+    // the game's faces were read after the font atlas was made (the entry step makes the first): the atlas is made
+    // again while the hero is not in play, where its few dozen milliseconds do not show: behind a loading screen (1),
+    // or before the game says (-1: the title screen and the first load, where the faces usually arrive; the game's
+    // loading flag is only read once a hero was seen), or else when the menu opens
+    if (g_font_scale && ach_page_fonts_stale() && oot_map_loading() != 0) g_font_scale = 0, atlas_now = true;
+#endif
     if (!open) {
         if (g_save_pending) g_save_pending = opt_save_tick(1);   // closed: the last change goes to rekarina.ini now
         if (g_test.at && !g_test.opened && frame >= g_test.at) {
@@ -2920,7 +3719,9 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
             g_tab_request = kTabs[0];
             set_open(1);
             open = true;
-        } else if (!g_perf_mode && !g_vram_short && !update_notice_active() && !report_notice_active() && !g_script.active) {
+        } else if (!g_perf_mode && !g_vram_short && !update_notice_active() && !report_notice_active() && !save_notice_active() &&
+                   !g_script.active &&
+                   !ach_toast_waiting() && !atlas_now) {
             pic_sampling(t, false);
             return 0;
         }
@@ -2970,6 +3771,7 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
         if (g_last_row[tab_index(tab)][0]) g_restore_row = 3;   // for 3 frames: ImGui's nav init of the
         else g_focus_page = tab;                                 // reopened window takes its first item otherwise
         if (GImGui->OpenPopupStack.Size) ImGui::ClosePopupToLevel(0, false);   // a confirmation left open on closing
+        if (open && ach_page_fonts_stale()) g_font_scale = 0;   // the game's faces came after the atlas: made again
         g_modal = false;
     }
     io.DisplaySize = ImVec2((float)t->width, (float)t->height);
@@ -3008,11 +3810,15 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
     pic_sampling(t, open);
     perf_draw(t, scale);
     if (g_vram_short) vram_notice_draw(t, scale);
+    if (save_notice_active()) save_notice_draw(t, scale);
     if (update_notice_active()) update_notice_draw(scale);
     if (report_notice_active() && !open) report_notice_draw(scale);
+    ach_toast_frame(t, scale, open);   // an achievement's toast (ui/achievements_page.cpp)
     ImGui::Render();
     if (open) g_save_pending = opt_save_tick(0);
-    g_cost_ns += plat_now_ns() - t0;
+    uint64_t cost = plat_now_ns() - t0;
+    g_cost_ns += cost;
+    slow_frame(cost, open);
     if (g_test.page >= 0 && frame >= g_test.opened + g_test.per_page * (uint64_t)(g_test.page + 1)) {
         static char path[512];   // this frame's image goes to a file; then the next tab, or the menu closes
         const char *dir = cfg_get("REKARINA_MENU_TEST_DIR");

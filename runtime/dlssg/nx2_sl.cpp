@@ -38,7 +38,8 @@ static_assert(sizeof(sl::BaseStructure) == 32 && offsetof(sl::DLSSGOptions, mode
               offsetof(sl::DLSSGOptions, flags) == 40 && offsetof(sl::DLSSGOptions, onErrorCallback) == 96 &&
               offsetof(sl::DLSSGOptions, queueParallelismMode) == 108 && sizeof(sl::DLSSGOptions) == 120,
               "sl::DLSSGOptions differs from the SDK's layout");
-static_assert(offsetof(sl::DLSSGState, numFramesActuallyPresented) == 48, "sl::DLSSGState differs from the SDK's layout");
+static_assert(offsetof(sl::DLSSGState, numFramesActuallyPresented) == 48 &&
+              offsetof(sl::DLSSGState, inputsProcessingCompletionFence) == 64, "sl::DLSSGState differs from the SDK's layout");
 static_assert(offsetof(sl::ReflexOptions, mode) == 32, "sl::ReflexOptions differs from the SDK's layout");
 
 namespace {
@@ -65,6 +66,9 @@ uint64_t g_presented, g_shown;
 int g_frames = 1, g_dynamic, g_set_frames = -1, g_set_dynamic = -1;
 float g_target, g_set_target = -1;
 int g_max_frames = -1, g_dynamic_ok = -1;   // nx2sl_caps
+int g_parallel, g_set_parallel;              // nx2sl_parallel
+VkSemaphore g_inputs;                        // the last present's, nx2sl_inputs_done
+uint64_t g_inputs_value;
 
 void say(const char *fmt, ...) {
     if (!g_log) return;
@@ -243,13 +247,15 @@ extern "C" NX2SL_API int nx2sl_frame(VkCommandBuffer cb, const Nx2SlImage *depth
     int frames = g_frames, dynamic = g_dynamic;
     if (g_max_frames > 0 && frames > g_max_frames) frames = g_max_frames;
     if (dynamic && g_dynamic_ok == 0) dynamic = 0;
-    int changed = enable && (frames != g_set_frames || dynamic != g_set_dynamic || (dynamic && g_target != g_set_target));
+    int changed = enable && (frames != g_set_frames || dynamic != g_set_dynamic || (dynamic && g_target != g_set_target) || g_parallel != g_set_parallel);
     if ((enable != 0) != g_mode || changed) {
         sl::DLSSGOptions o{};
         o.mode = !enable ? sl::DLSSGMode::eOff : dynamic ? sl::DLSSGMode::eDynamic : sl::DLSSGMode::eOn;
         o.numFramesToGenerate = (uint32_t)(frames < 1 ? 1 : frames);
         o.dynamicTargetFrameRate = dynamic ? g_target : 0.0f;
         o.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
+        o.queueParallelismMode = g_parallel ? sl::DLSSGQueueParallelismMode::eBlockNoClientQueues
+                                            : sl::DLSSGQueueParallelismMode::eBlockPresentingClientQueue;
         sl::Result r = p_dlssg_options(vp, o);
         static int said;
         if (said < 16 || r != sl::Result::eOk) {
@@ -259,7 +265,7 @@ extern "C" NX2SL_API int nx2sl_frame(VkCommandBuffer cb, const Nx2SlImage *depth
             else say("dlssg: frame generation on, %dx (%d), output %ux%u", frames + 1, (int)r, out_w, out_h);
         }
         g_mode = enable != 0;
-        if (enable) g_set_frames = frames, g_set_dynamic = dynamic, g_set_target = g_target;
+        if (enable) g_set_frames = frames, g_set_dynamic = dynamic, g_set_target = g_target, g_set_parallel = g_parallel;
     }
     return 1;
 }
@@ -295,9 +301,17 @@ extern "C" NX2SL_API void nx2sl_present_marker(int after, uint32_t frame) {
     sl::DLSSGState s{};
     if (!p_dlssg_state || p_dlssg_state(sl::ViewportHandle(0), s, nullptr) != sl::Result::eOk) return;
     g_shown += s.numFramesActuallyPresented;
+    g_inputs = (VkSemaphore)s.inputsProcessingCompletionFence, g_inputs_value = s.lastPresentInputsProcessingCompletionFenceValue;
     if (g_presented == 600 || g_presented % 3600 == 0)
         say("dlssg: %llu frames, %u presented per frame, status %u", (unsigned long long)g_presented,
             s.numFramesActuallyPresented, (unsigned)s.status);
+}
+
+extern "C" NX2SL_API void nx2sl_parallel(int on) { g_parallel = on != 0; }
+
+extern "C" NX2SL_API int nx2sl_inputs_done(VkSemaphore *sem, uint64_t *value) {
+    *sem = g_inputs, *value = g_inputs_value;
+    return g_inputs != VK_NULL_HANDLE;
 }
 
 extern "C" NX2SL_API uint64_t nx2sl_shown(void) { return g_shown; }

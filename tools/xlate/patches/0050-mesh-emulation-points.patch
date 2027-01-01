@@ -1,0 +1,129 @@
+TOTK: the mesh-as-compute kernel (MeshStageWrapper.GenerateAsCompute, patch 0043) also runs mesh shaders of points, which
+Program.cs refused before ("only triangles"): seven of OoT's mesh shaders draw the grass's blade tips as points into the sun's
+shadow map, and on a GPU without VK_EXT_mesh_shader those draws were skipped, so the grass cast no shadow there. A point takes
+one index (MeshStage.EmuPrimitiveIndices) and its vertex one more vec4 after the attributes, its size (MeshStage.EmuVec4s); the
+runtime draws the buffer as a point list and its vertex shader hands that vec4's x to PointSize (runtime/gfx_shader.c
+meshc_vs_make). Kernels of triangles translate to the same words as before: no other shader changes, and the point kernels
+never translated before, so no cache holds one.
+
+--- a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/MeshStageWrapper.cs
++++ b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/MeshStageWrapper.cs
+@@ -424,7 +424,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
+         // A meshlet past the most that fit writes nothing. The buffer's address is a push constant (a uvec2 at offset 0) the runtime
+         // pushes before each dispatch: a run-time value. Two constants the runtime replaced before it built the pipeline (MeshStage.EmuAddressLo,
+         // Hi) came out with the high word lost on AMD's driver for RDNA 1 and 2, and the first read of a task's launch count lost the device.
+-        // Triangles only (Program.cs refuses points and lines).
++        // Triangles and points (Program.cs refuses lines, and points with per-primitive attributes): a point takes one index, and its
++        // vertex a last vec4 with its size (MeshStage.EmuVec4s), which the runtime's vertex shader hands to PointSize; the draw is a
++        // point list.
+         // Under a task the draw takes two kernels: the task's (IsTask), one workgroup a task workgroup, keeps each one's payload and launch
+         // count in the buffer (MeshStage.EmuPayloadOffset, EmuLaunchOffset) and writes the mesh kernel's dispatch arguments
+         // ({EmuTaskLaunches, tasks, 1} at EmuMeshArgsOffset); the mesh shader's (HasTask), workgroup (j, t) for launch j of task t, idle past
+@@ -483,7 +485,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
+             }
+ 
+             int[] attrs = mesh.EmuLocations();
+-            int vec4s = 1 + attrs.Length;
++            int vec4s = mesh.EmuVec4s;   // and, for points, the point size's vec4 last
++            bool points = mesh.PrimitiveVertices == 1;
++            int pointSizeSlot = Array.IndexOf(mesh.VertexComponents, MeshStage.PointSize);
+             int maxMeshlets = mesh.IsTask ? 0 : mesh.EmuMaxMeshlets(vec4s);   // a task writes no meshlets
+ 
+             SpvInstruction lidVariable = FindInput(context, IoVariable.ThreadId);
+@@ -681,7 +685,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
+                 If(first, () =>
+                 {
+                     context.AtomicUMax(u32, Word(C(0)), C((int)Scope.Device), C((int)MemorySemanticsMask.MaskNone),
+-                        context.IMul(u32, context.IAdd(u32, meshlet, C(1)), C(mesh.MaxPrimitives * 3)));
++                        context.IMul(u32, context.IAdd(u32, meshlet, C(1)), C(mesh.MaxPrimitives * mesh.EmuPrimitiveIndices)));
+                     Put(C(1), C(1));
+                 });
+             }
+@@ -696,7 +700,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
+                 // the draw's arguments, once
+                 If(context.LogicalAnd(boolType, context.IEqual(boolType, group, C(0)), first), () =>
+                 {
+-                    Put(C(0), context.IMul(u32, context.GlslUMin(u32, groups, C(maxMeshlets)), C(mesh.MaxPrimitives * 3)));
++                    Put(C(0), context.IMul(u32, context.GlslUMin(u32, groups, C(maxMeshlets)), C(mesh.MaxPrimitives * mesh.EmuPrimitiveIndices)));
+                     Put(C(1), C(1));
+                     Put(C(2), C(0));
+                     Put(C(3), C(0));
+@@ -725,6 +729,14 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
+                 {
+                     for (int a = 0; a < vec4s; a++)
+                     {
++                        if (points && a == vec4s - 1)   // the point size (1 when the shader writes none), 0, 0, 1
++                        {
++                            SpvInstruction size = pointSizeSlot < 0 ? C(0x3f800000)
++                                : context.Load(u32, Shared(context.IAdd(u32, block, C(pointSizeSlot * MeshStage.Block))));
++                            Put4(context.IAdd(u32, at, C(a * 4)), context.CompositeConstruct(uvec4, size, C(0), C(0), C(0x3f800000)));
++                            continue;
++                        }
++
+                         SpvInstruction from = block;
+                         int[] slots = a == 0 ? (components.TryGetValue(-1, out int[] p) ? p : new[] { -1, -1, -1, -1 })
+                             : components.TryGetValue(attrs[a - 1], out int[] v) ? v : primitiveComponents[attrs[a - 1]];
+@@ -765,21 +777,25 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
+                     });
+                 }
+ 
+-                SpvInstruction indexBase = context.IAdd(u32, C(MeshStage.EmuIndexOffset / 4), context.IMul(u32, meshlet, C(mesh.MaxPrimitives * 3)));
++                SpvInstruction indexBase = context.IAdd(u32, C(MeshStage.EmuIndexOffset / 4), context.IMul(u32, meshlet, C(mesh.MaxPrimitives * mesh.EmuPrimitiveIndices)));
+ 
+                 // one triangle a step: it is drawn when it is within the count and all three of its vertices are within the
+                 // meshlet's; an index past the last vertex would name the next meshlet's vertices here (the mesh stage drops
+                 // such a triangle), which drew long slivers across the scene. With per-primitive attributes the step also writes
+                 // the triangle's three vertices (vertex k of triangle n at meshlet vertex 3 n + k): its corners' vertex words and
+                 // its own primitive words.
++                // Points: one index a primitive, the point's one index byte (a point past the count, or naming a vertex past the
++                // meshlet's, is the meshlet's first vertex drawn again: a point over itself).
++                int pi = mesh.EmuPrimitiveIndices;
++
+                 Loop(C(mesh.MaxPrimitives), n =>
+                 {
+-                    SpvInstruction[] index = new SpvInstruction[3];
++                    SpvInstruction[] index = new SpvInstruction[pi];
+                     SpvInstruction live = context.ULessThan(boolType, n, count);
+ 
+-                    for (int k = 0; k < 3; k++)
++                    for (int k = 0; k < pi; k++)
+                     {
+-                        SpvInstruction at = context.IAdd(u32, context.IMul(u32, n, C(3)), C(primitives + 4 + k));
++                        SpvInstruction at = context.IAdd(u32, context.IMul(u32, n, C(pi)), C(primitives + 4 + k));
+                         SpvInstruction word = context.Load(u32, Shared(context.ShiftRightLogical(u32, at, C(2))));
+                         SpvInstruction shift = context.IMul(u32, context.BitwiseAnd(u32, at, C(3)), C(8));
+                         index[k] = context.BitwiseAnd(u32, context.ShiftRightLogical(u32, word, shift), C(0xff));
+@@ -800,9 +816,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
+                         }
+                     }
+ 
+-                    for (int k = 0; k < 3; k++)
++                    for (int k = 0; k < pi; k++)
+                     {
+-                        Put(context.IAdd(u32, indexBase, context.IAdd(u32, context.IMul(u32, n, C(3)), C(k))),
++                        Put(context.IAdd(u32, indexBase, context.IAdd(u32, context.IMul(u32, n, C(pi)), C(k))),
+                             context.Select(u32, live, context.IAdd(u32, firstVertex, index[k]), firstVertex));
+                     }
+                 });
+--- a/src/Ryujinx.Graphics.Shader/MeshStage.cs
++++ b/src/Ryujinx.Graphics.Shader/MeshStage.cs
+@@ -123,11 +123,18 @@ namespace Ryujinx.Graphics.Shader
+         public int[] EmuLocations() =>
+             VertexComponents.Where(c => c >= 0).Select(c => c >> 2).Concat(PrimitiveComponents.Select(c => c >> 2)).Distinct().OrderBy(x => x).ToArray();
+ 
++        /// <summary>The emulation buffer's indices a primitive: one a point, three a triangle (Program.cs refuses lines).</summary>
++        public int EmuPrimitiveIndices => PrimitiveVertices == 1 ? 1 : 3;
++
++        /// <summary>The vec4s a vertex of the emulation buffer takes: the position, the generic attributes (EmuLocations) and, for
++        /// points, the point size (x; 0, 0, 1 after it), which the runtime's vertex shader hands to PointSize.</summary>
++        public int EmuVec4s => 1 + EmuLocations().Length + (PrimitiveVertices == 1 ? 1 : 0);
++
+         /// <summary>The meshlets the emulation buffer holds when each vertex takes vec4s vec4s.</summary>
+         public int EmuMaxMeshlets(int vec4s)
+         {
+             int byVertices = (EmuIndexOffset - EmuVertexOffset) / (EmuMeshletVertices * vec4s * 16);
+-            int byIndices = (EmuBytes - EmuIndexOffset) / (MaxPrimitives * 3 * 4);
++            int byIndices = (EmuBytes - EmuIndexOffset) / (MaxPrimitives * EmuPrimitiveIndices * 4);
+             return System.Math.Max(1, System.Math.Min(byVertices, byIndices));
+         }
+     }

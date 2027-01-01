@@ -47,6 +47,7 @@
 #include "platform/platform.h"
 #include "tex.h"
 #include "vk.h"
+#include "vk_dlaa.h"
 #include "vk_exec.h"
 
 enum { W_FORMAT, W_REGION, W_BUFFER, W_OVERLAP, W_COPY, W_CLEAR, W_QUERY, W_COUNT };
@@ -76,8 +77,12 @@ static void guest_written_cb(void *arg) {
 }
 
 // The GPU wrote [addr, addr+size) of CPU-visible memory: tell the texture cache once the fence is reached.
+static void note_gpu_write_kept(VkExec *ex, uint64_t addr, uint64_t size, int owned);
 static void note_gpu_write(VkExec *ex, uint64_t addr, uint64_t size, int owned) {
     vk_usnap_drop(addr, size);
+    note_gpu_write_kept(ex, addr, size, owned);
+}
+static void note_gpu_write_kept(VkExec *ex, uint64_t addr, uint64_t size, int owned) {   // the snapshot's copy is seen to
     if (nvn_gpu_only(addr)) return;
     Range *r = malloc(sizeof *r);
     if (!r) rt_fatal("vk: out of memory");
@@ -132,13 +137,29 @@ void vk_event_lag_tick(uint64_t frames) {
     plat_mutex_unlock(&evl_lock);
 }
 static void event_cb(void *arg);
+// Each word's newest write by a GPU signal, for the log of a long wait (ev_wait): when, and the value it left (evp_lock).
+static struct { volatile uint32_t *val; uint64_t ns; uint32_t v; } gw[32];
 static void event_apply(void *arg) {
     EventWrite *e = arg;
     mem_result_release((uint64_t)(uintptr_t)e->val, sizeof *e->val);   // REKARINA_RESULT_WATCH: the page opens for the write
     if (e->mode == NVN_EVENT_SIGNAL_MODE_ADD) __atomic_fetch_add(e->val, e->value, __ATOMIC_RELEASE);
     else __atomic_store_n(e->val, e->value, __ATOMIC_RELEASE);
+    mem_wrote((uint64_t)(uintptr_t)e->val, sizeof *e->val);   // the soft write watch (memory.c), as the OS's saw it
+    plat_mutex_lock(&evp_lock);
+    int k = 0;
+    while (k < 31 && gw[k].val && gw[k].val != e->val) k++;
+    gw[k].val = e->val, gw[k].ns = plat_now_ns(), gw[k].v = *e->val;
+    plat_mutex_unlock(&evp_lock);
     evp_add(e->val, -1);
     free(e);
+}
+static int gw_last(volatile uint32_t *val, uint64_t *ns, uint32_t *v) {
+    int found = 0;
+    plat_mutex_lock(&evp_lock);
+    for (int k = 0; k < 32 && gw[k].val; k++)
+        if (gw[k].val == val) { *ns = gw[k].ns, *v = gw[k].v, found = 1; break; }
+    plat_mutex_unlock(&evp_lock);
+    return found;
 }
 typedef struct { EventWrite w; uint64_t frame; } EventLagged;
 static void event_cb(void *arg) {   // completion thread
@@ -163,8 +184,15 @@ static void event_cb(void *arg) {   // completion thread
 // light numbers belong, NaN in the skin shaders and a white frame with frames in flight, docs/oot-notes.md). A word a
 // GPU signal earlier in the queue will set needs no wait, nor does a word the CPU has never signalled (the game's
 // per-frame words that GPU work of another of its queues sets: one queue here, in submission order). A wait that runs
-// out (REKARINA_EVENT_WAIT_MS, default 100: a hitch of the signalling thread) is logged; after three in a row that word is
-// not waited for again, as its signal may come from the thread that is replaying.
+// out (REKARINA_EVENT_WAIT_MS, default 1000) is logged, and the frame goes on with what the copies hold: the frame
+// before's light lists or the placeholder. The limit was 100 ms, which the signalling thread overran on a busy or slow
+// processor (pipeline builds on a laptop, 15-20 fps on an older Xeon): white or dark frames, and an RX 580 lost the
+// device right after two such waits in two of its three losses, each time inside a compute pass whose loops run over
+// the light lists' counts (cs e82c35fcf99e9978; a player's report, 2026-12-02). A
+// wait that ends past 100 ms is logged with its time. After three in a row that word is not waited for, as its signal
+// may come from the thread that is replaying, until a later wait finds it met before the replay got there: its signal
+// comes on its own again (at most EV_REARMS times a word, so a word that does wait for the replay costs a few seconds
+// a run, not one every few frames).
 // Returns 1 when it waited, so that the caller takes the copies again for the rest of the submission.
 static int ev_met_v(volatile uint32_t *val, uint32_t mode, uint32_t value) {
     uint32_t v = __atomic_load_n(val, __ATOMIC_ACQUIRE);
@@ -199,7 +227,7 @@ static int rsig_state(const p_wait_event *p) {
     if (!v) return -1;
     return p->mode == NVN_EVENT_WAIT_MODE_EQUAL ? *v == p->value : (int32_t)(*v - p->value) >= 0;
 }
-static struct { uint64_t waits, met, met_late, pre, gpu, ns, max_ns, timeouts, subs, deferred, def_met, held; } evw;
+static struct { uint64_t waits, met, met_late, pre, gpu, ns, max_ns, timeouts, subs, deferred, def_met, held, gone, blk; } evw;
 // A wait the CPU's signal met before the replay reached it needs the copies again all the same when that signal came
 // after they were taken. The submission's uniform snapshot is taken when its replay starts and a mirror is synced at
 // its first use, and the game thread that writes the frame's late constants (OoT: the light grid of the
@@ -211,27 +239,238 @@ static struct { uint64_t waits, met, met_late, pre, gpu, ns, max_ns, timeouts, s
 // 2026-11-14). vk_exec_copies_ns is when the copies the commands read now were begun (vk_exec.c: the submission's
 // start, or the last wait that took them again). REKARINA_EVENT_LATE_MET=0: as before.
 uint64_t vk_exec_copies_ns;
-static struct { volatile uint32_t *val; int fails; } ev_skip[16];   // words whose waits ran out three times in a row
+static struct { volatile uint32_t *val; int fails, rearms; } ev_skip[16];   // words whose waits ran out, in a row
 static int ev_nskip;
+#define EV_REARMS 3
+#define EV_SLOW_NS 100000000ull   // a wait longer than this is logged (the limit before 2.0.9)
+static uint64_t ev_slow_n;
 static uint64_t ev_limit_ns;
 // The wait for the CPU itself: 1 when the word is met, 0 when it ran out (si: the word's ev_skip slot, or ev_nskip).
+// A wait past EV_TELL_NS says once what stands around it: the word's newest CPU signal (the guest thread, its caller, the
+// value), its newest GPU write, and what the game's threads wait for in the replay (vk_backend.c vk_replay_state), so a
+// player's log shows whether the signal came and was overwritten, or never came while its thread waited.
+#define EV_TELL_NS 200000000ull
+static uint64_t ev_told;
+static void ev_tell(volatile uint32_t *val, uint32_t mode, uint32_t value, uint64_t waited) {
+    if (++ev_told > 40 && ev_told % 50) return;
+    uint64_t now = plat_now_ns(), cns = 0, thr = 0, lr = 0, gns = 0;
+    uint32_t cv = 0, gv = 0;
+    int c = nvn_event_cpu_last(val, &cns, &thr, &lr, &cv), g = gw_last(val, &gns, &gv);
+    char cpu[160], gpu[96], st[384], who[160] = "unknown";
+    if (c) snprintf(cpu, sizeof cpu, "%.1f ms ago by guest thread %#llx (caller %#llx), value %u", (now - cns) / 1e6,
+                    (unsigned long long)thr, (unsigned long long)lr, cv);
+    else snprintf(cpu, sizeof cpu, "none");
+    uint64_t setter = nvn_event_cpu_setter(val, mode, value);   // the thread whose signal this wait needs, and what it does
+    if (setter) {
+        char d[120];
+        snprintf(who, sizeof who, "%#llx, which now %s", (unsigned long long)setter,
+                 kern_thread_describe(setter, d, sizeof d) ? d : "is gone");
+    }
+    if (g) snprintf(gpu, sizeof gpu, "%.1f ms ago, value %u", (now - gns) / 1e6, gv);
+    else snprintf(gpu, sizeof gpu, "none");
+    void vk_replay_state(char *buf, size_t n);
+    vk_replay_state(st, sizeof st);
+    char on[48] = "the replay thread";
+    if (kern_guest_tlr()) snprintf(on, sizeof on, "guest thread %#llx", (unsigned long long)kern_guest_tlr());
+    rt_log("vk: event wait %p (mode %u, value %u, now %u) still waiting at %.0f ms (frame %llu) on %s; the CPU's newest "
+           "signal: %s; the thread that signals it: %s; the GPU's newest write: %s; %s (%llu such waits)", (void *)val, mode,
+           value, *val, waited / 1e6, (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), on, cpu,
+           who, gpu, st, (unsigned long long)ev_told);
+    if (setter) {
+        char story[900];
+        kern_wait_story(setter, story, sizeof story, 1);
+        rt_log("vk: event wait %p, the waits behind it:%s", (void *)val, story);
+    }
+}
+// The asynchronous replay (vk_exec_ev_since below UINT64_MAX): the CPU left the word meeting the wait when the
+// submission was queued, or signalled it so since, and has set it back before the replay got here (nvn_api_core.c
+// nvn_event_cpu_met_since). The signal is not waited for again: the next one may only come once the game's threads go
+// on, and they wait for the replay. The next one is still taken for EV_GONE_NS, which a light grid being written now
+// sends within a frame, so that the copies hold a whole one; a game thread that waits for the replay sends none, and
+// then its writer is not writing either.
+uint64_t vk_exec_ev_since = UINT64_MAX;
+#define EV_GONE_NS 8000000ull
+static uint64_t ev_gone_told;
+static int ev_gone(volatile uint32_t *val, uint32_t mode, uint32_t value) {
+    return vk_exec_ev_since != UINT64_MAX && nvn_event_cpu_met_since(val, vk_exec_ev_since, mode, value);
+}
+// The asynchronous replay: a game thread that waits for the replay (vk_backend.c vk_replay_blocked: a drain such as
+// pool_fini or finish, the frame bound, a submit's handshake) sends no signal while it waits. When it is the thread whose
+// signal met this word's wait last time (nvn_api_core.c nvn_event_cpu_setter), the signal cannot come: the wait ends after
+// EV_BLK_OWN_NS. A drain of another thread waits without a limit too, and the signalling thread may wait for it (OoT's
+// light grid is written by a thread the main thread hands its work, and the main thread frees pools): the wait ends after
+// EV_BLK_DRAIN_NS of such a drain. Either way the frame goes on with the copies as after a wait that ran out, and the
+// word keeps being waited for (its ev_skip count is not raised). The dev PC with a cache thrasher, 140 s: 8 waits ran to
+// the full second, each with a game thread in pool_fini or finish, 2026-12-05.
+// The wait may also run on a game thread: the synchronous replay inside the game's submit, or the early copies of the
+// asynchronous one (vk_exec_prewait, REKARINA_ASYNC_CAPTURE). When that thread is the one that signals the word, the
+// signal cannot come while it waits here, and the wait ends after EV_BLK_OWN_NS as well. The rest applies to the replay
+// thread alone: a game thread's wait holds up no replay, so the drains and the frame bound end on their own.
+// But the signalling thread may wait for the thread that waits here. On the console a submit call returns at once and
+// the GPU does the waiting; here the submission is one of the jobs the game's main thread waits for when it leaves a
+// place, before it writes the light grid and signals: neither went on until the wait ran out, twice a second (the early
+// wait and the command's own), and the picture stood still at the start of a loading screen. 47 of 1,200 logs of a week
+// had such waits, 186 seconds in all, players' among them (2026-12-23). So such a wait ends after EV_BLK_OWN_NS where
+// the signalling thread is surely held (kernel.c kern_thread_held_by: a guest mutex, or the submit lock and values not
+// submitted yet, vk_sync.c vk_sync_blocked), and after EV_BLK_LIKELY_NS in a row where it waits on a word only this
+// thread is about to signal. The next wait for the same word ends at its first look while that still holds.
+// Whatever the reason, a signalling thread asleep in one and the same wait for EV_BLK_SLEEP_NS ends the wait as well:
+// every wait of the week's logs that ran out had it there for the whole second (the main thread, on its jobs' counter),
+// and in the slow ones that were met after all it was at work. The price of a wrong guess is a frame that reads the
+// last frame's data, against a second without a picture.
+// REKARINA_EVENT_HELD=0: as before; log: it only says what it found, waits on and says how the wait ended.
+// When the signalling thread waits for the blocked thread (kernel.c kern_thread_waits_for: a guest mutex it holds,
+// through a chain of mutex owners, or an address or condition variable it signalled lately), the signal cannot come
+// either: that wait ends after EV_BLK_OWN_NS too, not after the 20 ms of a drain. Each such 20 ms was a frame of 25 ms
+// and more (dev PC, cache thrasher, 2026-12-05 ev4); OoT's main thread waited on an address its job threads signal
+// while one of them was in a drain (ev5).
+#define EV_BLK_OWN_NS 1000000ull
+#define EV_BLK_DRAIN_NS 20000000ull
+#define EV_BLK_LIKELY_NS 10000000ull
+#define EV_BLK_SLEEP_NS 60000000ull
+#define EV_HELD_AGAIN_NS 100000000ull   // the same submission's next wait for the word comes within this
+static uint64_t ev_blk_told;
+static struct { volatile uint32_t *val; uint64_t ns, wait; } ev_held;   // the word a held wait was given up for last, when, and the signalling thread's wait then
+// One wait's own notes: the thread whose signal it needs (UINT64_MAX: not asked yet), held without a break since, and
+// when the rule for held waits would have ended it (REKARINA_EVENT_HELD=log).
+// asleep: the wait the signalling thread is in (kern_thread_held_by wait_id), asleep_since: when it was first seen there.
+typedef struct { uint64_t setter, held_since, held_seen, asleep, asleep_since; } EvBlk;
+static int held_mode(void) {   // 0 off, 1 on, 2 log
+    static int m = -1;
+    if (m < 0) {
+        const char *e = cfg_get("REKARINA_EVENT_HELD");
+        m = !e || !*e ? 1 : !strcmp(e, "log") ? 2 : atoi(e) != 0;
+    }
+    return m;
+}
+static const char *const ev_blk_name[] = {"a drain", "the frame bound", "a submit's handshake"};
+static int ev_blocked(volatile uint32_t *val, uint32_t mode, uint32_t value, uint64_t t0, uint64_t t, EvBlk *w) {
+    uint64_t *setter = &w->setter;
+    uint64_t me = kern_guest_tlr();
+    if (me) {
+        if (*setter == UINT64_MAX) *setter = nvn_event_cpu_setter(val, mode, value);
+        if (*setter == me) {
+            evw.blk++;
+            if (++ev_blk_told <= 20 || ev_blk_told % 500 == 0)
+                rt_log("vk: event word %p (mode %u, value %u, now %u): not waited for after %.1f ms: the waiting guest thread "
+                       "%#llx is the one that signals it (%llu such waits)", (void *)val, mode, value, *val, (t - t0) / 1e6,
+                       (unsigned long long)me, (unsigned long long)ev_blk_told);
+            return 1;
+        }
+        if (!*setter || !held_mode() || w->held_seen) return 0;
+        uint64_t thr[8];
+        uint64_t id;
+        int nt = vk_sync_blocked(thr, 8), h = kern_thread_held_by(*setter, me, thr, nt, &id);
+        if (id != w->asleep) w->asleep = id, w->asleep_since = t;
+        int again = ev_held.val == val && t - ev_held.ns < EV_HELD_AGAIN_NS;   // given up for this word a moment ago
+        // The very wait it was given up for: a running game's main thread sleeps for moments all the time, and one wait
+        // given up after 60 ms took nineteen others with it at their first look (the title, 2026-12-23).
+        int slept = id && ((again && id == ev_held.wait) || t - w->asleep_since >= EV_BLK_SLEEP_NS);
+        if (!h) w->held_since = 0;
+        else if (!w->held_since) w->held_since = t;
+        if (!slept && h != KERN_HELD_SURE && !(h && (again || t - w->held_since >= EV_BLK_LIKELY_NS))) return 0;
+        evw.blk++;
+        if (++ev_blk_told <= 20 || ev_blk_told % 100 == 0) {
+            char d[160] = "is gone";
+            kern_thread_describe(*setter, d, sizeof d);
+            rt_log("vk: event word %p (mode %u, value %u, now %u): %s after %.1f ms: guest thread %#llx, which signals it, %s "
+                   "waits for this submission's thread %#llx: it %s (%llu such waits)", (void *)val, mode, value, *val,
+                   held_mode() == 2 ? "would not be waited for" : "not waited for", (t - t0) / 1e6,
+                   (unsigned long long)*setter, h == KERN_HELD_SURE ? "surely" : h ? "most likely" : "asleep in one wait, perhaps", (unsigned long long)me, d,
+                   (unsigned long long)ev_blk_told);
+        }
+        if (held_mode() == 2) { w->held_seen = t; return 0; }
+        ev_held.val = val, ev_held.ns = t, ev_held.wait = id;
+        return 1;
+    }
+    VkReplayBlocked b[8];
+    int nb = vk_replay_blocked(b, 8);
+    if (!nb) return 0;
+    if (*setter == UINT64_MAX) *setter = nvn_event_cpu_setter(val, mode, value);
+    for (int k = 0; k < nb; k++) {
+        uint64_t from = b[k].since > t0 ? b[k].since : t0, ov = t > from ? t - from : 0;
+        int own = *setter && b[k].thr == *setter;
+        int held = !own && *setter && ov > EV_BLK_OWN_NS && kern_thread_waits_for(*setter, b[k].thr);
+        if (((own || held) && ov > EV_BLK_OWN_NS) || (b[k].kind == VK_BLK_DRAIN && ov > EV_BLK_DRAIN_NS)) {
+            evw.blk++;
+            if (++ev_blk_told <= 20 || ev_blk_told % 500 == 0) {
+                char d[160] = "is gone";
+                if (*setter && !own) kern_thread_describe(*setter, d, sizeof d);
+                rt_log("vk: event word %p (mode %u, value %u, now %u): not waited for after %.1f ms: guest thread %#llx%s "
+                       "waits for the replay in %s since %.1f ms; the word's last meeting signal came from %#llx%s%s (%llu "
+                       "such waits)", (void *)val, mode, value, *val, (t - t0) / 1e6, (unsigned long long)b[k].thr,
+                       own ? " (the one that signals it)" : held ? " (the signalling thread waits for it)" : "",
+                       ev_blk_name[b[k].kind], (t - b[k].since) / 1e6, (unsigned long long)*setter,
+                       own ? "" : ", which now ", own ? "" : d, (unsigned long long)ev_blk_told);
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+// Where the processor and the graphics share their power (a handheld, a laptop's own graphics) or the processor has few
+// threads, a longer wait sleeps on the system's timer, which ends it 0.1 to 0.5 ms late: the watts and the core go to
+// who has work. Such waits are 2.3 ms a frame on a four-core laptop whose card sets the pace (2.0.12-rc.42) and 3.6 on a
+// handheld with a frame limit. Elsewhere the word is looked at every 50 us. REKARINA_EVENT_SLEEP=0: there too.
+#define EV_AWAKE_NS 300000ull
+static int ev_sleeps(void) {
+    static int on = -1;
+    if (on < 0) {
+        const VkCtx *c = vk_ctx();
+        on = rt_knob("EVENT_SLEEP", "1") && ((c && c->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) || plat_cpu_usable() < 12);
+    }
+    return on;
+}
+void vk_replay_waits_for_game(void);   // vk_backend.c
+static _Thread_local int ev_ahead;     // the wait is at a submission's start, before its copies (vk_exec_prewait)
+#define EV_GO_NS 100000ull             // a wait this long lets the thread that submitted go on
 static int ev_wait(volatile uint32_t *val, uint32_t mode, uint32_t value, int si) {
-    uint64_t t0 = plat_now_ns(), spins = 0;
+    uint64_t t0 = plat_now_ns(), spins = 0, gone_at = 0, blk_at = t0 + EV_BLK_OWN_NS;
+    EvBlk w = {UINT64_MAX, 0, 0};
+    int told = 0;
+    if (ev_held.val == val && t0 - ev_held.ns < EV_HELD_AGAIN_NS) blk_at = t0;
     while (!ev_met_v(val, mode, value)) {
         uint64_t t = plat_now_ns();
+        if (t >= blk_at) {
+            blk_at = t + EV_BLK_OWN_NS / 2;
+            if (ev_blocked(val, mode, value, t0, t, &w)) {
+                if (si < ev_nskip) ev_skip[si].fails = 0;
+                return 0;
+            }
+        }
+        if (!gone_at && ev_gone(val, mode, value)) gone_at = t;
+        if (gone_at && t - gone_at > EV_GONE_NS) {
+            evw.gone++;
+            if (si < ev_nskip) ev_skip[si].fails = 0;
+            if (++ev_gone_told <= 10 || ev_gone_told % 1000 == 0)
+                rt_log("vk: event word %p (mode %u, value %u, now %u): the signal its wait needs came and was set back "
+                       "before the replay got there; not waited for after %.1f ms (%llu such waits)", (void *)val, mode,
+                       value, *val, (t - t0) / 1e6, (unsigned long long)ev_gone_told);
+            return 1;
+        }
+        if (!told && t - t0 > EV_TELL_NS) told = 1, ev_tell(val, mode, value, t - t0);
+        if (ev_ahead == 1 && t - t0 > EV_GO_NS) ev_ahead = 2, vk_replay_waits_for_game();
         if (t - t0 > ev_limit_ns) {
             evw.timeouts++;
-            if (si == ev_nskip && ev_nskip < 16) ev_skip[ev_nskip++] = (typeof(ev_skip[0])){val, 0};
+            if (si == ev_nskip && ev_nskip < 16) ev_skip[ev_nskip++] = (typeof(ev_skip[0])){val, 0, 0};
             int fails = si < ev_nskip ? ++ev_skip[si].fails : 0;
+            if (w.held_seen)
+                rt_log("vk: held wait: the signal did not come in %.1f ms after the rule would have ended it", (t - w.held_seen) / 1e6);
             rt_log("vk: a command buffer's wait for event word %p (mode %u, value %u, now %u) was not met after %.0f ms%s",
                    (void *)val, mode, value, *val, (t - t0) / 1e6, fails >= 3 ? ": three in a row, no longer waited for" : "");
             return 0;
         }
         if (++spins < 64) plat_yield();
+        else if (t - t0 > EV_AWAKE_NS && ev_sleeps()) plat_wait_ns(t - t0 > 2000000 ? 200000 : 100000);
         else plat_sleep_ns(50000);
     }
     uint64_t dt = plat_now_ns() - t0;
+    if (w.held_seen)
+        rt_log("vk: held wait: the signal came %.1f ms after the rule would have ended it", (t0 + dt - w.held_seen) / 1e6);
     if (si < ev_nskip) ev_skip[si].fails = 0;
+    if (dt > EV_SLOW_NS && (++ev_slow_n <= 20 || ev_slow_n % 100 == 0))
+        rt_log("vk: a command buffer's wait for event word %p (mode %u, value %u) was met after %.0f ms (%llu such waits)",
+               (void *)val, mode, value, dt / 1e6, (unsigned long long)ev_slow_n);
     evw.waits++, evw.ns += dt;
     if (dt > evw.max_ns) evw.max_ns = dt;
     return 1;
@@ -262,7 +501,7 @@ static int wait_event_(VkExec *ex, const p_wait_event *p) {
     if (on < 0) {
         on = rt_knob("EVENT_WAIT", "1");
         const char *e = cfg_get("REKARINA_EVENT_WAIT_MS");
-        ev_limit_ns = (uint64_t)(e && atoi(e) > 0 ? atoi(e) : 100) * 1000000ull;
+        ev_limit_ns = (uint64_t)(e && atoi(e) > 0 ? atoi(e) : 1000) * 1000000ull;
         ev_defer = rt_knob("EVENT_DEFER", "0");
     }
     if (!on || !p->val) return 0;
@@ -282,17 +521,25 @@ static int wait_event_(VkExec *ex, const p_wait_event *p) {
                "copies; %.3f ms each, %.3f ms at most), %llu "
                "met already (%llu of them signalled after the submission's copies were taken: taken again), %llu ordered by "
                "a GPU signal, %llu timed out; %llu deferred, %llu of them met by the next part; %llu held for another "
-               "queue's signal",
+               "queue's signal; %llu whose signal had come and gone before the replay, %llu given up while their signaller "
+               "or a drain waited for the replay (asynchronous replay)",
                (unsigned long long)evw.subs, (unsigned long long)evw.waits, (unsigned long long)evw.pre,
                evw.waits ? evw.ns / 1e6 / (double)evw.waits : 0.0, evw.max_ns / 1e6, (unsigned long long)evw.met,
                (unsigned long long)evw.met_late, (unsigned long long)evw.gpu, (unsigned long long)evw.timeouts,
-               (unsigned long long)evw.deferred, (unsigned long long)evw.def_met, (unsigned long long)evw.held);
+               (unsigned long long)evw.deferred, (unsigned long long)evw.def_met, (unsigned long long)evw.held,
+               (unsigned long long)evw.gone, (unsigned long long)evw.blk);
         memset(&evw, 0, sizeof evw);
     }
     if (ev_met(p)) {
         static int late = -1;
         if (late < 0) late = rt_knob("EVENT_LATE_MET", "0");
         evw.met++;
+        for (int si = 0; si < ev_nskip; si++)   // a word left out after three waits ran out, met on its own now
+            if (ev_skip[si].val == p->val && ev_skip[si].fails >= 3 && ev_skip[si].rearms < EV_REARMS) {
+                ev_skip[si].fails = 0, ev_skip[si].rearms++;
+                rt_log("vk: event word %p was met before the replay reached its wait: waited for again (%d of %d)",
+                       (void *)p->val, ev_skip[si].rearms, EV_REARMS);
+            }
         // signalled while this submission was being replayed: what the CPU wrote before it is not in the copies
         if (late && nvn_event_cpu_signal_ns(p->val) > vk_exec_copies_ns) return evw.met_late++, 1;
         return 0;
@@ -340,6 +587,17 @@ static int wait_event_(VkExec *ex, const p_wait_event *p) {
 // blocks by that time (2026-11-14: objects black or missing for up to 19 frames). The replay of the commands before
 // the wait no longer overlaps the thread that signals: in the frames where that thread is late, the submission
 // starts later by as much. REKARINA_EVENT_PREWAIT=0: off. Returns the number of waits waited for.
+static int prewait_op(const p_wait_event *p) {
+    if (!p->val || ev_met(p) || !nvn_event_cpu_signalled(p->val) || evp_pending(p->val) || rsig_state(p) == 1) return 0;
+    int si = 0;
+    while (si < ev_nskip && ev_skip[si].val != p->val) si++;
+    if (si < ev_nskip && ev_skip[si].fails >= 3) return 0;
+    uint64_t t0 = plat_now_ns();
+    ev_wait(p->val, p->mode, p->value, si);
+    vk_spike.ev += plat_now_ns() - t0;   // DEBUG-SPIKE
+    evw.pre++;
+    return 1;
+}
 static int prewait_ops(const op_hdr *h, int depth) {
     int waited = 0;
     for (;;) {
@@ -351,19 +609,7 @@ static int prewait_ops(const op_hdr *h, int depth) {
             continue;
         }
         if (h->op == OP_CALL && depth < 8) waited += prewait_ops(nvn_op_first(((const p_jump *)a)->target), depth + 1);
-        if (h->op == OP_WAIT_EVENT) {
-            const p_wait_event *p = a;
-            if (p->val && !ev_met(p) && nvn_event_cpu_signalled(p->val) && !evp_pending(p->val) && rsig_state(p) != 1) {
-                int si = 0;
-                while (si < ev_nskip && ev_skip[si].val != p->val) si++;
-                if (!(si < ev_nskip && ev_skip[si].fails >= 3)) {
-                    uint64_t t0 = plat_now_ns();
-                    ev_wait(p->val, p->mode, p->value, si);
-                    vk_spike.ev += plat_now_ns() - t0;   // DEBUG-SPIKE
-                    evw.pre++, waited++;
-                }
-            }
-        }
+        if (h->op == OP_WAIT_EVENT) waited += prewait_op(a);
         h = nvn_op_next(h);
     }
 }
@@ -373,11 +619,19 @@ int vk_exec_prewait(const uint64_t *handles, int n) {
     if (!on) return 0;
     if (!ev_limit_ns) {
         const char *e = cfg_get("REKARINA_EVENT_WAIT_MS");
-        ev_limit_ns = (uint64_t)(e && atoi(e) > 0 ? atoi(e) : 100) * 1000000ull;
+        ev_limit_ns = (uint64_t)(e && atoi(e) > 0 ? atoi(e) : 1000) * 1000000ull;
     }
     int waited = 0;
-    for (int i = 0; i < n; i++)
-        if (handles[i]) waited += prewait_ops(nvn_op_first(handles[i]), 0);
+    ev_ahead = 1;
+    for (int i = 0; i < n; i++) {
+        if (!handles[i]) continue;
+        uint32_t nn = 0;
+        const uint32_t *note = nvn_recording_notes(handles[i], &nn);   // the recording's waits, noted as it was made
+        for (uint32_t j = 0; note && j < nn; j++)
+            if (NVN_NOTE_KIND(note[j]) == NVN_NOTE_WAIT) waited += prewait_op((const void *)(uintptr_t)(handles[i] + NVN_NOTE_AT(note[j]) + sizeof(op_hdr)));
+        if (!note) waited += prewait_ops(nvn_op_first(handles[i]), 0);
+    }
+    ev_ahead = 0;
     return waited;
 }
 
@@ -415,6 +669,7 @@ void vk_report_lag_tick(uint64_t frames) {
         if (!rpl_head) rpl_tail = NULL;
         mem_result_release(l->addr, sizeof l->rec);
         memcpy((void *)(uintptr_t)l->addr, l->rec, sizeof l->rec);
+        mem_wrote(l->addr, sizeof l->rec);
         free(l);
     }
     plat_mutex_unlock(&rpl_lock);
@@ -437,6 +692,7 @@ static void write_counter(uint64_t addr, uint64_t counter) {
     }
     mem_result_release(addr, sizeof rec);   // REKARINA_RESULT_WATCH
     memcpy((void *)(uintptr_t)addr, rec, sizeof rec);
+    mem_wrote(addr, sizeof rec);
 }
 
 static volatile int dbg_oq_lines;   // DEBUG-DRAWDBG
@@ -543,6 +799,7 @@ static void counter_cb(void *arg) {
         uint64_t rec[2] = {0, nvn_counter_ticks(ns)};
         mem_result_release(w->addr, sizeof rec);   // REKARINA_RESULT_WATCH
         memcpy((void *)(uintptr_t)w->addr, rec, sizeof rec);
+        mem_wrote(w->addr, sizeof rec);
     } else {
         write_counter(w->addr, 0);
     }
@@ -578,11 +835,31 @@ static unsigned pending_head;
 // a mixing hash sent every one to its own line of the 1 MiB table (0.28 ms a frame in the forest, 2026-11-12).
 static unsigned pidx_slot(uint64_t addr) { return (unsigned)(addr >> 3) & (PIDX_N - 1); }
 static int pidx_live(unsigned h) { return pending_head - pidx[h].at <= PENDING; }   // pending_head is past the entry
+// The game writes each frame's reports to addresses it has not used for several frames, so a report's slot is a cold
+// line when pidx_note reaches it, and so is a condition's in pidx_find: in the Market, the first load of the slot was
+// 85 of 2,164 samples of the replay thread (~2,000 reports and ~1,300 condition words a frame, about 90 ns each from
+// memory). The walk (vk_exec.c pf_step) calls this a few ops ahead, so the lines arrive while the ops between replay.
+void vk_exec_xfer_prefetch(const op_hdr *o) {
+    if (o->op == OP_REPORT_COUNTER && o->size >= sizeof *o + sizeof(p_report_counter)) {
+        __builtin_prefetch(&pidx[pidx_slot(((const p_report_counter *)nvn_op_payload(o))->addr)], 1, 3);
+    } else if (o->op == OP_RENDER_COND && o->size >= sizeof *o + sizeof(p_render_cond)) {
+        uint64_t a = ((const p_render_cond *)nvn_op_payload(o))->addr;   // cond_enabled_ reads the words at a and a + 16
+        __builtin_prefetch(&pidx[pidx_slot(a)], 0, 3);
+        __builtin_prefetch(&pidx[pidx_slot(a + 16)], 0, 3);
+        // the words themselves (counter_word), which the results' thread or the card wrote last: 1.3 % of the replay
+        // thread's recording in the field went to their first loads (2026-12-24)
+        __builtin_prefetch((const void *)(uintptr_t)a, 0, 3);
+        __builtin_prefetch((const void *)(uintptr_t)(a + 16), 0, 3);
+    }
+}
+static uint64_t pn_notes, pn_steps, pn_most;   // slots looked at past the first (logged with the conditions' counts)
 static void pidx_note(uint64_t addr, unsigned at) {
     unsigned h = pidx_slot(addr);
     for (unsigned n = 0; n < PIDX_N; n++, h = (h + 1) & (PIDX_N - 1))
         if (!pidx[h].addr || pidx[h].addr == addr || !pidx_live(h)) {   // empty, same, stale
             pidx[h].addr = addr, pidx[h].at = at;
+            pn_notes++, pn_steps += n;
+            if (n > pn_most) pn_most = n;
             return;
         }
 }
@@ -665,11 +942,22 @@ static uint32_t *oq_seg;                 // replay: slots closed since the last 
 static uint32_t oq_nseg, oq_capseg;
 static uint32_t oq_last_n, oq_last_q;    // replay: the slot count (~0: a slot was lost) and first slot of the last segment
 static int oq_since_reset;               // replay: no samples-passed report since the last reset
+static const uint32_t *oq_last_qs;       // replay: the slots of the last segment (in oq_batch, until the next segment)
 static int oq_lost;                      // replay: the segment missed a draw (ring full)
 static uint64_t oq_count;                // completion thread: samples since the last reset
 
 typedef struct { uint64_t addr, seq; int reset, lost; uint32_t n; uint32_t q[]; } OqSegment;
 static void oq_batch_flush(uint64_t fence);
+
+// Predicate copies wait for their queries (pred_flush says why they do not by default). Set with the query ring, before
+// any chunk thread records a query: those threads read it (the comment above OW).
+static int pred_wait = -1;
+static void pred_wait_init(void) {
+    const char *pw = cfg_get("REKARINA_PRED_WAIT");
+    pred_wait = pw && *pw ? atoi(pw) != 0 : hw_pol.pred_wait;
+    rt_log("vk: predicate copies %s (REKARINA_PRED_WAIT)", pred_wait ? "wait for their queries"
+           : "do not wait for their queries: an unavailable one counts as visible");
+}
 
 int vk_oqlog_on(void);
 static int oq_ready(void) {
@@ -700,6 +988,7 @@ static int oq_ready(void) {
     vkResetQueryPool(v->device, oq_pool, 0, oq_n);
     rt_log("vk: occlusion query ring of %u slots (REKARINA_OQ_SLOTS)", oq_n);
     oq_flags = f2.features.occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0;
+    if (pred_wait < 0) pred_wait_init();
     oq_state = 1;
     return 1;
 }
@@ -708,17 +997,47 @@ static int oq_ready(void) {
 // buffers record: slots are handed out and closed in the bookkeeping as before, but no query command is recorded here
 // (vk_exec_oq_scan_draw gives the slot of the query a draw begins). OW: this thread records a chunk of such a stretch:
 // it begins the query of the slot its draw was given and ends it at the next reset, report or the chunk's end. A draw
-// with a slot that is not recorded after all (no pipeline yet, an empty scissor) leaves the slot to the next draw of
-// its segment, or the query is begun and ended empty: the slot's result must exist, the copy into its predicate word
-// waits for it.
+// with a slot that is not recorded after all for a reason that draws nothing (an empty scissor) leaves the slot to the
+// next draw of its segment, or the query is begun and ended empty: 0 samples, as the draw would have counted.
+// A draw left out that would have drawn (its pipeline still being built: vk_exec_oq_draw_lost) is another matter. On
+// the replay thread its segment's count is at least 1 and its condition unknown, so the object is drawn. Here its
+// query was begun and ended empty all the same, so the count came out 0 and the GPU condition skipped the object's
+// draws for that frame, the game taking it for hidden (a GTX 1650 builds pipelines all through play, and 93 % of its
+// draws are in chunks). Now a slot none of whose draws was recorded before one was left out stays unbegun: its result
+// is unavailable, which the completion thread counts as one sample (oq_seg_done) and which leaves its predicate word
+// at the fill of 1 (pred_flush): the replay thread's "at least 1, drawn". When the slot's query had begun already, the
+// CPU count gets at least 1 (oq_wlost) and the GPU condition keeps the samples of the draws that were recorded. With
+// REKARINA_PRED_WAIT=1 a copy would wait without end for a query never begun, so there it is begun and ended as before
+// and only the CPU count gets its 1. A pass restart inside the chunk (a feedback layout learned, an alias copy) ends
+// the open query, and the draws after it have none to count in: their slot's CPU count gets its 1 too; a slot still
+// pending at such a restart stays pending, for the next draw to begin in the new pass.
 static int oq_scan;
-static _Thread_local struct { int on, pend, open; } OW;
+static _Thread_local struct { int on, pend, open, lost, cut; } OW;   // lost: a draw of the pending slot was left out;
+                                                                     // cut: the slot whose query a restart ended
+static volatile uint8_t oq_wlost[OQ_MAX];   // per slot, set by a chunk thread: the count is at least 1 (oq_seg_done)
+static volatile uint64_t ow_unbegun, ow_partial, ow_cut;   // chunk threads: slots left unbegun, draws left out after
+                                                           // their query began, slots with draws after a restart
 
 void vk_exec_oq_scan(int on) { oq_scan = on; }
 int vk_exec_oq_scan_open(void) { return oq_open >= 0; }
 
+// A report's count is exact when it comes from one query: then a copy of its result is the GPU predicate of the
+// conditions on it (pred_note). A pass that ends between the reset and the report while a draw of theirs has begun a
+// query cuts it into several, and a condition on such a count is unknown, so its draws run: the object the game
+// meant to leave out comes in for that frame. In OoT that was a bright fog over the field and the village for a frame
+// every few seconds (a tester's GTX 1650, 2.0.11-rc.21; rc.21's benchmark on the RTX 5070 had such counts in a third
+// of its 300-frame stretches). The replay's own pass ends (a submission's split, a draw stretch's ends and chunks, the indirect mesh draws'
+// count copies) wait for the report or come before the reset where they can (vk_exec.c maybe_split, par_try;
+// vk_exec_draw.c vk_exec_mesh_ind_ahead). With OoT counting every draw (oq_keep) a query is open nearly all the time,
+// so "no query open" is not the test: only a reset that waits for its report is.
+int vk_exec_oq_in_segment(void) { return oq_counting && oq_since_reset; }
+int vk_exec_oq_cut_harms(void) { return oq_counting && oq_since_reset && oq_open >= 0; }
+
+extern volatile uint64_t vk_bar_pass_ends, vk_bar_qend_pass;   // DEBUG-BARRIERSITES (vk_exec.c)
+void vk_exec_bar_flush_note(int open);
 static void oq_close(VkExec *ex) {
     if (oq_open < 0) return;
+    __atomic_store_n(&vk_bar_qend_pass, __atomic_load_n(&vk_bar_pass_ends, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
     if (!oq_scan) {
         vkCmdEndQuery(ex->cb, oq_pool, (uint32_t)oq_open);
         ex->recorded++;
@@ -749,27 +1068,73 @@ int vk_exec_oq_scan_draw(void) {
 
 void vk_exec_oq_scan_cut(VkExec *ex) { oq_close(ex); }
 
-void vk_exec_oq_worker(int on) { OW.on = on, OW.pend = OW.open = -1; }
-void vk_exec_oq_worker_slot(int q) { if (q >= 0) OW.pend = q; }
-void vk_exec_oq_worker_close(VkExec *ex) {
-    if (OW.pend >= 0 && OW.open < 0) {
-        vkCmdBeginQuery(ex->cb, oq_pool, (uint32_t)OW.pend, oq_flags);
-        ex->recorded++;
-        OW.open = OW.pend;
-    }
+void vk_exec_oq_worker(int on) { OW.on = on, OW.pend = OW.open = OW.cut = -1, OW.lost = 0; }
+void vk_exec_oq_worker_slot(int q) { if (q >= 0) OW.pend = q, OW.lost = 0, OW.cut = -1; }
+void vk_exec_oq_worker_slot_back(int q) { if (q >= 0) OW.pend = q; }
+int vk_exec_oq_worker_pend_take(void) {
+    int q = OW.pend;
     OW.pend = -1;
-    if (OW.open < 0) return;
+    return q;
+}
+
+// The slot of an emulated mesh draw that goes in several pieces, each in a pass of its own (vk_exec_draw.c
+// mesh_emulate_): a query lives in one pass, and the draw has one slot. The slot stays unbegun, so the count is at least 1
+// and a condition on it unknown, as on the replay thread, where every piece's pass has a query and the count is of
+// several. It counted the last piece alone before, which holds nothing where the draw needs fewer pieces than it got:
+// the count said 0, and the game's condition left out the colour of a plant whose depth was drawn. White grass in every
+// second frame of the field (the plant's count lies at one address in even frames and at another in odd ones, and one of
+// the two went in pieces), on every card whose emulated draws go in chunks: AMD's, and NVIDIA's once the batches are
+// given up for video memory (2.0.12-rc.35 and rc.36, the first with these draws in chunks).
+int vk_exec_oq_worker_uncounted(int q) {
+    if (pred_wait > 0) return 0;   // a copy would wait for it without end (above "static int oq_scan")
+    if (q >= 0) {
+        oq_wlost[q] = 1;
+        __atomic_add_fetch(&ow_unbegun, 1, __ATOMIC_RELAXED);
+    }
+    return 1;
+}
+
+// The pending slot's query begins (a draw of it is recorded, or its segment ends with none): or, when a draw of it was
+// left out before any was recorded, the slot stays unbegun (the comment above OW).
+static void ow_begin(VkExec *ex) {
+    if (OW.lost && !pred_wait) {
+        oq_wlost[OW.pend] = 1, OW.pend = -1;
+        __atomic_add_fetch(&ow_unbegun, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    vkCmdBeginQuery(ex->cb, oq_pool, (uint32_t)OW.pend, oq_flags);
+    ex->recorded++;
+    if (OW.lost) oq_wlost[OW.pend] = 1;
+    OW.open = OW.pend, OW.pend = -1;
+}
+
+static void ow_end(VkExec *ex) {
+    __atomic_store_n(&vk_bar_qend_pass, __atomic_load_n(&vk_bar_pass_ends, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
     vkCmdEndQuery(ex->cb, oq_pool, (uint32_t)OW.open);
     ex->recorded++;
     OW.open = -1;
 }
 
+// A reset, a report, the chunk's end or an emulated mesh draw (where the walk cut the segment): the slot's query ends.
+void vk_exec_oq_worker_end(VkExec *ex) {
+    if (OW.pend >= 0 && OW.open < 0) ow_begin(ex);
+    OW.pend = -1, OW.lost = 0, OW.cut = -1;
+    if (OW.open >= 0) ow_end(ex);
+}
+
+// A pass restart inside the chunk: the open query ends there (a query lives in one pass); a pending slot stays pending.
+void vk_exec_oq_worker_close(VkExec *ex) {
+    if (OW.open < 0) return;
+    OW.cut = OW.open;
+    ow_end(ex);
+}
+
 void vk_exec_oq_draw(VkExec *ex) {
     if (OW.on) {
-        if (OW.pend >= 0 && OW.open < 0) {
-            vkCmdBeginQuery(ex->cb, oq_pool, (uint32_t)OW.pend, oq_flags);
-            ex->recorded++;
-            OW.open = OW.pend, OW.pend = -1;
+        if (OW.pend >= 0 && OW.open < 0) ow_begin(ex);
+        else if (OW.pend < 0 && OW.open < 0 && OW.cut >= 0) {   // a draw after a restart: its slot's query has ended
+            oq_wlost[OW.cut] = 1, OW.cut = -1;
+            __atomic_add_fetch(&ow_cut, 1, __ATOMIC_RELAXED);
         }
         return;
     }
@@ -797,7 +1162,18 @@ void vk_exec_oq_pass_end(VkExec *ex) {
 
 void vk_exec_oq_draw_lost(VkExec *ex) {
     (void)ex;
-    if (OW.on) return;   // the chunk's slots were given out by the replay thread's walk
+    if (OW.on) {   // the chunk's slots were given out by the replay thread's walk (the comment above OW)
+        if (OW.open >= 0) {
+            oq_wlost[OW.open] = 1;
+            __atomic_add_fetch(&ow_partial, 1, __ATOMIC_RELAXED);
+        } else if (OW.pend < 0 && OW.cut >= 0) {
+            oq_wlost[OW.cut] = 1, OW.cut = -1;
+            __atomic_add_fetch(&ow_cut, 1, __ATOMIC_RELAXED);
+        } else {
+            OW.lost = 1;   // the pending slot, or the emulated mesh draw's, held in vk_exec_draw.c mesh_emulate
+        }
+        return;
+    }
     if (oq_counting) oq_lost = 1;   // as a full ring: the segment's count is at least 1 and not exact
 }
 
@@ -909,8 +1285,11 @@ void vk_exec_oq_submit_end(uint64_t fence) {
 
 static void oq_seg_done(const OqSegment *s) {
     uint64_t sum = 0;
+    int wlost = 0;   // a chunk thread left a draw of the segment out (the comment above OW)
     for (uint32_t i = 0; i < s->n; i++) {
         uint32_t q = s->q[i], b = q / OQ_BLK;
+        int wl = oq_wlost[q];
+        if (wl) wlost = 1, oq_wlost[q] = 0;   // the slot is read once, before oq_flush hands it out again
         if (!oq_res_ok[b]) {
             // The fence has passed, so a query that is still unavailable will not become available: waiting would block
             // the completion thread, and with it every later callback, for good. It counts as visible (one sample).
@@ -927,7 +1306,7 @@ static void oq_seg_done(const OqSegment *s) {
         if (oq_res[q][1]) sum += oq_res[q][0];
         else {
             sum += 1;
-            LOG_ONCE("vk: occlusion query slot %u not available after its fence, counted as visible", q);
+            if (!wl) LOG_ONCE("vk: occlusion query slot %u not available after its fence, counted as visible", q);
         }
         if (!oq_read[q]) {
             oq_read[q] = 1, oq_nread++;
@@ -939,12 +1318,13 @@ static void oq_seg_done(const OqSegment *s) {
     if (s->reset) oq_count = 0;
     else {
         oq_count += sum;
-        if (s->lost && !oq_count) oq_count = 1;
+        if ((s->lost || wlost) && !oq_count) oq_count = 1;
         if (oqr_on > 0 && s->addr && !oq_count) oqr_zero++;   // (the completion thread alone writes it)
         if (oqstat_on > 0 && s->addr) oqstat_rep++, oqstat_rep0 += !oq_count;
         {   // DEBUG: REKARINA_OQ_FORCE=<n>: the game reads at least n samples for every report (its CPU culling sees all visible)
             static long force = -1;
-            if (force < 0) { const char *e = cfg_env("REKARINA_OQ_FORCE"); force = e && *e ? atol(e) : 0; }
+            if (force < 0) { const char *e = cfg_env("REKARINA_OQ_FORCE"); force = e && *e ? atol(e) : 0;
+                if (force > 0) rt_log("vk: the game reads at least %ld samples for each of its visibility queries (REKARINA_OQ_FORCE)", force); }
             if (s->addr) write_counter(s->addr, force && oq_count < (uint64_t)force ? (uint64_t)force : oq_count);
         }
         if (s->seq) __atomic_store_n(&report_written, s->seq, __ATOMIC_RELEASE);
@@ -962,7 +1342,12 @@ static void oq_seg_done(const OqSegment *s) {
 // (vk_exec_oq_submit_end).
 typedef struct { uint32_t bytes, cap; uint8_t data[]; } OqBatch;
 static OqBatch *oq_batch;                // replay: segments not handed over yet
-static OqBatch *volatile oq_batch_spare; // a finished batch's memory, taken again by the replay
+// Finished batches kept for the replay to take again (oq_batch_cb puts them back, oq_segment takes them): the replay
+// hands over several batches a frame and the completion thread returns them a frame or two later, so the one spare
+// slot this was before stood empty at most takes, and each such take was a fresh 256 KiB block from the CRT heap:
+// 4 % of the render thread's samples in the field (2026-12-01, REKARINA_PROFILE_RENDER: oq_segment < malloc < ntdll).
+#define OQ_SPARES 16
+static OqBatch *volatile oq_spares[OQ_SPARES];
 
 static size_t oq_rec_size(uint32_t n) { return (sizeof(OqSegment) + sizeof(uint32_t) * n + 7) & ~(size_t)7; }
 
@@ -974,8 +1359,11 @@ static void oq_batch_cb(void *arg) {
         off += (uint32_t)oq_rec_size(s->n);
     }
     b->bytes = 0;
-    OqBatch *old = __atomic_exchange_n(&oq_batch_spare, b, __ATOMIC_ACQ_REL);
-    free(old);
+    for (int i = 0; i < OQ_SPARES; i++) {
+        OqBatch *none = NULL;
+        if (__atomic_compare_exchange_n(&oq_spares[i], &none, b, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    }
+    free(b);
 }
 
 static void oq_batch_flush(uint64_t fence) {
@@ -989,7 +1377,9 @@ static void oq_segment(VkExec *ex, uint64_t addr, int reset, uint64_t seq) {
     oq_close(ex);
     size_t need = oq_rec_size(oq_nseg);
     if (!oq_batch) {
-        oq_batch = __atomic_exchange_n(&oq_batch_spare, NULL, __ATOMIC_ACQ_REL);
+        for (int i = 0; i < OQ_SPARES && !oq_batch; i++)
+            if (__atomic_load_n(&oq_spares[i], __ATOMIC_RELAXED))
+                oq_batch = __atomic_exchange_n(&oq_spares[i], NULL, __ATOMIC_ACQ_REL);
         if (oq_batch && oq_batch->cap < need) free(oq_batch), oq_batch = NULL;
         if (!oq_batch) {
             uint32_t cap = need > 256 * 1024 ? (uint32_t)need : 256 * 1024;
@@ -1011,6 +1401,7 @@ static void oq_segment(VkExec *ex, uint64_t addr, int reset, uint64_t seq) {
     if (!reset && oqr_on > 0) oqr_reports++, oqr_lost += oq_lost != 0;   // DEBUG-OQRING
     oq_last_n = oq_lost ? ~0u : oq_nseg, oq_last_q = oq_nseg ? oq_seg[0] : 0;
     memcpy(s->q, oq_seg, sizeof *s->q * oq_nseg);
+    oq_last_qs = s->q;
     oq_nseg = 0, oq_lost = 0;
     oq_queued++;
     (void)ex;
@@ -1021,6 +1412,9 @@ static void reset_counter(VkExec *ex, const p_reset_counter *p) {
     if (vk_oqlog_on()) rt_log("OQ reset f %llu", (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED));   // DEBUG-OQLOG
     oq_segment(ex, 0, 1, 0);
     oq_counting = 1, oq_reported = 0, oq_since_reset = 1;
+#ifdef GAME_NS2
+    if (!oq_scan) vk_exec_mesh_ind_ahead(ex);   // its pass end before the reset's draws (vk_exec_draw.c)
+#endif
 }
 
 // A samples-passed report: the segment goes with it (addr 0: no CPU-visible memory) and counting stops until the next
@@ -1073,9 +1467,23 @@ static void signal_event(VkExec *ex, const p_signal_event *p) {
                    (unsigned long long)ex->recorded, (unsigned)ex->pass_serial);
     }
     oq_batch_flush(ex->fence);   // the segments recorded before it run before it
+    {   // DEBUG-EVEARLY: REKARINA_EVENT_EARLY=1: the game sees the word written when the replay records the signal, not
+        // when the GPU reaches it (a test of how much of the frame waits for the GPU's tail; results it then reads may
+        // be a frame old)
+        static int early = -1;
+        if (early < 0) {
+            early = rt_knob("EVENT_EARLY", "0") != 0;
+            if (early) rt_log("vk: TEST: GPU event signals reach the game when recorded (REKARINA_EVENT_EARLY)");
+        }
+        if (early && ev_lag <= 0) {
+            event_apply(e);
+            return;
+        }
+    }
     vk_completion_add_result(ex->fence, event_cb, e);
 }
 
+static uint64_t por_counts, por_queries, por_left;   // counts of several queries made exact, their queries, left unknown
 #ifdef GAME_NS2
 // ---- GPU conditions (NVN2)
 // OoT brackets each object of its depth prepass with a samples-passed reset and report, and shades it in
@@ -1089,6 +1497,17 @@ static void signal_event(VkExec *ex, const p_signal_event *p) {
 // qualifies: a report right after a reset whose segment holds one query (or none: a known 0), compared with a zero
 // word the CPU can read; any other condition stays on the CPU. REKARINA_GPU_COND=0 turns it off.
 #define PRED_N 65536u
+// A count made of several queries (a pass ended between the reset and the report: an emulated mesh draw's kernels,
+// a game barrier, a submission's split that could not wait) is a GPU predicate too: its queries' results are copied
+// into consecutive words of the results' ring and the OR kernel (shaders/pred_or.comp) writes their OR into its
+// predicate word. Before, such a condition was unknown and its draws ran: an object the game hid came in for that
+// frame (a bright fog over the field for a frame every few seconds, 2.0.11-rc.21). REKARINA_PRED_OR=0: unknown again.
+#define PRED_TMP_N 65536u                       // words of the results' ring
+#define PRED_JOB_N 16384u                       // jobs of the OR kernel, three words each
+#define PRED_TMP0 (PRED_N + 16u)                // the results' ring, after the 16 words that stay 0
+#define PRED_JOB0 (PRED_TMP0 + PRED_TMP_N)      // the jobs' ring
+#define PRED_WORDS (PRED_JOB0 + 3u * PRED_JOB_N)
+#define PRED_OR_MOST 1024u                      // queries of one count at most (more: unknown, as before)
 static VkBuffer pred_buf;
 static VmaAllocation pred_alloc;
 static int pred_state;                   // 0 not set up, 1 usable, -1 not available
@@ -1098,6 +1517,18 @@ static PFN_vkCmdEndConditionalRenderingEXT p_cond_end;
 typedef struct { uint32_t q, off; unsigned pi; uint64_t seq; } PredCopy;
 static PredCopy *pcq;                    // replay: copies waiting for the end of the pass that holds their query
 static int npcq, cpcq;
+typedef struct { uint32_t first, n, dst; } PredJob;   // words: the first result, the number of results, the predicate
+static PredJob *pjq;                     // replay: OR jobs waiting with the copies of their results
+static int npjq, cpjq;
+static uint32_t ptmp_next, pjob_next;    // replay: the next word of the results' ring, the next job of the jobs' ring
+static uint32_t ptmp_flush;              // replay: results' words taken since the last kernel (pred_or_run)
+static struct {
+    int state;                           // 0 not tried, 1 usable, -1 not
+    PFN_vkCmdPushDescriptorSetKHR push;
+    VkDescriptorSetLayout dsl;
+    VkPipelineLayout layout;
+    VkPipeline pipe;
+} POR;
 
 static int pred_ready(void) {
     if (pred_state) return pred_state > 0;
@@ -1110,8 +1541,9 @@ static int pred_ready(void) {
     }
     p_cond_begin = (PFN_vkCmdBeginConditionalRenderingEXT)vkGetDeviceProcAddr(c->device, "vkCmdBeginConditionalRenderingEXT");
     p_cond_end = (PFN_vkCmdEndConditionalRenderingEXT)vkGetDeviceProcAddr(c->device, "vkCmdEndConditionalRenderingEXT");
-    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = PRED_N * 4 + 64,
-                             .usage = VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = (VkDeviceSize)PRED_WORDS * 4,
+                             .usage = VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
     if (!p_cond_begin || !p_cond_end || vmaCreateBuffer(c->vma, &bi, &ai, &pred_buf, &pred_alloc, NULL) != VK_SUCCESS) {
         rt_log("vk: conditional rendering predicates could not be set up: the CPU decides");
@@ -1130,6 +1562,205 @@ static int pred_ready(void) {
     rt_log("vk: samples-passed conditions of the same submission run on the GPU (VK_EXT_conditional_rendering)");
     pred_state = 1;
     return 1;
+}
+
+// The OR kernel's pipeline, made at the first count of several queries; push descriptors as the write-back merge
+// (vk_memory.c merge_init).
+#include "pred_or_spv.h"
+static int pred_or_ready(void) {
+    if (POR.state) return POR.state > 0;
+    POR.state = -1;
+    if (!rt_knob("PRED_OR", "1")) {
+        rt_log("vk: samples-passed counts of several queries stay unknown (REKARINA_PRED_OR=0)");
+        return 0;
+    }
+    VkCtx *c = vk_ctx();
+    POR.push = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(c->device, "vkCmdPushDescriptorSetKHR");
+    VkDescriptorSetLayoutBinding lb = {.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1,
+                                       .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT};
+    VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                           .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+                                           .bindingCount = 1, .pBindings = &lb};
+    VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 8};
+    VkShaderModuleCreateInfo mi = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof pred_or_spv,
+                                   .pCode = pred_or_spv};
+    VkShaderModule m = VK_NULL_HANDLE;
+    if (!POR.push || vkCreateDescriptorSetLayout(c->device, &dci, NULL, &POR.dsl) != VK_SUCCESS) goto fail;
+    VkPipelineLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
+                                     .pSetLayouts = &POR.dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pr};
+    if (vkCreatePipelineLayout(c->device, &li, NULL, &POR.layout) != VK_SUCCESS ||
+        vkCreateShaderModule(c->device, &mi, NULL, &m) != VK_SUCCESS)
+        goto fail;
+    VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                                      .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                                                .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"},
+                                      .layout = POR.layout};
+    VkResult r = vk_create_compute(c->device, VK_NULL_HANDLE, &ci, &POR.pipe);
+    vkDestroyShaderModule(c->device, m, NULL);
+    if (r != VK_SUCCESS) goto fail;
+    rt_log("vk: samples-passed counts of several queries are GPU predicates too: the OR of their results (REKARINA_PRED_OR)");
+    return (POR.state = 1);
+fail:
+    rt_log("vk: the OR kernel of samples-passed counts could not be made: counts of several queries stay unknown");
+    return 0;
+}
+
+// The jobs of the copies just recorded: their words into the jobs' ring, then the kernel, one invocation a job. The
+// replay's bound compute state is the kernel's afterwards: the next dispatch of the game binds its own again
+// (vk_exec_draw.c vk_exec_compute_forget).
+// A barrier of the predicate flush that waits for the stages named only (pred_flush: after its full one).
+static void pred_barrier(VkExec *ex, VkPipelineStageFlags2 src, VkAccessFlags2 sa, VkPipelineStageFlags2 dst, VkAccessFlags2 da) {
+    VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = src, .srcAccessMask = sa,
+                           .dstStageMask = dst, .dstAccessMask = da};
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+    vkCmdPipelineBarrier2(ex->cb, &di);
+    ex->recorded++;
+}
+
+static void pred_or_run(VkExec *ex, int after_full) {
+    uint32_t at[8], cnt[8];
+    int nch = 0;
+    for (int i = 0; i < npjq && nch < 8;) {
+        uint32_t n = (uint32_t)(npjq - i);
+        if (n > 4096) n = 4096;   // vkCmdUpdateBuffer takes 64 KiB at most
+        if (pjob_next + n > PRED_JOB_N) pjob_next = 0;
+        rec_drain();   // no recorder packet for it (REKARINA_VK_RECORDER=1): the calls queued so far first
+        vkCmdUpdateBuffer(ex->cb, pred_buf, (VkDeviceSize)(PRED_JOB0 + 3u * pjob_next) * 4, (VkDeviceSize)n * sizeof *pjq,
+                          pjq + i);
+        ex->recorded++;
+        at[nch] = PRED_JOB0 + 3u * pjob_next, cnt[nch++] = n;
+        pjob_next += n, i += (int)n;
+    }
+    // the copies and the jobs before the kernel reads them (after the flush's full barrier the kernel alone waits)
+    if (after_full)
+        pred_barrier(ex, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                     VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+    else
+        vk_exec_barrier(ex);
+    vkCmdBindPipeline(ex->cb, VK_PIPELINE_BIND_POINT_COMPUTE, POR.pipe);
+    VkDescriptorBufferInfo bi = {pred_buf, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1,
+                              .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi};
+    POR.push(ex->cb, VK_PIPELINE_BIND_POINT_COMPUTE, POR.layout, 0, 1, &w);
+    for (int k = 0; k < nch; k++) {
+        uint32_t pc[2] = {at[k], cnt[k]};
+        vkCmdPushConstants(ex->cb, POR.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
+        vkCmdDispatch(ex->cb, (cnt[k] + 63) / 64, 1, 1);
+    }
+    ex->recorded += 3 + nch;
+    vk_exec_compute_forget();
+    npjq = 0, ptmp_flush = 0;
+}
+
+// A count of several queries (oq_last_n of them, slots oq_last_qs): their copies into the results' ring and the job
+// that ORs them into the predicate word of pending[k]. 0: left unknown.
+static int pred_or_queue(unsigned k) {
+    uint32_t n = oq_last_n;
+    // One kernel's jobs and words stay under half of their rings, so a wrap inside one flush never writes over a job
+    // or a result the same kernel has still to read (the next flush comes after pred_flush's full barrier).
+    if (n > PRED_OR_MOST || !oq_last_qs || npjq >= (int)(PRED_JOB_N / 2) || ptmp_flush + n > PRED_TMP_N / 2 ||
+        !pred_or_ready())
+        return por_left++, 0;
+    if (npjq == cpjq) {
+        cpjq = cpjq ? cpjq * 2 : 64;
+        pjq = realloc(pjq, sizeof *pjq * (size_t)cpjq);
+        if (!pjq) rt_fatal("vk: out of memory");
+    }
+    if (ptmp_next + n > PRED_TMP_N) ptmp_next = 0;
+    uint32_t first = PRED_TMP0 + ptmp_next;
+    ptmp_next += n, ptmp_flush += n;
+    pending[k].pred_off = (pred_next++ % PRED_N) * 4;
+    pending[k].pred = PRED_QUEUED;
+    pjq[npjq++] = (PredJob){first, n, pending[k].pred_off / 4};
+    for (uint32_t i = 0; i < n; i++) {
+        if (npcq == cpcq) {
+            cpcq = cpcq ? cpcq * 2 : 256;
+            pcq = realloc(pcq, sizeof *pcq * (size_t)cpcq);
+            if (!pcq) rt_fatal("vk: out of memory");
+        }
+        pcq[npcq++] = (PredCopy){oq_last_qs[i], (first + i) * 4, k, pending[k].seq};
+    }
+    por_counts++, por_queries += n;
+    return 1;
+}
+
+// DEBUG-PREDAVAIL (REKARINA_TRACE=perf, or REKARINA_PRED_AVAIL=1): each predicate copy is made a second time with the
+// queries' availability, into a ring the CPU reads once the submission is done. A query not yet available at the copy
+// leaves its predicate word at the fill of 1 (pred_flush), so the draws the game meant to leave out run for that frame;
+// nothing else counts that case. The perf line every 300 frames says how many were copied and how many of those were
+// not available yet (a tester's GTX 1650 kept a bright fog flashing over the field on 2.0.11-rc.22 with no unknown
+// condition counted, 2026-12-08). The line comes every 300 frames without REKARINA_TRACE=perf too (an ini line,
+// pred_avail = 1, is enough for a player), and the first copies with such queries are logged one by one with their
+// frame, to match a flash in a clip or in the flight recorder's dump.
+#define PA_N 65536u
+static VkBuffer pa_buf;
+static VmaAllocation pa_alloc;
+static const volatile uint32_t *pa_map;
+static int pa_state;                               // 0 not tried, 1 on, -1 off
+static uint32_t pa_next;                           // replay: the next query's place in the ring
+static volatile uint64_t pa_copied, pa_unavail, pa_runs;   // completion thread adds, the perf line takes
+typedef struct { uint32_t at, n; uint64_t frame; } PaJob;
+
+static int pa_ready(void) {
+    if (pa_state) return pa_state > 0;
+    pa_state = -1;
+    if (!(rt_trace & RT_TRACE_PERF) && !rt_knob("PRED_AVAIL", "0")) return 0;
+    VkCtx *c = vk_ctx();
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = (VkDeviceSize)PA_N * 8,
+                             .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO,
+                                  .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
+    VmaAllocationInfo info = {0};
+    if (vmaCreateBuffer(c->vma, &bi, &ai, &pa_buf, &pa_alloc, &info) != VK_SUCCESS || !info.pMappedData) {
+        rt_log("vk: predicate copies not checked for unavailable queries (no host-visible ring)");
+        return 0;
+    }
+    pa_map = info.pMappedData;
+    rt_log("vk: predicate copies checked for queries not yet available at the copy (REKARINA_TRACE=perf, "
+           "REKARINA_PRED_AVAIL)");
+    pa_state = 1;
+    return 1;
+}
+
+static void pa_check(void *arg) {   // completion thread: the submission with the copy is done
+    PaJob *j = arg;
+    vmaInvalidateAllocation(vk_ctx()->vma, pa_alloc, (VkDeviceSize)j->at * 8, (VkDeviceSize)j->n * 8);
+    uint32_t u = 0;
+    for (uint32_t i = 0; i < j->n; i++) u += pa_map[(j->at + i) * 2 + 1] == 0;
+    __atomic_fetch_add(&pa_copied, j->n, __ATOMIC_RELAXED);
+    if (u) {
+        __atomic_fetch_add(&pa_unavail, u, __ATOMIC_RELAXED), __atomic_fetch_add(&pa_runs, 1, __ATOMIC_RELAXED);
+        static uint64_t told;   // the completion thread alone
+        if (++told <= 40 || told % 200 == 0)
+            rt_log("vk: predicate copy of frame %llu: %u of its %u queries not available yet at the copy, their draws ran "
+                   "(%llu such copies so far)", (unsigned long long)j->frame, u, j->n, (unsigned long long)told);
+    }
+    free(j);
+}
+
+static void pa_copy(VkExec *ex, uint32_t q, uint32_t n) {   // replay: right after the predicate copy of queries q..q+n-1
+    if (!pa_ready() || !n || n > PA_N) return;
+    if (pa_next % PA_N + n > PA_N) pa_next += PA_N - pa_next % PA_N;
+    uint32_t at = pa_next % PA_N;
+    PaJob *j = malloc(sizeof *j);
+    if (!j) return;
+    pa_next += n;
+    vkCmdCopyQueryPoolResults(ex->cb, oq_pool, q, n, pa_buf, (VkDeviceSize)at * 8, 8, VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+    ex->recorded++;
+    uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    *j = (PaJob){at, n, f};
+    vk_completion_add_result(ex->fence, pa_check, j);
+    static uint64_t lastf;   // the copies checked since the last line (done submissions), every 300 frames
+    if (f / 300 != lastf / 300) {
+        uint64_t pc = __atomic_exchange_n(&pa_copied, 0, __ATOMIC_RELAXED);
+        uint64_t pu = __atomic_exchange_n(&pa_unavail, 0, __ATOMIC_RELAXED);
+        uint64_t pr = __atomic_exchange_n(&pa_runs, 0, __ATOMIC_RELAXED);
+        if (lastf)
+            rt_log("perf: frame %llu: predicate copies: %llu queries copied, %llu not available yet at the copy (their "
+                   "draws ran) in %llu copies", (unsigned long long)f, (unsigned long long)pc, (unsigned long long)pu,
+                   (unsigned long long)pr);
+        lastf = f;
+    }
 }
 
 static void pred_flush(VkExec *ex) {
@@ -1151,34 +1782,79 @@ static void pred_flush(VkExec *ex) {
     // NVIDIA losses (AMD's "No fault detected"; the last pass started, its end mark never written: this copy sits
     // between the two, vk_exec.c vk_exec_pass_end), right after draws the replay left out or held for pipelines being
     // built. The full barrier after the fill orders every query of the pass before the copy, so a query that ended is
-    // available to it without the wait.
-    static int pred_wait = -1;
-    if (pred_wait < 0) {
-        const char *pw = cfg_get("REKARINA_PRED_WAIT");
-        pred_wait = pw && *pw ? atoi(pw) != 0 : hw_pol.pred_wait;
-        rt_log("vk: predicate copies %s (REKARINA_PRED_WAIT)", pred_wait ? "wait for their queries"
-               : "do not wait for their queries: an unavailable one counts as visible");
-    }
-    for (int i = 0, j; i < npcq; i = j) {
-        for (j = i + 1; j < npcq && pcq[j].q == pcq[j - 1].q + 1 && pcq[j].off == pcq[j - 1].off + 4; j++) {}
-        if (!pred_wait) {
+    // available to it without the wait. (pred_wait is set with the query ring, oq_ready.)
+    // The fills of every run first, then one barrier, then the copies (a barrier per run before 2.0.12-rc.12; with the
+    // copies waiting for their first reader, pred_lazy, a flush holds the runs of several passes).
+    if (pred_wait < 0) pred_wait_init();
+#define PRED_RUN_END(i, j) for (j = i + 1; j < npcq && pcq[j].q == pcq[j - 1].q + 1 && pcq[j].off == pcq[j - 1].off + 4; j++) {}
+    int full = 0;
+    if (!pred_wait && npcq) {
+        for (int i = 0, j; i < npcq; i = j) {
+            PRED_RUN_END(i, j)
             vkCmdFillBuffer(ex->cb, pred_buf, pcq[i].off, 4ull * (uint32_t)(j - i), 1);
             ex->recorded++;
-            vk_exec_barrier(ex);   // the fill before the copy into the same words
         }
+        vk_exec_barrier(ex);   // the fills before the copies into the same words
+        full = ex->barrier_at == ex->recorded;
+    }
+    for (int i = 0, j; i < npcq; i = j) {
+        PRED_RUN_END(i, j)
         vkCmdCopyQueryPoolResults(ex->cb, oq_pool, pcq[i].q, (uint32_t)(j - i), pred_buf, pcq[i].off, 4,
                                   pred_wait ? VK_QUERY_RESULT_WAIT_BIT : 0);
         ex->recorded++;
+        pa_copy(ex, pcq[i].q, (uint32_t)(j - i));   // DEBUG-PREDAVAIL
     }
+#undef PRED_RUN_END
+    if (npjq) pred_or_run(ex, full);
     for (int i = 0; i < npcq; i++) {
         unsigned k = pcq[i].pi;
         if (pending[k].seq == pcq[i].seq) pending[k].pred = PRED_READY;
     }
     npcq = 0;
-    vk_exec_barrier(ex);   // the words before the conditional rendering that reads them
+    // The words before the conditional rendering that reads them. After the full barrier above only that waits: the
+    // copies and the OR kernel write nothing else (the kernel's rings are safe until the next flush's full barrier,
+    // pred_or_queue), and every earlier command is ordered already, so the pass begun next records no barrier of its
+    // own (relaxed_at). A full barrier here and another at that pass begin drained the GPU twice per flush, ~5 flushes
+    // a frame in the benchmark tour (DEBUG-BARRIERSITES, 2026-12-18).
+    if (full) {
+        pred_barrier(ex, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                     VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT, VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT);
+        ex->relaxed_at = ex->recorded;
+    } else {
+        vk_exec_barrier(ex);
+    }
 }
 
-void vk_exec_oq_after_pass(VkExec *ex) { pred_flush(ex); }
+// Copies that wait for their first reader (REKARINA_PRED_LAZY=1, the default since 2026-12-18; 0: each pass's copies
+// right after it, as before). OoT's depth prepass brackets each object with a reset and a report, and the lit pass
+// after it reads the counts; the prepass comes in many passes (game barriers, emulated mesh draws, splits), and the
+// copies after each of them cost the GPU three waits for idle: the barrier between the fills and the copies (it also
+// makes every query of the pass end first), the one after the copies, and the next pass begin's. About 17 such
+// flushes a frame in the benchmark tour; leaving those barriers out took the GPU's time a frame from 6.13 to 5.66 ms on
+// the RTX 5070 at 1440p (DEBUG-BARDROP, 2026-12-18). The copies now go where a condition first reads a predicate not
+// copied yet (cond_enabled_: the open pass ends there), before a draw stretch with conditions is handed out (vk_exec.c
+// par_try), before a held rest and at the end of the submission (vk_exec_pred_flush), so the queries of many passes
+// share one flush. Not on the compute queue: a rest recorded there leaves them queued for the graphics queue.
+static int pred_lazy(void) {
+    static int on = -1;
+    if (on < 0) {
+        on = rt_knob("PRED_LAZY", "1") != 0;
+        rt_log("vk: predicate copies %s", on ? "wait for the first condition that reads them (REKARINA_PRED_LAZY)"
+                                              : "follow each pass (REKARINA_PRED_LAZY=0)");
+    }
+    return on;
+}
+int vk_exec_pred_queued(void) { return npcq > 0 || npjq > 0; }
+void vk_exec_pred_flush(VkExec *ex) {
+    if ((!npcq && !npjq) || vk_exec_ac_value) return;
+    vk_exec_bar_flush_note(ex->in_pass);   // DEBUG-BARRIERSITES
+    vk_exec_pass_end(ex);
+    pred_flush(ex);
+}
+void vk_exec_oq_after_pass(VkExec *ex) {
+    if (!pred_lazy()) pred_flush(ex);
+}
 
 // After a samples-passed report entered pending[k]: its predicate, when the count is exact.
 static void pred_note(VkExec *ex, unsigned k, int exact) {
@@ -1195,7 +1871,16 @@ static void pred_note(VkExec *ex, unsigned k, int exact) {
         else pending[k].pred = PRED_ZERO + 1;   // DEBUG-OQLOG: marks it for cond_enabled_ (rendered as unknown)
         return;
     }
-    if (oq_last_n != 1) return;
+    if (oq_last_n > 1) {
+        // a lazy queue that has filled a quarter of the OR kernel's rings goes first (pred_or_queue gives up at half)
+        if (pred_lazy() && !ex->in_pass && !vk_exec_ac_value &&
+            (npjq >= (int)(PRED_JOB_N / 4) || ptmp_flush + oq_last_n > PRED_TMP_N / 4))
+            pred_flush(ex);
+        if (!pred_or_queue(k)) return;   // why stays 3: unknown
+        pending[k].why = 0;
+        if (!ex->in_pass && !pred_lazy()) pred_flush(ex);
+        return;
+    }
     pending[k].pred_off = (pred_next++ % PRED_N) * 4;
     pending[k].pred = PRED_QUEUED;
     if (npcq == cpcq) {
@@ -1204,7 +1889,8 @@ static void pred_note(VkExec *ex, unsigned k, int exact) {
         if (!pcq) rt_fatal("vk: out of memory");
     }
     pcq[npcq++] = (PredCopy){oq_last_q, pending[k].pred_off, k, pending[k].seq};
-    if (!ex->in_pass) pred_flush(ex);
+    // lazy: a queue as long as a quarter of the predicate words goes now, outside a pass (pred_next wraps at PRED_N)
+    if (!ex->in_pass && (!pred_lazy() || (npcq >= (int)(PRED_N / 4) && !vk_exec_ac_value))) pred_flush(ex);
 }
 
 // DEBUG-CONDZERO: REKARINA_COND_ZERO=mesh|nonmesh (a test): the mesh draws (or every other command) under a GPU render
@@ -1353,19 +2039,39 @@ static int cond_enabled(VkExec *ex, const p_render_cond *c) {
     }
     if (rt_trace & RT_TRACE_PERF) {   // decisions by kind, logged every 300 frames: gpu, zero, unknown, memory true/false
         static uint64_t n[5], lastf;
+        // The averages hide a cause that comes in bursts: a bright fog for a frame every few seconds was 0.0 a frame
+        // over 300 frames. So the frames with an unknown condition and the most in one frame are kept too.
+        static uint64_t uf_frame;
+        static uint32_t uf_n, uf_most, uf_frames;
         int kind = ex->gpu_cond ? 0 : !strcmp(why, "zero") ? 1 : !strcmp(why, "unknown") ? 2 : r ? 3 : 4;
         n[kind]++;
         uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+        if (kind == 2) {
+            if (uf_frame != f) uf_frame = f, uf_n = 0, uf_frames++;
+            if (++uf_n > uf_most) uf_most = uf_n;
+        }
         if (f / 300 != lastf / 300 && f) {
             double fr = f > lastf ? (double)(f - lastf) : 1.0;
             rt_log("perf: frame %llu: render conditions per frame: gpu %.1f, known zero %.1f, unknown (rendered) %.1f, "
                    "memory true %.1f, memory false %.1f; memory words: y0 x-pending %.1f, y0 x-done %.1f, y!=0 x-pending "
                    "%.1f, y!=0 x-done %.1f, y-pending %.1f", (unsigned long long)f, n[0] / fr, n[1] / fr, n[2] / fr, n[3] / fr,
                    n[4] / fr, mem_class[0] / fr, mem_class[1] / fr, mem_class[2] / fr, mem_class[3] / fr, mem_class[4] / fr);
+            rt_log("perf: frame %llu: the index of reports: %.2f slots passed a report, %llu at most, %.0f reports a frame",
+                   (unsigned long long)f, pn_notes ? pn_steps / (double)pn_notes : 0.0, (unsigned long long)pn_most, pn_notes / fr);
+            pn_notes = pn_steps = pn_most = 0;
             rt_log("perf: frame %llu: unknown conditions per frame by cause: predicate missing %.1f, not exact %.1f, lost draw "
-                   "%.1f, several queries %.1f, no buffer %.1f, y pending %.1f, y not zero %.1f, no index %.1f",
+                   "%.1f, several queries %.1f, no buffer %.1f, y pending %.1f, y not zero %.1f, no index %.1f; frames "
+                   "with one %u, the most in a frame %u; counts of several queries made exact %llu (%llu queries), left "
+                   "unknown %llu; chunk draws left out of a count: slots left unbegun %llu, after their query began "
+                   "%llu, after a pass restart %llu",
                    (unsigned long long)f, unk_why[0] / fr, unk_why[1] / fr, unk_why[2] / fr, unk_why[3] / fr, unk_why[4] / fr,
-                   unk_why[5] / fr, unk_why[6] / fr, unk_why[7] / fr);
+                   unk_why[5] / fr, unk_why[6] / fr, unk_why[7] / fr, uf_frames, uf_most, (unsigned long long)por_counts,
+                   (unsigned long long)por_queries, (unsigned long long)por_left,
+                   (unsigned long long)__atomic_exchange_n(&ow_unbegun, 0, __ATOMIC_RELAXED),
+                   (unsigned long long)__atomic_exchange_n(&ow_partial, 0, __ATOMIC_RELAXED),
+                   (unsigned long long)__atomic_exchange_n(&ow_cut, 0, __ATOMIC_RELAXED));
+            uf_frames = uf_most = 0;
+            por_counts = por_queries = por_left = 0;
             memset(unk_why, 0, sizeof unk_why);
             memset(n, 0, sizeof n);
             memset(mem_class, 0, sizeof mem_class);
@@ -1404,6 +2110,9 @@ static int cond_enabled_(VkExec *ex, const p_render_cond *c, const char **why) {
 #ifdef GAME_NS2
     ex->gpu_cond = 0;
     if (rx == 2 && ry == 1 && !y && ix >= 0) {   // the count against zero: on the GPU, or known zero
+        // a predicate whose copy waits (pred_lazy): the copies go now, before this condition's commands; not in the walk of
+        // a draw stretch (vk_exec.c par_try copies before handing out a stretch with conditions) nor in a compute rest
+        if (pending[ix].pred == PRED_QUEUED && pred_lazy() && !vk_par_walk && !vk_exec_ac_value) vk_exec_pred_flush(ex);
         if (pending[ix].pred == PRED_ZERO) return *why = "zero", alt_now ? 1 : c->mode == 0;
         if (pending[ix].pred == PRED_ZERO + 1) *why = "zero";   // DEBUG-OQLOG: rendered (REKARINA_PRED_ZERO=0)
         static int pred_alt = -1;   // DEBUG: REKARINA_PRED_ALT=1: on odd frames GPU predicates render (side-by-side shots)
@@ -1600,6 +2309,7 @@ static void copy_buffer_image(VkExec *ex, const p_copy_b2t *p, int to_image) {
     VkMemSpan m;
     if (!buffer_side(ex, &s, p->src, &size, &c, &m)) return;
     { void vk_dbg_r8(const char *, const tex_t *, long, long); vk_dbg_r8(to_image ? "copy-b2t" : "copy-t2b", p->tex, (long)c.bufferRowLength, (long)ex->copy_stride); }   // DEBUG-R8LOG
+    if (__builtin_expect(vk_dlaa_swap_all, 0)) vk_dlaa_late_copy(ex, s.img, NULL);
     vk_mem_count(m.cls, to_image ? VK_MUSE_COPY_SRC : VK_MUSE_GPU_WRITE, size);
     vk_exec_pass_end(ex);
     vk_exec_barrier(ex);
@@ -1627,6 +2337,7 @@ static void copy_t2t(VkExec *ex, const p_copy_t2t *p) {
         return;
     }
     VkImageSubresourceLayers sl = sub_layers(&s), dl = sub_layers(&d);
+    if (__builtin_expect(vk_dlaa_swap_all, 0)) vk_dlaa_late_copy(ex, s.img, d.img);
     vk_exec_pass_end(ex);
     vk_exec_barrier(ex);
     if (s.img->samples > 1 && d.img->samples == 1) {
@@ -1721,12 +2432,18 @@ static void clear_buf(VkExec *ex, const p_clear_buf *p) {
         VK_MEM_PICK(d);
         VK_MEM_RANGE(d, n);
         vkCmdFillBuffer(ex->cb, d.buffer, d.offset, n, p->value);
+        plat_mutex_lock(&vk_par_lock);   // chunks of a draw stretch may still be recording (vk_exec.c vk_exec_fill_nojoin)
         owned &= vk_mem_gpu_wrote(&d, n);
+        plat_mutex_unlock(&vk_par_lock);
         ex->recorded++;
         vk_mem_count(d.cls, VK_MUSE_GPU_WRITE, n);
         dst += n, left -= n;
     }
-    if (started) note_gpu_write(ex, p->addr, p->size - left, owned);
+    if (!started) return;
+    plat_mutex_lock(&vk_par_lock);
+    vk_usnap_drop_update(p->addr, p->size - left, NULL);
+    note_gpu_write_kept(ex, p->addr, p->size - left, owned);
+    plat_mutex_unlock(&vk_par_lock);
 }
 
 // ---- texture clears
@@ -1741,6 +2458,32 @@ static int int_format(VkFormat f) {
     case VK_FORMAT_R32G32B32A32_SINT: case VK_FORMAT_A2B10G10R10_UINT_PACK32:
         return 1;
     default: return 0;
+    }
+}
+
+// A float clear (nvnCommandBufferClearTexture) of an integer texture: the console's clear unit scales each float by the
+// channel's range, 2^bits for unsigned and 2^(bits-1) for signed channels (yuzu's rasterizer Clear does the same with
+// the clear colour registers), here held to what the channel can store. OoT clears an RG16UI texture this way in play;
+// it was skipped before ("texture clear value kind ... does not match format 81"), so the texture kept older content.
+static void float_clear_to_int(VkFormat f, const float in[4], VkClearColorValue *out) {
+    int bits = 32, sgn = 0;
+    switch (f) {
+    case VK_FORMAT_R8_SINT: case VK_FORMAT_R8G8_SINT: case VK_FORMAT_R8G8B8A8_SINT: sgn = 1; /* fall through */
+    case VK_FORMAT_R8_UINT: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8B8A8_UINT: bits = 8; break;
+    case VK_FORMAT_R16_SINT: case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R16G16B16A16_SINT: sgn = 1; /* fall through */
+    case VK_FORMAT_R16_UINT: case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16B16A16_UINT: bits = 16; break;
+    case VK_FORMAT_R32_SINT: case VK_FORMAT_R32G32_SINT: case VK_FORMAT_R32G32B32A32_SINT: sgn = 1; break;
+    case VK_FORMAT_A2B10G10R10_UINT_PACK32: bits = 10; break;   // alpha has 2 bits: held below
+    default: break;
+    }
+    for (int i = 0; i < 4; i++) {
+        int b = f == VK_FORMAT_A2B10G10R10_UINT_PACK32 && i == 3 ? 2 : bits;
+        double scale = sgn ? (double)(1ull << (b - 1)) : (double)(1ull << b);
+        double v = (double)in[i] * scale, lo = sgn ? -scale : 0.0, hi = scale - 1.0;
+        if (!(v >= lo)) v = lo;   // NaN too
+        if (v > hi) v = hi;
+        if (sgn) out->int32[i] = (int32_t)v;
+        else out->uint32[i] = (uint32_t)v;
     }
 }
 
@@ -1765,11 +2508,19 @@ static void clear_tex(VkExec *ex, const p_clear_tex *p) {
     if (img->aspect & VK_IMAGE_ASPECT_COLOR_BIT) {
         rng.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         VkClearColorValue cv;
-        if (int_format(img->format) != (p->is_uint != 0)) {
+        if (p->is_uint && !int_format(img->format)) {
             warn_once(W_CLEAR, "texture clear value kind (uint %d) does not match format %d: skipped", p->is_uint, (int)img->format);
             return;
         }
         memcpy(&cv, &p->c, sizeof cv);
+        if (!p->is_uint && int_format(img->format)) {
+            float_clear_to_int(img->format, p->c.f, &cv);
+            static volatile int32_t n_logged;
+            if (plat_inc32(&n_logged) <= 3)
+                rt_log("vk: a float clear of an integer texture (%ux%u format %d, %g %g %g %g) clears to %u %u %u %u",
+                       img->width, img->height, (int)img->format, p->c.f[0], p->c.f[1], p->c.f[2], p->c.f[3], cv.uint32[0],
+                       cv.uint32[1], cv.uint32[2], cv.uint32[3]);
+        }
         vk_exec_pass_end(ex);
         vk_exec_barrier(ex);
         vkCmdClearColorImage(ex->cb, img->image, VK_IMAGE_LAYOUT_GENERAL, &cv, 1, &rng);
@@ -1821,4 +2572,9 @@ void vk_exec_op_xfer(VkExec *ex, uint32_t op, const void *payload) {
 #endif
     default: rt_fatal("vk: op %s is not a transfer", nvn_op_name(op));
     }
+    // a copy or clear recorded after the last full barrier: what an emulated mesh draw's kernels wait for then too
+    // (vk_exec_draw.c mesh_emu_before_kernels)
+    if (op == OP_COPY_B2B || op == OP_COPY_B2T || op == OP_COPY_T2B || op == OP_COPY_T2T || op == OP_CLEAR_TEX ||
+        op == OP_CLEAR_BUF)
+        ex->xfer_at = ex->recorded;
 }

@@ -8,6 +8,8 @@
 // come back zeroed, so no stale-page bookkeeping is needed. The stack and heap block and the alias region are
 // reserved write-watched (platform.h plat_mem_reserve): mem_written_pages reports the pages the CPU wrote, which
 // the Vulkan back end uploads again.
+#include <errno.h>
+#include <immintrin.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -113,11 +115,11 @@ static void thaw_locked(uint64_t r, int why) {
     uint64_t a = r << FRZ_SHIFT, end = a + FRZ_SIZE, b;
     if (st == FRZ_WHOLE) {
         if (!plat_mem_protect(a, FRZ_SIZE, PLAT_PROT_RW))
-            rt_fatal("memory: thawing %#llx+%#llx failed", (unsigned long long)a, (unsigned long long)FRZ_SIZE);
+            rt_fatal("memory: thawing %#llx+%#llx failed (%s)", (unsigned long long)a, (unsigned long long)FRZ_SIZE, strerror(errno));
     } else {
         for (; a < end; a = b)
             if (plat_mem_state_walk(a, end, &b) == PLAT_PROT_READ && !plat_mem_protect(a, b - a, PLAT_PROT_RW))
-                rt_fatal("memory: thawing %#llx+%#llx failed", (unsigned long long)a, (unsigned long long)(b - a));
+                rt_fatal("memory: thawing %#llx+%#llx failed (%s)", (unsigned long long)a, (unsigned long long)(b - a), strerror(errno));
     }
     __atomic_store_n(&frz[r], 0, __ATOMIC_RELEASE);
     plat_dec32(&nfrz);
@@ -132,12 +134,16 @@ static void thaw_range_locked(uint64_t a, uint64_t n, int why) {
 }
 
 static void lazy_touch_range(uint64_t addr, uint64_t n);
+static void swt_open(uint64_t a, uint64_t n);   // DEBUG-SWWTRAP (the soft write watch, below)
+
 void mem_thaw(uint64_t a, uint64_t n) {
     mem_heap_need(a, n);   // a kernel write fails on a reserved page too: the heap's regions under it are committed
     plat_mutex_lock(&frz_lock);   // also when nothing is frozen: the hold keeps a read's buffer writable
     thaw_range_locked(a, n, 2);
     plat_mutex_unlock(&frz_lock);
+    src_need(a, n);   // after the hold, which keeps mem_take_same away from here on
     lazy_touch_range(a, n);
+    swt_open(a, n);   // DEBUG-SWWTRAP
 }
 
 // frz_lock held exclusively. Makes the committed pages of region r read-only when every one of them is read-write;
@@ -174,6 +180,49 @@ static int freeze_locked(uint64_t r) {
     return n > 0 ? FRZ_RUNS : 0;
 }
 
+// [a, a + n) stays in memory for FRZ_HOLD_MS (mem_source.c takes none of it) and all of it is there now.
+static void keep_here(uint64_t a, uint64_t n) {
+    if (src_mode() != 3 || !n || a >= RT_ADDRESS_LIMIT) return;
+    const uint64_t last = (a + n - 1 < RT_ADDRESS_LIMIT ? a + n - 1 : RT_ADDRESS_LIMIT - 1) >> FRZ_SHIFT;
+    plat_mutex_lock(&frz_lock);
+    for (uint64_t r = a >> FRZ_SHIFT; r <= last; r++) thaw_ms[r] = (uint32_t)plat_now_ms() | 1;
+    plat_mutex_unlock(&frz_lock);
+    src_need(a, n);
+}
+
+// mem_source.c lets [a, a + n) go, whole pages, when it still holds the bytes `same`. Step 0: the pages are made
+// read-only and compared; 1 the same (they stay read-only: a writer faults and waits in src_fault), 0 other bytes or
+// pages that are not plain memory, -1 not now: a mem_thaw was here less than FRZ_HOLD_MS ago, and what asked for it may
+// still be at work on the pages. Step 1: given back to the system; 0 when it refuses. Step 2: writable again. Step 3:
+// compared and nothing else. The lock keeps the pages from going away meanwhile (decommit takes it).
+static uint64_t take_lo, take_hi;   // frz_lock: from step 0 to 1 or 2, no region over it freezes
+int mem_take_same(uint64_t a, uint64_t n, const void *same, int step) {
+    int r = 1;
+    uint64_t end;
+    plat_mutex_lock(&frz_lock);
+    if (step == 3) {
+        const int st = plat_mem_state(a, a + n, &end);
+        r = (st == PLAT_PROT_RW || st == PLAT_PROT_READ) && end >= a + n && !memcmp((const void *)(uintptr_t)a, same, n);
+    } else if (step == 0) {
+        const uint32_t now = (uint32_t)plat_now_ms();
+        for (uint64_t k = a >> FRZ_SHIFT; k <= (a + n - 1) >> FRZ_SHIFT && r > 0; k++)
+            if (thaw_ms[k] && (int32_t)(now - thaw_ms[k]) < (int32_t)FRZ_HOLD_MS) r = -1;
+        if (r > 0) {
+            thaw_range_locked(a, n, 3);
+            // looked at once before the protection changes: that costs every processor its translations of the pages
+            if (plat_mem_state(a, a + n, &end) != PLAT_PROT_RW || end < a + n || memcmp((const void *)(uintptr_t)a, same, n)) r = 0;
+            else if (!plat_mem_protect(a, n, PLAT_PROT_READ)) r = 0;
+            else if (memcmp((const void *)(uintptr_t)a, same, n)) plat_mem_protect(a, n, PLAT_PROT_RW), r = 0;
+            else take_lo = a, take_hi = a + n;
+        }
+    } else {
+        r = step == 1 ? plat_mem_decommit(a, n) : plat_mem_protect(a, n, PLAT_PROT_RW);
+        if (r || step == 2) take_lo = take_hi = 0;
+    }
+    plat_mutex_unlock(&frz_lock);
+    return r;
+}
+
 int mem_freeze(uint64_t a) {
     if ((a & (FRZ_SIZE - 1)) || !watched(a, FRZ_SIZE)) return 0;
     uint64_t r = a >> FRZ_SHIFT;
@@ -182,7 +231,14 @@ int mem_freeze(uint64_t a) {
     plat_mutex_lock(&frz_lock);
     sec_end(SEC_FZ_LOCK, sec0);
     if (frz[r]) ok = 1;
+    else if (take_lo < a + FRZ_SIZE && take_hi > a) ok = 0;   // mem_take_same is at work in it
     else if (thaw_ms[r] && (int32_t)((uint32_t)plat_now_ms() - thaw_ms[r]) < (int32_t)FRZ_HOLD_MS) ok = 0;   // |1 may be ahead
+    // Not a region with driver-backed pages (Linux plat_mem_back): their write watch is the platform's dirty table, which
+    // a freeze saves nothing on, and its protections would go through those pages' composed ones (a tester's NVIDIA PC
+    // under Fedora failed to thaw such a region when the town's pools were let go, 2.0.0-rc.28). A pool's backing thaws
+    // its range first and again once it is in place (vk_memory.c backed_pool), so a region does not stay frozen with
+    // such pages in it.
+    else if (plat_mem_backed_any(a, FRZ_SIZE)) ok = 0;
     else if ((st = freeze_locked(r))) {
         __atomic_store_n(&frz[r], (uint8_t)st, __ATOMIC_RELEASE);
         plat_inc32(&nfrz);
@@ -320,33 +376,86 @@ static int thaw_fault(uint64_t a) {
 }
 
 // Mapping changes thaw the regions they touch and run under frz_lock, so no freeze sees them half done.
+static void sww_committed(uint64_t a, uint64_t n);   // the soft write watch, below
+
+// Refused at the system's commit limit (RAM plus page file): a page file that Windows manages grows in steps, and a
+// commit asked for while it grows is refused for that moment. A player's 16 GB PC ended here at "the system 34580 of
+// 34594 MB" (2026-11-23), after 14 more tries in 3 s. Now asked again for up to 12 s (REKARINA_COMMIT_WAIT_MS), and
+// while it waits mem_commit_refused_recent tells the renderer, which gives back what it can without the picture
+// changing: the pipelines no draw used for two minutes (vk_memory.c vk_mem_pipes_short) and, through the commit being
+// short (vk_mem_commit_tight), what left maps hold and the image cache. The game stands still for those seconds rather
+// than ending; a thread that still gets no memory ends it as before. frz: each try under frz_lock (commit, not the heap
+// fault's hz_commit, which takes no lock).
+static volatile int64_t commit_refused_at;   // plat_now_ns of the last refusal
+
+void mem_commit_refused_note(void) { __atomic_store_n(&commit_refused_at, (int64_t)plat_now_ns(), __ATOMIC_RELAXED); }
+
+int mem_commit_refused_recent(void) {
+    int64_t t = __atomic_load_n(&commit_refused_at, __ATOMIC_RELAXED);
+    return t && (int64_t)plat_now_ns() - t < 30000000000ll;
+}
+
+static int commit_again(uint64_t a, uint64_t n, int frz, const char *what) {
+    static int wait_ms = -1;
+    if (wait_ms < 0) {
+        const char *e = cfg_get("REKARINA_COMMIT_WAIT_MS");
+        wait_ms = e && *e ? atoi(e) : 12000;
+        if (wait_ms < 0) wait_ms = 0;
+    }
+    uint64_t t0 = plat_now_ns(), now = t0;
+    int ok = 0, tries = 0;
+    static volatile int32_t said0;
+    if (plat_inc32(&said0) <= 16) {   // before the wait too: a game that stands still for seconds says why
+        double pm, um, lm;
+        plat_commit_info(&pm, &um, &lm);
+        rt_log("memory: commit %s %#llx+%#llx refused by the system (the system %.0f of %.0f MB, this process %.0f MB): "
+               "asked again for up to %d ms", what, (unsigned long long)a, (unsigned long long)n, um, lm, pm, wait_ms);
+    }
+    while (!ok && (tries < 4 || now - t0 < (uint64_t)wait_ms * 1000000ull)) {
+        mem_commit_refused_note();
+        plat_sleep_ms(tries < 4 ? 50 : 250);
+        if (frz) plat_mutex_lock(&frz_lock);
+        ok = plat_mem_commit(a, n);
+        if (frz) plat_mutex_unlock(&frz_lock);
+        tries++, now = plat_now_ns();
+    }
+    static volatile int32_t said;
+    if (plat_inc32(&said) <= 16 || !ok) {
+        double pm, um, lm;
+        plat_commit_info(&pm, &um, &lm);
+        rt_log("memory: commit %s %#llx+%#llx %s after %d more tries in %.0f ms (the system %.0f of %.0f MB, this "
+               "process %.0f MB; REKARINA_COMMIT_WAIT_MS %d)", what, (unsigned long long)a, (unsigned long long)n,
+               ok ? "made" : "still refused", tries, (now - t0) / 1e6, um, lm, pm, wait_ms);
+    }
+    return ok;
+}
+
 static void commit(uint64_t a, uint64_t n, const char *what) {
     plat_mutex_lock(&frz_lock);
     thaw_range_locked(a, n, 3);
     int ok = !n || plat_mem_commit(a, n);
     plat_mutex_unlock(&frz_lock);
-    // Refused at the system's commit limit (RAM plus page file): a page file that Windows manages grows in steps, and a
-    // commit asked for while it grows is refused for that moment. A player's 16 GB PC ended here at "the system 34580 of
-    // 34594 MB" (2026-11-23). Asked again in pauses for up to 3 s before the game ends.
-    uint64_t t0 = ok ? 0 : plat_now_ns();
-    int tries = 0;
-    for (; !ok && tries < 14; tries++) {
-        plat_sleep_ms(tries < 4 ? 50 : 250);
-        plat_mutex_lock(&frz_lock);
-        ok = plat_mem_commit(a, n);
-        plat_mutex_unlock(&frz_lock);
-    }
-    if (t0) {
-        static volatile int32_t said;
-        if (plat_inc32(&said) <= 16)
-            rt_log("memory: commit %s %#llx+%#llx refused by the system: %s after %d more tries in %.0f ms", what,
-                   (unsigned long long)a, (unsigned long long)n, ok ? "made" : "still refused", tries,
-                   (plat_now_ns() - t0) / 1e6);
-    }
+    if (!ok) ok = commit_again(a, n, 1, what);
     if (!ok) rt_fatal("memory: commit %s %#llx+%#llx failed", what, (unsigned long long)a, (unsigned long long)n);
+    sww_committed(a, n);
+}
+
+void (*volatile mem_unmap_hook)(uint64_t a, uint64_t n);
+
+// Before pages go away: outside the memory lock, since the hook may wait for the renderer's replay thread, which takes
+// that lock itself (a heap region committed at its first access).
+static void unmap_note(uint64_t a, uint64_t n) {
+    void (*h)(uint64_t, uint64_t) = mem_unmap_hook;
+    if (h && n) h(a, n);
 }
 
 static void decommit(uint64_t a, uint64_t n, const char *what) {
+    if (src_mode() == 3 && n && a < RT_ADDRESS_LIMIT) {   // no take from here on, then what is gone there is forgotten
+        plat_mutex_lock(&frz_lock);
+        for (uint64_t r = a >> FRZ_SHIFT; r <= (a + n - 1) >> FRZ_SHIFT; r++) thaw_ms[r] = (uint32_t)plat_now_ms() | 1;
+        plat_mutex_unlock(&frz_lock);
+    }
+    src_forget(a, n);
     plat_mutex_lock(&frz_lock);
     thaw_range_locked(a, n, 3);
     int ok = !n || plat_mem_decommit(a, n);
@@ -355,6 +464,7 @@ static void decommit(uint64_t a, uint64_t n, const char *what) {
 }
 
 static void protect(uint64_t a, uint64_t n, int prot, const char *what) {
+    keep_here(a, n);   // a page that is gone has no protection to change
     plat_mutex_lock(&frz_lock);
     thaw_range_locked(a, n, 3);
     if (prot != PLAT_PROT_RW) frz_mark_odd(a, n);
@@ -385,11 +495,9 @@ static int hz_commit(uint64_t r) {
     if (off >= size) return 0;
     uint64_t n = size - off < (1ull << HZ_SHIFT) ? size - off : 1ull << HZ_SHIFT;
     int ok = plat_mem_commit(L.heap.base + off, (size_t)n);
-    for (int tries = 0; !ok && tries < 14; tries++) {   // refused while Windows grows the page file: as commit() does
-        plat_sleep_ms(tries < 4 ? 50 : 250);
-        ok = plat_mem_commit(L.heap.base + off, (size_t)n);
-    }
+    if (!ok) ok = commit_again(L.heap.base + off, n, 0, "heap region");   // refused at the limit: as commit() does
     if (!ok) rt_fatal("memory: commit heap %#llx+%#llx failed", (unsigned long long)(L.heap.base + off), (unsigned long long)n);
+    sww_committed(L.heap.base + off, n);
     if (!__atomic_exchange_n(&hz_made[r], 1, __ATOMIC_ACQ_REL)) plat_inc64(&hz_regions);
     return 1;
 }
@@ -397,6 +505,7 @@ static int hz_commit(uint64_t r) {
 // plat_mem_commit_hook: an access to a reserved page of the heap commits its region. A region committed meanwhile by
 // another thread: the access runs again if it would pass now (a write to a frozen page goes on to thaw_fault).
 static int heap_fault(uint64_t a) {
+    if (src_fault(a)) return 1;   // a range mem_source.c let go, in the heap or the alias region
     uint64_t off = a - L.heap.base;
     if (a < L.heap.base || off >= __atomic_load_n(&hz_size, __ATOMIC_ACQUIRE)) return 0;
     if (__atomic_load_n(&hz_made[off >> HZ_SHIFT], __ATOMIC_ACQUIRE)) {
@@ -407,13 +516,45 @@ static int heap_fault(uint64_t a) {
     return hz_commit(off >> HZ_SHIFT);
 }
 
+// The bytes the game has mapped with MapPhysicalMemory (the alias region's committed pages).
+int64_t mem_alias_committed(void) { return (int64_t)__atomic_load_n(&alias_bytes, __ATOMIC_RELAXED); }
+
+// The heap's committed bytes (its regions committed so far; the whole heap where it is committed at SetHeapSize: -1).
+int64_t mem_heap_committed(void) {
+    return hz_on ? __atomic_load_n(&hz_regions, __ATOMIC_RELAXED) << HZ_SHIFT : -1;
+}
+
+int mem_fault_hooked(void) { return hz_on; }
+
 void mem_heap_need(uint64_t a, uint64_t n) {
+    keep_here(a, n);
     if (!hz_on || !n) return;
     uint64_t size = __atomic_load_n(&hz_size, __ATOMIC_ACQUIRE), b = L.heap.base;
     if (a + n <= b || a >= b + size) return;
     uint64_t lo = a > b ? a - b : 0, hi = a + n - b < size ? a + n - b : size;
     for (uint64_t r = lo >> HZ_SHIFT; r <= (hi - 1) >> HZ_SHIFT; r++)
         if (!__atomic_load_n(&hz_made[r], __ATOMIC_ACQUIRE)) hz_commit(r);
+}
+
+// Whether the host may read [a, a+n) without a fault of its own: inside the heap's committed regions (a region not
+// committed yet would be committed by the fault hook: a wish to read is no reason to) or the alias region's mapped
+// pages. Elsewhere 0. Takes no lock (the audio render thread asks it, pad_speaker.c): the game's own buffers do not go
+// away while it plays from them.
+int mem_guest_readable(uint64_t a, uint64_t n) {
+    if (!n || a + n < a) return 0;
+    uint64_t b = L.heap.base, size = __atomic_load_n(&hz_size, __ATOMIC_ACQUIRE);
+    if (a >= b && a + n <= b + size) {
+        if (!hz_on) return 1;
+        for (uint64_t r = (a - b) >> HZ_SHIFT; r <= (a + n - 1 - b) >> HZ_SHIFT; r++)
+            if (!__atomic_load_n(&hz_made[r], __ATOMIC_ACQUIRE)) return 0;
+        return 1;
+    }
+    if (alias_pages && a >= L.alias.base && a + n <= L.alias.base + L.alias.size) {
+        for (uint64_t p = (a - L.alias.base) / PAGE; p <= (a + n - 1 - L.alias.base) / PAGE; p++)
+            if (!__atomic_load_n(&alias_pages[p], __ATOMIC_ACQUIRE)) return 0;
+        return 1;
+    }
+    return 0;
 }
 
 void mem_heap_commit(uint64_t *committed, uint64_t *size) {
@@ -434,8 +575,304 @@ static void reexec_or_fail(const char *what) {
     plat_reexec();
 }
 
+// ---- the soft write watch
+// The lifted code's stores and atomics mark the 4 KiB pages they write in a byte table at RK_WMARK_BASE, one byte per
+// guest page below RT_ADDRESS_LIMIT (runtime/cpu.h RK_MARK; host code that writes guest memory calls mem_wrote), and
+// mem_written_pages reads and clears those marks instead of asking the OS. The OS's write watch (GetWriteWatch, Linux's
+// write protection of driver-backed pages) answers the same question, but a query that resets cost ~13-30 us in the
+// TLB flushes on every processor running the game's threads: some 26 merged queries and ~0.8 ms of the replay
+// thread's frame in the Market at 1440p (RTX 5070, 2026-12-15), where the replay thread is the frame's limit. The
+// marks of 263 MiB of mirrors are 67 KB to read. The table covers all of it (128 MiB, committed whole: a store to any
+// guest address finds its byte; a page of it never touched takes no memory).
+// REKARINA_SOFT_WW: 1 the marks (the default where the lift marks: layout.h RT_GEN_WMARKS), 0 the OS's write watch,
+// check: the marks, and every reset query of the OS's beside them, a page it reports that no mark had being logged
+// (DEBUG-SWWCHECK: a write path that does not mark; the guest stacks' own pages are left out, STS* stores do not mark).
+static int sww = -1;
+
+// Whether [a, a+n) lies in the guest space the table covers.
+static int wmark_covered(uint64_t a, uint64_t n) { return n && a < RT_ADDRESS_LIMIT && n <= RT_ADDRESS_LIMIT - a; }
+
+void mem_wrote(uint64_t a, uint64_t n) {
+    if (!n || !wmark_covered(a, n)) return;
+    __atomic_thread_fence(__ATOMIC_RELEASE);   // after the bytes
+    uint8_t *t = (uint8_t *)(uintptr_t)RK_WMARK_BASE;
+    for (uint64_t p = a >> 12; p <= (a + n - 1) >> 12; p++) __atomic_store_n(&t[p], 1, __ATOMIC_RELAXED);
+}
+
+static int rw_hooked;
+static int result_fault(uint64_t addr, int kind, uint64_t rva);
+
+// DEBUG-SWWTRAP: in check mode up to 64 pages that missed are made read-only; the next write into one faults, the
+// faulting instruction's place in the executable is counted (result_fault calls swt_fault) and the page opens again.
+// A file read opens the trapped pages of its buffer first (mem_thaw), as the kernel's write would fail on them.
+static PlatMutex swt_lock = PLAT_MUTEX_INIT;
+static uint64_t swt_page[64], swt_hits;
+static int swt_n, swt_nrva;
+static struct { uint64_t rva, n; } swt_rva[256];
+
+static void swt_arm(uint64_t pg) {   // a full set gives its oldest-placed trap up (a page nothing writes again)
+    static unsigned vic;
+    uint64_t end;
+    plat_mutex_lock(&swt_lock);
+    int i = 0;
+    while (i < swt_n && swt_page[i] != pg) i++;
+    if (i == swt_n && plat_mem_state(pg, pg + PAGE, &end) == PLAT_PROT_RW && plat_mem_protect(pg, PAGE, PLAT_PROT_READ)) {
+        if (swt_n < 64) swt_page[swt_n] = pg, __atomic_store_n(&swt_n, swt_n + 1, __ATOMIC_RELEASE);
+        else {
+            unsigned v = vic++ % 64;
+            plat_mem_protect(swt_page[v], PAGE, PLAT_PROT_RW);
+            swt_page[v] = pg;
+        }
+    }
+    plat_mutex_unlock(&swt_lock);
+}
+
+static int swt_fault(uint64_t addr, int kind, uint64_t rva) {
+    if (!__atomic_load_n(&swt_n, __ATOMIC_ACQUIRE)) return 0;
+    uint64_t pg = addr & ~(PAGE - 1);
+    plat_mutex_lock(&swt_lock);
+    int i = 0;
+    while (i < swt_n && swt_page[i] != pg) i++;
+    if (i == swt_n) {
+        plat_mutex_unlock(&swt_lock);
+        return 0;
+    }
+    swt_page[i] = swt_page[swt_n - 1], __atomic_store_n(&swt_n, swt_n - 1, __ATOMIC_RELEASE);
+    plat_mem_protect(pg, PAGE, PLAT_PROT_RW);
+    if (kind == 1) {
+        if (rva == ~0ull) rva = plat_fault_caller_rva() | 1ull << 62;   // a library's code: its caller here, tagged
+        int k = 0;
+        while (k < swt_nrva && swt_rva[k].rva != rva) k++;
+        if (k == swt_nrva && swt_nrva < 256) swt_rva[swt_nrva++].rva = rva;
+        if (k < swt_nrva) swt_rva[k].n++;
+        swt_hits++;
+    }
+    plat_mutex_unlock(&swt_lock);
+    return 1;
+}
+
+static void swt_open(uint64_t a, uint64_t n) {
+    if (!__atomic_load_n(&swt_n, __ATOMIC_ACQUIRE)) return;
+    plat_mutex_lock(&swt_lock);
+    for (int i = 0; i < swt_n; i++)
+        if (swt_page[i] < a + n && swt_page[i] + PAGE > a) {
+            plat_mem_protect(swt_page[i], PAGE, PLAT_PROT_RW);
+            swt_page[i--] = swt_page[swt_n - 1], __atomic_store_n(&swt_n, swt_n - 1, __ATOMIC_RELEASE);
+        }
+    plat_mutex_unlock(&swt_lock);
+}
+
+static void swt_say(void) {
+    plat_mutex_lock(&swt_lock);
+    for (int a = 0; a < swt_nrva; a++)   // by count, the largest first
+        for (int b = a + 1; b < swt_nrva; b++)
+            if (swt_rva[b].n > swt_rva[a].n) {
+                typeof(swt_rva[0]) x = swt_rva[a];
+                swt_rva[a] = swt_rva[b], swt_rva[b] = x;
+            }
+    char line[1024];
+    int o = snprintf(line, sizeof line, "SWWTRAP %llu trapped writes:", (unsigned long long)swt_hits);
+    for (int k = 0; k < swt_nrva && k < 16 && o < (int)sizeof line - 40; k++)
+        o += snprintf(line + o, sizeof line - o, " %#llx x%llu", (unsigned long long)swt_rva[k].rva,
+                      (unsigned long long)swt_rva[k].n);
+    plat_mutex_unlock(&swt_lock);
+    rt_log("%s", line);
+}
+
+// Pages committed now hold zeros: marked, so a mirror of them takes the zeros (the OS's write watch reports such a page
+// only at its first touch, a read too). The check mode does not count that touch as a miss (swc_fresh).
+static uint8_t *swc_fresh;   // DEBUG-SWWCHECK
+static void sww_committed(uint64_t a, uint64_t n) {
+    mem_wrote(a, n);
+    uint8_t *f = __atomic_load_n(&swc_fresh, __ATOMIC_ACQUIRE);
+    if (f && wmark_covered(a, n))
+        for (uint64_t p = a >> 12; p <= (a + n - 1) >> 12; p++) __atomic_store_n(&f[p], 1, __ATOMIC_RELAXED);
+}
+
+static int sww_mode(void) {
+    if (sww < 0) {
+        const char *e = cfg_get("REKARINA_SOFT_WW");
+#ifdef RT_GEN_WMARKS
+        int def = 1;
+#else
+        int def = 0;   // a lift whose atomics do not mark: the OS's write watch
+#endif
+        sww = e && *e ? (!strcmp(e, "check") ? 2 : atoi(e) ? 1 : 0) : def;
+#ifndef RT_GEN_WMARKS
+        if (sww) rt_log("memory: REKARINA_SOFT_WW is set but this lift's atomics do not mark their pages: the OS's write watch");
+        sww = 0;
+#endif
+        if (sww == 2 && !rw_hooked++) plat_mem_access_hook(result_fault);   // DEBUG-SWWTRAP
+        if (sww == 2 && !swc_fresh) {   // DEBUG-SWWCHECK
+            uint8_t *f = calloc(RT_ADDRESS_LIMIT >> 12, 1);
+            if (!f) rt_fatal("SWWCHECK: out of memory");
+            __atomic_store_n(&swc_fresh, f, __ATOMIC_RELEASE);
+        }
+        rt_log("memory: written pages come from %s (REKARINA_SOFT_WW=%d)",
+               sww == 2 ? "the stores' own marks, checked against the OS's write watch"
+               : sww ? "the stores' own marks" : "the OS's write watch", sww);
+    }
+    return sww;
+}
+
+int mem_soft_watch(void) { return sww_mode() != 0; }
+
+// The marked pages of [addr, addr+size), in address order, up to max; reset: those reported are cleared. A mark set
+// after its byte was read stays for the next call. The fence at the end puts the clears before the reads of the data
+// that follow (a store that marks again meanwhile wrote its data first: either the reader sees it or the mark stays).
+// A store marks the page of its first byte only (cpu.h RK_MARK), so a marked page stands for the next one too: a store
+// that crossed into it wrote there unmarked. The mark of the page before the range is read (never cleared: it is that
+// page's own); a mark cleared on the range's last page is handed to the page after it, which another range may hold.
+static uint64_t sww_collect(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max, int reset) {
+    uint8_t *t = (uint8_t *)(uintptr_t)RK_WMARK_BASE;
+    uint64_t p = addr >> 12, e = (addr + size + PAGE - 1) >> 12, n = 0;
+    int prev = p && __atomic_load_n(&t[p - 1], __ATOMIC_RELAXED);   // the page before was marked
+    while (p < e) {
+        if (!prev && !(p & 63) && p + 64 <= e) {   // a line of marks at a time: most of a query's range is clean
+            const __m128i *l = (const __m128i *)(t + p);
+            __m128i any = _mm_or_si128(_mm_or_si128(_mm_loadu_si128(l), _mm_loadu_si128(l + 1)),
+                                       _mm_or_si128(_mm_loadu_si128(l + 2), _mm_loadu_si128(l + 3)));
+            if (_mm_movemask_epi8(_mm_cmpeq_epi8(any, _mm_setzero_si128())) == 0xffff) {
+                p += 64;
+                continue;
+            }
+        }
+        if (!prev && !(p & 7) && p + 8 <= e && !__atomic_load_n((uint64_t *)(t + p), __ATOMIC_RELAXED)) {
+            p += 8;
+            continue;
+        }
+        int own = __atomic_load_n(&t[p], __ATOMIC_RELAXED) != 0;
+        if (own || prev) {
+            if (n == max) {   // the next call starts here: a mark cleared on the page before is handed on to this one
+                if (reset && prev && !own) __atomic_store_n(&t[p], 1, __ATOMIC_RELAXED);
+                break;
+            }
+            if (reset && own) {
+                __atomic_store_n(&t[p], 0, __ATOMIC_RELAXED);
+                if (p + 1 == e && p + 1 < (RT_ADDRESS_LIMIT >> 12)) __atomic_store_n(&t[p + 1], 1, __ATOMIC_RELAXED);
+            }
+            pages[n++] = p << 12;
+        }
+        prev = own;
+        p++;
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return n;
+}
+
+// DEBUG-SWWCHECK: REKARINA_SOFT_WW=check. The OS's reset query over the same range after the marks were taken: each
+// page it reports that the marks did not (and that holds no mark now, a store between the two reads) is a write that
+// did not mark.
+static PlatMutex swc_lock = PLAT_MUTEX_INIT;
+static uint64_t swc_buf[4096], swc_calls, swc_os, swc_miss, swc_extra, swc_said;
+// A missed page waits in swc_pend for its mark: one that comes later (a host copy that marks at its end was still running
+// at the OS's query) was no miss. swc_ring keeps the latest missed pages, to name those still waiting.
+static uint8_t *swc_pend;
+__attribute__((weak)) void vk_mem_describe(uint64_t a, char *out, size_t n) { (void)a, snprintf(out, n, "?"); }
+static uint64_t swc_pending, swc_late, swc_ring[16];
+static unsigned swc_rn;
+static void sww_check(uint64_t addr, uint64_t size, const uint64_t *soft, uint64_t ns) {
+    const uint8_t *t = (const uint8_t *)(uintptr_t)RK_WMARK_BASE;
+    plat_mutex_lock(&swc_lock);
+    swc_calls++;
+    uint64_t seen = 0;
+    if (!swc_pend && !(swc_pend = calloc(RT_ADDRESS_LIMIT >> 12, 1))) rt_fatal("SWWCHECK: out of memory");
+    for (uint64_t i = 0; i < ns; i++)
+        if (swc_pend[soft[i] >> 12]) swc_pend[soft[i] >> 12] = 0, swc_pending--, swc_late++;
+    for (;;) {
+        uint64_t n = plat_mem_written(addr, size, swc_buf, sizeof swc_buf / sizeof *swc_buf, 1);
+        if (n == UINT64_MAX) break;
+        for (uint64_t i = 0; i < n; i++) {
+            uint64_t pg = swc_buf[i];
+            swc_os++;
+            uint64_t lo = 0, hi = ns;   // soft[] is in address order
+            while (lo < hi) {
+                uint64_t m = (lo + hi) / 2;
+                if (soft[m] < pg) lo = m + 1; else hi = m;
+            }
+            if (lo < ns && soft[lo] == pg) { seen++; continue; }
+            if (swc_fresh[pg >> 12]) {   // the first touch of a page committed since (sww_committed)
+                swc_fresh[pg >> 12] = 0;
+                continue;
+            }
+            if (__atomic_load_n(&t[pg >> 12], __ATOMIC_RELAXED)) continue;
+            if (pg >= L.stack.base && pg < L.stack.base + L.stack.size) continue;   // STS* stores
+            swc_miss++;
+            if (!swc_pend[pg >> 12]) swc_pend[pg >> 12] = 1, swc_pending++, swc_ring[swc_rn++ % 16] = pg;
+            swt_arm(pg);   // DEBUG-SWWTRAP
+            if (swc_said < 200) {
+                swc_said++;
+                rt_log("SWWCHECK miss: page %#llx written with no mark (query %#llx+%#llx, %llu misses in %llu queries)",
+                       (unsigned long long)pg, (unsigned long long)addr, (unsigned long long)size,
+                       (unsigned long long)swc_miss, (unsigned long long)swc_calls);
+            }
+        }
+        if (n < sizeof swc_buf / sizeof *swc_buf) break;
+    }
+    swc_extra += ns - seen;
+    if (swc_calls % 20000 == 0)
+        rt_log("SWWCHECK %llu queries: the OS reported %llu pages, %llu of them with no mark; %llu marked pages it did not report",
+               (unsigned long long)swc_calls, (unsigned long long)swc_os, (unsigned long long)swc_miss,
+               (unsigned long long)swc_extra);
+    if (swc_calls % 20000 == 0) {
+        char ln[1200];
+        int o = snprintf(ln, sizeof ln, "SWWCHECK late marks %llu, pages still without a mark %llu:",
+                         (unsigned long long)swc_late, (unsigned long long)swc_pending);
+        int said = 0;
+        for (unsigned i = 0; i < 16; i++)
+            if (swc_ring[i] && swc_pend[swc_ring[i] >> 12]) {
+                char d[200] = "";
+                if (said++ < 2) vk_mem_describe(swc_ring[i], d, sizeof d);
+                o += snprintf(ln + o, sizeof ln - (size_t)o, " %#llx%s", (unsigned long long)swc_ring[i], d);
+            }
+        rt_log("%s", ln);
+        swt_say();
+    }
+    plat_mutex_unlock(&swc_lock);
+}
+
+// Linux: the game's memory from 2 MiB pages (platform/linux.c plat_mem_large_pages). Most of the lifted code's time goes
+// into waiting for its data, 72 % of the samples stood right behind a load from the game's memory (the Market, RTX PC,
+// 2026-12-23), and 3.6 GB in 4 KiB pages are many times what a processor's address cache covers (2048 entries on the
+// Steam Deck's), so many of those loads walk the page tables first. The memory sat in small pages for the OS's write
+// watch; with the stores' own marks nothing needs that. Not with driver-backed or imported pools (memory = import):
+// their pages are the driver's, or pinned. which 0: the modules and the marks' table, before they are filled; 1: the
+// stack and heap block and the alias region, called once the memory mode is known (vk_memory.c mirror_mode) and before
+// the game runs. REKARINA_HEAP_LARGE_PAGES=0: small pages; 2: malloc's memory in large ones as well, which the replay
+// walks (a test: threads then hold more memory than they use).
+void mem_large_pages(int which) {
+#ifdef __linux__
+    int plat_mem_large_pages(uint64_t addr, uint64_t n);
+    void plat_malloc_large_pages(void);
+    const char *e = cfg_get("REKARINA_HEAP_LARGE_PAGES");
+    if (e && !strcmp(e, "2") && !which) plat_malloc_large_pages();
+    if (sww_mode() != 1 || (e && !strcmp(e, "0"))) return;
+    int a, b;
+    if (!which) a = plat_mem_large_pages(mods_lo, mods_hi - mods_lo), b = plat_mem_large_pages(RK_WMARK_BASE, RT_ADDRESS_LIMIT >> 12);
+    else a = plat_mem_large_pages(L.stack.base, L.heap.base + L.heap.size - L.stack.base), b = plat_mem_large_pages(L.alias.base, L.alias.size);
+    rt_log("memory: %s asked for in 2 MiB pages%s (REKARINA_HEAP_LARGE_PAGES)", which ? "the game's heap and mapped memory" : "the modules and the write marks",
+           a && b ? "" : a || b ? ", partly refused" : ", refused: the kernel gives none");
+#else
+    (void)which;
+#endif
+}
+
+// The host functions' window, right above the modules. By the layout alone: the first of them are registered before main.
+uint64_t rt_hostfn_base;   // host.h
+void rt_hostfn_place(void) {
+    if (rt_hostfn_base) return;
+    const uint64_t end = align_up(rt_layout[rt_layout_count - 1].base + rt_layout[rt_layout_count - 1].size, RT_HOSTFN_SIZE);
+    rt_hostfn_base = end + RT_HOSTFN_SIZE <= RT_KERNEL_BASE ? end : RT_KERNEL_BASE + RT_KERNEL_SIZE;
+}
+
 void mem_init(void) {
     if (L.pool) return;
+    // The soft write watch's table first, at its fixed address (runtime/cpu.h RK_WMARK_BASE: the lifted code's marks
+    // address it as a constant)
+    if (!reserve_at(RK_WMARK_BASE, RT_ADDRESS_LIMIT >> 12, 0)) reexec_or_fail("the soft write watch's table");
+    if (!plat_mem_commit(RK_WMARK_BASE, RT_ADDRESS_LIMIT >> 12))
+        rt_fatal("memory: the soft write watch's table cannot be committed");
+    sww_mode();   // before the first commit: the check mode's table of fresh pages
     // Fixed window: modules, kernel region, host-function addresses.
     mods_lo = MOD_MAIN_BASE;
     mods_hi = align_up(rt_layout[rt_layout_count - 1].base + rt_layout[rt_layout_count - 1].size, 0x10000);
@@ -443,6 +880,7 @@ void mem_init(void) {
                                            (unsigned long long)mods_hi);
     if (!reserve_at(mods_lo, mods_hi - mods_lo, 0)) reexec_or_fail("the module window");
     if (!reserve_at(RT_KERNEL_BASE, RT_KERNEL_SIZE, 0)) reexec_or_fail("the kernel region");
+    rt_hostfn_place();
     if (!reserve_at(RT_HOSTFN_BASE, RT_HOSTFN_SIZE, 0)) reexec_or_fail("the host-function window");
 
     // Stack and heap block, then the alias region above it, both searched below the module window.
@@ -475,6 +913,7 @@ void mem_init(void) {
         .pool = pool ? strtoull(pool, NULL, 0) : DEFAULT_POOL + res_heap_extra_bytes(),   // resolution.c
     };
     if (!L.pool) rt_fatal("memory: REKARINA_APP_POOL is 0");
+    mem_large_pages(0);
     const char *hc = cfg_get("REKARINA_HEAP_COMMIT");
     hz_on = !(hc && !strcmp(hc, "all")) && plat_mem_commit_hook(heap_fault);
 }
@@ -735,6 +1174,7 @@ void mem_result_release(uint64_t addr, uint64_t n) {
 
 // Any access violation: a watched page is logged (who, early or not) and opened; anything else goes on.
 static int result_fault(uint64_t addr, int kind, uint64_t rva) {
+    if (swt_fault(addr, kind, rva)) return 1;   // DEBUG-SWWTRAP
     if ((rw_on <= 0 && rw_guard <= 0 && !rw_lz_on) || addr >= RT_ADDRESS_LIMIT) return 0;
     uint64_t p = addr >> 12, end;
     plat_mutex_lock(&frz_lock);
@@ -839,7 +1279,12 @@ void mem_result_log(uint64_t frame) {
 static uint64_t written_pages(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max, int reset) {
     if (!max || !size) return 0;
     if (!watched(addr, size)) return UINT64_MAX;
-    return plat_mem_written(addr, size, pages, max, reset);
+    int m = sww_mode();
+    if (!m) return plat_mem_written(addr, size, pages, max, reset);
+    uint64_t n = sww_collect(addr, size, pages, max, reset);
+    // every reset query, a cut one too: the OS's bits are reset with the marks, a later report is a later write
+    if (m == 2 && reset) sww_check(addr, size, pages, n);
+    return n;
 }
 
 uint64_t mem_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max) {
@@ -861,6 +1306,8 @@ static int inside(uint64_t a, uint64_t n, RtRange r) { return a >= r.base && n <
 
 // ---- 0x01 SetHeapSize
 uint32_t mem_set_heap_size(uint64_t size, uint64_t *addr) {
+    uint64_t was = __atomic_load_n(&hz_size, __ATOMIC_ACQUIRE);   // (heap_size, which the lock below guards)
+    if (size < was && size <= HEAP_CAP) unmap_note(L.heap.base + size, was - size);
     plat_mutex_lock(&lock);
     if (size > HEAP_CAP || size % 0x200000 || size + image_bytes() > L.pool) {
         plat_mutex_unlock(&lock);
@@ -973,6 +1420,7 @@ static uint32_t stack_move(int unmap, uint64_t dst, uint64_t src, uint64_t n) {
     int in_heap = inside(src, n, (RtRange){L.heap.base, heap_size});
     int in_alias = inside(src, n, L.alias);
     if (!in_heap && !in_alias) return R_INVALID_REGION;
+    if (!unmap) unmap_note(src, n);   // the source is made inaccessible while the stack is moved
     plat_mutex_lock(&lock);
     uint32_t r = R_OK;
     if (in_alias && !alias_all_mapped(src, n)) {
@@ -989,6 +1437,7 @@ static uint32_t stack_move(int unmap, uint64_t dst, uint64_t src, uint64_t n) {
         }
         protect(src, n, PLAT_PROT_RW, "moved stack source");
         memcpy((void *)(uintptr_t)src, (const void *)(uintptr_t)dst, n);
+        mem_wrote(src, n);
         decommit(dst, n, "moved stack");
         stack_maps[found] = stack_maps[--nstack_maps];
     } else {
@@ -1004,6 +1453,7 @@ static uint32_t stack_move(int unmap, uint64_t dst, uint64_t src, uint64_t n) {
             }
         commit(dst, n, "moved stack");
         memcpy((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, n);
+        mem_wrote(dst, n);
         protect(src, n, PLAT_PROT_NONE, "moved stack source");
         stack_maps[nstack_maps++] = (StackMap){dst, src, n};
     }
@@ -1035,6 +1485,7 @@ static uint32_t alias_map(int unmap, uint64_t a, uint64_t n) {
     if (!n || ((a | n) & (PAGE - 1))) return R_INVALID_ADDRESS;
     if (!inside(a, n, L.alias)) return R_INVALID_REGION;
     uint64_t first = (a - L.alias.base) / PAGE, count = n / PAGE;
+    if (unmap) unmap_note(a, n);
     plat_mutex_lock(&lock);
     uint32_t r = R_OK;
     if (unmap) {
@@ -1282,30 +1733,62 @@ void mem_kernel_free(void *p, uint64_t size) {
 // the card then). Windows takes such pages only when the PC has run out, and then from every program at once while
 // the next map waits for the page file: a 16 GB laptop sat at 15.0 to 15.3 of 15.4 GB with frames of 27 to 122 ms in
 // play and of half a second at the title (2.0.0-rc.5).
-// So while the PC is short of memory (under a quarter of it, 4 GiB at most, available; until half as much again is)
+// So while the PC is short of memory (under a sixteenth of it, 1 GiB at most, available; until half as much again is)
 // a thread takes resident memory out of the working set (plat_mem_trim: contents kept, the system writes the pages
 // to the page file when it likes and has them to hand out from then on; a page that is used after all comes back at
 // that touch, from memory). Two kinds, and nothing a frame reads while the game is played:
 // - Texture storage, every 2 s: the pools the texture code alone reads (vk_mem_cold_pools), 256 MiB a pass. One that
 //   came back (a texture made again from its source) waits twice as long each time.
-// - Everything, once when a loading screen comes up: the heap and the alias region in 2 MiB pieces. What the
-//   loading and the game's own threads use comes back behind the screen; the pieces seen back within 20 s are the
-//   ones in use and sit out the next 2, 4, 8... loading screens, so the working core settles and is left alone.
+// - Everything, once when the game loads a map (oot_map_loading; a game without the flag: any loading screen; only a
+//   test by now, the last paragraph): the heap and the alias region in 2 MiB pieces. What the loading and the game's
+//   own threads use comes back behind the screen; the pieces seen back within 20 s are the ones in use and sit out
+//   the next 2, 4, 8... loading screens, so the working core settles and is left alone.
+// Up to 2.0.9-rc.8 the line was a quarter of the PC, 4 GiB at most, and the sweep ran at any page without a scene
+// (the conversation log, for one). Two players with 16 GB (a GTX 1650 with an i3, an RX 580 with a Xeon)
+// sat at 12.2 to 12.7 GB of 16.2 in use from the start, so it ran all through their play: 4 to 5 GiB at each sweep,
+// 5 to 12 GiB a session. Windows trims little with 3.5 GiB available, but the pieces taken were written out and
+// came back in the frames after it: one player's same return to the Market, minutes apart in one session, ran 10
+// frames over 25 ms before the sweep and 81 after it (4.1 s of frames whose recording took twice as long, the process
+// from 5.3 back to 8.4 GB). A run here cannot show it: on a PC with room the pieces stay in memory and come back for
+// little (scratch\t7\wscold.py, 2026-11-25). Now it waits until the PC is about to page.
 // The first form of this walked all of it every 2 s in play and cost 5 to 9 % of the frame rate with frames over 25 ms
 // three to five times as many (the Market and the field, 2026-11-26): pieces a frame reads were taken again and
 // again. Nothing here changes what any page holds.
 // REKARINA_COLD_TRIM=auto (the default since 2.0.0-rc.6, on the owner's word: the testers with 16 GB are who can say
-// what it gives): by the line above; pools: the texture storage alone, by the line; 1: always, a test on a PC with
-// room; 0: never; REKARINA_COLD_TRIM_MB: the line. What it frees is measured: as a 16 GB PC the
-// process's working set in the Market was 4.7 to 4.9 GiB against 9.8, the heap's resident part 1.4 GiB against 4.1
-// and the alias region's 0.45 against 2.7 (2,646 MiB of texture storage taken in play, twelve pools came back).
+// what it gives): by the line above, the texture storage alone; sweep: with the loading screens' sweeps, as auto was
+// up to 2.0.12-rc.46; 1: always, a test on a PC with room; 0: never; REKARINA_COLD_TRIM_MB: the line. What it frees
+// is measured: as a 16 GB PC the process's working set in the Market was 4.7 to 4.9 GiB against 9.8, the heap's
+// resident part 1.4 GiB against 4.1 and the alias region's 0.45 against 2.7 (2,646 MiB of texture storage taken in
+// play, twelve pools came back).
 // What it costs is not: three stays of one pair read 75.7 / 81.1 / 79.9 fps against 79.3 / 88.3 / 75.1 with 11 / 7 /
 // 30 frames over 25 ms against 8 / 1 / 16 on a PC whose two runs without it differed by more than that, and a PC
 // that is really short of memory, where the gain would show, is not one a run here can stand in for.
+// A map load's sweep takes what the PC lacks to twice the line (512 MiB at least), not every resident piece: a 16 GB
+// laptop with a GTX 1650 at 1,143 MiB available had 5,946 MiB taken by one sweep, which gave the PC 500 MiB (the
+// pages went to the page file) and set the replay thread off the processor for 1.7 s 43 s later, at pages it had not
+// read since (2.0.11-rc.25; 8 frames over 100 ms in the 12,000 after it, 1 in the 50,000 before). The next map
+// load takes the next piece if the PC is still short. REKARINA_COLD_SWEEP_MB: what a sweep may take; 0 every
+// resident piece, as before.
+// The loading screens' sweeps are a test since 2.0.12-rc.47 (REKARINA_COLD_TRIM=sweep), and texture storage goes at the
+// disk's pace. A PC with 16 GB, an RX 580 with 8 GB and its page file on an SSD without memory of its own, had 2,953 MiB of
+// texture storage and a sweep of 1,022 taken within 170 frames at 15.2 of 15.9 GB in use: the system counts what waits to
+// be written as in use, so the line stayed out of reach for as long as the disk wrote, and more went every 2 s. The four
+// minutes after it had 21 to 44 frames over 100 ms each, up to a second, the disk answering no read meanwhile. In another
+// session of that PC 877 MiB of texture storage went and no sweep ran: 14 such frames in that minute, none in the next. A
+// sweep takes the heap's pieces by their address, in use or not; left to itself, Windows takes what nothing has touched
+// for longest. So no more than COLD_FLIGHT_MB is on its way to the disk at a time (plat_paging counts the pages written).
+// And on a card of 7 GiB or more it starts before the PC is short: with a fifth of its memory, 3 GiB at most, available,
+// COLD_SLOW_MB a pass, so that the pages are written while nothing waits for them. (A smaller card lets textures go and
+// makes them again from that storage while the game is played.) REKARINA_COLD_EARLY_MB: that line; 0: none.
 #define COLD_CHUNK (2ull << 20)
 #define COLD_TICK_MS 250
 #define COLD_PASS_TICKS 8         // the pools' pass and the look at what came back: every 2 s
 #define COLD_POOL_MB 256          // texture storage taken a pass
+#define COLD_SLOW_MB 64           // the same before the PC is short
+#define COLD_FLIGHT_MB 256        // taken and not written by the system yet, at most
+#define COLD_DRAIN_MB 16          // of that forgotten a pass whatever the system wrote: a clean page needs no write
+#define COLD_SLICE (32ull << 20)  // a larger pool goes in such pieces: the game has some of hundreds of MiB
+#define COLD_SRC_MB 64            // of it let go by mem_source.c a pass, each byte unpacked again first
 #define COLD_WATCH 10             // passes after a loading screen's sweep in which a piece back in use is seen
 #define COLD_BACK_MAX 6
 #define COLD_POOLS 8192
@@ -1313,6 +1796,25 @@ static volatile int cold_stop;
 __attribute__((weak)) uint32_t vk_mem_cold_pools(uint64_t *lo, uint64_t *size, uint32_t max) {
     (void)lo, (void)size, (void)max;
     return 0;
+}
+__attribute__((weak)) double vk_mem_card_gib(void) { return -1; }   // vk_memory.c: the card's own memory, -1 not known yet
+
+// Memory about to be written over (REKARINA_MEM_RENEW=auto|1|0). A page in the page file is read back at its next use, also
+// when that use writes all of it: a map that loads its textures over the last map's waited for those from the disk first.
+// Where a file read, an unpacked file or a large copy is about to fill a range, the system is told that what is there is of
+// no use (plat_mem_renew). auto: from the time the PC is short of memory, or reads 16 MiB from its page file within 2 s
+// (the thread below looks: never with REKARINA_COLD_TRIM=0).
+// A range whose first, middle and last page are in the working set is left alone: nothing of it would be read.
+static volatile int renew_on;
+static uint64_t renew_bytes;
+int mem_renew_on(void) { return renew_on; }
+void mem_renew(uint64_t a, uint64_t n) {
+    if (!renew_on || n < (64u << 10) || a >= RT_ADDRESS_LIMIT || n > RT_ADDRESS_LIMIT - a) return;
+    const uint64_t lo = (a + 0xfff) >> 12, hi = (a + n) >> 12;   // its whole pages
+    const uint64_t pg[3] = {lo << 12, (lo + hi) / 2 << 12, (hi - 1) << 12};
+    uint8_t in[3];
+    if (plat_mem_resident(pg, 3, in) && in[0] && in[1] && in[2]) return;
+    if (plat_mem_renew(a, n)) __atomic_add_fetch(&renew_bytes, n, __ATOMIC_RELAXED);
 }
 
 // [a, a + n): whole, or run by run of its resident pages when it has holes (512 pages at most)
@@ -1332,30 +1834,37 @@ static void cold_take(uint64_t a, uint64_t n) {
     }
 }
 
+int oot_map_loading(void);   // oot_warp.c: 1 the game loads a map, 0 it does not, -1 not known (vk_texture.c: weak -1)
 typedef struct { uint64_t lo; uint32_t due; uint8_t st, back; } ColdPool;   // by the pool's address (open addressing)
 
 static void cold_main(void *arg) {
     (void)arg;
     plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);
-    const char *e = cfg_get("REKARINA_COLD_TRIM"), *lm = cfg_get("REKARINA_COLD_TRIM_MB");
-    int force = e && *e == '1', pools_only = e && *e == 'p', active = 0, said = 0, was_loading = 0, watch = 0;
+    const char *e = cfg_get("REKARINA_COLD_TRIM"), *lm = cfg_get("REKARINA_COLD_TRIM_MB"), *sb = cfg_get("REKARINA_COLD_SWEEP_MB");
+    const char *el = cfg_get("REKARINA_COLD_EARLY_MB"), *rn = cfg_get("REKARINA_MEM_RENEW");
+    const int force = e && *e == '1', sweeps_on = force || (e && *e == 's'), renew_ask = rn && (*rn == '0' || *rn == '1') ? *rn - '0' : -1;
+    int active = 0, said = 0, swept = 0, watch = 0, early = 0, early_said = 0, counted = 0;
+    uint32_t in0 = 0, out0 = 0;       // the system's pages read from and written to the page file, at the last pass
+    double flight = 0;                // MiB taken and, as far as those counters tell, not written yet
+    if (renew_ask == 1) renew_on = 1;
     uint32_t nheap = (uint32_t)(L.heap.size / COLD_CHUNK), nall = nheap + (uint32_t)(L.alias.size / COLD_CHUNK);
-    uint8_t *st = calloc(nall, 1), *back = calloc(nall, 1), *got = malloc((size_t)nall * 2);
+    const size_t samples = (size_t)(nall > COLD_POOLS ? nall : COLD_POOLS) * 2;   // two pages of a piece or of a pool
+    uint8_t *st = calloc(nall, 1), *back = calloc(nall, 1), *got = malloc(samples);
     uint32_t *due = calloc(nall, sizeof *due), *who = malloc((size_t)nall * 2 * sizeof *who);
-    uint64_t *pg = malloc((size_t)nall * 2 * sizeof *pg);
+    uint64_t *pg = malloc(samples * sizeof *pg);
     ColdPool *ht = calloc(COLD_POOLS * 2, sizeof *ht);
     uint64_t *plo = malloc(COLD_POOLS * sizeof *plo), *psz = malloc(COLD_POOLS * sizeof *psz);
     if (!st || !back || !got || !due || !who || !pg || !ht || !plo || !psz) return;
     uint64_t sweep_mb = 0, pool_mb = 0, returned = 0, pool_returned = 0;
     uint32_t sweeps = 0, pass = 0, ht_n = 0;
-    float used = 0, total = 0, proc = 0;
+    float used = 0, total = 0, proc = 0, line = 1024;
     for (uint32_t tick = 1; !cold_stop; tick++) {
         plat_sleep_ms(COLD_TICK_MS);
         int do_pass = tick % COLD_PASS_TICKS == 0;
         if (do_pass) {
             plat_mem_info(&used, &total, &proc);
             if (total <= 0 || used < 0) continue;
-            float line = lm && *lm ? (float)atof(lm) : total / 4 < 4096 ? total / 4 : 4096;
+            line = lm && *lm ? (float)atof(lm) : total / 16 < 1024 ? total / 16 : 1024;
             int was = active;
             active = force || total - used < line * (was ? 1.5f : 1.0f);
             if (active != was && said < 16) {
@@ -1365,12 +1874,46 @@ static void cold_main(void *arg) {
                        "(REKARINA_COLD_TRIM)", active ? "is given back from here on" : "stays again", used, total, proc,
                        line, (unsigned long long)pool_mb, sweeps, (unsigned long long)sweep_mb);
             }
+            const float eline = el && *el ? (float)atof(el) : vk_mem_card_gib() < 7.0 ? 0 : total / 5 < 3072 ? total / 5 : 3072;
+            was = early;
+            early = !active && total - used < eline * (was ? 1.25f : 1.0f);
+            if (early && !was && early_said++ < 4)
+                rt_log("mem: texture storage that nothing reads goes out slowly: the PC has %.0f of %.0f MiB in use, this process "
+                       "%.0f MiB of it (the line: under %.0f MiB available); taken so far %llu MiB (REKARINA_COLD_EARLY_MB)",
+                       used, total, proc, eline, (unsigned long long)pool_mb);
+            uint32_t in, rd, out;
+            double out_mb = 0, in_mb = 0;
+            if (plat_paging(&in, &rd, &out)) {
+                if (counted) out_mb = (uint32_t)(out - out0) / 256.0, in_mb = (uint32_t)(in - in0) / 256.0;
+                in0 = in, out0 = out, counted = 1;
+            }
+            flight -= out_mb > COLD_DRAIN_MB ? out_mb : COLD_DRAIN_MB;
+            if (flight < 0 || !counted) flight = 0;
+            if (!renew_on && renew_ask != 0 && (active || early || in_mb >= 16)) renew_on = 1;
             pass++;
         }
+        // a sweep once a stretch without a scene, and only while the game loads a map (the comment above)
         int loading = perf_scene_frames_ago() >= 30;
-        int edge = loading && !was_loading && !pools_only;
-        was_loading = loading;
-        if (!active) continue;
+        if (!loading) swept = 0;
+        int ml = oot_map_loading();
+#ifdef GAME_OOT
+        int map_load = ml == 1;
+#else
+        int map_load = ml != 0;
+#endif
+        int edge = loading && !swept && map_load && sweeps_on && active;
+        if (do_pass && !loading && src_mode() >= 2) {   // mem_source.c: what the game's file can give back goes unwritten
+            static uint32_t from;   // where the last pass stopped
+            uint32_t np = vk_mem_cold_pools(plo, psz, COLD_POOLS), i = 0;
+            for (uint64_t left = (uint64_t)COLD_SRC_MB << 20; i < np && left; i++) {
+                const uint32_t k = (from + i) % np;
+                const uint64_t got = src_take(plo[k], psz[k], left);
+                left = left > got ? left - got : 0;
+            }
+            from = np ? (from + i) % np : 0;
+        }
+        if (do_pass && pass % 30 == 0) src_say();
+        if (!active && !early) continue;
         if (edge || (do_pass && watch)) {
             // two sample pages of each piece: the heap up to its size, the alias region where a sample is mapped
             uint32_t n = 0;
@@ -1386,7 +1929,13 @@ static void cold_main(void *arg) {
                 rt_log("mem: cold memory: the working set cannot be asked here; nothing is given back");
                 return;
             }
-            if (edge) sweeps++, watch = COLD_WATCH;
+            uint64_t mb0 = sweep_mb, budget = ~0ull, took = 0;   // budget: 2 MiB pieces this sweep may take
+            if (edge && !(sb && *sb == '0')) {
+                float want = 2 * line - (total - used);
+                want = sb && *sb ? (float)atof(sb) : want < 512 ? 512 : want;
+                budget = (uint64_t)want / 2;
+            }
+            if (edge) sweeps++, watch = COLD_WATCH, swept = 1;
             else watch--;
             for (uint32_t i = 0; i < n;) {
                 uint32_t c = who[i], r = 0;
@@ -1396,28 +1945,43 @@ static void cold_main(void *arg) {
                     back[c] = back[c] < 3 ? 3 : back[c] < COLD_BACK_MAX ? back[c] + 1 : back[c];   // 8, 16, 32, 64 sweeps
                     due[c] = sweeps + (1u << back[c]);
                 }
-                if (!edge || !r || sweeps < due[c]) continue;
+                if (!edge || !r || sweeps < due[c] || took >= budget) continue;
                 cold_take(c < nheap ? L.heap.base + c * COLD_CHUNK : L.alias.base + (uint64_t)(c - nheap) * COLD_CHUNK, COLD_CHUNK);
-                st[c] = 1, sweep_mb += 2;
+                st[c] = 1, sweep_mb += 2, took++;
             }
             if (!watch)   // what stayed out is cold and done with: only a piece seen back counts as in use
                 for (uint32_t c = 0; c < nall; c++) st[c] = 0;
+            if (edge && sweeps <= 24)
+                rt_log("mem: cold memory: the map load's sweep %u took %llu MiB of the %llu it may take (0: no bound); the "
+                       "PC %.0f of %.0f MiB in use, this process %.0f MiB", sweeps, (unsigned long long)(sweep_mb - mb0),
+                       (unsigned long long)(budget == ~0ull ? 0 : budget * 2), used, total, proc);
         }
         if (do_pass && !loading) {
             uint32_t np = vk_mem_cold_pools(plo, psz, COLD_POOLS), n = 0;
+            for (uint32_t i = 0, pools = np; i < pools; i++)
+                while (psz[i] > COLD_SLICE && np < COLD_POOLS) {
+                    psz[i] -= COLD_SLICE;
+                    plo[np] = plo[i] + psz[i], psz[np++] = COLD_SLICE;
+                }
             for (uint32_t i = 0; i < np; i++) {
                 uint64_t a = (plo[i] + 0xfff) & ~0xfffull, b = (plo[i] + psz[i]) & ~0xfffull;
                 plo[i] = a, psz[i] = b > a ? b - a : 0;
                 pg[n++] = a, pg[n++] = a + ((psz[i] / 2) & ~0xfffull);
             }
             if (np && plat_mem_resident(pg, n, got)) {
-                uint64_t left = (uint64_t)COLD_POOL_MB << 20;
+                double room = COLD_FLIGHT_MB - flight;
+                const double most = active ? COLD_POOL_MB : COLD_SLOW_MB;
+                if (room > most) room = most;
+                uint64_t left = room >= 1 ? (uint64_t)room << 20 : 0;
                 for (uint32_t i = 0; i < np && left; i++) {
                     if (!psz[i]) continue;
                     uint32_t h = (uint32_t)((plo[i] >> 12) * 0x9E3779B1u) & (COLD_POOLS * 2 - 1);
                     while (ht[h].lo && ht[h].lo != plo[i]) h = (h + 1) & (COLD_POOLS * 2 - 1);
                     if (!ht[h].lo) {
-                        if (ht_n >= COLD_POOLS) continue;   // the table full: the pools it knows
+                        if (ht_n >= COLD_POOLS) {   // the table full, of pools long gone too: it starts again
+                            memset(ht, 0, COLD_POOLS * 2 * sizeof *ht);
+                            ht_n = 0, h = (uint32_t)((plo[i] >> 12) * 0x9E3779B1u) & (COLD_POOLS * 2 - 1);
+                        }
                         ht[h].lo = plo[i], ht_n++;
                     }
                     int r = got[2 * i] || got[2 * i + 1];
@@ -1430,14 +1994,16 @@ static void cold_main(void *arg) {
                     for (uint64_t a = plo[i]; a < plo[i] + psz[i]; a += COLD_CHUNK)
                         cold_take(a, plo[i] + psz[i] - a < COLD_CHUNK ? plo[i] + psz[i] - a : COLD_CHUNK);
                     ht[h].st = 1, pool_mb += psz[i] >> 20, left = left > psz[i] ? left - psz[i] : 0;
+                    flight += psz[i] / 1048576.0;
                 }
             }
         }
         if (do_pass && pass % ((rt_trace & RT_TRACE_PERF) ? 15 : 300) == 0)
             rt_log("mem: cold memory: texture storage %llu MiB taken (%llu pools came back), at %u loading screens %llu MiB "
-                   "(%llu pieces came back); the PC %.0f of %.0f MiB in use, this process %.0f MiB",
-                   (unsigned long long)pool_mb, (unsigned long long)pool_returned, sweeps, (unsigned long long)sweep_mb,
-                   (unsigned long long)returned, used, total, proc);
+                   "(%llu pieces came back); %llu MiB written over without being read back first; the PC %.0f of %.0f MiB in use, "
+                   "this process %.0f MiB", (unsigned long long)pool_mb, (unsigned long long)pool_returned, sweeps,
+                   (unsigned long long)sweep_mb, (unsigned long long)returned,
+                   (unsigned long long)(__atomic_load_n(&renew_bytes, __ATOMIC_RELAXED) >> 20), used, total, proc);
     }
 }
 
@@ -1447,5 +2013,6 @@ void mem_cold_start(void) {
     uint64_t probe = (uint64_t)(uintptr_t)&cold_stop & ~0xfffull;
     uint8_t in;
     if (!plat_mem_resident(&probe, 1, &in)) return;   // a platform without the calls
+    src_mode();   // its tables, before the game's first file read
     plat_thread_spawn(cold_main, NULL, "cold memory", 0);
 }

@@ -1,6 +1,9 @@
 # Architecture
 
-How the Switch build of TotK becomes a native Windows x86-64 program. The upstream projects it builds on are listed under Credits in the [README](../README.md).
+The recompiler and the runtime Rekarina is built on, as they were written for the game they were made for, TotK: how its
+Switch build becomes a native Windows x86-64 program. Most of it holds here too. What is different in this port, and where
+to start reading, is [oot-architecture.md](oot-architecture.md); the projects behind it all are under Credits in the
+[README](../README.md).
 
 ## Starting points
 
@@ -43,6 +46,23 @@ MacNativeGames cannot run on x86-64 as is: its CPU path executes ARM64 code nati
 - Coverage oracle: MacNativeGames' NSO rewriter lists every site where game code touches the OS (SVCs, TLS reads, counter reads, `x18`, exclusive windows, jump tables): 68,968 sites in 1.4.3 `main`. The lifter must handle every one.
 - Memory: guest address equals host address, all below 2^39 (IPC encodes 39-bit addresses). The heap, stacks and the alias region are reserved with `MEM_WRITE_WATCH`, so the graphics back end can ask which pages the CPU wrote since the last upload (`runtime/memory.c`).
 - Indirect branches go through `rt_dispatch` (`runtime/dispatch.c`), which looks the target up in the address table and tail-calls it.
+- Imports are called straight. The game reaches the system library through stubs that read a slot the dynamic linker fills, three quarters of
+  its indirect jumps (222,000 of 289,000 a frame in a town). Every module's place is known when the code is lifted, so `gen.py bind_imports` finds
+  each function as the runtime's loader does and sends the calls there. The loader compares every such import with the slot it filled
+  (`imports.h`) and stops at a difference. What the runtime takes over by name (`recomp/host-names.txt`, written by
+  `rekarina --host-names`) is only known when the game starts: the loader puts those functions into `rt_imports`, and the call reads its
+  own row there instead of asking the dispatch table. `gen.py --no-bind` lifts without all of this.
+- Indirect calls of the game's own code ask for their usual target first. Four in five go to one function (a method of an object, always the
+  same class in practice), so where `tools/data/calls-oot-v111.txt.gz` has one the call compares the address and calls that function
+  straight, `rt_dispatch` taking the rest. `tools/call_targets.py` makes the list from counts of a running game (`REKARINA_DISPATCH_SITES`).
+- Guest registers cross a function's boundary only where the other side reads them (`recomp-rs/src/slim.rs`, `gen.py --slim`). The analysis
+  covers the game and the system modules together, because the straight calls join them. Functions of the system modules that the execution
+  profile never saw run (context switches, unwinding) store everything, as before.
+- A few system functions have their short way by hand (`recomp/native.txt`, `runtime/os_fast.h`): taking and giving back a mutex nobody waits
+  for. The lifted code follows for the rest, and the hash of the code the macro was written from is checked before it is used.
+- A store marks its page for the graphics back end (`runtime/cpu.h` `RK_MARK`), four instructions each, but not a store to the guest stack, which
+  the GPU never reads. The lifter knows one by its base: `sp`, or a register that holds an address made from `sp` on every path to it
+  (`recomp-rs/src/stack.rs`). `gen.py --slim 2` stops the game where such an address lies away from the stack.
 - Testing: LAS Recomp's differential harness, every lifted instruction class checked against Unicorn (test-only, never linked into the game).
 
 ### 3. Host
@@ -65,7 +85,7 @@ Every guest thread is a host thread. TotK assumes Horizon's scheduler: three app
 
 - Three virtual cores. A guest thread runs guest code only while it holds a core; the others wait in a priority-ordered list.
 - Preemption. When a waiting thread has a better priority than a holder on a core it may use, exactly one holder is flagged. The holder checks the flag at its next SVC and at every indirect call (`rt_dispatch`: two loads when nobody waits), checks again under the kernel lock that a better thread still waits, and only then hands its core over. The indirect-call check comes from SavageWindRecomp's BotW port; checking only at SVCs left a better thread waiting up to 26 ms.
-- Asynchronous preemption (from MacNativeGames 8bf0893, on unless `REKARINA_ASYNC_PREEMPT=0`). Game code can run for
+- Asynchronous preemption (from MacNativeGames 8bf0893, always on; `REKARINA_ASYNC_PREEMPT=0` in the environment turns it off for a test, and the game then stands still sooner or later). Game code can run for
   milliseconds with neither (`REKARINA_CORE_DIAG=1` measures it): a waiter that has spun 250 us suspends the holder and,
   if its host rip is in lifted code at host depth 0 (not inside a host call or SVC), moves it to `kern_ap_stub`, which
   saves the volatile registers and gives the core up there. A holder of a guest mutex counts at the priority of its

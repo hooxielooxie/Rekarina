@@ -229,8 +229,8 @@ static uint64_t node_at(int n, const uint64_t *node, const uint64_t *btn, const 
 // The focus to node: the writes moveBoxCursor makes. The request bit is a byte eui also writes, so it is raised
 // again until the focus is there.
 static void move_focus(const Focus *f, uint64_t node) {
-    memcpy((void *)(uintptr_t)(f->control + CTL_RESERVED), &node, 8);
-    memcpy((void *)(uintptr_t)(f->screen + SCR_RESERVED), &node, 8);
+    rk_gmemcpy((f->control + CTL_RESERVED), &node, 8);
+    rk_gmemcpy((f->screen + SCR_RESERVED), &node, 8);
     __atomic_fetch_or((uint8_t *)(uintptr_t)(f->screen + SCR_REQUEST), (uint8_t)4, __ATOMIC_SEQ_CST);
 }
 
@@ -281,6 +281,11 @@ static void log_screen(const Focus *f, const char *nm, int n, float lw, float lh
 
 // Once per pad read on the game thread: the pointer's hover and clicks, as pad buttons (A, B) for this read
 void menu_cursor_poll(uint64_t *buttons) {
+#ifdef GAME_OOT
+    int oot_menu_mouse_poll(uint64_t *buttons);   // oot_menu_mouse.c: OoT's menus, through the game's own focus setter
+    set_pointer(oot_menu_mouse_poll(buttons));
+    return;
+#endif
     static int inited, pending_a, held_l, held_r;
     static uint64_t pending_node, pending_until, hold_until, hold_bit;
     static float last_px = -1, last_py = -1;

@@ -3,9 +3,16 @@
 #include <stdint.h>
 #include <vulkan/vulkan.h>
 
-int vk_fg_wanted(void);                      // REKARINA_FRAMEGEN = fsr3 with DLSS or FSR 3.1 upscaling on (read once)
+int vk_fg_wanted(void);                      // REKARINA_FRAMEGEN = fsr3 with DLSS or FSR 3.1 upscaling on (read again after a settings change)
+void vk_fg_poll(void);     // once a present: frame generation turned on or off in the menu remakes the swapchain
+int vk_fg_live_change(const char *from, const char *to);   // the menu's row: that change applies without a restart
 uint32_t vk_fg_queue_count(void);            // graphics-family queues the device creates: 3 with frame generation, else 1
-void vk_fg_queues(VkQueue present, VkQueue acquire);   // vk_device.c, after the device exists
+void vk_fg_queues(VkQueue present, uint32_t present_family, VkQueue acquire, uint32_t acquire_family, VkQueue async,
+                  uint32_t async_family);   // vk_device.c
+int vk_fg_async_wanted(void);   // vk_device.c, before the device exists: REKARINA_FG_ASYNC asks for a queue of its own
+// vk_device.c, before the device exists: 1 when AMD frame generation should present on a queue of the compute-only
+// family (presentable: that family can present to the window); REKARINA_FG_PRESENT_QUEUE
+int vk_fg_present_compute(int presentable);
 int vk_fg_active(void);                      // AMD's swapchain is the window's and generation has not failed
 // AMD's swapchain is the window's (frame generation may have failed since): its calls take the swapchain's presents,
 // acquires and images until the next present gives the window a plain swapchain again (vk_fg_release)

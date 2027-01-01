@@ -27,10 +27,21 @@ void opt_end(void);
 // the hovered row, else the selected one, else the last shown. opt_desc_clear: nothing shown until a row is selected.
 const char *opt_desc_label(void);
 const char *opt_desc_text(void);
-const char *opt_desc_key(void);   // the setting (or row id) of the row described, "" when none
+const char *opt_desc_key(void);
+// The described setting's default, as its row names it ("Automatic", "On", "100 %"); "" for a row without one.
+const char *opt_desc_default(void);   // the setting (or row id) of the row described, "" when none
 void opt_desc_clear(void);
-// The cursor of the game's menus around [a, b]: a white frame with a pale glow outside it.
+// What the cursor is on, [a, b]: lit by a cream veil with a lighter edge (the 2.0 look has no frame round it).
 void opt_select_frame(ImDrawList *dl, ImVec2 a, ImVec2 b, float scale);
+// The menu's headings font (ui/menu.cpp): Alegreya SC, or the text font where the menu's language is not written in
+// its letters (Japanese, Korean, Chinese).
+ImFont *menu_title_font(void);
+void menu_limit_text(char *out, size_t n, double own_fps);   // menu_pictures.cpp: the frame limit in words
+// A frame rate as "120 FPS": the leading number in Alegreya Sans Bold at num_px, the rest in the text font at txt_px,
+// both on the baseline `base`, from x. Returns the width; draws nothing when dl is NULL. With edge_px > 0 a dark edge
+// round the letters first (text over the game's picture). (ui/menu.cpp)
+float menu_rate_text(ImDrawList *dl, float x, float base, float num_px, ImU32 num_col, float txt_px, ImU32 txt_col,
+                     const char *s, float edge_px = 0);
 // The grain of the menu's surfaces over [a, b] (ui/menu.cpp: a square of the font atlas); alpha 0..255 is its strength.
 void opt_grain(ImDrawList *dl, ImVec2 a, ImVec2 b, int alpha);
 // The height the next pages leave free under their panes (the menu's bottom row).
@@ -42,6 +53,11 @@ void opt_focus_first(void);
 // The values of a setting read at start are shown to pick from, or were in the last frame: B and Esc close that list, not
 // the menu, and L / R stay on the page.
 bool opt_pick_open(void);
+// The confirmations over the menu (the pick list, Restart, Reset, the benchmark's) centre each line in the width of the
+// widest: at the start of a line, opt_center moves the cursor so an item w wide sits in the middle of width; opt_center_text
+// draws a line of text so, in col when col.w > 0, else in the text colour.
+void opt_center(float w, float width);
+void opt_center_text(const char *s, float width, ImVec4 col = ImVec4(0, 0, 0, 0));
 // The row of key (or button id) takes the cursor, scrolled into view, when it is next drawn.
 void opt_focus_key(const char *key);
 // The key of the row the cursor is on in this frame's page (as opt_focus_key takes it), "" when none is.
@@ -72,11 +88,22 @@ bool opt_choice_list(const char *key, UiTextId label, const char *const *values,
 // A row that runs an action: true on A or a click. id: unique on the page and not a setting ("##copy_info"); value:
 // shown on the right ("" none).
 bool opt_button(const char *id, UiTextId label, UiTextId desc, const char *value = "");
+// A setting read at start was changed in this menu and differs from the value the game started with.
+bool opt_restart_pending(void);
+void opt_restart_track(const char *key);   // a change of key about to be made (its start value kept)
 // A row whose label, value, note (under the value) and description are text, not catalog ids: a mod's folder name.
 // Returns 2 (A / click), -1 / +1 (left / right), 3 / 4 (move up / down: the top / left face buttons, Ctrl+Up /
 // Ctrl+Down, the drawn arrows; movable rows only) or 0.
 int opt_text_row(const char *id, const char *label, const char *value, const char *note, const char *desc,
                  bool movable);
+// A stepper of the caller's own: < value > with note beside the label (NULL none); returns -1 / +1 (left / right, or a
+// click on an arrow), 2 (A, Enter or a click on the row) or 0. The caller keeps the value (the Tools' place to travel to).
+int opt_step_text(const char *id, const char *label, const char *value, const char *note, const char *desc);
+// opt_step_text whose click, Enter or A shows names to pick from in the frame of the menu's lists (the Tools' travel
+// row: 42 places): the index picked there this frame, else -1. *step: left or right on the row (-1, 1), else 0. cur:
+// the name the list starts on.
+int opt_step_list(const char *id, const char *label, const char *value, const char *note, const char *desc,
+                  const char *const *names, int n, int cur, int *step);
 // Rows and text that are not settings of the cfg table: a label and description of the caller's own (the cheats of
 // the cheat files). opt_toggle_text shows on / off (value: shown instead, NULL for On / Off) and returns true on A, a
 // click, left or right; the caller changes its state. id: unique on the page, the environment check uses it.
@@ -110,8 +137,8 @@ int opt_bind_row(const char *key, const char *label, UiTextId desc, const char *
                  const char *note = nullptr);
 
 // rekarina.ini is written a moment after the last change (a held slider would rewrite it every frame) and when the menu
-// closes. opt_save_tick: on every frame the menu lays out; force: write now if anything is pending. 1 while a write is
-// pending.
+// closes, on a thread of its own (cfg_save_soon). opt_save_tick: on every frame the menu lays out; force 1: write now if
+// anything is pending; 2: the same and wait for it (the window closes). 1 while a write is pending.
 int opt_save_tick(int force);
 // 1 while a changed setting waits for its write (any thread).
 int opt_save_pending(void);

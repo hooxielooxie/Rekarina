@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import tkinter as tk
 from pathlib import Path
@@ -51,6 +52,32 @@ def open_folder_window(path):
                          start_new_session=True)
 
 
+def show_file_window(path):
+    """Shows a file in the system's file manager, chosen in its folder, so that it can be dragged into a message at once.
+    Where the file manager cannot be asked for that (some Linux desktops, the Steam Deck's game mode), the folder."""
+    path = Path(path)
+    if os.name == 'nt':
+        explorer = os.path.join(os.environ.get('SystemRoot') or r'C:\Windows', 'explorer.exe')
+        try:   # one string: Explorer reads the quotes round the path only, not round the whole argument
+            subprocess.Popen(f'"{explorer}" /select,"{path}"')
+        except OSError:
+            open_folder_window(path.parent)
+        return
+
+    def ask():
+        uri = path.resolve().as_uri().replace(',', '%2C')   # (a comma parts the entries of dbus-send's list)
+        try:
+            done = subprocess.run(['dbus-send', '--session', '--print-reply', '--dest=org.freedesktop.FileManager1',
+                                   '/org/freedesktop/FileManager1', 'org.freedesktop.FileManager1.ShowItems',
+                                   f'array:string:{uri}', 'string:'], timeout=10, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            done = False
+        if not done:
+            open_folder_window(path.parent)
+    threading.Thread(target=ask, daemon=True).start()
+
+
 def fix_tcl_paths():
     """The embeddable Python keeps Tcl/Tk next to python.exe (python/tcl); point Tcl at it when it is not found."""
     tcl = Path(sys.executable).resolve().parent / 'tcl'
@@ -61,6 +88,8 @@ def fix_tcl_paths():
 
 
 class App:
+    TITLE_KEY = 'ui.title'   # the window's title and its dialogs' (the Rekarina launcher: ui.oot_title)
+
     def __init__(self, root, ui_lang, layout, run_args=None, rebuild=None):
         self.root, self.layout = root, layout
         self.rebuild = rebuild           # the install folder of --rebuild, or None
@@ -77,7 +106,7 @@ class App:
         self.screen = None
         self.fitted = None               # the (width, height) fit last gave the window
 
-        root.title(self.cat('ui.title'))
+        root.title(self.cat(self.TITLE_KEY))
         icon = layout.runtime / 'totk.ico'
         png = layout.runtime / 'totk.png'   # Tk loads no .ico off Windows; the Linux release converts it
         if os.name == 'nt' and icon.is_file():
@@ -137,7 +166,7 @@ class App:
         return w
 
     def retext(self):
-        self.root.title(self.cat('ui.title'))
+        self.root.title(self.cat(self.TITLE_KEY))
         for widget, option, id, params in self.bound:
             widget.configure(**{option: self.cat(id, **params)})
         self.fill_languages()
@@ -516,7 +545,7 @@ class App:
 
     def on_close(self):
         if self.process:
-            if not messagebox.askyesno(self.cat('ui.title'), self.cat('ui.confirm_cancel')):
+            if not messagebox.askyesno(self.cat(self.TITLE_KEY), self.cat('ui.confirm_cancel')):
                 return
             self.closing = True
             self.cancel()

@@ -1,0 +1,14 @@
+[package]
+name = "rekarina-lift"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "The lifter of recomp/ in Rust: the same C, byte for byte, in a fraction of the time"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

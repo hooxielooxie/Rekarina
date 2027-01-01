@@ -27,7 +27,7 @@ The install folder (`main.c` `portable_paths()` reads this layout; it stays port
   totk.ini                       language; the other keys as commented defaults (rekarina.ini.example)
   exefs/, romfs/                 extracted from the player's files
   shared-fonts/                  the Switch system fonts, with Chinese, Korean or Traditional Chinese text
-  profile/                       saves
+  profile/                       saves: the playthroughs and the game's backups of them too
   mods/                          the player's mods, one folder per mod (created by the menu's "Open mods folder")
   logs/                          totk.log of the last run, totk.1.log to totk.4.log of the runs before it
   shader and pipeline caches     prepared by the setup; shader-cache/shader-cache.pack holds the translations
@@ -84,8 +84,9 @@ loads the saves 1.4.3 wrote.
    `nvngx_dlss.dll` from NVIDIA's own DLSS SDK repository (github.com/NVIDIA/DLSS, a pinned tag, NVIDIA RTX SDK
    license) into the install folder and check its size and SHA-256 (`steps.py`, `Dlss`). The release does not ship
    the library; NGX loads it from the folder of totk.exe for `dlaa` and the DLSS modes. A DLSS library already in the
-   folder (a newer one the player put there) is kept. Without an RTX GPU the step only logs and does nothing; a failed
-   download warns, the game runs without DLSS, and the next run of the setup tries again.
+   folder (a newer one the player put there) is kept; the copy an earlier release pinned is replaced. Without an RTX
+   GPU the step only logs and does nothing; a failed download warns, the game runs without DLSS, and the next run of
+   the setup tries again.
 8. **Clean up** the temp folder, except the generated C and the objects (about 1.3 GB), and write
    `build-cache/rebuild.txt` in the install folder.
 
@@ -330,7 +331,10 @@ unless the form's **Desktop shortcut** row says No (`--no-desktop-shortcut`), "R
 (`installer/oot.py` `launcher_shortcuts`). They point at the launcher of the setup that ran, in its own folder, with
 its icon, and are written again at every run, so a setup downloaded anew moves them to its launcher. The shell writes
 them (WScript.Shell through PowerShell, the paths passed in its environment); one that cannot be written is logged
-and costs nothing else. Linux gets none (its setup has no launcher executable). The launcher also checks them at
+and costs nothing else. On Linux the launcher started from an AppImage writes "Rekarina Launcher" into the application
+menu (`~/.local/share/applications/rekarina-launcher.desktop`) at every start, and on the desktop after a setup run
+unless the row says No (`linux_shortcuts`); both follow the AppImage it was started from last, and a removed desktop one
+stays away until the next setup run. The launcher also checks them at
 every start (`installer/oot.py` `ensure_shortcuts`): the game folder's and the Start menu's are written when missing,
 when their launcher is gone, or when it is older than the one starting (a newer setup downloaded and opened on its
 home screen, a setup run cancelled after an update); one to the same or a newer launcher stays, and the desktop's is
@@ -403,9 +407,32 @@ checkout's parent folder is taken. `python -m installer.gui_oot --selftest --sho
 English and Russian with sample events.
 
 The same window is the launcher. It remembers the dump and install folders of the last run (`launcher.json` in the
-user's application data); when the install folder holds `Rekarina.exe` it opens on a home screen with **Play**, the
-Mods page ([mods.md](mods.md), "The launcher's side"), the Saves page (below), the settings file (`rekarina.ini`
-in the player's editor), the game's folder and the way back to the form for an update.
+user's application data), the language chosen for it and where its window was left (`window_place`: on Windows the
+place, kept on a monitor that is there; on Linux, where the desktop places windows, the size); when the install folder
+holds `Rekarina.exe` it opens on a home screen with **Play**, the Settings page (below), the Mods page
+([mods.md](mods.md), "The launcher's side"), the Saves page (below), the game's folder and the way back to the form for
+an update. The home screen says so when the game's disk has less than 3 GB free (`low_disk`). **Problem report** says
+that the report is being made, then shows the finished `.zip` chosen in its folder (`gui.py` `show_file_window`).
+
+The look (2.0, the "night forest" of `design/redesign-2.0`): our own painting of a forest clearing at night behind
+everything, dark glass for what is pressed and read, amber for the one thing to press next and for progress, the
+in-game menu's white cursor, Alegreya Sans and Alegreya SC (`runtime/ui/fonts`, SIL Open Font License). Every picture
+is made by `tools/make_launcher_art.py` (rounded shapes drawn large and scaled down: the toolkit draws none smoothly).
+The top bar carries the pages (Play, Settings, Mods, Saves, Versions), the language, a "more" list (Update or
+rebuild, Uninstall) and, on Windows, the window's own minimise and close: the system's title bar is off and the bar
+is what the window is dragged by. Where a language's words leave the bar no room for its "Update available" note, an
+amber dot on the Play plate stands for it (`fit_band_note`). Every screen is drawn on the one canvas, the form and the finish screen included
+(the toolkit's fields sit in the rows' cells). The window can be resized and maximised: the screens keep their
+1120 x 700 layout in its middle, the painting is larger and fades to night at its edges, and the top bar, the home
+screen's two blocks and its status line follow the window's edges (`on_resize`). A button whose picture says what it
+does (up, down, delete, rename, the folder, back) shows the picture alone, and its words come up over it as a tip while
+the pointer or the window's cursor is on it (`Plate.give_icon`, `show_tip`); the other buttons carry a picture before
+their words. A line of text set by its middle is lifted by its font's `text_lift`, so its letters, and not the
+font's whole line box, are centred on a plate, a row or the picture beside them.
+
+The keyboard reaches everything: the arrow keys and Tab move the cursor, Enter or the space bar presses, Esc is Back,
+Ctrl+Tab and Ctrl+Shift+Tab go to the next page and the one before, and Page Up, Page Down, Home and End walk a page's
+list. The home screen's cursor starts on Play, so Enter starts the game.
 
 **Play** first looks at what would keep the game from starting (`gui_oot.py` `game_problem`), and the home screen says
 it in place of its usual line:
@@ -432,13 +459,99 @@ A small exe starts it without a console: `installer/launcher/rekarina.c` (icon `
 looks for `python\pythonw.exe` beside itself (a release folder) and for `.venv` and `src` otherwise (a checkout, the exe
 lying beside them). The icon is drawn by `tools/make_rekarina_icon.py` and the window takes its colours from it.
 
+### The Settings page
+
+`installer/settings.py` is the page's model, `gui_oot.py` (section "settings") draws it. It shows the settings of the
+in-game menu that a player wants set before the game starts, those the game reads at its start first of all, in four
+sections: Picture, Upscaling, Screen, Game. Names, values, words and defaults are the menu's own; a release does not
+carry the runtime's sources, so they are written down in `settings.py` and `installer/text/*.json`, and
+`python -m unittest installer.settings_test` compares them with `runtime/cfg.c`, `runtime/ui/menu.cpp` and
+`runtime/ui_text.c`. A setting, value or word changed there fails that test until the launcher follows. The
+finish screen of a setup that worked has the pages in its top bar already, so all of this can be set before the game's
+first start.
+
+- **What a row shows** is what the game would use: the environment, then `rekarina.ini`, then the device profile's
+  default, then the game's default, as `runtime/cfg.c` reads them. A setting the environment sets cannot be changed
+  here, and its row says so. An amber dot marks a row that is not at its default, and the line under the rows names
+  the default, the key and what the setting does.
+- **A change** is written at once (`ini.change_values`): the file is read again first, one key's line is replaced and
+  the file is swapped in whole, so comments, unknown keys, a `TOTK_` spelling and what the running game has just saved
+  all stay. Values the page does not know are shown as they are and kept until the row is changed. While the game runs
+  the page says that a change applies at the game's next start. A file changed by the game or an editor is read again
+  within two seconds (`settings_tick`).
+- **Low-end PC** is the game's own light profile, `device_profile = deck`: 720p with FSR 1, quarter textures and the
+  lighter drawing paths. Settings of the player that would override it are taken out of the file, and the window, V-Sync
+  and the frame limit, which the profile sets for the Steam Deck's screen, are written as the player had them. The lines
+  it replaced are kept in `<game>/build-cache/before-low-end.json`; the same plate, then **Undo low-end PC**, puts them
+  back.
+- **Paste test settings** (the More menu) is for the lines a tester is asked to try. It takes every `key = value` out of
+  the message on the clipboard, in its words or on lines of their own (`settings.test_lines`; a value is one word, so no
+  path is taken), puts them into `rekarina.ini` and opens this page, which names them. **End the test** puts back what
+  they stood in place of, kept in `<game>/build-cache/before-test.json`; Low-end PC and Reset all end a test too.
+- **Reset this one** takes the row's key out of the file, **Reset all** (asked once more) every key of the page and the
+  low-end set with it. Keys that are not on the page stay.
+- **Open rekarina.ini** opens the file in the player's editor, for everything else.
+
+### The Saves page: playthroughs
+
+The game keeps one save per local account, as a console does: six slots in `profile/save/<account>/`. A player who
+wants a new game without giving up the old one, or two games side by side, has playthroughs. The Saves page opens on
+their list (`gui_oot.py`, section "saves"; `installer/saves.py`, section "playthroughs"): the one in the game folder
+first and marked, then the others, the last played first, each with its slots and when the game last saved it.
+
+- What a playthrough is: four things. The one in the game folder is the places the game reads,
+  `profile/save/<account>/`, `profile/save-tx/` (its journal, which may hold a commit newer than the save),
+  `profile/save-backup/` (the game's own backups of it) and its name in `profile/playthrough.json`. Every other one is
+  a folder `profile/playthroughs/<id>/` holding the same four as `save/`, `save-tx/`, `save-backup/` and
+  `playthrough.json`; the folder is named after the playthrough (without what Windows refuses in a file name) and
+  follows a rename where it can, the name itself is the one in the JSON. A game folder from before playthroughs has one
+  without a name, which the page calls the first playthrough and names so when it is stored.
+- **Switch** stores the playthrough in the game folder in a new folder under `playthroughs/` and moves the chosen one
+  in; Enter or a double click on a row does the same. **New playthrough** stores it and leaves the game folder without
+  a save, so the game starts at its title screen as on a fresh install (it makes its folders and its account file again
+  at its first save). New and Rename ask for the name in a field over the band under the list: 1 to 60 characters,
+  no two playthroughs with the same name in any case. **Delete** works on a stored playthrough only, asks once
+  (Delete becomes Yes, delete) and moves its whole folder to `profile/playthroughs-deleted/`: nothing is deleted for
+  good, the player empties that folder.
+- Safe against a crash halfway: a switch is renames on one disk, so nothing is copied and a full disk cannot stop it in
+  the middle. Before the first rename `profile/playthrough-switch.json` lists every move and counts the ones done; it
+  is rewritten after each, through a temporary file flushed to the disk and renamed over it. `saves.recover` carries an
+  unfinished journal on to its end: when the page opens, before every action, before an import or a restore, and when
+  Play starts the game. A move whose source is gone is one a crash cut off before the count was written. A move that
+  fails while the launcher runs (a file open in another program) takes the done ones back, last first, and the page
+  says why. Whatever a move finds already in its place (the game was started from its own exe while a switch waited,
+  and saved) goes to `profile/save-before-import/` first, where Restore previous finds it. `saves_test.py` cuts a switch
+  off before and after each of its eight moves and while it takes them back, and checks the folder ends as a whole
+  switch would leave it, without a byte lost.
+- Every action is refused while the game runs (on Windows its exe cannot be opened for writing then): the game holds
+  the save it plays and would write it back over the change.
+
+**Game backups** lists the game's own backups of the playthrough in the game folder, newest first: each time the game
+saves it moves the save it replaces to `profile/save-backup/<UTC time>/` and keeps the newest `save_backups` of them
+(`rekarina.ini`, 1 to 50, default 3; the *Save backups* row on the menu's Game tab; `runtime/fs_host.c`
+`rotate_backup`, read at every save, so a lower count deletes the oldest at the next save). **Restore** copies the
+chosen one into the game folder as an import does (the backup stays where it is), asking once where it replaces a save,
+which is kept in `profile/save-before-import/`. The backups belong to their playthrough and move with it.
+
 ### The Saves page: a save from an emulator or another port
 
-A player who played the game elsewhere continues from that save. `installer/saves.py` looks in the places an
-emulator or another port keeps it and the page lists what it finds, newest first, with the slots it holds and when it
-was last written; **Import** copies the chosen one into the game folder, **Choose folder** and **Choose .zip** take a
-save from anywhere else (a save manager's export, a copy from a console; a folder may hold the save some levels
-down). The source is never changed.
+**Import a save** on the playthroughs list opens the page's import view; what it brings in replaces the save of the
+playthrough in the game folder. A player who played the game elsewhere continues from that save. `installer/saves.py`
+looks in the places an emulator or another port keeps it and the page lists what it finds, newest first, with the
+slots it holds and when it was last written; **Import** copies the chosen one into the game folder, **Choose folder**
+and **Choose .zip** take a save from anywhere else (a save manager's export, a copy from a console; a folder may hold
+the save some levels down). The source is never changed. Back and Esc return to the playthroughs.
+
+**Shared folder** on the same view keeps one save for several devices: the player chooses a folder both reach (a cloud
+drive's, one a sync tool keeps equal with a phone or a handheld), and `rekarina.ini` `save_folder` holds it
+(`saves.py` `share`). A folder with other things in it gets a `Rekarina save` folder of its own, which the other
+device's launcher finds from the same choice. A save already there is the one played from the next start; the page asks
+first where the game folder has one too, and that one is kept in `profile/save-before-import/`. The work is the game's
+(`runtime/save_folder.c`, whose header has the rule): at its start the side that changed since both were last equal
+wins, after each save the files that differ go to the folder, and a save that loses its place without having been on
+both sides is kept. The game never plays from the folder itself, so a slow or missing drive costs nothing but the
+sharing. **Stop sharing** takes the line out; the folder keeps its files. `tests/save_folder_check.py` runs the rule on
+made-up saves, with a writing cut off halfway, a half-made file and a drive that is not there.
 
 - What a save is: a folder with at least one `slot_NN` folder holding `progress.sav` (beside them `account.sav`,
   `option.sav` and each slot's `caption.sav`). That is checked for everything a place yields, so a place is only a
@@ -462,6 +575,21 @@ down). The source is never changed.
   is in use.
 
 `python -m unittest installer.saves_test` runs it on made-up folders.
+
+### The home screen: the RTX 30 frame generation mod (third-party)
+
+NVIDIA's DLSS Frame Generation runtime refuses RTX 30 and RTX 20 cards by itself; the community mod dlssg_for_sm86
+makes it run there (a proxy `version.dll` and its kernel packs, its own licence notes). Rekarina never carries it.
+On Windows, for an RTX 20 or 30 card, the home screen offers it from the package's release in its own repository,
+apart from Rekarina's (`installer/fgmod.py` `URL`: github.com/hooxielooxie/dlssg-sm86-pack, release v1.2-mfg, the
+MFG version of the mod, whose proxy carries NVIDIA's runtime and the kernels itself, 4.4 MB; dlssg_for_sm86 0.4.2 itself
+is for D3D12 games only and does nothing here; a new version of the mod is a new release there and a new `URL`, size
+and hashes here): the first press says what it is (a community mod that loads into the game, which
+Rekarina does not make or vouch for), the second downloads the package as a job, checks the archive's size and
+SHA-256 and every file's before writing any, and records what it wrote (`dlssg_sm86/.rekarina-installed.json`);
+Remove deletes exactly those files that are still the mod's. A `version.dll` that is not the mod's is never
+overwritten. The game itself offers DLSS Frame Generation from the RTX 30 series on and lets Streamline decide at the
+start (`runtime/hw_policy.c` `rtx_fg`), so nothing else changes for the mod.
 
 ### The Versions page: an earlier release
 

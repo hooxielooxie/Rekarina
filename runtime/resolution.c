@@ -378,23 +378,34 @@ void res_init(void) {
            scene_on ? "" : " (the game's own 5/6 of the output)", (unsigned long long)res_heap_extra_kib());
 }
 
+// The scene's share of the output while an upscaler scales it, 0 where the scene has the output's size. OoT sets its
+// scene by the mode wherever DLSS or FSR runs (frame_rate.c scene_share, the fixed path), with or without the DLSS
+// model file; TotK's follows dlss_share, which needs the file. Until 2.0.10 OoT asked dlss_share too: on a Radeon
+// without nvngx_dlss.dll FSR then ran at the 67 % scene's own size and the game's scaler stretched its picture (a
+// tester's RX 6600 XT, FSR 4 at 1707x960 -> 1707x960 under a 2560x1440 window).
+double res_fixed_scene_share(void);
+static double upscale_k(void) {
+    decide();
+    double f = res_fixed_scene_share();
+    if (f > 0) return f < 0.999 ? f : 0.0;
+    return R.dlss_k;
+}
+
 // DLSS upscaling: textures are sampled for the output's resolution, not the scene's (NVIDIA's DLSS guide: a mip bias
 // of log2(render / output)), so their detail survives the scaling. 0 without a DLSS mode.
 float res_dlss_lod_bias(void) { return res_dlss_lod_bias_share(1.0f); }
 
 // The same with share (0..1) of the extra level: log2(render / output) + share * extra.
 float res_dlss_lod_bias_share(float share) {
-    decide();
     static float extra = 1e9f;   // DEBUG-BIAS: REKARINA_DLSS_BIAS_EXTRA=<levels> on top (NVIDIA's guide subtracts one more)
     if (extra > 1e8f) { const char *e = cfg_get("REKARINA_DLSS_BIAS_EXTRA"); extra = e ? (float)atof(e) : -1.0f; }
-    return R.dlss_k ? (float)log2(R.dlss_k) + share * extra : 0.0f;
+    double k = upscale_k();
+    return k ? (float)log2(k) + share * extra : 0.0f;
 }
 
 // A DLSS mode that scales (REKARINA_DLSS quality ... ultra_performance); 0: the scene has the output's size (DLAA).
-int res_dlss_upscales(void) {
-    decide();
-    return R.dlss_k != 0;
-}
+// Asked while an upscaler runs (vk_dlaa.c): OoT's share outside one is render_scale's, which no upscaler scales.
+int res_dlss_upscales(void) { return upscale_k() != 0; }
 
 // 16:9 within 1% (1366x768 counts): the shape the game's own layouts and camera are made for.
 int res_is_16x9(unsigned w, unsigned h) {
@@ -408,31 +419,188 @@ int res_wants_wide_overlay(const unsigned out[2]) {
     return !res_is_16x9(out[0], out[1]) && rt_patch_set("aspect") >= 0;
 }
 
-// Field of view (REKARINA_FOV, percent of the game's own, 70..140, live): the camera's vertical view angle times the
+// Field of view (REKARINA_FOV, percent of the game's own, 50..140, live): the camera's vertical view angle times the
 // factor on page +60 (recomp/patches-v143.txt, set fov). The horizontal angle follows through the aspect ratio. 100
 // switches the set off, so the camera code is the game's own. Runs on a settings change (gfx_present.c
 // window_settings_live), the first time at the first present.
-#define FOV_MIN 70
+#define FOV_MIN 50
 #define FOV_MAX 140
-void res_fov_live(void) {
-    static int set = -2, shown = 100;
-    static double shown_vert = 1.0;
-    if (set == -2) set = rt_patch_set("fov");
-    int pct = cfg_int("REKARINA_FOV");
-    pct = pct < FOV_MIN ? FOV_MIN : pct > FOV_MAX ? FOV_MAX : pct;
-    // a picture narrower than 16:9 widens the vertical angle as well (widescreen.c wide_fov_factor)
-    double vert = wide_fov_factor();
-    if (pct == shown && vert == shown_vert) return;
-    shown = pct, shown_vert = vert;
-    if (set < 0) {
-        rt_log("resolution: this game version has no field-of-view patch; REKARINA_FOV=%d does nothing", pct);
+// Events keep the game's own angle: the set is off while the event manager plays one (a conversation, a cutscene),
+// checked at every present (res_present). Their cameras are framed for the game's angle, and their depth of field with
+// them: at a lower field of view a tester's conversations were soft all over, the speaker included, and sharp at 100 %
+// (Ciao, 2.0.11-rc.1). The ReLink port keeps event cameras at their authored angle the same way (its oot_fov.c, the
+// event manager's +104; GPL-3.0, read for behaviour). REKARINA_FOV_EVENTS=1 scales them as before.
+// The pause screen keeps it too (oot_menu_mouse.c oot_pause_age_ms: its last update within FOV_PAUSE_MS): its hero and
+// item previews are 3D views framed for the game's angle, and at 70 % the hero's head left the top of his frame and
+// an item's model sat at the right edge, cut off (Forgejo issue 14, an RX 580 at FOV 70; 2.0.10). The window is tight
+// so that play comes back at the player's angle within a few frames of closing it.
+__attribute__((weak)) int oot_event_playing(void) { return -1; }   // oot_warp.c
+__attribute__((weak)) int oot_pause_age_ms(void) { return -1; }    // oot_menu_mouse.c
+#define FOV_PAUSE_MS 100
+static int fov_set = -2, fov_scaled, fov_on;
+enum { FOV_PLAY, FOV_EVENT, FOV_PAUSE };
+static int fov_scene(void) {   // what this present shows: play has the player's angle, the others the game's own
+    static int events_too = -1;
+    if (events_too < 0) events_too = rt_knob("FOV_EVENTS", "0") != 0;
+    if (events_too) return FOV_PLAY;
+    const int pa = oot_pause_age_ms();
+    return pa >= 0 && pa < FOV_PAUSE_MS ? FOV_PAUSE : oot_event_playing() == 1 ? FOV_EVENT : FOV_PLAY;
+}
+static void fov_gate(int scene) {
+    if (fov_set < 0) return;
+    int want = fov_scaled && scene == FOV_PLAY;
+    if (want == fov_on) return;
+    int was = fov_on;   // -1: a settings change (fov_step), not an event's start or end
+    fov_on = want;
+    rt_patch_switch(fov_set, want);
+    static int said;
+    if (fov_scaled && (was >= 0 || !want) && said < 4)
+        said++, rt_log("resolution: field of view %s", want ? "back on after an event or a pause screen"
+                                                             : "the game's own while an event or a pause screen plays");
+}
+// A field of view of its own for an area (a player's wish, 2026-12-23: a closer camera in the crowded town than in the
+// field). REKARINA_FOV_AREAS holds them, "<map>=<percent> <map>=<percent>", the map by the game's own name. The menu's
+// second slider sets REKARINA_FOV_HERE, which lives as long as the game runs (cfg.c session_only): on arrival in an area
+// it takes the area's value or none, and a change of it, the player's in the menu, goes into the area's entry. Every
+// eighth present. The map's name changes when the new area can be seen already, so the new angle came as a jump; it comes
+// as a zoom of REKARINA_FOV_ZOOM milliseconds (500; 0: at once) after an arrival (fov_step; the same player, 2026-12-24).
+// REKARINA_FOV_ZOOM_IN and _OUT: the same for a zoom to a narrower and to a wider view alone (a wish of 2026-12-28).
+// The arrival is watched for a field of view that is the same everywhere too: most entrances play an event, the hero
+// walking in, at the game's own angle, and its end is where the zoom starts.
+// REKARINA_FOV_PER_AREA=0: no area has its own, the entries stay for when it is on again. A file from before that key
+// that holds entries has it on.
+__attribute__((weak)) int oot_place_current(char *map, size_t n, int *child) { (void)map, (void)n, (void)child; return 0; }   // oot_warp.c
+#define FOV_HERE "REKARINA_FOV_HERE"
+#define FOV_AREAS "REKARINA_FOV_AREAS"
+#define FOV_PER_AREA "REKARINA_FOV_PER_AREA"
+static int fov_arrived;                 // the hero came into another area: fov_step has not seen it yet
+static volatile int fov_areas_forget;   // the menu's reset (another thread's): the area counts as one just entered
+int res_fov_areas_count(void) {
+    const char *all = cfg_get(FOV_AREAS);
+    int n = 0;
+    for (const char *p = all ? all : ""; (p = strchr(p, '=')); p++) n++;
+    return n;
+}
+void res_fov_areas_reset(void) {
+    const char *k[] = {FOV_AREAS, FOV_HERE};
+    cfg_reset(k, 2);
+    __atomic_store_n(&fov_areas_forget, 1, __ATOMIC_RELEASE);
+}
+static void fov_area_tick(void) {
+    static char at[64], here[8];
+    static unsigned n;
+    static int was_on = -1;
+    if (was_on < 0 && !cfg_is_set(FOV_PER_AREA) && res_fov_areas_count()) cfg_set(FOV_PER_AREA, "1");
+    const int on = atoi(cfg_value(FOV_PER_AREA)) != 0;
+    if (on != was_on || __atomic_exchange_n(&fov_areas_forget, 0, __ATOMIC_ACQ_REL)) {
+        const char *k = FOV_HERE;
+        const char *cur = cfg_get(FOV_HERE);
+        if (!on && cur && *cur) cfg_reset(&k, 1);
+        was_on = on, at[0] = here[0] = 0;
+    }
+    if (!on && !fov_scaled) return;
+    char map[64], list[2048];
+    int child = 0;
+    if (++n % 8 || !oot_place_current(map, sizeof map, &child) || !map[0]) return;
+    const char *cur = cfg_get(FOV_HERE), *all = cfg_get(FOV_AREAS);
+    if (!cur) cur = "";
+    int arrived = strcmp(map, at) != 0, changed = !arrived && strcmp(cur, here);
+    if (!on) {
+        if (arrived) fov_arrived = 1, snprintf(at, sizeof at, "%s", map);
         return;
     }
-    float k = (float)(pct / 100.0 * vert);
+    if (!arrived && !changed) return;
+    char found[8] = "";
+    size_t o = 0, ml = strlen(map);
+    list[0] = 0;
+    for (const char *p = all ? all : ""; *(p += strspn(p, " ,;"));) {   // the entries, this area's apart
+        size_t l = strcspn(p, " ,;");
+        if (l > ml && p[ml] == '=' && !strncmp(p, map, ml)) snprintf(found, sizeof found, "%.*s", (int)(l - ml - 1), p + ml + 1);
+        else if (o + l + 2 < sizeof list) o += (size_t)snprintf(list + o, sizeof list - o, "%s%.*s", o ? " " : "", (int)l, p);
+        p += l;
+    }
+    if (arrived) {
+        snprintf(at, sizeof at, "%s", map);
+        snprintf(here, sizeof here, "%s", atoi(found) ? found : "");
+        const char *k = FOV_HERE;
+        if (*here) cfg_set(FOV_HERE, here);
+        else if (*cur) cfg_reset(&k, 1);
+        res_fov_live();   // now, not at the present path's next look: fov_step knows an area's value from a slider's by it
+        fov_arrived = 1;
+        return;
+    }
+    snprintf(here, sizeof here, "%s", cur);
+    if (*here && o + ml + strlen(here) + 3 < sizeof list) snprintf(list + o, sizeof list - o, "%s%s=%s", o ? " " : "", map, here);
+    const char *k = FOV_AREAS;
+    if (list[0]) cfg_set(FOV_AREAS, list);
+    else cfg_reset(&k, 1);
+}
+
+static volatile int fov_want = 100;   // percent, by the settings (res_fov_live); fov_step brings the camera there
+void res_fov_live(void) {
+    const char *here = cfg_get(FOV_HERE);   // the area's own, where it has one
+    int pct = here && atoi(here) > 0 ? atoi(here) : cfg_int("REKARINA_FOV");
+    __atomic_store_n(&fov_want, pct < FOV_MIN ? FOV_MIN : pct > FOV_MAX ? FOV_MAX : pct, __ATOMIC_RELAXED);
+}
+
+// At each present, on the game's thread: a slider's value at once, an arrival's as a zoom from what the picture has. That
+// is the game's own angle while the entrance's event plays, so the zoom waits for the event's end (the first one within
+// FOV_ARRIVAL_NS), and starts again there should it be on its way. Only presents that show play move it on, a long one by
+// 50 ms: an area's first frames are the long ones. By the clock from the arrival on it was over, or a second had passed,
+// before the event ended, and the new angle came as a jump.
+#define FOV_ARRIVAL_NS 30000000000ull
+static void fov_step(int scene) {
+    static double now_pct = 100, now_vert = 1.0, from = 100, at_ms = -1;   // at_ms: how far the zoom is; -1: none
+    static uint64_t last, arrival;   // the present before this one; an arrival whose event has not ended yet
+    static int to = 100, zoom_ms = -1, in_ms, out_ms, was = FOV_PLAY;
+    const int want = __atomic_load_n(&fov_want, __ATOMIC_RELAXED), arrived = fov_arrived;
+    // a picture narrower than 16:9 widens the vertical angle as well (widescreen.c wide_fov_factor)
+    const double vert = wide_fov_factor(), shown = was == FOV_PLAY ? now_pct * now_vert : 100;
+    const uint64_t now = plat_now_ns();
+    const double dt = last ? (double)(now - last) / 1e6 : 0;
+    const int ended = was == FOV_EVENT && scene == FOV_PLAY;
+    if (arrived) arrival = now, fov_arrived = 0;
+    const int again = ended && (at_ms >= 0 || (arrival && now - arrival < FOV_ARRIVAL_NS));
+    if (ended) arrival = 0;
+    last = now, was = scene;
+    if (want == to && at_ms < 0 && !again && vert == now_vert) return;
+    if (fov_set == -2) fov_set = rt_patch_set("fov");
+    if (fov_set < 0) {
+        if (want != to) rt_log("resolution: this game version has no field-of-view patch; REKARINA_FOV=%d does nothing", want);
+        to = want, now_vert = vert;
+        return;
+    }
+    if (zoom_ms < 0) {
+        const char *e = cfg_get("REKARINA_FOV_ZOOM"), *in = cfg_get("REKARINA_FOV_ZOOM_IN"), *wide = cfg_get("REKARINA_FOV_ZOOM_OUT");
+        zoom_ms = e && *e ? atoi(e) : 500;
+        in_ms = in && *in ? atoi(in) : zoom_ms, out_ms = wide && *wide ? atoi(wide) : zoom_ms;
+    }
+    if (want != to || again) {
+        static int said;
+        zoom_ms = want * vert < shown ? in_ms : out_ms;
+        const int zoom = zoom_ms > 0 && (arrived || again);
+        char how[40] = "";
+        if (zoom) snprintf(how, sizeof how, ", as a zoom of %d ms", zoom_ms);
+        if (want != to)
+            rt_log("resolution: field of view %d%% of the game's%s%s", want, how,
+                   vert != 1.0 ? ", the vertical view widened for a picture narrower than 16:9" : "");
+        else if (zoom && shown != want * vert && said < 8)
+            said++, rt_log("resolution: the entrance's event is over: field of view %d%%%s", want, how);
+        to = want, from = shown / vert, at_ms = zoom ? 0 : -1;
+    } else if (at_ms >= 0 && scene == FOV_PLAY)
+        at_ms += dt < 50 ? dt : 50;
+    double pct = to;
+    if (at_ms >= 0) {
+        double x = at_ms / zoom_ms;
+        if (x < 1) x = x * x * (3 - 2 * x), pct = from * pow(to / from, x);   // even steps of magnification
+        else at_ms = -1;
+    }
+    now_pct = pct, now_vert = vert;
+    const float k = (float)(pct / 100.0 * vert);
     memcpy((uint8_t *)rt_patch_page() + 60, &k, sizeof k);   // before the switch: a site that sees it on reads k
-    rt_patch_switch(set, k != 1.0f);
-    rt_log("resolution: field of view %d%% of the game's%s (factor %.3f)", pct,
-           vert != 1.0 ? ", the vertical view widened for a picture narrower than 16:9" : "", k);
+    const int scaled = k != 1.0f;
+    if (scaled != fov_scaled) fov_scaled = scaled, fov_on = -1;   // fov_gate switches the set now and at each present
+    fov_gate(scene);
 }
 
 void res_wanted(unsigned out[2]) {
@@ -458,6 +626,10 @@ void res_fn_hit(uint64_t addr, uint64_t x0) {
 }
 
 void res_present(Cpu *c) {
+    const int scene = fov_scene();
+    fov_step(scene);
+    fov_gate(scene);   // events keep the game's angle
+    fov_area_tick();
     // The hook runs on every guest function entry while it waits: should the game set its render size before
     // res_init or never, it stops after 1800 presents (half a minute at 60 fps) and modes change at the next start.
     static unsigned waited;

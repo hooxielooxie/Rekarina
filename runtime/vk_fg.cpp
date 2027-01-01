@@ -1,6 +1,7 @@
 // Frame generation with AMD FSR (REKARINA_FRAMEGEN = fsr3; applies after a restart): AMD's frame generation swapchain
 // (its API library, vk_ffx.cpp loads it: with the libraries of FSR SDK 2 the library picks frame generation 4 on the
-// Radeon cards that run it and 3.1 elsewhere) takes the place of gfx_present.c's swapchain. Every frame
+// Radeon cards that run it and 3.1 elsewhere; on Linux libamd_fidelityfx_vk.so, FidelityFX SDK 1.1.4's FSR 3.1 frame
+// generation built for Linux, vk_ffx_fg_load) takes the place of gfx_present.c's swapchain. Every frame
 // the game presents, the swapchain presents a generated frame between it and the one before, on its own present
 // queue and pacing threads, so the screen shows twice the game's frame rate.
 //
@@ -13,6 +14,7 @@
 #endif
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 
@@ -36,7 +38,10 @@ extern "C" {
 #include "vk_dlaa.h"
 #include "vk_ffx.h"
 #include "vk_fg.h"
+#include "hw_policy.h"
 #include "ui/menu.h"
+
+extern "C" int codec_movie_live(void);   // ns2_codec.c (frame_rate.c's weak one answers 0 where no codec is built)
 }
 
 namespace {
@@ -46,7 +51,12 @@ struct {
     int asked = 0;               // REKARINA_FRAMEGEN was fsr3 at start (vk_fg_wanted)
     int instead = 0;             // running in place of DLSS Frame Generation (vk_fg_take_over)
     const char *why = nullptr;   // why it is not running although asked, for the menu's row (vk_fg_off_why)
+    const char *ver_want = nullptr;   // REKARINA_FG_VERSION when it names a version (vk_fg_create_swapchain)
     VkQueue present = VK_NULL_HANDLE, acquire = VK_NULL_HANDLE;
+    uint32_t present_family = 0;   // the present queue's family: the graphics one, or the compute-only one (vk_fg_present_compute)
+    uint32_t acquire_family = 0;   // the acquire queue's: the graphics one, or the compute-only one where that has one queue
+    VkQueue async = VK_NULL_HANDLE;   // the async compute queue of the generation work (vk_fg_async_wanted), or none
+    uint32_t async_family = 0;
     ffxContext sc = nullptr;   // the swapchain context
     VkSwapchainKHR handle = VK_NULL_HANDLE;   // AMD's swapchain, the window's while it exists (vk_fg_swapchain)
     int remake_failed = 0;     // its re-creations that failed in a row
@@ -59,7 +69,14 @@ struct {
     int failed = 0;
     uint64_t generated = 0, paused = 0, no_inputs = 0, hudless = 0;
     int on = 0;   // the last configured frame had generation on (vk_fg_generating)
+    uint64_t calls = 0;      // vk_fg_frame calls while generation is active, with or without a context
+    uint64_t retry_at = 0;   // a context that could not be made is tried again from this call on (ctx_failed)
+    int ctx_fails = 0;       // context creations failed in a row
 } F;
+
+// A frame generation context that could not be made (video memory full, typically: a 4 GB card at a 1440-line picture
+// as the forest loads) is tried again this many times before generation is off for the run.
+constexpr int CTX_TRIES = 6;
 
 VkResult submit_game(uint32_t n, const VkSubmitInfo *si, VkFence fence) {
     vk_queue_lock();   // the game's queue is shared with the recorder and the present path
@@ -99,7 +116,7 @@ void present_luminance(ffxDispatchDescFrameGeneration *d) {
 ffxReturnCode_t generate(ffxDispatchDescFrameGeneration *d, void *user) {
     F.generated++;
     present_luminance(d);
-    return vk_ffx_dispatch((ffxContext *)user, &d->header);
+    return vk_ffx_fg_dispatch((ffxContext *)user, &d->header);
 }
 
 // DEBUG-FGCAPTURE: REKARINA_FG_CAPTURE=<frame>:<count> takes count presents in a row from the frame generation frame
@@ -264,28 +281,95 @@ void fail(const char *what, unsigned r) {
     F.why = "AMD's frame generation did not start (the fg lines of the log say why)";
 }
 
+// A failed context creation: generation pauses (the swapchain presents the game's frames alone) and the creation is
+// tried again after 600, 1200, 2400 ... frames, or at once for a new window size; past CTX_TRIES generation is off for
+// the run as before. With the PC's own memory short (vk_memory.c vk_mem_pipes_short: nearly full, or the commit short
+// on an integrated GPU) generation is off for the run at once and the window gets a plain swapchain back: a laptop with
+// a built-in GPU on 24 GB of shared memory (2.0.11-rc.29) failed three tries with 4 MB free, each try reaching for the
+// memory the game's own allocations then lacked, and the run ended at a refused descriptor pool.
+void ctx_failed(VkExtent2D ext, unsigned r) {
+    if (vk_mem_pipes_short()) {
+        rt_log("fg: the frame generation context for %ux%u could not be made (%u) with the PC's memory short: frame "
+               "generation off for this run, its swapchain given back", ext.width, ext.height, r);
+        stop_running();
+        F.why = "the PC's memory was too full for frame generation (the fg lines of the log say more)";
+        return;
+    }
+    if (++F.ctx_fails >= CTX_TRIES) return fail("the frame generation context", r);
+    uint64_t wait = 600ull << (F.ctx_fails - 1);
+    F.retry_at = F.calls + wait;
+    rt_log("fg: the frame generation context for %ux%u could not be made (%u), try %d of %d: generation paused, tried "
+           "again in %llu frames", ext.width, ext.height, r, F.ctx_fails, CTX_TRIES, (unsigned long long)wait);
+}
+
 }  // namespace
 
+extern "C" int vk_dlssg_wanted(void);   // vk_dlssg.c
+
+// Read again after every change of the settings (cfg_version): the menu turns AMD's frame generation on and off while
+// the game runs (vk_fg_poll has the swapchain made again for it), where the device has its queues (vk_fg_queue_count
+// makes them wherever its libraries are). F.asked stays the start's answer.
 extern "C" int vk_fg_wanted(void) {
-    if (F.wanted < 0) {
-        F.asked = F.wanted = !strcmp(cfg_value("REKARINA_FRAMEGEN"), "fsr3");
-        if (F.wanted && fg_guard_blocked()) {   // it stopped the last start while being set up (report.c)
+    static unsigned seen;
+    unsigned v = cfg_version();
+    if (F.wanted < 0 || (v != seen && !F.instead)) {
+        int first = F.wanted < 0;
+        seen = v;
+        int w = !strcmp(cfg_value("REKARINA_FRAMEGEN"), "fsr3");
+        if (first) F.asked = w;
+        F.why = nullptr;
+        if (w && fg_guard_blocked()) {   // it stopped the last start while being set up (report.c)
             F.why = FG_GUARD_WHY;
-            F.wanted = 0;
-        } else if (F.wanted && !vk_dlaa_wanted()) {
-            rt_log("fg: frame generation needs DLSS or FSR 3.1 upscaling (any mode): off");
+            w = 0;
+        } else if (w && !((vk_dlaa_wanted() || vk_dlaa_available() || (!first && vk_dlaa_applies_live())) &&
+                          cfg_bool("REKARINA_DLAA"))) {
+            if (first) rt_log("fg: frame generation needs DLSS or FSR 3.1 upscaling (any mode): off");
             F.why = "needs DLSS / DLAA on";
-            F.wanted = 0;
+            w = 0;
+        } else if (w && !first && vk_dlssg_wanted()) {
+            w = 0;   // the window's swapchain is DLSS Frame Generation's in this run: from the next start on
         }
+        if (!first && w != F.wanted) rt_log("fg: AMD FSR frame generation turned %s in the running game", w ? "on" : "off");
+        F.wanted = w;
     }
     return F.wanted;
 }
 
-extern "C" int vk_dlssg_wanted(void);   // vk_dlssg.c
+// Once a present, before the swapchain is looked at (gfx_present.c): frame generation turned on or off in the menu has
+// the swapchain made again, AMD's in the plain one's place or the plain one in AMD's. Once per change of the setting:
+// a swapchain that cannot be made (no queues, the libraries missing, a failure) is not asked for at every frame.
+extern "C" void vk_fg_poll(void) {
+    static unsigned asked_at = ~0u;
+    int want = vk_fg_wanted() && !F.failed, have = F.handle != VK_NULL_HANDLE;
+    unsigned v = cfg_version();
+    if (want != have && asked_at != v) {
+        asked_at = v;
+        gfx_window_mark_dirty();
+    }
+}
+
+// The device makes frame generation's queues wherever AMD's libraries are, so the menu can turn it on without a restart
+// (REKARINA_FG_LIVE=0: only when asked at start, as before 2.0.12-rc.4)
+static int fg_live(void) {
+    static int on = -1;
+    const char *why = nullptr;
+    if (on < 0) on = rt_knob("FG_LIVE", "1") && vk_fg_offered(&why);
+    return on;
+}
 
 // Either frame generation asked for: AMD's may take DLSS's place once the device shows DLSS's is missing
 // (vk_fg_take_over), and its queues have to be there from the device's creation.
-extern "C" uint32_t vk_fg_queue_count(void) { return vk_fg_wanted() || vk_dlssg_wanted() ? 3 : 1; }
+extern "C" uint32_t vk_fg_queue_count(void) { return vk_fg_wanted() || vk_dlssg_wanted() || fg_live() ? 3 : 1; }
+
+// Whether the menu's frame generation row going from `from` to `to` (REKARINA_FRAMEGEN values) applies in the running
+// game, so its "Restart now" stays away (ui/option_rows.cpp opt_restart_pending): between Off and AMD FSR, where the
+// device has the queues, DLSS or FSR 3.1 upscaling runs or comes up in the running game (its depth and motion vectors:
+// vk_dlaa.c up_live) and DLSS Frame Generation was not asked at start (Streamline's swapchain is the window's then).
+extern "C" int vk_fg_live_change(const char *from, const char *to) {
+    auto amd_or_off = [](const char *v) { return !strcmp(v, "off") || !strcmp(v, "fsr3"); };
+    return (fg_live() || F.asked) && F.present && !F.failed && !F.instead && !vk_dlssg_wanted() &&
+           (vk_dlaa_available() || vk_dlaa_applies_live()) && amd_or_off(from) && amd_or_off(to);
+}
 
 // DLSS Frame Generation asked for where it cannot run (vk_dlssg.c vk_dlssg_device_ready: no RTX 40 or 50 card, an
 // older driver, its libraries missing): AMD FSR frame generation runs in its place, as it runs on any card. Called
@@ -305,6 +389,22 @@ extern "C" int vk_fg_instead(void) { return F.instead; }
 // and why. It runs on any card with the device features the game needs anyway.
 extern "C" int vk_fg_offered(const char **why) {
     static int ok = -1;   // the files do not change while the game runs: looked at once
+#ifndef _WIN32
+    // Linux: libamd_fidelityfx_vk.so beside the game (vk_ffx.cpp vk_ffx_fg_load), which the setup puts there
+    if (ok < 0) {
+        char dir[PLAT_PATH_MAX], path[PLAT_PATH_MAX + 64];
+        int n = plat_exe_path(dir, sizeof dir);
+        char *cut = n ? plat_last_sep(dir) : nullptr;
+        ok = 1;
+        if (cut) {
+            *cut = 0;
+            snprintf(path, sizeof path, "%s/libamd_fidelityfx_vk.so", dir);
+            ok = plat_file_exists(path);
+        }
+    }
+    if (!ok) *why = "libamd_fidelityfx_vk.so is missing (run the setup again)";
+    return ok;
+#endif
     if (ok < 0) {
         char dir[PLAT_PATH_MAX], path[PLAT_PATH_MAX + 64];
         int n = plat_exe_path(dir, sizeof dir);
@@ -324,7 +424,38 @@ extern "C" int vk_fg_offered(const char **why) {
     return ok;
 }
 
-extern "C" void vk_fg_queues(VkQueue present, VkQueue acquire) { F.present = present, F.acquire = acquire; }
+extern "C" void vk_fg_queues(VkQueue present, uint32_t present_family, VkQueue acquire, uint32_t acquire_family,
+                             VkQueue async, uint32_t async_family) {
+    F.present = present, F.present_family = present_family, F.acquire = acquire, F.acquire_family = acquire_family;
+    F.async = async, F.async_family = async_family;
+}
+
+// REKARINA_FG_ASYNC=1 (a test, off by default): the generation work runs on a compute queue of its own
+// (allowAsyncWorkloads) instead of beside the game's frames. The PresentMon capture of an RX 9070 XT showed the generated
+// frame presented 0.7-0.9 ms before the real one, then a gap of 13-14 ms, with the present queue on the graphics family
+// (2.0.5-rc.5) and on the compute-only one (rc.6) alike: if the generated frame is ready late, behind the next frame's
+// work, the swapchain can only present it right before the real one.
+extern "C" int vk_fg_async_wanted(void) { return rt_knob("FG_ASYNC", "0"); }
+
+// The queue AMD's swapchain presents on (REKARINA_FG_PRESENT_QUEUE = auto | compute | graphics). It presents the
+// generated frame and, half a frame later, the real one from a queue of its own. A second queue of the graphics family
+// runs beside the game's on NVIDIA, but on a Radeon the graphics queues share one hardware ring: the generated frame's
+// present waited behind the next frame's drawing and went out with the real one. PresentMon on an RX 9070 XT (2.0.5-rc.5,
+// 280 Hz, FSR 4 frame generation, hazenkun, 2026-11-30): half the intervals between presents under 2 ms (0.7 typical),
+// the rest 13-14 ms, 1221 of 1296 alternating short and long: the counter doubled and the motion stayed at the game's
+// rate. AMD's samples present from a compute queue, which runs beside the graphics ring. auto: compute on AMD's cards
+// under Windows when the compute-only family can present to the window; graphics elsewhere, as before.
+extern "C" int vk_fg_present_compute(int presentable) {
+    const char *e = cfg_get("REKARINA_FG_PRESENT_QUEUE");
+    int want = e && !strcmp(e, "compute") ? 1 : e && !strcmp(e, "graphics") ? 0 :
+#ifdef _WIN32
+                                                                          hw_pol.amd;
+#else
+                                                                          0;
+#endif
+    if (want && !presentable) rt_log("fg: the compute-only queue family cannot present to the window: frame generation presents on a graphics queue");
+    return want && presentable;
+}
 
 extern "C" int vk_fg_active(void) { return F.handle != VK_NULL_HANDLE && !F.failed; }
 
@@ -351,7 +482,7 @@ extern "C" int vk_fg_generating(void) { return vk_fg_active() && __atomic_load_n
 static VkResult remake(const VkSwapchainCreateInfoKHR *ci, VkSwapchainKHR *sc) {
     VkDevice dev = vk_ctx()->device;
     VkResult r;
-    if (vk_ffx_sdk2()) {
+    if (vk_ffx_fg_sdk2()) {
         r = F.fn.pOutCreateSwapchainFFXAPI(dev, ci, nullptr, sc, (void *)F.handle);
         *sc = F.handle;   // the same swapchain, remade
     } else {
@@ -370,6 +501,73 @@ static VkResult remake(const VkSwapchainCreateInfoKHR *ci, VkSwapchainKHR *sc) {
     return r;
 }
 
+// REKARINA_FG_PRESENT_TIMES (Windows; 1, the default: every 60 s, a number of seconds: that window, 0 off): the presents
+// AMD's frame generation swapchain makes, timed at its libraries' import of vkQueuePresentKHR (amd_fidelityfx_vk.dll,
+// amd_fidelityfx_framegeneration_vk.dll; AMD's presenter thread calls it, FidelityFX SDK
+// FrameInterpolationSwapchainVK.cpp presentToSwapChain): two clock reads a present. Every window the log gets how
+// many it made against the game's frames, the intervals from one call's start to the next by size, how many came at a
+// quarter of the interval before or less (a pair), and how long the call held the presenter. A tester's PresentMon
+// capture on an RX 9070 XT showed half the presents under 2 ms after the one before (2026-11-30); a player's RTX 3070
+// Ti Laptop showed 28-45 frames a second where every one of 30 game frames had a generated one (2026-12-03); the RTX 5070
+// at his place and settings: 600 presents in 10 s for 300 frames, all 12-25 ms apart, the call 0.27 ms (scratch/n39/fgs.sh).
+static PFN_vkQueuePresentKHR pt_real;
+static uint64_t pt_window_ns;
+static struct {
+    uint64_t t0, last, n, frames0, hist[8], pairs, held_ns, held_max;
+    double last_iv;
+} PT;
+static VKAPI_ATTR VkResult VKAPI_CALL pt_present(VkQueue q, const VkPresentInfoKHR *pi) {
+    static const double edge[7] = {1, 2, 4, 8, 12, 17, 25};
+    uint64_t a = plat_now_ns();
+    VkResult r = pt_real(q, pi);
+    uint64_t b = plat_now_ns();
+    if (PT.last) {
+        double iv = (double)(a - PT.last) / 1e6;
+        int k = 0;
+        while (k < 7 && iv >= edge[k]) k++;
+        PT.hist[k]++;
+        if (PT.last_iv > 0 && iv <= 0.25 * PT.last_iv) PT.pairs++;
+        PT.last_iv = iv;
+    }
+    PT.last = a, PT.n++;
+    PT.held_ns += b - a;
+    if (b - a > PT.held_max) PT.held_max = b - a;
+    uint64_t frames = __atomic_load_n(&F.frame, __ATOMIC_RELAXED);
+    if (!PT.t0) {
+        PT.t0 = a, PT.frames0 = frames;
+    } else if (a - PT.t0 >= pt_window_ns) {
+        rt_log("fg: AMD's presents in %.1f s: %llu for %llu game frames; start to start under 1 ms %llu, 1-2 %llu, 2-4 "
+               "%llu, 4-8 %llu, 8-12 %llu, 12-17 %llu, 17-25 %llu, 25 or more %llu; %llu at a quarter of the interval "
+               "before or less; the call held the presenter %.2f ms on average, %.2f ms at most (REKARINA_FG_PRESENT_TIMES)",
+               (double)(a - PT.t0) / 1e9, (unsigned long long)PT.n, (unsigned long long)(frames - PT.frames0),
+               (unsigned long long)PT.hist[0], (unsigned long long)PT.hist[1], (unsigned long long)PT.hist[2],
+               (unsigned long long)PT.hist[3], (unsigned long long)PT.hist[4], (unsigned long long)PT.hist[5],
+               (unsigned long long)PT.hist[6], (unsigned long long)PT.hist[7], (unsigned long long)PT.pairs,
+               PT.n ? (double)PT.held_ns / 1e6 / (double)PT.n : 0.0, (double)PT.held_max / 1e6);
+        uint64_t last = PT.last;
+        double last_iv = PT.last_iv;
+        memset(&PT, 0, sizeof PT);
+        PT.t0 = a, PT.last = last, PT.last_iv = last_iv, PT.frames0 = frames;
+    }
+    return r;
+}
+static void pt_install(void) {
+    static int done;
+    if (done++) return;
+    const char *v = cfg_get("REKARINA_FG_PRESENT_TIMES");
+    int s = v && *v ? atoi(v) : 1;
+    if (s <= 0) return;
+    pt_window_ns = (uint64_t)(s == 1 ? 60 : s) * 1000000000ull;
+    pt_real = vkQueuePresentKHR;   // the loader's entry, the one AMD's libraries import
+    static const char *const mods[] = {"amd_fidelityfx_framegeneration_vk.dll", "amd_fidelityfx_vk.dll"};
+    int n = 0;
+    for (const char *m : mods) {
+        void *got = nullptr;
+        if (plat_hook_import(m, "vulkan-1.dll", "vkQueuePresentKHR", (void *)pt_present, &got)) n++;
+    }
+    rt_log("fg: AMD's presents timed in %d of its libraries (REKARINA_FG_PRESENT_TIMES)", n);
+}
+
 // AMD's swapchain in the window's place: made at the first call, made again (in place with SDK 2) at the next ones.
 // The caller has destroyed a plain swapchain of the window before (AMD's takes its surface) and passes no
 // oldSwapchain. VK_ERROR_FEATURE_NOT_PRESENT when frame generation is not to run.
@@ -377,7 +575,7 @@ extern "C" VkResult vk_fg_create_swapchain(const VkSwapchainCreateInfoKHR *ci, V
     if (F.failed) return VK_ERROR_FEATURE_NOT_PRESENT;
     if (F.sc) return remake(ci, sc);
     if (!vk_fg_wanted()) return VK_ERROR_FEATURE_NOT_PRESENT;
-    if (!F.present || !vk_ffx_load()) {   // vk_ffx_load logs a library it could not load
+    if (!F.present || !vk_ffx_fg_load()) {   // vk_ffx_load logs a library it could not load
         if (!F.why) {
             rt_log("fg: AMD FSR frame generation off: %s", F.present ? "AMD's FidelityFX libraries did not load"
                                                                      : "the device has no queues for it");
@@ -396,32 +594,51 @@ extern "C" VkResult vk_fg_create_swapchain(const VkSwapchainCreateInfoKHR *ci, V
     d.createInfo = *ci;
     d.createInfo.oldSwapchain = VK_NULL_HANDLE;
     d.gameQueue = {c->gfx_queue, c->gfx_family, submit_game};
-    d.asyncComputeQueue = {VK_NULL_HANDLE, c->gfx_family, nullptr};
-    d.presentQueue = {F.present, c->gfx_family, nullptr};
-    d.imageAcquireQueue = {F.acquire, c->gfx_family, nullptr};
+    d.asyncComputeQueue = {F.async, F.async ? F.async_family : c->gfx_family, nullptr};
+    d.presentQueue = {F.present, F.present_family, nullptr};
+    d.imageAcquireQueue = {F.acquire, F.acquire_family, nullptr};
     // FSR SDK 2: the version of the API this structure is; without it the swapchain is the SDK 1 one
     ffxCreateContextDescFrameGenerationSwapChainVersionVK api = {};
     api.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_VK;
     api.version = FFX_FRAMEGENERATION_SWAPCHAIN_VK_VERSION;
-    if (vk_ffx_sdk2()) d.header.pNext = &api.header;
+    if (vk_ffx_fg_sdk2()) d.header.pNext = &api.header;
+    // REKARINA_FG_VERSION (a test, after a restart): the swapchain's and the generation context's version, "auto" (or
+    // unset) the library's choice, "3" the first listed 3.x, a full name that one. On an RX 9070 XT the library's
+    // choice, swapchain 4.0.0, presented each generated frame right before the real one (PresentMon: half the presents
+    // under 2 ms apart, hazenkun); the 3.1 swapchain's pacing is published (FidelityFX SDK, FrameInterpolationSwapchainVK
+    // .cpp interpolationThread: half the averaged frame time between the two presents), 4.0.0's is not.
+    ffxOverrideVersion ov = {};
+    ov.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
+    {
+        const char *want = cfg_get("REKARINA_FG_VERSION");
+        if (want && !strcmp(want, "auto")) want = nullptr;
+        char list[256] = "";
+        ov.versionId = vk_ffx_fg_sdk2() ? vk_ffx_version_pick(FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_VK, want, list, sizeof list) : 0;
+        F.ver_want = want && *want ? want : nullptr;
+        rt_log("fg: frame generation swapchain versions on this device: %s%s%s", list[0] ? list : "(none listed)",
+               ov.versionId ? "; REKARINA_FG_VERSION picks " : F.ver_want ? "; none is REKARINA_FG_VERSION's " : "",
+               F.ver_want ? F.ver_want : "");
+        if (ov.versionId) ov.header.pNext = d.header.pNext, d.header.pNext = &ov.header;
+    }
     fg_guard_arm("fsr3");   // a crash from here to the first generated frames: the next start goes without (report.c)
-    ffxReturnCode_t r = vk_ffx_create(&F.sc, &d.header);
+    ffxReturnCode_t r = vk_ffx_fg_create(&F.sc, &d.header);
     if (r != FFX_API_RETURN_OK) {
         F.sc = nullptr;
         fail("the frame generation swapchain", r);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     F.fn.header.type = FFX_API_QUERY_DESC_TYPE_FGSWAPCHAIN_FUNCTIONS_VK;
-    if (vk_ffx_query(&F.sc, &F.fn.header) != FFX_API_RETURN_OK || !F.fn.pOutQueuePresentKHR) {
+    if (vk_ffx_fg_query(&F.sc, &F.fn.header) != FFX_API_RETURN_OK || !F.fn.pOutQueuePresentKHR) {
         fail("the swapchain functions", 0);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     *sc = F.handle = none;
     ffxQueryGetProviderVersion pv = {};
     pv.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
-    vk_ffx_query(&F.sc, &pv.header);
+    vk_ffx_fg_query(&F.sc, &pv.header);
     rt_log("fg: AMD FSR frame generation swapchain %s, %ux%u", pv.versionName ? pv.versionName : "(version unknown)",
            ci->imageExtent.width, ci->imageExtent.height);
+    pt_install();
     return VK_SUCCESS;
 }
 
@@ -458,6 +675,7 @@ extern "C" void vk_fg_frame(VkCommandBuffer cb, VkSwapchainKHR sc, VkFormat fmt,
     if (!vk_fg_active()) return;
     fg_guard_running(F.generated);   // set up once it has generated a few hundred frames (report.c)
     vk_dlaa_hudless_wanted = 1;   // the upscaling pass keeps a copy of the picture before the HUD (vk_dlaa.c hudless)
+    F.calls++;
     const VkCtx *c = vk_ctx();
     VkFfxImage depth, mv;
     float jx = 0, jy = 0;
@@ -466,26 +684,52 @@ extern "C" void vk_fg_frame(VkCommandBuffer cb, VkSwapchainKHR sc, VkFormat fmt,
     // The context's largest render size covers the depth and motion vectors it is given. They have the scene's size,
     // which DLAA and the widescreen pictures make larger than the window, and a context made for the window's size alone
     // wrote past its own resources: a crash in amd_fidelityfx_vk.dll, device faults, striped frames. The scene is never
-    // larger than the picture (widescreen.c wide_picture), so the context is made for that once; remaking it while the
-    // swapchain still generated from the old one hung the present. A frame with a larger depth anyway is not generated.
+    // larger than the picture, and the picture never larger than the one the game started with (widescreen.c
+    // wide_picture_start), so the context is made for that once; remaking it while the swapchain still generated from
+    // the old one hung the present. A frame with a larger depth anyway is not generated.
     unsigned pw, ph;
-    wide_picture(&pw, &ph);
+    wide_picture_start(&pw, &ph);
     VkExtent2D max_render = {ext.width > pw ? ext.width : pw, ext.height > ph ? ext.height : ph};
     if (F.fg && (F.fg_ext.width != ext.width || F.fg_ext.height != ext.height || F.fg_fmt != fmt)) {
         vk_queue_lock(), vkDeviceWaitIdle(c->device), vk_queue_unlock();   // a new window size: the context is made for its display size
-        vk_ffx_destroy(&F.fg);
+        // The swapchain's generation off first: the provider's destroy leaves the swapchain configured with callbacks
+        // into the freed context (FidelityFX SDK, ffx_provider_framegeneration.cpp DestroyContext), which a frame
+        // presented before the new context is configured would call (loteran's fork of NX2navi found it).
+        ffxConfigureDescFrameGeneration off = {};
+        off.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
+        off.swapChain = (void *)F.handle;
+        off.frameGenerationEnabled = false;
+        off.generationRect = FfxApiRect2D{0, 0, (int32_t)F.fg_ext.width, (int32_t)F.fg_ext.height};
+        off.frameID = F.frame;
+        if (F.handle) vk_ffx_fg_configure(&F.fg, &off.header);
+        vk_ffx_fg_destroy(&F.fg);
         F.fg = nullptr;
+    }
+    // a context that could not be made waits for its next try (ctx_failed), unless the window's size changed since
+    if (!F.fg && F.ctx_fails && (F.fg_ext.width != ext.width || F.fg_ext.height != ext.height)) F.retry_at = 0;
+    if (!F.fg && F.calls < F.retry_at) {
+        __atomic_store_n(&F.on, 0, __ATOMIC_RELAXED);
+        return;
     }
     if (!F.fg) {
         // FSR SDK 2: the version of the API these structures are (the prepare call below is its second form)
         ffxCreateContextDescFrameGenerationVersion api = {};
         api.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION;
         api.version = FFX_FRAMEGENERATION_VERSION;
-        api.header.pNext = vk_ffx_backend();
+        api.header.pNext = vk_ffx_fg_backend();
+        ffxOverrideVersion ov = {};   // REKARINA_FG_VERSION: the context's version as the swapchain's (vk_fg_create_swapchain)
+        ov.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
+        if (F.ver_want) {
+            char list[256] = "";
+            ov.versionId = vk_ffx_fg_sdk2() ? vk_ffx_version_pick(FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION, F.ver_want, list, sizeof list) : 0;
+            rt_log("fg: frame generation versions on this device: %s; REKARINA_FG_VERSION %s %s", list[0] ? list : "(none listed)",
+                   ov.versionId ? "picks" : "lists none of", F.ver_want);
+            if (ov.versionId) ov.header.pNext = api.header.pNext, api.header.pNext = &ov.header;
+        }
         // the HUD-less picture has the swapchain's format (gfx_present.c hudless_record)
         ffxCreateContextDescFrameGenerationHudless hl = {};
         hl.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_HUDLESS;
-        hl.header.pNext = vk_ffx_sdk2() ? &api.header : api.header.pNext;
+        hl.header.pNext = vk_ffx_fg_sdk2() ? &api.header : api.header.pNext;
         hl.hudlessBackBufferFormat = ffxApiGetSurfaceFormatVK(fmt);
         ffxCreateContextDescFrameGeneration d = {};
         d.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
@@ -494,8 +738,25 @@ extern "C" void vk_fg_frame(VkCommandBuffer cb, VkSwapchainKHR sc, VkFormat fmt,
         d.displaySize = {ext.width, ext.height};
         d.maxRenderSize = {max_render.width, max_render.height};
         d.backBufferFormat = ffxApiGetSurfaceFormatVK(fmt);
-        ffxReturnCode_t r = vk_ffx_create(&F.fg, &d.header);
-        if (r != FFX_API_RETURN_OK) return F.fg = nullptr, fail("the frame generation context", r);
+        uint64_t u0 = 0, u1 = 0, bud = 0;
+        int ex = 0;
+        vk_mem_vram(&u0, &bud, &ex);
+        static int test_fail = -1;   // DEBUG-FGCTXFAIL: REKARINA_FG_CTX_FAIL=1, every creation fails (a test of ctx_failed)
+        if (test_fail < 0) test_fail = rt_knob("FG_CTX_FAIL", "0") != 0;
+        ffxReturnCode_t r = test_fail ? (ffxReturnCode_t)FFX_API_RETURN_ERROR_RUNTIME_ERROR : vk_ffx_fg_create(&F.fg, &d.header);
+        if (r != FFX_API_RETURN_OK) {
+            F.fg = nullptr, F.fg_ext = ext;   // (the size tried: another one is tried at once)
+            __atomic_store_n(&F.on, 0, __ATOMIC_RELAXED);
+            return ctx_failed(ext, r);
+        }
+        if (F.ctx_fails) rt_log("fg: the frame generation context made at try %d", F.ctx_fails + 1);
+        F.ctx_fails = 0, F.retry_at = 0;
+        // what AMD's library took for the context, outside the game's allocator: the video memory the driver counts for
+        // the process before and after (other threads' allocations meanwhile count too); a 4 GB card went over its
+        // budget when frame generation started (a player's RTX 3050 Laptop, 2.0.10-rc.20)
+        vk_mem_vram(&u1, &bud, &ex);
+        rt_log("fg: the context: video memory in use %.0f -> %.0f MiB of a budget of %.0f", u0 / 1048576.0, u1 / 1048576.0,
+               bud / 1048576.0);
         F.fg_ext = ext, F.fg_fmt = fmt, F.fg_max = max_render;
         rt_log("fg: frame generation context for %ux%u%s, render size up to %ux%u", ext.width, ext.height,
                hdr_format(fmt) ? " (HDR)" : "", max_render.width, max_render.height);
@@ -507,7 +768,9 @@ extern "C" void vk_fg_frame(VkCommandBuffer cb, VkSwapchainKHR sc, VkFormat fmt,
                    depth.height, F.fg_max.width, F.fg_max.height);
         have = 0;
     }
-    int on = have && !menu_is_open();
+    // Off while a movie plays, as DLSS's is (vk_dlssg.c vk_dlssg_frame): the movie moves on with the game's own frames
+    // at 60 (frame_rate.c movie_cap_hz), and generation on had the limit halve them.
+    int on = have && !menu_is_open() && !codec_movie_live();
     __atomic_store_n(&F.on, on, __ATOMIC_RELAXED);
     if (!have) F.no_inputs++;
     else if (!on) F.paused++;
@@ -519,7 +782,12 @@ extern "C" void vk_fg_frame(VkCommandBuffer cb, VkSwapchainKHR sc, VkFormat fmt,
     cfg.frameGenerationCallbackUserContext = &F.fg;
     if (cap_on()) cfg.presentCallback = present_cb;   // DEBUG-FGCAPTURE
     cfg.frameGenerationEnabled = on != 0;
-    cfg.allowAsyncWorkloads = false;
+    cfg.allowAsyncWorkloads = F.async != VK_NULL_HANDLE;
+    {   // REKARINA_FG_PACING_LINES=1 (a test): AMD's pacing lines drawn on the generated frames
+        static int lines = -1;
+        if (lines < 0) lines = rt_knob("FG_PACING_LINES", "0");
+        if (lines) cfg.flags |= FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_PACING_LINES;
+    }
     // the picture's rectangle: with black bars beside or below it (a window of another shape) a generation over the
     // whole swapchain warped the picture's edges into the bars
     cfg.generationRect = pic && pic[2] > 0 && pic[3] > 0 ? FfxApiRect2D{pic[0], pic[1], pic[2], pic[3]}
@@ -530,8 +798,26 @@ extern "C" void vk_fg_frame(VkCommandBuffer cb, VkSwapchainKHR sc, VkFormat fmt,
         F.hudless++;
     }
     cfg.frameID = F.frame;
-    ffxReturnCode_t r = vk_ffx_configure(&F.fg, &cfg.header);
+    // the video memory in use around the first configuration that turns generation on, and 300 frames later (the
+    // swapchain's and the library's resources for generating, outside the game's allocator)
+    static int mem_state;
+    static uint64_t mem_frame, mem_u0;
+    uint64_t mu = 0, mb = 0;
+    int mex = 0;
+    if (on && !mem_state) vk_mem_vram(&mem_u0, &mb, &mex);
+    ffxReturnCode_t r = vk_ffx_fg_configure(&F.fg, &cfg.header);
     if (r != FFX_API_RETURN_OK) return fail("frame generation configuration", r);
+    if (on && !mem_state) {
+        vk_mem_vram(&mu, &mb, &mex);
+        rt_log("fg: generation on at frame %llu: video memory in use %.0f -> %.0f MiB at the configuration (budget %.0f)",
+               (unsigned long long)F.frame, mem_u0 / 1048576.0, mu / 1048576.0, mb / 1048576.0);
+        mem_state = 1, mem_frame = F.frame, mem_u0 = mu;
+    } else if (mem_state == 1 && F.frame >= mem_frame + 300) {
+        vk_mem_vram(&mu, &mb, &mex);
+        rt_log("fg: 300 frames after generation began: video memory in use %.0f MiB (%+.0f; budget %.0f)", mu / 1048576.0,
+               ((double)mu - (double)mem_u0) / 1048576.0, mb / 1048576.0);
+        mem_state = 2;
+    }
     if (!on) return;
     if (__builtin_expect(vk_uc_on_, 0)) {   // DEBUG-USECHECK: the images the preparation below records its reads of
         vk_uc_note(cb, (uint64_t)(uintptr_t)depth.image, UC_SAMPLED, __builtin_return_address(0));
@@ -545,7 +831,7 @@ extern "C" void vk_fg_frame(VkCommandBuffer cb, VkSwapchainKHR sc, VkFormat fmt,
     float dt_ms = dt > 0 && dt < 100 ? (float)dt : 16.67f;
     VkDlaaCamera cam;
     int have_cam = vk_dlaa_fg_camera(&cam);
-    if (vk_ffx_sdk2() && have_cam) {
+    if (vk_ffx_fg_sdk2() && have_cam) {
         // SDK 2's prepare carries the camera in world space, which its frame generation 4 needs and 3.1.6 uses for
         // disocclusion; the first form below has no place for it
         ffxDispatchDescFrameGenerationPrepareV2 p = {};
@@ -566,7 +852,7 @@ extern "C" void vk_fg_frame(VkCommandBuffer cb, VkSwapchainKHR sc, VkFormat fmt,
         for (int i = 0; i < 3; i++)
             p.cameraPosition[i] = cam.pos[i], p.cameraUp[i] = cam.up[i], p.cameraRight[i] = cam.right[i],
             p.cameraForward[i] = cam.fwd[i];
-        r = vk_ffx_dispatch(&F.fg, &p.header);
+        r = vk_ffx_fg_dispatch(&F.fg, &p.header);
     } else {
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
@@ -584,7 +870,7 @@ extern "C" void vk_fg_frame(VkCommandBuffer cb, VkSwapchainKHR sc, VkFormat fmt,
         p.viewSpaceToMetersFactor = 0.01f;
         p.depth = image(&depth);
         p.motionVectors = image(&mv);
-        r = vk_ffx_dispatch(&F.fg, &p.header);
+        r = vk_ffx_fg_dispatch(&F.fg, &p.header);
 #pragma GCC diagnostic pop
     }
     if (r != FFX_API_RETURN_OK) return fail("frame generation preparation", r);
@@ -605,16 +891,20 @@ extern "C" void vk_fg_release(void) {
         off.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
         off.swapChain = (void *)F.handle;
         off.frameGenerationEnabled = false;
-        vk_ffx_configure(&F.fg, &off.header);
+        vk_ffx_fg_configure(&F.fg, &off.header);
     }
-    if (F.fg) vk_ffx_destroy(&F.fg), F.fg = nullptr;
-    if (vk_ffx_sdk2()) {
-        if (F.sc) vk_ffx_destroy(&F.sc);
+    if (F.fg) vk_ffx_fg_destroy(&F.fg), F.fg = nullptr;
+    F.ctx_fails = 0, F.retry_at = 0;
+    if (vk_ffx_fg_sdk2()) {
+        if (F.sc) vk_ffx_fg_destroy(&F.sc);
         if (F.handle && F.fn.pOutDestroySwapchainFFXAPI) F.fn.pOutDestroySwapchainFFXAPI(dev, F.handle, nullptr, nullptr);
     } else {
         if (F.handle && F.sc && F.fn.pOutDestroySwapchainFFXAPI) F.fn.pOutDestroySwapchainFFXAPI(dev, F.handle, nullptr, F.sc);
-        if (F.sc) vk_ffx_destroy(&F.sc);
+        if (F.sc) vk_ffx_fg_destroy(&F.sc);
     }
     F.sc = nullptr, F.handle = VK_NULL_HANDLE;
     F.fg_ext = {0, 0};
+    // no copy of the picture before the HUD from here on (vk_fg_frame asks again): it went on being made at every frame,
+    // and kept DLSS off the compute queue (vk_dlaa.c async_want)
+    vk_dlaa_hudless_wanted = 0;
 }

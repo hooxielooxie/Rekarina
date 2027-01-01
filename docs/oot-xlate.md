@@ -469,9 +469,10 @@ differ are the run's own: provisional keys in `res.json`, the answers of stored 
 ## The 2.0 translator set (2026-11-23)
 
 Version 2.0 was allowed to translate every player's shaders again, so the translator changes that had waited for it
-were gathered: patch 0046 below. It did not need it: it changes the 12 mesh programs with per-primitive
-outputs and their emulation kernels, which `gfx_shader.c build_code_hash` keys apart (tag `TKPP`). Translated
-with the shipped translator and with this one: 31,598 shaders of a corpus of 42,851 (all the harness can form; the rest,
+were gathered: patches 0046 and 0047 below. Neither needed it: 0046 changes the 12 mesh programs with per-primitive
+outputs and their emulation kernels, which `gfx_shader.c build_code_hash` keys apart (tag `TKPP`), and 0047 only the
+translations asked for with `REKARINA_COOP_MATRIX=khr`, a test switch whose host option keys them apart. Translated
+with the shipped translator and with this set: 31,598 shaders of a corpus of 42,851 (all the harness can form; the rest,
 mostly fragment shaders that need the game's answers, translate with neither), all byte for byte the same; the 1,085
 mesh programs of a build as the runtime asks for them, with and without whole index vectors, 1,073 the same and the 12
 above different; their emulation kernels the same, the 10 of those 12 with triangles now translated; the 71 kernels with
@@ -480,7 +481,11 @@ SAME_AS`), and a player's prepared shader cache and driver caches stay: the upda
 (`tools/update_cost.py`), and the game translates the 12 programs anew when it first draws them. Shown in the temple's
 block room with a cache folder that held only a pack the shipped translator made: the prewarm translated nothing, and in
 play the set's build translated the two per-primitive programs drawn there and the same 19 shaders the shipped build
-also had to translate (the pack lacked them), those byte for byte as the shipped translator wrote them.
+also had to translate (the pack lacked them), those byte for byte as the shipped translator wrote them. On the
+integrated Radeon, whose translations that pack does not hold, the prewarm translated every stored input of the build
+(51,117) with each pair: the 51,109 that kept their keys came out byte for byte the same (one vertex shader's
+`res.json` differs in the provisional key it was first written under), and the 8 per-primitive programs drawn on
+that device came out under their new keys in the fixed form.
 
 Left out of the set: the clustered lighting's light records read 16 bytes at a time (the three heaviest passes
 on weak GPUs): the same shaders with 16-byte loads took 15.3 / 11.8 / 7.3 ms on the integrated Radeon
@@ -532,6 +537,47 @@ that the block tops and the picture sample. With the shipped translation the str
 patched mesh path does. The integrated Radeon, whose mesh shaders store whole index vectors, shows the same with
 this build and translator against the shipped ones: 81 to 87 against 21 to 31 at 720p.
 
+## HMMA on VK_KHR_cooperative_matrix (patch 0047, 2026-11-23; a test switch)
+
+HMMA.16816 with an f16 accumulator (the movies' network and agl's upscalers) runs on NVIDIA's tensor cores through
+VK_NV_cooperative_matrix (patch 0033) and is emulated in shared memory everywhere else. AMD's RDNA 3 and 4 have matrix
+units (WMMA) behind VK_KHR_cooperative_matrix, whose shape there is 16 x 16 x 16; the Longshot project runs the game's
+networks on them for 9-12 % more frames on those cards. With the job's `"coop_matrix": "khr"` the helper
+`dmsh_hmma16816_f16` computes one 16 x 16 x 16 multiply-add whose columns 8..15 nobody reads: the subgroup's block of the
+HMMA scratch is 384 words (A row-major at 0, B column-major at 128, C and then D row-major at 256, 8 words a row; the
+lanes write B's and C's columns 0..7 only), the helper stays a call (`DontInline`), and the module takes the Vulkan
+memory model, which SPV_KHR_cooperative_matrix asks for in a shader (spirv-val: "If the Shader and CooperativeMatrixKHR
+capabilities are declared, the VulkanMemoryModel capability must also be declared"; the device features
+`vulkanMemoryModel` and `vulkanMemoryModelDeviceScope`). The runtime asks for it with `REKARINA_COOP_MATRIX=khr`
+(`vk_device.c`: a device that lists 16 x 16 x 16 f16 matrices at subgroup scope, never AMD's Windows driver for RDNA 1
+and 2, `vk_caps.amd_sc`, whose crash is below; `vk_caps.c` keeps the emulation where compute does not run 32 lanes
+wide), under cache keys of their own (`gfx_shader.c`, host option `coop_matrix_khr`).
+Without the field every translation is as before: the 71 corpus kernels with HMMA translate byte for byte as with the
+shipped translator, without `coop_matrix` and with `"coop_matrix": true`, and all 71 pass spirv-val with `"khr"`.
+
+Checked with the harness of "NN noise" above (`t_hmma.py`, `netrun.py`; the network replayed pass by pass from the
+game's arena of `REKARINA_DUMP_BUF`, its weights and its frame):
+
+- One HMMA.16816.F16 in four warps, 16 trials of random A, B, C against numpy: RTX 5070 NV and KHR 64 of 64 matrices
+  bit-equal to the rounded f64 product, emulated in shared memory max error 1.95e-3 there; the integrated Radeon (RDNA 2,
+  AMD's driver 2.0.353, whose list has 16 x 16 x 16 f16 without matrix units) KHR max error 5.9e-3, emulated 3.9e-3
+  (an f16 ulp at 4 is 3.9e-3).
+- The movie network on the RTX 5070: passes 1 to 12 bit-equal with KHR, NV and emulated matrices; the upscaler (pass
+  13, 2560 x 1440) KHR and NV equal in every pixel, emulated in 99.98 % (the rest one level off).
+- The integrated Radeon: passes 6, 7, 10 and 11 KHR and emulated bit-equal, pass 12 78 % of its RGB10A2 words, the
+  upscaler 92.8 % of its pixels (the rest one level off). AMD's driver for RDNA 1 and 2 crashes inside
+  vkCreateComputePipelines (access violation) on the KHR modules of passes 4, 5 and 8 (580 to 1,536 calls of the
+  helper; the same inlined, and the same without the Vulkan memory model), and builds the ones of up to 152 calls.
+
+In the game on the RTX 5070 (the title movie at 1080p with the whole network, `REKARINA_MOVIE_UNET=1`, ABBA): no fault,
+the movie as with NV's matrices, but the GPU time of a movie frame went from 4.46 ms with NV's matrices to 26.2 ms with
+the KHR helper (the shared-memory emulation took about 9 ms on 2026-11-20); per dispatch, the upscaler's 1.01 ms became
+9.4 ms and the U-Net's 0.54 / 0.31 / 0.27 ms became 2.42 / 1.56 / 1.25 ms. NVIDIA's driver runs the helper (a call per
+multiply, through shared memory, half of its columns unused) far slower than NV's 16 x 8 x 16 shape, and NVIDIA never
+takes this path (NV's matrices come first). On the integrated Radeon `REKARINA_COOP_MATRIX=khr` is refused as above and
+the movie plays emulated. So it stays a test switch until an RDNA 3 or 4 card has run the movies and the 3D upscaler
+with it, and the frame rate there decides whether it is worth a default.
+
 ## Warp-aggregated atomics (patches 0028 and 0030, 2026-11-07)
 
 The NVN2 compiler appends to GPU lists with warp-aggregated atomics, as ptxas does: inside the branch of the lanes that
@@ -553,3 +599,36 @@ bushes and most shadow casters were missing. Corpus shader `1e10ec44df577182` (o
 variants) had 79 ballots for its 19 votes before 0030 and 20 after. With 0030 the corpus's 4,123 compute, 500 mesh
 and 20 task shaders (with `gmem_map`) translate and pass spirv-val as before: one failure, the known
 `68bbe98b3bfd9876`.
+
+## One pool lookup per wide global load (patch 0048, 2026-12-05)
+
+A global load that traces to no storage buffer goes through the memory pool table (patch 0032), and the driver inlines
+that lookup, about 109 SPIR-V instructions, at every call. Patch 0048 makes it once per wide load instead of once per
+word. `InstEmitAmpereMem.ALdg` tags the words of an LDG.64 or LDG.128 as one group (`Operation.VecGroup`, `VecIndex`,
+`VecCount`), each word keeping its own address: the GPU faults on a wide load that is not aligned to its size, so its
+words lie in the first word's page and pool. When the group's first word
+takes the pool table path, `GlobalToStorage` calls `LoadGlobalRawX2` or `LoadGlobalRawX4` for it
+(`TryGenerateRawVectorLoad`): the lookup of `TryGenerateRawStorageOp`, then the words, the first one returned and the
+others in out arguments, and all of them 0 outside every pool. The group's other words become copies of those out
+arguments (`GenerateCallRawVectorLoad`). A word that an earlier pass removed (its value unused) gets an out argument
+nobody reads. Narrow loads, stores, atomics and loads traced to a storage buffer translate as before.
+
+The words' addresses are what they were before the patch (an earlier form of it gave them the first word's plus 4 a
+word, which changed about four shaders in five), so a shader that never takes the table path translates byte for byte
+as the build before patch 0048 did, and the translator keeps that build's identity (`tools/build_xlate.py`
+`SAME_AS`). A shader that binds the table (its sbuf at cb_slot 255) gets `"gmem_rev": 3` in its `.res.json`
+(`Program.cs`), and `runtime/gfx_shader.c` `gmem_rev_stale` takes a cached one without it for missing, so only those
+shaders, about one in twenty, are translated again after the update. A freshly translated table shader without the mark
+(an older translator) turns that off for the run (`gmem_rev_fresh`).
+
+What it was for (the RTX 5070, REKARINA_PIPESTATS and REKARINA_DRAWTIME at a tester's slow spot, a GTX 1650 at 39 ms of
+GPU time a frame): 53 of the 189 mesh shaders of that run were at 255 registers, with up to 415 KB of machine code and
+1 KB of local memory. The heaviest foliage mesh shader called the lookup 496 times for 137 distinct wide loads, and the
+skinned vertex shaders called it 253 times for 70. The dearest single draw of the main scene was one such mesh draw
+(0.6 ms of the frame's 6.3 ms in draws).
+
+
+It was taken out of 2.0.10-rc.24 for slow pipeline builds and came back: those were the test folder's NVIDIA disk cache
+past 4 GiB, whose index had stopped (`runtime/vk_device.c` `nv_cache_roll`). A companion patch that kept the last
+whole-chunk table entry in a local array (`gmem_rev` 2 marked the pair) stays out: NVIDIA's compiler took 37 to 42 s over
+one compute pipeline with it.

@@ -57,26 +57,6 @@ def process_table():
         finally:
             k.CloseHandle(snap)
         return table
-    if os.path.isdir('/proc/self'):
-        # Linux: /proc/<pid>/stat holds "pid (comm) state ppid ...", and it is there where ps is not (a container, a
-        # minimal system)
-        for entry in os.listdir('/proc'):
-            if not entry.isdigit():
-                continue
-            try:
-                with open(f'/proc/{entry}/stat', encoding='utf-8', errors='replace') as f:
-                    stat = f.read()
-            except OSError:
-                continue   # gone meanwhile, or not ours to read
-            close = stat.rfind(')')
-            rest = stat[close + 2:].split()
-            if stat.find('(') < 0 or close < 0 or len(rest) < 2 or not rest[1].isdigit():
-                continue
-            if rest[0] in ('Z', 'X'):
-                continue   # a zombie has let go of everything (files, the driver's cache); only its exit code is left
-                           # for a parent that may never collect it (a container whose first process is no init)
-            table[int(entry)] = (int(rest[1]), stat[stat.find('(') + 1:close])
-        return table
     try:
         out = subprocess.run(['ps', '-e', '-o', 'pid=,ppid=,comm='], capture_output=True, text=True, timeout=10).stdout
     except (OSError, subprocess.SubprocessError):
@@ -98,6 +78,86 @@ def descendants(table, pid):
                 found.add(p)
                 todo.append(p)
     return found
+
+
+BUSY_EXIT = 4      # installer/oot.py EXIT['busy']
+BUSY_WAIT = 30.0   # seconds a job that found another run at the work waits before it tries again (ShaderJob.busy)
+
+PREPARATION_ARGS = ('--warm-libraries', '--warm-shaders', '--prepare-shaders', '--prepare-textures', '--scan-textures')
+
+
+def _process_path_and_args(pid):
+    """(the executable's full path, its command line) of process pid; ('', '') when they cannot be read."""
+    if not WIN:
+        try:
+            path = os.readlink(f'/proc/{pid}/exe')
+            with open(f'/proc/{pid}/cmdline', 'rb') as f:
+                args = f.read().replace(b'\0', b' ').decode('utf-8', 'replace')
+            return path, args
+        except OSError:
+            return '', ''
+    import ctypes
+    from ctypes import wintypes
+    k, nt = ctypes.windll.kernel32, ctypes.windll.ntdll
+    k.OpenProcess.restype = wintypes.HANDLE
+    h = k.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return '', ''
+    try:
+        buf, size = ctypes.create_unicode_buffer(32768), wintypes.DWORD(32768)
+        path = buf.value if k.QueryFullProcessImageNameW(wintypes.HANDLE(h), 0, buf, ctypes.byref(size)) else ''
+        # ProcessCommandLineInformation (60, Windows 8.1 and later): a UNICODE_STRING followed by its characters
+        raw, got = ctypes.create_string_buffer(65536), wintypes.ULONG(0)
+        args = ''
+        if nt.NtQueryInformationProcess(wintypes.HANDLE(h), 60, raw, len(raw), ctypes.byref(got)) == 0:
+            length = int.from_bytes(raw.raw[0:2], 'little')
+            start = ctypes.addressof(raw) + ctypes.sizeof(ctypes.c_void_p) * 2   # Length, MaximumLength, padding, Buffer
+            pointer = ctypes.c_void_p.from_buffer(raw, ctypes.sizeof(ctypes.c_void_p)).value
+            if pointer and start <= pointer < ctypes.addressof(raw) + len(raw):
+                args = ctypes.wstring_at(pointer, length // 2)
+        return path, args
+    finally:
+        k.CloseHandle(wintypes.HANDLE(h))
+
+
+def preparations_running(exe, table=None):
+    """The pids of processes of the game exe at `exe` (its full path) that run one of the preparation modes
+    (PREPARATION_ARGS): the launcher's background work or the setup's own steps, never a game someone plays. A launcher
+    that updated itself or was closed while such a run was in the driver's hands can leave it behind (an Arc A380 took
+    minutes a shader, 2026-11-29), and the setup's copy then found the exe in use."""
+    table = process_table() if table is None else table
+    want = os.path.normcase(os.path.abspath(str(exe)))
+    found = []
+    for pid, (_parent, name) in table.items():
+        if name.lower() != os.path.basename(want).lower():
+            continue
+        path, args = _process_path_and_args(pid)
+        if path and os.path.normcase(os.path.abspath(path)) == want and any(a in args for a in PREPARATION_ARGS):
+            found.append(pid)
+    return sorted(found)
+
+
+def games_played(name, ignore_below=None, table=None):
+    """games_running without the preparation runs of any launcher (PREPARATION_ARGS on their command line): another
+    launcher window's background work runs the game's exe too, and two windows open on one folder took each other's
+    for a game and stopped their own, again and again (a tester's log, 2026-12-09: five starts within 20 s)."""
+    table = process_table() if table is None else table
+    return [p for p in games_running(name, ignore_below, table)
+            if not any(a in _process_path_and_args(p)[1] for a in PREPARATION_ARGS)]
+
+
+def kill_pids(pids, table=None):
+    """Each pid and everything below it ended at once."""
+    table = process_table() if table is None else table
+    for pid in pids:
+        if WIN:
+            subprocess.run(['taskkill', '/T', '/F', '/PID', str(pid)], capture_output=True)
+            continue
+        for p in [pid, *descendants(table, pid)]:
+            try:
+                os.kill(p, signal.SIGKILL)
+            except OSError:
+                pass
 
 
 def games_running(name, ignore_below=None, table=None):
@@ -191,6 +251,7 @@ class ShaderJob:
         self.reset_counts()
         self.error = None      # the setup's error id when it failed
         self.paused = False    # the player's Pause: until the next start of the launcher
+        self.busy_until = None  # another launcher window has the folder's background work: no start before this
 
     def reset_counts(self):
         self.phase = self.done = self.total = None
@@ -215,6 +276,8 @@ class ShaderJob:
     def start(self):
         """Run the setup as a child. False when one is running or the job is over (done, or failed: not retried by itself)."""
         if self.state in ('running', 'stopping', 'done', 'failed') or self.paused:
+            return False
+        if self.busy_until is not None and self.clock() < self.busy_until:
             return False
         self.reset_counts()
         self.error = None
@@ -279,6 +342,9 @@ class ShaderJob:
                 self.error = e.get('id', 'internal')
                 self.error_params = e.get('params', {})
                 changed = True
+            elif kind == 'end' and e.get('result') == 'busy' or kind == '_exit' and e.get('code') == BUSY_EXIT:
+                self.busy()
+                changed = True
             elif kind == 'end':
                 self.state = 'done' if e.get('result') == 'ok' else 'failed'
                 changed = True
@@ -286,6 +352,13 @@ class ShaderJob:
                 if self.state == 'running':
                     self.state = 'done' if e.get('code') == 0 else 'failed'
                     changed = True
+
+    def busy(self):
+        """The child found the folder's background work in another run's hands (installer/oot.py background_lock, exit
+        code BUSY_EXIT): the job waits, neither done nor failed, and starts again after BUSY_WAIT seconds at the
+        earliest, when that run may have ended."""
+        self.state = 'idle'
+        self.busy_until = self.clock() + BUSY_WAIT
 
     def stop(self):
         """End the child (the stopper, else its whole tree at once) and wait for it. The job can start again (start():

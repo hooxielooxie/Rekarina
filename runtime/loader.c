@@ -10,8 +10,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "dispatch.h"
 #include "host.h"
 #include "layout.h"
+#if __has_include("imports.h")
+#include "imports.h"   // recomp/gen.py bind_imports; a lift from before it has none
+#define BOUND_IMPORTS 1
+#endif
 #include "platform/platform.h"
 
 // hostfn.c, for the loader only.
@@ -451,6 +456,41 @@ static void verify_identity(void) {
     if (!identity_refs) rt_fatal("loader: no reference to nnMain to check");
 }
 
+#ifdef BOUND_IMPORTS
+RtImport rt_imports[sizeof rt_import_slots / sizeof *rt_import_slots];
+#else
+RtImport rt_imports[1];
+#endif
+// What the imports of rt_imports call: once the dispatch table stands, and again when it changes (hostfn.c). A slot that holds
+// no function goes to rt_dispatch, which says so.
+void ldr_imports_fill(void) {
+#ifdef BOUND_IMPORTS
+    for (int k = 0; rt_import_slots[k]; k++) {
+        const uint64_t pc = LD64(rt_import_slots[k]);
+        const GuestFn f = pc ? rt_dispatch_lookup(pc) : NULL;
+        rt_imports[k].pc = pc;
+        __atomic_store_n(&rt_imports[k].fn, f ? (GuestFnNA)f : (GuestFnNA)rt_dispatch, __ATOMIC_RELEASE);
+    }
+#endif
+}
+
+// The lifted code calls the functions behind most imports straight (gen.py bind_imports), so each of them must be the one
+// its slot was just given: a function the runtime takes over, or another module's own, would never run.
+static void bound_imports(void) {
+#ifdef BOUND_IMPORTS
+    int n = 0, bad = 0;
+    for (; rt_bound_imports[n].slot; n++) {
+        const uint64_t slot = rt_bound_imports[n].slot, got = LD64(slot);
+        char a[160], b[160];
+        if (got != rt_bound_imports[n].fn && bad++ < 8)
+            rt_log("loader: the lifted code calls %s through the import at %#llx, the loader found %s",
+                   ldr_describe(rt_bound_imports[n].fn, a, sizeof a), (unsigned long long)slot, ldr_describe(got, b, sizeof b));
+    }
+    if (bad) rt_fatal("loader: %d of %d imports are not the functions the lifted code calls (recomp/host-names.txt, or other game files)", bad, n);
+    rt_log("loader: %d imports are called straight", n);
+#endif
+}
+
 // .text and .rodata read-only: guest code never executes from guest memory, and nothing may write them.
 static void seal(Mod *m) {
     if (!plat_mem_protect(m->pub.base, m->pub.data_off, PLAT_PROT_READ))
@@ -473,6 +513,7 @@ void ldr_load(const char *exefs_dir) {
         mods[i].pub.ctor_flag = decode_ctor_flag(&mods[i]);
     }
     verify_identity();
+    bound_imports();
     for (int i = 0; i < nmods; i++) seal(&mods[i]);
     for (int i = 0; i < nmods; i++) {
         const Mod *m = &mods[i];

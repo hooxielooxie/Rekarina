@@ -43,6 +43,30 @@
 #define HOST_CLOTH_TIME (RT_PATCH_PAGE + 0xe70)
 #define HOST_WEB_STEPS (RT_PATCH_PAGE + 0xe60)
 #define HOST_INPUT_STEP (RT_PATCH_PAGE + 0xe50)
+#define HOST_DRIVE_X23 (RT_PATCH_PAGE + 0xe40)
+#define HOST_JUMP_SPEED (RT_PATCH_PAGE + 0xe30)
+#define HOST_SET_VELOCITY (RT_PATCH_PAGE + 0xe20)
+#define HOST_DRIVE_X24 (RT_PATCH_PAGE + 0xe10)
+#define HOST_PASS_PROBE (RT_PATCH_PAGE + 0xe00)   // DEBUG-PASSPROBE
+#define HOST_DEPTH_PROBE (RT_PATCH_PAGE + 0xdf0)  // DEBUG-PASSPROBE
+#define HOST_LIST_PROBE (RT_PATCH_PAGE + 0xd10)   // DEBUG-PASSPROBE (0xde0 is oot_farshadow.c's)
+#define HOST_DEPTH_KEEP (RT_PATCH_PAGE + 0xd00)
+#define HOST_STEER_RATE (RT_PATCH_PAGE + 0xc90)   // (0xca0 is oot_boxlight.c's, 0xcb0 oot_texheap.c's)
+#define HOST_COMPANION_TURN (RT_PATCH_PAGE + 0xc80)
+#define HOST_BARRIER_PASS (RT_PATCH_PAGE + 0xc70)
+#define HOST_WAKE_COUNT0 (RT_PATCH_PAGE + 0xb90)
+#define HOST_WAKE_COUNT1 (RT_PATCH_PAGE + 0xb80)
+#define HOST_WAKE_WAIT (RT_PATCH_PAGE + 0xb70)
+#define OS_WAIT_EVENT (MOD_MAIN_BASE + 0x3c42cb0)   // main's stub of the event wait both job pools' workers sleep in
+#define HOST_BARRIER_OR (RT_PATCH_PAGE + 0xc60)
+#define HOST_BARRIER_SLEEP (RT_PATCH_PAGE + 0xc50)
+#define HOST_SOUND_MODULE0 (RT_PATCH_PAGE + 0xc20)   // (0xc40 and 0xc30 are oot_options.c's)
+#define HOST_SOUND_MODULE1 (RT_PATCH_PAGE + 0xc10)
+#define HOST_SOUND_SYSTEM (RT_PATCH_PAGE + 0xc00)
+#define HOST_SOUND_SKIP (RT_PATCH_PAGE + 0xbf0)
+#define HOST_SOUND_SYSTEM_TAIL (RT_PATCH_PAGE + 0xbd0)
+#define HOST_STOP_QUEUE_ADD (RT_PATCH_PAGE + 0xbe0)
+#define HOST_CAMERA_FOLLOW (RT_PATCH_PAGE + 0xbc0)
 
 #define VFR_SLOT (MOD_MAIN_BASE + 0x4c7e890)   // -> the VFR manager -> its time object, +0x10 the step in 60 Hz frames
 
@@ -118,7 +142,11 @@ static struct { int seen; uint64_t next, last_ns; long long calls, game, cut, wa
 
 // A game-data bool by its name's hash, written in place (the manager main+0x4c7e180 -> holder -> manager; its hash
 // table +0x20 of {hash, index} pairs, +0x2c slots, probed from hash % slots on; the values +0x18, 0x18 bytes each,
-// +0x10 of them, the bool at +0x16), as main+0x345c450 reads it. 1 written, 0 not there.
+// +0x10 of them, the bool at +0x16), as main+0x345c450 reads it. 1 written, 0 not there. Also the menu's Tools
+// (oot_warp.c set_flag: the hero's age, which the next map's load reads before the game applies its queued write).
+static int game_bool_set(uint32_t hash, int value);
+int oot_game_bool_write(uint32_t hash, int value);
+int oot_game_bool_write(uint32_t hash, int value) { return game_bool_set(hash, value); }
 static int game_bool_set(uint32_t hash, int value) {
     uint64_t holder = 0, mgr = 0, keys = 0, vals = 0;
     if (!plat_mem_read(MOD_MAIN_BASE + 0x4c7e180, &holder, 8) || !holder || !plat_mem_read(holder, &mgr, 8) || !mgr ||
@@ -134,7 +162,7 @@ static int game_bool_set(uint32_t hash, int value) {
             uint64_t at = vals + (uint64_t)(kv[1] < count ? kv[1] : 0) * 0x18 + 0x16;
             uint8_t v = (uint8_t)(value != 0);
             if (!plat_mem_readable(at, 1)) return 0;
-            memcpy((void *)(uintptr_t)at, &v, 1);
+            rk_gmemcpy(at, &v, 1);
             return 1;
         }
         i = i + 1 >= slots ? 0 : i + 1;
@@ -156,14 +184,16 @@ static void day_clock(Cpu *c) {
     first_run(&day.seen, "the day's clock keeps the fraction of its seconds (set daytime)");
     __atomic_store_n(&day_object, c->x[19], __ATOMIC_RELAXED);
     if (day.hold == -2) {
-        const char *e = cfg_get("REKARINA_DAYTIME");
+        const char *oot_bench_value(void);   // oot_warp.c
+        const char *e = cfg_get("REKARINA_DAYTIME"), *bench = oot_bench_value();
+        if ((!e || !*e) && bench && *bench) e = "12:00";   // the benchmark's tour (oot_warp.c) runs at noon
         int h = -1, m = 0;
         day.hold = e && sscanf(e, "%d:%d", &h, &m) >= 1 && h >= 0 && h < 24 && m >= 0 && m < 60 ? h * 3600 + m * 60 : -1;
         if (day.hold >= 0) rt_log("oot fps: the day's clock is held at %02d:%02d (REKARINA_DAYTIME)", h, m);
     }
     if (day.hold >= 0) {
         uint32_t t = (uint32_t)day.hold;
-        memcpy((void *)(uintptr_t)(c->x[19] + 0x28), &t, 4);
+        rk_gmemcpy((c->x[19] + 0x28), &t, 4);
         int night = day.hold >= 18 * 3600 || day.hold < 6 * 3600, evening = day.hold >= 18 * 3600;
         int a = game_bool_set(0x804aec99u, night), b = game_bool_set(0x8592aa82u, evening);
         if (day.flags_said != 1 + a + 2 * b) {
@@ -198,9 +228,45 @@ static struct {
     uint8_t held, given;   // the flags seen on frames the gate held the job; those handed to the update's current run
     struct { int set; long long runs; } cue[2];   // each playback's last read of its note flag
     long long frames, ran, cues, cleared;         // for the log
-    int seen[5];
+    long long waited, skipped;                    // set soundheld, for the log: held frames, module updates left out
+    int seen[7];
     uint64_t next;
 } snd = {.run = 1};
+
+// REKARINA_SOUND_JOB=2: the job runs on every frame, and a frame between whole steps hands the engine and the music
+// manager a step of 0 (sound_step, music_time). Held to 60 Hz (=1) the job did not run on those frames, and a sound
+// the game asks for on every frame while it lasts was lost when its asks fell there: above 60 fps the hum of the item
+// that shows hidden things and the scrape of a pushed block played only now and then (a tester at about 170 Hz,
+// 2026-11-27; never at 60). Phase 0 takes a step of 0 as no time (main+0x415350: fcmp s0, #0.0; b.le past the time
+// objects' update) and the music manager subtracts it from its timers, so the engine's clock still moves by whole steps.
+// =2 cost about 4 % in the field (107 against 111.6 fps), phase 1's walk of every sound object being the costly part.
+// The default since 2.0.9-rc.13 is =5, phase 0 alone on every frame: the module that plays a sound the game queues for
+// one frame (the item's on and off sounds, its hum) runs in phase 0's module loops, and phase 0 every frame with a
+// step of 0 between whole steps is what kept every one of them at 144 fps in the Longshot project's tests by ear (their
+// phase 1 and 2 stay held as here). REKARINA_SOUND_JOB=1: the whole job held to whole steps, as before.
+static int sound_every_frame(void) {
+    static int m = -1;
+    if (m < 0) {
+        const char *e = cfg_get("REKARINA_SOUND_JOB");
+        // 1: every phase, 2: phase 2 alone between whole steps, 3 (=4): phase 1 alone (the sound managers' updates), 4
+        // (=5, the default): phase 0 alone: which of the job's parts a held sound needs on every frame, and what each
+        // costs; 0 (=1): none
+        m = !e || !*e ? 4 : atoi(e) >= 2 && atoi(e) <= 5 ? atoi(e) - 1 : 0;
+        if (m == 3) rt_log("oot fps: the sound job's phase 1 runs on every frame, phases 0 and 2 by whole steps (REKARINA_SOUND_JOB=4)");
+        if (m == 4) rt_log("oot fps: the sound job's phase 0 runs on every frame, phases 1 and 2 by whole steps (REKARINA_SOUND_JOB=5)");
+        if (m == 1) rt_log("oot fps: the sound job runs on every frame, with a step of 0 between whole steps (REKARINA_SOUND_JOB=2)");
+        if (m == 2) rt_log("oot fps: the sound job's phase 2 runs on every frame, phases 0 and 1 by whole steps (REKARINA_SOUND_JOB=3)");
+    }
+    return m;
+}
+
+// Set soundheld: on a frame the gate held, phase 0 calls only the one-frame cues' module, and the music manager waits
+// for the next whole step as when the job is held (sound_module).
+static int sound_held_on(void) {
+    static int set = -2;
+    if (set == -2) set = rt_patch_set("soundheld");
+    return rt_patch_enabled(set);
+}
 
 // main+0x41531c, the job's head after its prologue: w2 the phase. Writes w2 = 3 (a phase the job does not have: it
 // returns through its epilogue at main+0x4155fc) on a frame the job does not run.
@@ -223,24 +289,34 @@ static void sound_gate(Cpu *c) {
         snd.runs += run;
         snd.frames++, snd.ran += run;
     }
-    if (!run && snd.flags_at) snd.held |= *(const volatile uint8_t *)(uintptr_t)snd.flags_at;   // what the update would read now
+    int every = sound_every_frame() == 1 || (sound_every_frame() == 2 && phase == 2) ||
+                (sound_every_frame() == 3 && phase == 1) || (sound_every_frame() == 4 && phase == 0);
+    // (phase 0 on a held frame with set soundheld: it runs, but the music manager does not, so its flags are kept too)
+    int waits = !run && (!every || (phase == 0 && sound_held_on()));
+    if (waits && snd.flags_at) snd.held |= *(const volatile uint8_t *)(uintptr_t)snd.flags_at;   // what the update would read now
     int due = phase == 0 && log_due(&snd.next);
+    long long waited = 0, skipped = 0;
     if (due) {
-        frames = snd.frames, ran = snd.ran, cues = snd.cues, cleared = snd.cleared;
-        snd.frames = snd.ran = snd.cues = snd.cleared = 0;
+        frames = snd.frames, ran = snd.ran, cues = snd.cues, cleared = snd.cleared, waited = snd.waited, skipped = snd.skipped;
+        snd.frames = snd.ran = snd.cues = snd.cleared = snd.waited = snd.skipped = 0;
     }
     plat_mutex_unlock(&sound_lock);
-    if (!run) c->x[2] = 3;
+    if (!run && !every) c->x[2] = 3;
     if (due)
         rt_log("oot fps: the sound job ran %lld of %lld frames (step %.3f); a song's note flag read again before the "
-               "job ran: %lld of %lld reads", ran, frames, step, cleared, cues);
+               "job ran: %lld of %lld reads; the sound system's update waited on %lld frames, %lld module updates left "
+               "out", ran, frames, step, cleared, cues, waited, skipped);
 }
 
 // main+0x415334 after ldr s0, [x8, #0x10] (the step phase 0 hands to the sound engine): writes s0 = 1 while the step
 // is under 1 (the gate let the job run because a whole step has built up).
 static void sound_step(Cpu *c) {
     first_run(&snd.seen[1], "the sound engine is handed whole steps (set soundjob)");
-    if (short_frame(vget(c, 0))) vset(c, 0, 1.0f);
+    if (!short_frame(vget(c, 0))) return;
+    plat_mutex_lock(&sound_lock);
+    int run = snd.run;
+    plat_mutex_unlock(&sound_lock);
+    vset(c, 0, run || !sound_every_frame() ? 1.0f : 0.0f);   // between whole steps (=2): no time
 }
 
 // main+0x3353448 after ldr s9, [x8, #0x18], the music manager's update (s8 the step, s9 the frame's seconds, from the
@@ -249,7 +325,13 @@ static void sound_step(Cpu *c) {
 static void music_time(Cpu *c) {
     first_run(&snd.seen[2], "the music manager counts whole steps (set soundjob)");
     float step = vget(c, 8);
-    if (short_frame(step)) vset(c, 9, vget(c, 9) / step), vset(c, 8, 1.0f);
+    plat_mutex_lock(&sound_lock);
+    int run = snd.run;
+    plat_mutex_unlock(&sound_lock);
+    if (short_frame(step)) {
+        if (run || !sound_every_frame()) vset(c, 9, vget(c, 9) / step), vset(c, 8, 1.0f);
+        else vset(c, 9, 0.0f), vset(c, 8, 0.0f);   // between whole steps (=2): no time
+    }
     plat_mutex_lock(&sound_lock);
     snd.given = snd.held;
     snd.held = 0;
@@ -291,6 +373,118 @@ static void song_cue1(Cpu *c) {
     song_cue(c, 1);
 }
 
+// ---- set soundheld: a frame the gate held runs only the one-frame cues' module (recomp/patches-oot-v111.txt)
+
+#define SOUND_CUE_VTABLE (MOD_MAIN_BASE + 0x4bd6cb0)   // the one-frame cues' module: its vt+0x30 is main+0xaa6780
+
+// Phase 0 runs on this frame though the gate held it (set soundjob, REKARINA_SOUND_JOB=5 or 2). snd.run is written by
+// phase 0's gate alone, on the thread that goes on to these sites.
+static int sound_frame_held(void) {
+    return !__atomic_load_n(&snd.run, __ATOMIC_RELAXED);
+}
+
+// Called in place of a module's update that waits for the next whole step: returns at once.
+static void sound_skip(Cpu *c) {
+    (void)c;
+}
+
+// main+0x41589c and main+0x4158d0, in place of the loops' ldr xN, [xN, #slot] (xN the module's vtable, x0 the module):
+// writes xN, the update the loop's blr calls, sound_skip on a held frame for every module but the cues'.
+static void sound_module(Cpu *c, int reg, uint64_t slot) {
+    uint64_t vt = c->x[reg];
+    if (vt != SOUND_CUE_VTABLE && sound_frame_held()) {
+        c->x[reg] = HOST_SOUND_SKIP;
+        plat_mutex_lock(&sound_lock);
+        snd.skipped++;
+        plat_mutex_unlock(&sound_lock);
+        return;
+    }
+    c->x[reg] = *(const uint64_t *)(uintptr_t)(vt + slot);
+}
+static void sound_module0(Cpu *c) {
+    first_run(&snd.seen[5], "a held frame calls only the one-frame cues' module (set soundheld)");
+    sound_module(c, 9, 0x28);
+}
+static void sound_module1(Cpu *c) {
+    sound_module(c, 8, 0x30);
+}
+
+// main+0x4158e4 in place of ldr x8, [x20], before the sound system's update: does that load and writes x22 = 1 on a held
+// frame, which the cbnz x22 after the update's call takes to the epilogue (the engine's calls and the third module loop
+// wait for the next whole step). The update runs, its timed part held by sound_system_tail.
+static void sound_system(Cpu *c) {
+    first_run(&snd.seen[6], "a held frame runs the sound system's queued commands, its timed part waits for the next whole step (set soundheld)");
+    c->x[8] = *(const uint64_t *)(uintptr_t)c->x[20];
+    int held = sound_frame_held();
+    c->x[22] = (uint64_t)held;
+    if (held) {
+        plat_mutex_lock(&sound_lock);
+        snd.waited++;
+        plat_mutex_unlock(&sound_lock);
+    }
+}
+
+#define SOUND_SYSTEM_SLOT (MOD_MAIN_BASE + 0x4c80c38)   // phase 0's adrp x11 and ldr x11, [x11, #0xc38]: the slot's address
+
+// main+0x10fbc4 in the sound system's update (main+0x10f9c0, the system in x19), in place of ldr x8, [x19, #0x88], after
+// the commands queued for it were carried out and its lock released; the site after it is cbnz x10 in place of
+// ldr x9, [x19, #0x80]. On a held frame, for the sound system that phase 0 updates (the same function updates the
+// effects' system too), x10 = 1 takes that cbnz to the epilogue's first load (main+0x10fc50) and x8 = the call count
+// (+0x998) - 1, which the epilogue's add and store bring back: the flush, the engine's two calls and the count's step
+// wait for the next whole step. Otherwise the two loads, and x10 = 0.
+static void sound_system_tail(Cpu *c) {
+    uint64_t sys = c->x[19];
+    uint64_t slot = *(const uint64_t *)(uintptr_t)SOUND_SYSTEM_SLOT;
+    if (sound_frame_held() && slot && sys == *(const uint64_t *)(uintptr_t)slot) {
+        c->x[8] = (uint32_t)(*(const uint32_t *)(uintptr_t)(sys + 0x998) - 1u);
+        c->x[10] = 1;
+        return;
+    }
+    c->x[8] = *(const uint64_t *)(uintptr_t)(sys + 0x88);
+    c->x[9] = *(const uint64_t *)(uintptr_t)(sys + 0x80);
+    c->x[10] = 0;
+}
+
+// ---- set soundqueue: the sound stop queue's adder under the queue's own mutex (recomp/patches-oot-v111.txt)
+
+#define STOP_QUEUE_ADD (MOD_MAIN_BASE + 0x33116a0)        // the adder: x0 the queue's module, x1 and x2 the sound
+#define OS_LOCK_MUTEX (MOD_MAIN_BASE + 0x3c42460)         // main's stubs of nn::os::LockMutex, UnlockMutex, TryLockMutex
+#define OS_UNLOCK_MUTEX (MOD_MAIN_BASE + 0x3c42470)
+#define OS_TRY_LOCK_MUTEX (MOD_MAIN_BASE + 0x3c42c70)
+#define OS_CS_MINE_SLOT (MOD_SDK_BASE + 0xe91848)          // sdk's import slot of InternalCriticalSection::IsLockedByCurrentThread
+
+static struct { long long adds, waits; int seen; } squeue;
+
+// In place of the tail call b main+0x33116a0 at main+0x3357068 (x30 the caller's return address): locks the module's
+// mutex (+0x30) as the queue's update and its other users do, runs the adder, unlocks. The SDK's LockMutex enters the
+// mutex's critical section (+0x18) unless the mutex is recursive and already this thread's, so a thread that holds it
+// (no path is known) runs the adder without a second lock rather than waiting on itself.
+static void stop_queue_add(Cpu *c) {
+    first_run(&squeue.seen, "the sound stop queue's adder takes the queue's mutex (set soundqueue)");
+    uint64_t q = c->x[0], a1 = c->x[1], a2 = c->x[2], m = q + 0x30;
+    uint64_t mine_fn = *(const uint64_t *)(uintptr_t)OS_CS_MINE_SLOT;
+    int mine = mine_fn && (rt_call(c, mine_fn, 1, m + 0x18) & 1);
+    int waited = 0;
+    if (!mine && !(rt_call(c, OS_TRY_LOCK_MUTEX, 1, m) & 1)) {
+        waited = 1;   // another thread holds it: the overlap that ran unguarded before
+        rt_call(c, OS_LOCK_MUTEX, 1, m);
+    }
+    uint64_t r = rt_call(c, STOP_QUEUE_ADD, 3, q, a1, a2);
+    if (!mine) rt_call(c, OS_UNLOCK_MUTEX, 1, m);
+    c->x[0] = r;
+    if (waited) {
+        plat_mutex_lock(&sound_lock);
+        long long n = ++squeue.waits, adds = squeue.adds + 1;
+        plat_mutex_unlock(&sound_lock);
+        if (n == 1 || n == 10 || n == 100 || n % 1000 == 0)
+            rt_log("oot fps: the sound stop queue's adder waited for another thread's hold of the queue %lld times "
+                   "(%lld adds; set soundqueue)", n, adds);
+    }
+    plat_mutex_lock(&sound_lock);
+    squeue.adds++;
+    plat_mutex_unlock(&sound_lock);
+}
+
 // ---- set horsejump
 
 // main+0x2c3ae18 in place of fmov s9, #1.0, before fcmp s10, s9; b.pl (past the branch for a step under 1, s10 the
@@ -323,6 +517,308 @@ static void floor_carry(Cpu *c) {
     if (log_due(&floor_carry_n.next))
         rt_log("oot fps: a moving floor's carry: %lld of %lld tests carry in full where the game's took a tenth (1/dt "
                "%.1f, step %.3f)", take(&floor_carry_n.full), take(&floor_carry_n.calls), inv_dt, step);
+}
+
+// ---- set steerrate
+
+// main+0x261eb18 in place of fmul s1, s0, s1 and the fmul s0, s0, s8 after it (now a nop): the steering update's two
+// bounds of the rate it saves, s0 = |the turn| (the rate times the step), s1 = -step, s8 = the step. Writes s1 and s0:
+// the turn divided by -step and by step while the step is under 1 (the rate, as at 60 fps), else the game's products.
+static struct { int seen; uint64_t next; long long calls, short_; } steer;
+static void steer_rate(Cpu *c) {
+    first_run(&steer.seen, "a creature's steering keeps its turning rate as at 60 fps (set steerrate)");
+    float turn = vget(c, 0), neg = vget(c, 1), step = vget(c, 8);
+    int s = short_frame(step) && neg < 0.0f;
+    vset(c, 1, s ? turn / neg : turn * neg);
+    vset(c, 0, s ? turn / step : turn * step);
+    count(&steer.calls, 1), count(&steer.short_, s);
+    if (log_due(&steer.next))
+        rt_log("oot fps: steering: %lld of %lld saved rates kept whole (step %.3f)", take(&steer.short_), take(&steer.calls),
+               step);
+}
+
+// ---- set compturn
+
+// main+0x8969f0 in place of fmul s3, s1, s10: the companion's level heading, already turned by this frame's part (s0,
+// s1, s2; y 0), and its up vector, banked while it turns (s8, s9, s10). Projecting the heading onto up's plane swings it
+// sideways by one angle a frame; while the step is under 1 the heading given back lies in that plane already and has
+// swung by the step's part of the angle only, so the game's crosses keep it. Writes s0, s1, s2, and s3 as the site's
+// own instruction (from the heading given back). The game's values stay at a step of 1 or more, for an up vector near
+// the horizontal (no heading of its own in its plane) and for a heading or swing too short to have a direction.
+static struct { int seen; uint64_t next; long long calls, short_; } comp;
+static void companion_turn(Cpu *c) {
+    first_run(&comp.seen, "the companion's turn swings by the step's part above 60 fps (set compturn)");
+    const float pi = 3.14159265f;
+    float h0 = vget(c, 0), h1 = vget(c, 1), h2 = vget(c, 2), u0 = vget(c, 8), u1 = vget(c, 9), u2 = vget(c, 10);
+    float step = frame_step();
+    int s = 0;
+    if (short_frame(step) && u1 >= 0.1f && isfinite(h0) && isfinite(h1) && isfinite(h2) && isfinite(u0) && isfinite(u2)) {
+        float dot = h0 * u0 + h1 * u1 + h2 * u2, sx = h0 - u0 * dot, sz = h2 - u2 * dot;
+        if (hypotf(h0, h2) >= 1e-3f && hypotf(sx, sz) >= 1e-3f) {
+            float from = atan2f(h0, h2), swing = atan2f(sx, sz) - from;
+            if (swing > pi) swing -= 2.0f * pi;
+            else if (swing < -pi) swing += 2.0f * pi;
+            float a = from + swing * step, sn = sinf(a), cs = cosf(a);
+            float rise = -(u0 * sn + u2 * cs) / u1, level = 1.0f / hypotf(rise, 1.0f);   // in up's plane, unit length
+            vset(c, 0, sn * level), vset(c, 1, rise * level), vset(c, 2, cs * level);
+            s = 1;
+        }
+    }
+    vset(c, 3, vget(c, 1) * u2);
+    count(&comp.calls, 1), count(&comp.short_, s);
+    if (log_due(&comp.next))
+        rt_log("oot fps: companion: %lld of %lld turns swung by the step's part (step %.3f)", take(&comp.short_),
+               take(&comp.calls), step);
+}
+
+// ---- set camfollow
+
+// main+0x62740c after fsqrt s0, s0: the follow camera's update has the horizontal distance the hero moved since its last
+// update in s0, before dividing it by its parameter (s4) into the target of the speed it turns behind the hero by.
+// Writes s0: the distance over the step while the step is under 1 (a 60 fps frame's move, so the camera centres at the
+// speed it has at 60 fps), else the game's. The log gives the calls a 20 s window divided and the step last seen.
+// DEBUG-CAMTRACE: REKARINA_CAMFOLLOW_TRACE=1 logs each call (the step, the distance, the camera's yaw at x19 +0x1a4 and
+// its turn speed at +0x1bc), 2 the same with the game's distance kept: a test of the turn rate at 60 and above.
+static struct { int seen, trace; uint64_t next, t0; long long calls, short_, lines; } follow = {.trace = -1};
+static void camera_follow(Cpu *c) {
+    first_run(&follow.seen, "the follow camera turns behind a running hero as fast as at 60 fps (set camfollow)");
+    float dist = vget(c, 0), step = frame_step();
+    int s = short_frame(step) && isfinite(dist) && dist > 0.0f;
+    if (__builtin_expect(follow.trace != 0, 0)) {   // DEBUG-CAMTRACE
+        if (follow.trace < 0) {   // the number itself: rt_knob reads "2" as 1
+            const char *e = cfg_get("REKARINA_CAMFOLLOW_TRACE");
+            follow.trace = e && *e ? atoi(e) : 0;
+        }
+        if (follow.trace == 2) s = 0;
+        if (follow.trace && follow.lines++ < 6000) {
+            uint64_t now = plat_now_ns();
+            if (!follow.t0) follow.t0 = now;
+            rt_log("camfollow: t %.1f ms step %.3f dist %.5f yaw %.5f speed %.5f%s", (now - follow.t0) / 1e6, step, dist,
+                   gf(c->x[19] + 0x1a4), gf(c->x[19] + 0x1bc), s ? " divided" : "");
+        }
+    }
+    if (s) vset(c, 0, dist / step);
+    count(&follow.calls, 1), count(&follow.short_, s);
+    if (log_due(&follow.next))
+        rt_log("oot fps: follow camera: %lld of %lld moves taken as a 60 fps frame's (step %.3f)", take(&follow.short_),
+               take(&follow.calls), step);
+}
+
+// ---- set wakecount
+
+// The game has two job pools of the same make (worker loops main+0x2ab40, main+0x5fe40). A worker W has a state (+8:
+// 1 asleep or about to be, 0 awake or woken), an event (+0xb0) and stands in its pool's list. One that finds the queues
+// empty sets its state to 1, looks once more and waits for its event. One that takes an item counts the items still
+// queued and wakes that many sleepers: state 1 to 0, event signalled. The count leaves out the sleepers woken a moment ago
+// that have not come to the queue yet (5 to 60 us on a PC, longer than most items take), so every item taken meanwhile
+// woke helpers for the same items again. Standing in the field at 60 fps the workers of both pools waited 348 times a
+// frame, 142 of them right after a wake-up that had found nothing to do. A wake-up costs two threads a trip through the
+// system each, and on a handheld, whose processor and graphics chip share a few watts, work saved on any thread is
+// clock speed for all of them.
+// With the set (and rt_cpu_save) the waits note which events have a thread in them, and a worker wakes a helper only when
+// none is on its way: in its wait with state 0. The helper takes an item, counts for itself and wakes the next, so a long
+// queue still gets every worker, one after the other: 215 waits a frame, 53 of them after an empty wake-up; the whole
+// game's processor cycles at 60 fps 2.3 % fewer, the frame times without a limit the same (2026-12-24, eight logical
+// processors, scratch/n78/cyc.sh and hsa.sh).
+// No item is left lying: a worker counted here has not come out of its wait yet, so its look at the queues follows this
+// count and finds every item that was in it, unless another worker took it. It then counts and wakes as any other.
+// The in flag is read before the state: a worker seen in its wait and then with state 0 was woken after it went in.
+#define WK_N 64
+typedef struct { uint64_t ev; uint32_t in; } WkSlot;
+static WkSlot wk_slot[WK_N];   // by event; workers stay for the whole program, so no slot is given back
+static struct { int seen; uint64_t next; long long waits, looks, held; } wk;
+
+static WkSlot *wk_find(uint64_t ev, int add) {
+    uint32_t h = (uint32_t)(ev >> 4 ^ ev >> 12) % WK_N;
+    for (int k = 0; k < WK_N; k++, h = (h + 1) % WK_N) {
+        uint64_t have = __atomic_load_n(&wk_slot[h].ev, __ATOMIC_ACQUIRE);
+        if (have == ev) return &wk_slot[h];
+        if (have) continue;
+        if (!add) return NULL;
+        if (__atomic_compare_exchange_n(&wk_slot[h].ev, &have, ev, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) || have == ev) return &wk_slot[h];
+    }
+    return NULL;   // full: this worker is never seen on its way, its pool wakes as the game does
+}
+
+// In place of bl of the event wait's stub: the wait, noted while it lasts.
+static void wake_wait(Cpu *c) {
+    first_run(&wk.seen, "the job workers wake one helper at a time (set wakecount)");
+    uint64_t ev = c->x[0];
+    WkSlot *s = wk_find(ev, 1);
+    if (s) __atomic_store_n(&s->in, 1, __ATOMIC_SEQ_CST);
+    rt_call(c, OS_WAIT_EVENT, 1, ev);
+    if (s) __atomic_store_n(&s->in, 0, __ATOMIC_SEQ_CST);
+    count(&wk.waits, 1);
+    if (log_due(&wk.next))
+        rt_log("oot fps: job pools: in 20 s %lld waits; %lld looks for a helper, %lld with one on its way already",
+               take(&wk.waits), take(&wk.looks), take(&wk.held));
+}
+
+// In place of the load of the pool's worker count into x8 (at list, the array's address behind it): the load, or 0 when a
+// helper is on its way (the game's loop over the workers then ends at once); else one helper in x[r], the count to wake.
+static void wake_count(Cpu *c, uint64_t list, int r) {
+    int32_t n = (int32_t)g32(list);
+    c->x[8] = (uint64_t)(int64_t)n;
+    if ((int32_t)c->x[r] <= 0 || !rt_cpu_save()) return;
+    uint64_t at = g64(list + 8);
+    count(&wk.looks, 1);
+    for (int i = 0; i < n; i++) {
+        uint64_t w = g64(at + 8 * (uint64_t)i);
+        const WkSlot *s = wk_find(w + 0xb0, 0);
+        if (s && __atomic_load_n(&s->in, __ATOMIC_SEQ_CST) && !__atomic_load_n((uint64_t *)(uintptr_t)(w + 8), __ATOMIC_SEQ_CST)) {
+            count(&wk.held, 1);
+            c->x[8] = 0;
+            return;
+        }
+    }
+    c->x[r] = 1;
+}
+static void wake_count0(Cpu *c) { wake_count(c, c->x[20] + 0x30, 22); }
+static void wake_count1(Cpu *c) { wake_count(c, c->x[20] + 0x38, 21); }
+
+// ---- set barrierwait
+
+// The game's parallel-for job (main+0x798a0, run by the main thread and the job workers over one job block P) takes its
+// items through bitmasks in P, P+0x1d0 to P+0x208: an item's bit is ORed in (ldset) as it becomes ready, is claimed and
+// is done, one mask per phase. A thread with nothing to take sleeps 20 us (main+0x7a474) and starts the loop again at
+// its head (main+0x79a00). Standing in the Market that is ~120 sleeps a frame on four logical processors (4.4 ms of
+// thread time a frame) and ~186 on sixteen. A short sleep yields at every pass with at most 12 logical processors and
+// spins above (kernel.c sleep_ns), so on few processors those sleeps are thousands of thread switches a frame. With the
+// set a thread waits until a mask of its block moves, with no processor spent:
+// - the loop's head notes the block and the generation of its slot (64 slots by P's address);
+// - every OR into a mask of P in the function (12 sites) is done here, then moves the slot's generation and wakes the
+//   slot's waiters when there are any;
+// - the sleep waits on the generation while it is still the one its pass noted, 1 ms at most (the game's loop looks again
+//   after it, as after its sleep); a pass in which a mask of the block moved, the thread's own ORs included, sleeps the
+//   game's way.
+// No wake is lost (every access sequentially consistent): the generation moves after the OR, every time, so a pass that
+// began before an OR finds the generation moved; a waiter counts itself before it reads the generation, so a waker that
+// moves it after that read finds the count and wakes it, and the wait itself returns at once on a moved word. The rule
+// (wait until the work moves, wake at the OR) is the Longshot project's barrier wait; the pass's note is ours.
+#define BW_SLOTS 64
+#define BW_TIMEOUT_NS 1000000ull
+static struct { _Alignas(64) uint32_t gen; } bw_slot[BW_SLOTS];
+static _Alignas(64) int bw_waiters;
+static __thread uint64_t bw_block;   // the block the thread's pass noted (0: none, or used by a sleep)
+static __thread uint32_t bw_note;    // its slot's generation then
+static struct {
+    int seen[3];
+    uint64_t next;
+    long long woke, timed, moved, plain, ors, wakes, spun_early, spun_full;
+} bw;
+// The ORs: main offset, the instruction (ldset Ws, Wt, [Xn]) and the mask's offset in P.
+static const struct { uint32_t at, word, off; } bw_ors[] = {
+    {0x79954, 0xb8293108, 0x1d8}, {0x799b4, 0xb8383108, 0x1dc}, {0x799d4, 0xb8383328, 0x1e0}, {0x7a394, 0xb8373108, 0x1e8},
+    {0x7a6a4, 0xb8383108, 0x1f0}, {0x7a6b0, 0xb8373108, 0x1f4}, {0x7a6c4, 0xb8373108, 0x1fc}, {0x7a6e8, 0xb8373108, 0x200},
+    {0x7a714, 0xb8373108, 0x1f8}, {0x7a738, 0xb8293108, 0x1d0}, {0x7a9ec, 0xb8293108, 0x208}, {0x7b028, 0xb8293108, 0x1d0},
+};
+
+static uint32_t *bw_gen(uint64_t p) { return &bw_slot[(uint32_t)(p >> 6 ^ p >> 12 ^ p >> 18) % BW_SLOTS].gen; }
+
+static void bw_log(void) {
+    if (log_due(&bw.next))
+        rt_log("oot fps: barrier: in 20 s %lld waits woken by an OR, %lld for the whole 1 ms, %lld spins ended by an OR, "
+               "%lld spins of the whole sleep, %lld sleeps the game's way after a pass in which a mask moved, %lld without "
+               "a pass noted; %lld ORs, %lld wakes",
+               take(&bw.woke), take(&bw.timed), take(&bw.spun_early), take(&bw.spun_full), take(&bw.moved),
+               take(&bw.plain), take(&bw.ors), take(&bw.wakes));
+}
+
+// main+0x79a00 in place of ldrsw x8, [x24, #0x30] (x24 P): performs the load and notes P and its slot's generation.
+static void barrier_pass(Cpu *c) {
+    first_run(&bw.seen[0], "the job barrier's sleeps wait for a mask to move (set barrierwait)");
+    uint64_t p = c->x[24];
+    bw_block = p;
+    bw_note = __atomic_load_n(bw_gen(p), __ATOMIC_SEQ_CST);
+    c->x[8] = (uint64_t)(int64_t)(int32_t)g32(p + 0x30);
+}
+
+// In place of each ldset of the table (x30 the site + 4): performs it, then moves P's generation and wakes its waiters.
+static void barrier_or(Cpu *c) {
+    uint32_t at = (uint32_t)(c->x[30] - 4 - MOD_MAIN_BASE);
+    int i = 0, n = (int)(sizeof bw_ors / sizeof bw_ors[0]);
+    while (i < n && bw_ors[i].at != at) i++;
+    if (i == n) rt_fatal("oot fps: barrier OR called from main+%#x, not one of its sites", at);
+    uint32_t w = bw_ors[i].word, rs = w >> 16 & 31, rn = w >> 5 & 31, rt = w & 31;
+    uint64_t addr = c->x[rn];
+    uint32_t old = __atomic_fetch_or((uint32_t *)(uintptr_t)addr, (uint32_t)c->x[rs], __ATOMIC_SEQ_CST);
+    if (rt != 31) c->x[rt] = old;
+    uint32_t *g = bw_gen(addr - bw_ors[i].off);
+    __atomic_add_fetch(g, 1, __ATOMIC_SEQ_CST);
+    count(&bw.ors, 1);
+    if (__atomic_load_n(&bw_waiters, __ATOMIC_SEQ_CST)) {
+        extern void kern_word_moved(const uint32_t *w);
+        kern_word_moved(g);
+        plat_addr_wake_all(g), count(&bw.wakes, 1);
+    }
+}
+
+// main+0x7a474 in place of bl SleepThread (x0 the time, 20 us; x24 P): the wait, or the game's sleep. The wait is for
+// machines whose short sleeps yield (kernel.c sleep_yield_on, at most 12 usable logical processors); where they spin
+// on pauses the spin sees a mask move sooner than a woken thread. Measured 2026-12-04 (scratch/n39/bw.sh, the Market's
+// camera turn at 1080p): four cores 64.0 against 63.6 fps, 1 % low 47.1 against 46.0 (ABBA); sixteen logical
+// processors 93.5 against 94.6, 1 % low 66.7 against 67.8 (one pair).
+// Where short sleeps spin, the game's sleep spins as before but watches the generation (kernel.c kern_sleep_watch): it
+// ends at the OR instead of running its whole 20 us. On the dev PC's sixteen logical processors the asynchronous
+// replay's critical path (scratch/n55/crit_hops.py, the field, 2026-12-09) held 33 such sleeps a frame, 20.2 us each:
+// 0.76 ms of a 12.8 ms frame. REKARINA_BARRIER_SPIN_WATCH=0: the whole sleep, as before.
+static void barrier_sleep(Cpu *c) {
+    first_run(&bw.seen[1], "a job barrier waited for a mask to move (set barrierwait)");
+    uint64_t p = c->x[24], ask = c->x[0];
+    if (!kern_sleep_yields()) {
+        static int watch = -1;
+        if (watch < 0) watch = rt_knob("BARRIER_SPIN_WATCH", "1") != 0;
+        if (watch && p && p == bw_block) {
+            uint32_t *g = bw_gen(p), note = bw_note;
+            bw_block = 0;
+            if (__atomic_load_n(g, __ATOMIC_SEQ_CST) == note) {
+                kern_sleep_watch(g, note);
+                kern_svc(c, 0x0B);   // SleepThread(x0), ended early by a moved generation
+                kern_sleep_watch(NULL, 0);
+                count(__atomic_load_n(g, __ATOMIC_SEQ_CST) != note ? &bw.spun_early : &bw.spun_full, 1);
+                bw_log();
+                return;
+            }
+            count(&bw.moved, 1);
+            bw_log();
+            kern_svc(c, 0x0B);
+            return;
+        }
+        p = 0;
+    }
+    if (p && p == bw_block) {
+        uint32_t *g = bw_gen(p), note = bw_note;
+        bw_block = 0;
+        if (__atomic_load_n(g, __ATOMIC_SEQ_CST) == note) {
+            __atomic_add_fetch(&bw_waiters, 1, __ATOMIC_SEQ_CST);
+            uint64_t end = plat_now_ns() + BW_TIMEOUT_NS;
+            int how = 2;   // 1 moved, 2 timed out, 0 no address wait on this system
+            for (;;) {
+                if (__atomic_load_n(g, __ATOMIC_SEQ_CST) != note) {
+                    how = 1;
+                    break;
+                }
+                uint64_t now = plat_now_ns();
+                if (now >= end) break;
+                if (!kern_wait_word(g, note, end - now, ask)) {
+                    how = 0;
+                    break;
+                }
+            }
+            __atomic_sub_fetch(&bw_waiters, 1, __ATOMIC_SEQ_CST);
+            if (how) {
+                count(how == 1 ? &bw.woke : &bw.timed, 1);
+                bw_log();
+                return;
+            }
+        } else {
+            count(&bw.moved, 1);
+        }
+    } else {
+        count(&bw.plain, 1);
+    }
+    bw_log();
+    kern_svc(c, 0x0B);   // SleepThread(x0)
 }
 
 // ---- set songrec: the recorded song's elapsed frames (+0x265fc of its object)
@@ -408,7 +904,7 @@ static void loop_pose(Cpu *c) {
     uint64_t at = c->x[22];
     uint32_t time = (uint32_t)c->v[0];
     if (loop_fraction(frame_step()) && loop_is_pose(gf(at + 4), gf(at + 8))) time = g32(at + 4), count(&loops.poses, 1);
-    memcpy((void *)(uintptr_t)at, &time, 4);
+    rk_gmemcpy(at, &time, 4);
     if (log_due(&loops.next))
         rt_log("oot fps: loops of one frame: %lld steps made whole, %lld poses drawn at their start in 20 s",
                take(&loops.steps), take(&loops.poses));
@@ -417,12 +913,13 @@ static void loop_pose(Cpu *c) {
 // ---- set clothtime
 
 // main+0x1b1ac68 after ldr d0, [x22, #8] (its low float the time of a cloth step, a 60th): writes that float times the
-// step while the step is under 1 (the high half as loaded).
+// step while the step is under 1, or over 1 and at most 8 (the high half as loaded). A step over 8 is a hitch or a
+// load, not a frame rate (the Longshot project's bound in its cloth time rule), and keeps the game's 60th.
 static struct { int seen; uint64_t next; long long calls; } cloth;
 static void cloth_time(Cpu *c) {
     first_run(&cloth.seen, "cloth steps by the frame's time (set clothtime)");
     float step = frame_step();
-    if (!short_frame(step)) return;
+    if (!short_frame(step) && !(step > 1.0f && step <= 8.0f)) return;
     uint64_t d = (uint64_t)c->v[0];
     float time = bits_float((uint32_t)d);
     c->v[0] = (d & 0xffffffff00000000ull) | float_bits(time * step);
@@ -451,6 +948,290 @@ static void input_step(Cpu *c) {
     first_run(&input_seen, "the global step follows the frame's time (set inputstep)");
     float step = gf(RT_PATCH_PAGE + 8);
     if (short_frame(step)) vset(c, 0, step);
+}
+
+// ---- set drivebody: the hero's body driven to a target (a ledge's pull-up)
+
+uint64_t oot_hero_body(void);     // oot_warp.c: the hero's rigid body, 0 without one
+uint64_t frame_step_presents(void);   // frame_rate.c: the game's presents so far
+
+// The hero's body, looked up again at most every 100 ms (a few checked guest reads, on whichever thread asks first).
+static uint64_t hero_body_at, hero_body_ns;
+static uint64_t hero_body(void) {
+    uint64_t now = plat_now_ns(), was = __atomic_load_n(&hero_body_ns, __ATOMIC_RELAXED);
+    if (now - was > 100000000ull &&
+        __atomic_compare_exchange_n(&hero_body_ns, &was, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        __atomic_store_n(&hero_body_at, oot_hero_body(), __ATOMIC_RELAXED);
+    return __atomic_load_n(&hero_body_at, __ATOMIC_RELAXED);
+}
+
+// The last target given to the hero's driven body, the game's target then, the body and the present it came in.
+static struct { float given[3], game[3]; uint64_t body, present; int held; } drive;
+static PlatMutex drive_lock = PLAT_MUTEX_INIT;
+static struct { int seen; uint64_t next; long long calls, carried; float last; } drive_n;
+
+// target: the game's (the body's position plus this frame's move), changed in place. A carry needs the same body and its
+// last driven update one or two presents ago (the presents and the physics' updates run on different threads): a climb
+// starts from the game's own target, as the path is not reached between two climbs. A target equal to the game's last
+// or the last given (the update run again before the physics step) gets the last given, so nothing is carried twice. The
+// carry is at most three of this frame's moves, so a body a wall held back is not flung when it frees.
+static void drive_carry(uint64_t body, uint64_t present, const float at[3], float target[3]) {
+    int same = drive.held && drive.body == body && present - drive.present <= 2;
+    drive.present = present;
+    if (same && (!memcmp(drive.game, target, 12) || !memcmp(drive.given, target, 12))) {
+        memcpy(target, drive.given, 12);
+        return;
+    }
+    memcpy(drive.game, target, 12);
+    if (same) {
+        float carry[3], c2 = 0, m2 = 0;
+        for (int i = 0; i < 3; i++) {
+            carry[i] = drive.given[i] - at[i];
+            c2 += carry[i] * carry[i];
+            m2 += (target[i] - at[i]) * (target[i] - at[i]);
+        }
+        float k = c2 > 9.0f * m2 ? 3.0f * sqrtf(m2 / c2) : 1.0f;
+        for (int i = 0; i < 3 && c2 > 0; i++) target[i] += carry[i] * k;
+    }
+    memcpy(drive.given, target, 12);
+    drive.body = body, drive.held = 1;
+}
+
+// After the body's load on the driven path of main+0x4d5030 (x20 the controller: its target at +0x3c, its flags at
+// +0x100; the body's position at +0x8c, +0x9c, +0xac): the hero's body gets the carried target. Writes the target only.
+static void drive_target(uint64_t ctl, uint64_t body) {
+    first_run(&drive_n.seen, "the hero's driven body keeps what the physics left of its target (set drivebody)");
+    if (!body || body != hero_body()) return;
+    float step = frame_step();
+    if (!short_frame(step) || (g64(ctl + 0x100) & 0x180) != 0x180) return;
+    float at[3] = {gf(body + 0x8c), gf(body + 0x9c), gf(body + 0xac)}, target[3], game[3];
+    memcpy(target, (const void *)(uintptr_t)(ctl + 0x3c), 12);
+    for (int i = 0; i < 3; i++)
+        if (!isfinite(at[i]) || !isfinite(target[i]) || fabsf(at[i]) > 1e6f || fabsf(target[i]) > 1e6f) return;
+    memcpy(game, target, 12);
+    plat_mutex_lock(&drive_lock);
+    drive_carry(body, frame_step_presents(), at, target);
+    plat_mutex_unlock(&drive_lock);
+    count(&drive_n.calls, 1);
+    if (!memcmp(game, target, 12)) return;
+    rk_gmemcpy((ctl + 0x3c), target, 12);
+    count(&drive_n.carried, 1);
+    drive_n.last = sqrtf((target[0] - game[0]) * (target[0] - game[0]) + (target[1] - game[1]) * (target[1] - game[1]) +
+                         (target[2] - game[2]) * (target[2] - game[2]));
+    if (log_due(&drive_n.next))
+        rt_log("oot fps: the hero's driven body: %lld of %lld updates carried what the physics left (the last %.4f m, "
+               "step %.3f)", take(&drive_n.carried), take(&drive_n.calls), drive_n.last, step);
+}
+static void drive_x23(Cpu *c) { drive_target(c->x[20], c->x[23]); }
+static void drive_x24(Cpu *c) { drive_target(c->x[20], c->x[24]); }
+
+// ---- set takeoff: a backflip's rise above 60 fps
+
+// The latest takeoff speed (its vertical part), when it was computed and how many takeoffs there were: a body is
+// watched once a takeoff, in the 50 ms after it.
+static uint32_t jump_vy_bits, jump_count;
+static uint64_t jump_ns;
+typedef struct { uint64_t object; uint32_t count; float vy0, step0; int waiting; } TakeoffBody;
+static TakeoffBody takeoff_bodies[8];
+static unsigned takeoff_next;
+static PlatMutex takeoff_lock = PLAT_MUTEX_INIT;
+static struct { int seen[2]; uint64_t next; long long lifts; float cm; } takeoff_n;
+
+// main+0xb77da4 after str s2, [x19, #8], the takeoff speed's last store (x16 holds x30): keeps the speed. Writes x30
+// back from x16.
+static void jump_speed(Cpu *c) {
+    c->x[30] = c->x[16];
+    first_run(&takeoff_n.seen[0], "a jump's takeoff speed is kept for the update after it (set takeoff)");
+    if (!short_frame(frame_step())) return;
+    __atomic_store_n(&jump_vy_bits, g32(c->x[19] + 4), __ATOMIC_RELAXED);
+    __atomic_add_fetch(&jump_count, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&jump_ns, plat_now_ns(), __ATOMIC_RELEASE);
+}
+
+// main+0x4d6690 before the world's set-velocity call (x19 the body's object, x2 the linear velocity it hands): a body
+// handed the takeoff's speed in the takeoff's own update (within half that frame of the takeoff) is kept; on its next
+// update, when the game asks it for no vertical speed (within a tenth of the takeoff's), it gets the rest of the takeoff's
+// 60 fps step, vy0 (1 - step0) / 60 m over this frame's step / 60 s. A body still rising (a side hop) is left as it is.
+// Writes the velocity's y only.
+static void set_velocity(Cpu *c) {
+    uint64_t when = __atomic_load_n(&jump_ns, __ATOMIC_ACQUIRE);
+    if (!when) return;
+    first_run(&takeoff_n.seen[1], "a body's velocity after a takeoff gets the rest of the takeoff's rise (set takeoff)");
+    uint64_t since = plat_now_ns() - when;
+    if (since > 50000000ull) {   // that takeoff is over: the calls return at once again
+        __atomic_compare_exchange_n(&jump_ns, &when, 0, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+        return;
+    }
+    float step = frame_step();
+    if (!short_frame(step)) return;
+    uint64_t object = c->x[19], v = c->x[2];
+    float vy = gf(v + 4), jump = bits_float(__atomic_load_n(&jump_vy_bits, __ATOMIC_RELAXED)), vy0 = 0, step0 = 0;
+    uint32_t n = __atomic_load_n(&jump_count, __ATOMIC_RELAXED);
+    double half = step * (1e9 / 120.0);   // half of this frame, in ns
+    int next = 0;
+    plat_mutex_lock(&takeoff_lock);
+    TakeoffBody *seen = NULL;
+    for (unsigned k = 0; k < 8; k++)
+        if (takeoff_bodies[k].object == object && takeoff_bodies[k].count == n) seen = &takeoff_bodies[k];
+    if (!seen) {
+        int match = jump > 0.5f && jump < 1000.0f && vy > 0.0f && fabsf(vy - jump) <= 0.02f * jump;
+        if (match && (double)since < half) takeoff_bodies[takeoff_next++ % 8] = (TakeoffBody){object, n, vy, step, 1};
+    } else if (seen->waiting && (double)since >= seen->step0 * (1e9 / 120.0)) {   // its next update
+        seen->waiting = 0, vy0 = seen->vy0, step0 = seen->step0, next = 1;
+    }
+    plat_mutex_unlock(&takeoff_lock);
+    if (!next || !short_frame(step0) || !(vy0 > 0.5f && vy0 < 1000.0f) || !(fabsf(vy) <= 0.1f * vy0)) return;
+    float speed = vy + vy0 * (1.0f - step0) / step;
+    rk_gmemcpy((v + 4), &speed, 4);
+    count(&takeoff_n.lifts, 1);
+    takeoff_n.cm = 100.0f * (speed - vy) * step / 60.0f;
+    if (log_due(&takeoff_n.next))
+        rt_log("oot fps: a jump's takeoff: %lld bodies rose the rest of a 60 fps takeoff step on the update after it (the "
+               "last %.1f cm; steps %.3f, %.3f)", take(&takeoff_n.lifts), takeoff_n.cm, step0, step);
+}
+
+// ---- DEBUG-PASSPROBE (set passprobe, off by default): the render graph callback main+0x6402e0's passes per present.
+// REKARINA_GRAPH_PROBE=1 (not REKARINA_PASS_PROBE: that one is vk_dump.c's per-pass probe, which loads the frame to 35 fps).
+// After ldr w8, [x1, #0x1c]: x1 the frame's pass context (one object for every call of a present: a ring of four), its
+// +0x18 the pass type main+0x640320 dispatches on, w8 the mode (0: that list; 1: main+0x63fe30). A present whose calls'
+// (type, mode) set, sorted, differs from the present before is logged with it (at most 4000 lines).
+#define PP_CALLS 32
+static PlatMutex pp_lock = PLAT_MUTEX_INIT;
+typedef struct { uint64_t present; int n; uint32_t key[PP_CALLS]; } PassProbe;
+static PassProbe pp_cur, pp_last;
+static int pp_logged;
+static int pp_cmp(const void *a, const void *b) { uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b; return x < y ? -1 : x > y; }
+static void pp_flush(void) {   // pp_lock held, pp_cur a finished present
+    qsort(pp_cur.key, (size_t)pp_cur.n, sizeof *pp_cur.key, pp_cmp);
+    int same = pp_cur.n == pp_last.n && !memcmp(pp_cur.key, pp_last.key, sizeof(uint32_t) * (size_t)pp_cur.n);
+    if (!same && pp_logged < 4000) {
+        char s[400];
+        int k = 0;
+        s[0] = 0;
+        for (int i = 0; i < pp_cur.n && k < (int)sizeof s - 16; i++)
+            k += snprintf(s + k, sizeof s - (size_t)k, " %x.%u", pp_cur.key[i] >> 4, pp_cur.key[i] & 15);
+        pp_logged++;
+        rt_log("passprobe: present %llu: %d calls (the present before %d); type.mode%s", (unsigned long long)pp_cur.present,
+               pp_cur.n, pp_last.n, s);
+    }
+    pp_last = pp_cur;
+}
+static void pass_probe(Cpu *c) {
+    uint64_t present = frame_step_presents();
+    uint32_t mode = (uint32_t)c->x[8], type = g32(c->x[1] + 0x18);
+    plat_mutex_lock(&pp_lock);
+    if (present != pp_cur.present) {
+        if (pp_cur.present) pp_flush();
+        memset(&pp_cur, 0, sizeof pp_cur);
+        pp_cur.present = present;
+    }
+    if (pp_cur.n < PP_CALLS) pp_cur.key[pp_cur.n++] = type << 4 | (mode < 15 ? mode : 15);
+    plat_mutex_unlock(&pp_lock);
+}
+
+// main+0x53ef4 after ldr x0, [x8, #0x20] (main+0x538e0, before the loop that ORs the categories of the view x8's list
+// entries into its mask): the entries whose category ([entry+8]) has bit 0x20000, with their first word, their object
+// ([entry+0x10]) and its +0x10, +0x1e and +0x28. A present whose such entries differ from the present before is logged.
+static struct { uint64_t present; char text[600]; int views; } lp_cur, lp_last;
+static int lp_logged;
+static void list_probe(Cpu *c) {
+    uint64_t present = frame_step_presents(), view = c->x[8], arr = c->x[0];
+    int32_t n = (int32_t)g32(view + 0x2c);
+    char one[600];
+    int k = 0, found = 0;
+    one[0] = 0;
+    for (int32_t i = 0; arr && i < n && i < 4096; i++) {
+        uint64_t e = g64(arr + 8ull * (uint64_t)i);
+        if (!e || !(g32(e + 8) & 0x20000)) continue;
+        uint64_t o = g64(e + 0x10);
+        {   // the class of the entry and of its object, once each (Itanium ABI: vtable[-1] -> typeinfo, +8 -> its name)
+            static uint64_t seen_vt[64];
+            static int nseen;
+            uint64_t vts[2] = {g64(e), o ? g64(o) : 0};
+            for (int q = 0; q < 2; q++) {
+                uint64_t vt = vts[q] & 0x0000ffffffffffffull, ti = 0, nm = 0;
+                int known = 0;
+                for (int s = 0; s < nseen; s++) known |= seen_vt[s] == vt;
+                if (known || nseen >= 64 || vt < 0x10000 || vt >= RT_ADDRESS_LIMIT) continue;
+                seen_vt[nseen++] = vt;
+                char name[96] = "?";
+                if (plat_mem_read(vt - 8, &ti, 8) && ti >= 0x10000 && ti < RT_ADDRESS_LIMIT && plat_mem_read(ti + 8, &nm, 8) &&
+                    nm >= 0x10000 && nm < RT_ADDRESS_LIMIT && plat_mem_read(nm, name, sizeof name - 1))
+                    name[sizeof name - 1] = 0;
+                rt_log("listprobe: %s %llx has vtable %#llx, class %s", q ? "object" : "entry",
+                       (unsigned long long)(q ? o : e), (unsigned long long)vt, name);
+            }
+        }
+        if (found++ < 3 && k < (int)sizeof one - 120)
+            k += snprintf(one + k, sizeof one - (size_t)k, " [view %llx e %llx cat %x obj %llx o10 %x o1e %x o28 %x]",
+                          (unsigned long long)view, (unsigned long long)e, g32(e + 8), (unsigned long long)o,
+                          o ? g32(o + 0x10) : 0, o ? (unsigned)(g32(o + 0x1c) >> 16) : 0, o ? g32(o + 0x28) : 0);
+    }
+    plat_mutex_lock(&pp_lock);
+    if (present != lp_cur.present) {
+        if (lp_cur.present && strcmp(lp_cur.text, lp_last.text) && lp_logged < 4000) {
+            lp_logged++;
+            rt_log("listprobe: present %llu: %d views;%s", (unsigned long long)lp_cur.present, lp_cur.views,
+                   lp_cur.text[0] ? lp_cur.text : " no entry of category 0x20000");
+        }
+        if (lp_cur.present) lp_last = lp_cur;
+        memset(&lp_cur, 0, sizeof lp_cur);
+        lp_cur.present = present;
+    }
+    lp_cur.views++;
+    size_t used = strlen(lp_cur.text);
+    if (found && used + strlen(one) < sizeof lp_cur.text) memcpy(lp_cur.text + used, one, strlen(one) + 1);
+    plat_mutex_unlock(&pp_lock);
+}
+
+// ---- set depthkeep: pass type 0's depth passes every frame (the water's darkening above 60 fps)
+// main+0x26686c after ldr w10, [x23, #0x30] (the head of main+0x2667f0): w8 and w9, the two tests of the view x12's
+// category mask, are made true while the view has entries ([x12+0x2c] > 0), as on a frame whose list holds an object of
+// the category. Writes x8 and x9.
+static int depth_keep_seen;
+static void depth_keep(Cpu *c) {
+    if (!__atomic_exchange_n(&depth_keep_seen, 1, __ATOMIC_RELAXED))
+        rt_log("oot fps: pass type 0 sets up its depth passes on every frame (set depthkeep)");
+    if ((int32_t)g32(c->x[12] + 0x2c) > 0) c->x[8] = 1, c->x[9] = 1;
+}
+
+// main+0x26686c after ldr w10, [x23, #0x30] (the head of main+0x2667f0, pass type 0's depth passes): the view object x12
+// (+0x14 mask, +0x2c count), x23's +0x30 (w10), +0x70 and +0x74, and the two tests made of them (w8, w9). A present whose
+// calls' values differ from the present before is logged with them (at most 4000 lines).
+static struct { uint64_t present; int n; char text[480]; } dp_cur, dp_last;
+static int dp_logged;
+static void depth_probe(Cpu *c) {
+    uint64_t present = frame_step_presents(), v = c->x[12], o = c->x[23];
+    static uint64_t view_was;
+    static int views_logged;
+    {   // REKARINA_GRAPH_PROBE=2 (a test): both tests true while the view has entries, so the depth passes always run
+        static int force = -1;
+        if (force < 0) { const char *e = cfg_get("REKARINA_GRAPH_PROBE"); force = e && !strcmp(e, "2"); }
+        if (force && (int32_t)g32(v + 0x2c) > 0) c->x[8] = 1, c->x[9] = 1;
+    }
+    if (v != __atomic_load_n(&view_was, __ATOMIC_RELAXED) && views_logged < 50) {   // for REKARINA_HWWATCH on its +0x14
+        __atomic_store_n(&view_was, v, __ATOMIC_RELAXED), views_logged++;
+        rt_log("depthprobe: present %llu: view object %#llx (its mask at %#llx), flags object %#llx",
+               (unsigned long long)present, (unsigned long long)v, (unsigned long long)(v + 0x14), (unsigned long long)o);
+    }
+    char one[96];
+    snprintf(one, sizeof one, " [m%x n%d f%x a%x b%x t%d%d]", g32(v + 0x14), (int)g32(v + 0x2c), (uint32_t)c->x[10],
+             g32(o + 0x70), g32(o + 0x74), (int)(c->x[8] & 1), (int)(c->x[9] & 1));
+    plat_mutex_lock(&pp_lock);
+    if (present != dp_cur.present) {
+        if (dp_cur.present && strcmp(dp_cur.text, dp_last.text) && dp_logged < 4000) {
+            dp_logged++;
+            rt_log("depthprobe: present %llu: %d calls%s (the present before: %d calls%s)", (unsigned long long)dp_cur.present,
+                   dp_cur.n, dp_cur.text, dp_last.n, dp_last.text);
+        }
+        if (dp_cur.present) dp_last = dp_cur;
+        memset(&dp_cur, 0, sizeof dp_cur);
+        dp_cur.present = present;
+    }
+    size_t used = strlen(dp_cur.text);
+    if (used + strlen(one) < sizeof dp_cur.text) memcpy(dp_cur.text + used, one, strlen(one) + 1);
+    dp_cur.n++;
+    plat_mutex_unlock(&pp_lock);
 }
 
 // ---- set dofscale: the depth of field at half the scene that is drawn
@@ -486,8 +1267,8 @@ static void dof_scale(Cpu *c) {
         uint32_t sw = (uint32_t)(rw * share * s), sh = (uint32_t)(rh * share * s);
         if (sw > w && sh > h && sw <= 8192 && sh <= 8192) {
             nw = sw, nh = sh;
-            memcpy((void *)(uintptr_t)at, &nw, 4);
-            memcpy((void *)(uintptr_t)(at + 4), &nh, 4);
+            rk_gmemcpy(at, &nw, 4);
+            rk_gmemcpy((at + 4), &nh, 4);
         }
     }
     if (said >= 32) return;
@@ -620,7 +1401,7 @@ static int sheet_ready(uint64_t text) {
                 rt_log("prompt glyphs: text %#llx: sheet %u mapped at %#llx for a build through bit 7 (%llu texels; the "
                        "holder's own address %#llx)", (unsigned long long)text, k, (unsigned long long)cpu,
                        (unsigned long long)size, (unsigned long long)(g64(g64(s + 0xe0) + 8) + g64(s + 0xe8)));
-            memcpy((void *)(uintptr_t)(s + 0xf0), &cpu, 8);
+            rk_gmemcpy((s + 0xf0), &cpu, 8);
         }
         vk_guest_written(cpu, size);
         any = 1;
@@ -691,7 +1472,7 @@ static int glyph_pending_draw(uint64_t text) {
         plat_mutex_unlock(&glyph_lock);
         if (ask && sheet_ready(text)) {   // sheet_ready takes glyph_lock itself
             f = g32(text + 0x180) | 0x80;
-            memcpy((void *)(uintptr_t)(text + 0x180), &f, 4);
+            rk_gmemcpy((text + 0x180), &f, 4);
             return 1;
         }
         return 0;
@@ -790,9 +1571,9 @@ static int sheet_request(uint64_t text, uint32_t *target, uint64_t *hash) {
         uint64_t cpu, size;
         if (!sheet_at(text, t, &cpu, &size)) continue;
         *target = t, *hash = sheet_hash(cpu, size);
-        memcpy((void *)(uintptr_t)(text + 0xa0), &before, 4);
+        rk_gmemcpy((text + 0xa0), &before, 4);
         w |= 0x100000;
-        memcpy((void *)(uintptr_t)st, &w, 4);
+        rk_gmemcpy(st, &w, 4);
         return 1;
     }
     return 0;
@@ -838,13 +1619,184 @@ static void sheet_pending_draw(uint64_t text) {
     plat_mutex_unlock(&glyph_lock);
 }
 
+// ---- Sheets a full build is about to plot into on the CPU
+// A text the draw builds through the full build (its state word holds bit 20 with bits 17 and 18 clear:
+// main+0xe4e20c) plots its large glyphs on the CPU into the next sheet of its ring, and the texture cache does not see
+// CPU writes into a sheet after its first upload. The passes above tell it about the builds they ask for and about a
+// text's first build after a change, but not about the game's own builds later: the pause screen's guide, built again
+// when the screen opened again some seconds after a change of set, showed the old set's B beside the new set's cross
+// (2026-11-29, scratch/n29/pr/prompts2.txt). So before such a build of a text that holds a button character, every
+// set-up sheet of its ring is stamped written, and again at the next two presents (prompt_sheets_present): the build
+// runs right after this hook, and a use of the sheet recorded meanwhile would take the old texels again.
+enum { SHEET_LATER = 64 };
+static struct { uint64_t cpu, size; uint32_t presents; } sheet_later[SHEET_LATER];
+static int sheet_nlater;   // under glyph_lock; read without it as a hint
+
+// 1 when one of the first 128 characters of text is a button's (U+E000..U+E0FF).
+static int text_has_button(uint64_t text) {
+    uint64_t pages = 0, page = 0;
+    uint32_t n = 0;
+    uint8_t compact = 0;
+    if (!plat_mem_read(text + 0xac, &n, 4) || !n || n > (1u << 20) || !plat_mem_read(text + 0x30, &pages, 8) || !pages ||
+        (pages & 7) || !plat_mem_read(text + 0xd5, &compact, 1) || !plat_mem_read(pages, &page, 8) || !page || (page & 7))
+        return 0;
+    uint32_t size = compact ? 0x48 : 0xa0, code_at = compact ? 0 : 8;
+    for (uint32_t i = 0; i < n && i < 128; i++) {
+        uint32_t cp;
+        if (!plat_mem_read(page + (uint64_t)size * i + code_at, &cp, 4)) return 0;
+        if (cp - 0xE000u <= 0xFFu) return 1;
+    }
+    return 0;
+}
+
+// The draw's other build (bit 7 of the flags, main+0xe4e298, when the state word does not ask for the full one) moves
+// the ring on too (main+0xe4e2a4) but plots no large glyph: the text then shows what the next sheet held from an
+// earlier build. In the game that is the same picture; after a change of set it is the old set's button: the pause
+// screen's guide showed the keyboard's SHIFT for Back when the screen opened again, under the new set's cross
+// (2026-11-29, the run with the stamps above). So a build through bit 7 of a text that holds a button character and
+// has a sheet set up is made the full build (sheet_request: the ring set before a set-up sheet, bit 20).
+static int sheet_light_builds;
+
+static void prompt_sheets_build(uint64_t text) {
+    uint64_t st = g64(text + 8);
+    if (!st || (st & 3) || st >= RT_ADDRESS_LIMIT) return;
+    if (sheets_on < 0) sheets_on = rt_knob("PROMPT_SHEETS", "1");
+    if ((g32(text + 0x180) & 0x80) && (g32(st) & 0x160000) != 0x100000 && sheets_on && g64(text + 0x68) &&
+        text_has_button(text)) {
+        uint32_t target;
+        uint64_t hash;
+        if (sheet_request(text, &target, &hash) && __atomic_fetch_add(&sheet_light_builds, 1, __ATOMIC_RELAXED) < 16)
+            rt_log("prompt glyphs: text %#llx: the game's build through bit 7 made the full build (sheet %u)",
+                   (unsigned long long)text, target);
+    }
+    uint32_t w = g32(st), n = g32(text + 0xa4);
+    if (!(w & 0x100000) || (w & 0x60000) || !n || n > 16 || !g64(text + 0x68) || !text_has_button(text)) return;
+    plat_mutex_lock(&glyph_lock);
+    for (uint32_t k = 0; k < n; k++) {
+        uint64_t cpu, size;
+        if (!sheet_at(text, k, &cpu, &size)) continue;
+        vk_guest_written(cpu, size);
+        if (sheet_nlater < SHEET_LATER) {
+            sheet_later[sheet_nlater].cpu = cpu, sheet_later[sheet_nlater].size = size, sheet_later[sheet_nlater].presents = 0;
+            __atomic_store_n(&sheet_nlater, sheet_nlater + 1, __ATOMIC_RELAXED);
+        }
+    }
+    plat_mutex_unlock(&glyph_lock);
+}
+
+// ---- texts the game keeps drawn: asked to be laid out again after a change of set
+// A screen the game keeps as a picture draws its texts no more (the pause screen after its opening, some 30 draws), nor
+// does the action hint while it shows the same action: their buttons stayed the old set's until the screen was made
+// again (2026-11-29). The game asks a text box to be laid out and built again through its status (text+8: word 0 the
+// requests, word 1 the requests the box takes; main+0x2d8ac0 and its likes: word 0 |= bits & word 1, then
+// main+0x15257d0 tells the UI). So every text with a button character that is drawn is kept here by address with the
+// vtable and status it had, and after each change of set the requests 0x20000 (layout) and 0x100000 (full build) are
+// set in the status of each that still has both: at the change and again some presents later (a request the game
+// clears in the same instant is otherwise lost). REKARINA_PROMPT_REDRAW=0 turns it off.
+enum { PBOX_N = 1024, PBOX_PROBE = 16, PBOX_RECHECK = 120 };
+static struct { uint64_t text, vt, st, checked; uint8_t button; } pbox[PBOX_N];
+static PlatMutex pbox_lock = PLAT_MUTEX_INIT;
+static int pbox_on = -1;
+static uint32_t pbox_seen_gen, pbox_step, pbox_said;
+static uint64_t pbox_start;
+static uint64_t pbox_marked, pbox_checked_n;
+
+static int pbox_wanted(void) {
+    if (pbox_on < 0) pbox_on = rt_knob("PROMPT_REDRAW", "1");
+    return pbox_on;
+}
+
+// At each text's draw (prompt_glyphs): the text kept or looked at again (a text's content changes: once every
+// PBOX_RECHECK presents, or at once when its status object is another).
+static void pbox_note(uint64_t text) {
+    uint64_t vt = 0, st = 0, now = frame_step_presents();
+    if (!plat_mem_read(text, &vt, 8) || !plat_mem_read(text + 8, &st, 8) || !vt || !st || (st & 3) || st >= RT_ADDRESS_LIMIT)
+        return;
+    uint32_t h = (uint32_t)((text >> 3) * 0x9E3779B1u) & (PBOX_N - 1), oldest = h;
+    plat_mutex_lock(&pbox_lock);
+    for (uint32_t k = 0; k < PBOX_PROBE; k++) {
+        uint32_t i = (h + k) & (PBOX_N - 1);
+        if (pbox[i].text == text) {
+            if (pbox[i].st == st && pbox[i].vt == vt && now - pbox[i].checked < PBOX_RECHECK) {
+                plat_mutex_unlock(&pbox_lock);
+                return;
+            }
+            oldest = i;
+            break;
+        }
+        if (!pbox[i].text) { oldest = i; break; }
+        if (pbox[i].checked < pbox[oldest].checked) oldest = i;
+    }
+    pbox[oldest].text = text, pbox[oldest].vt = vt, pbox[oldest].st = st, pbox[oldest].checked = now;
+    pbox[oldest].button = (uint8_t)text_has_button(text);
+    pbox_checked_n++;
+    plat_mutex_unlock(&pbox_lock);
+}
+
+// Each kept text with a button whose vtable and status are still the ones it was drawn with gets the two requests.
+static void pbox_mark_all(uint32_t step) {
+    uint32_t marked = 0, gone = 0, held = 0;
+    plat_mutex_lock(&pbox_lock);
+    for (uint32_t i = 0; i < PBOX_N; i++) {
+        if (!pbox[i].text || !pbox[i].button) continue;
+        uint64_t vt = 0, st = 0;
+        uint32_t w[2];
+        if (!plat_mem_read(pbox[i].text, &vt, 8) || !plat_mem_read(pbox[i].text + 8, &st, 8) || vt != pbox[i].vt ||
+            st != pbox[i].st || !plat_mem_read(st, w, 8)) {
+            pbox[i].text = 0, gone++;   // freed or made anew: dropped (a text made at its address is kept at its draw)
+            continue;
+        }
+        uint32_t bits = (0x20000u | 0x100000u) & w[1];
+        if (!bits) { held++; continue; }
+        __atomic_fetch_or((uint32_t *)(uintptr_t)st, bits, __ATOMIC_RELAXED);
+        marked++;
+    }
+    plat_mutex_unlock(&pbox_lock);
+    pbox_marked += marked;
+    if (pbox_said < 24) {
+        pbox_said++;
+        rt_log("prompt glyphs: change %u, step %u: %u kept texts with a button asked to be laid out again (%u gone, %u take "
+               "neither request; %llu asks and %llu looks so far)", pbox_seen_gen, step, marked, gone, held,
+               (unsigned long long)pbox_marked, (unsigned long long)pbox_checked_n);
+    }
+}
+
+// At each present: after a change of set, the kept texts asked again at 0, 4 and 20 presents.
+static void pbox_present(void) {
+    uint32_t gen = romfs_text_generation();
+    if (!gen || !pbox_wanted()) return;
+    uint64_t now = frame_step_presents();
+    if (gen != pbox_seen_gen) pbox_seen_gen = gen, pbox_step = 0, pbox_start = now;
+    static const uint32_t at[3] = {0, 4, 20};
+    if (pbox_step < 3 && now - pbox_start >= at[pbox_step]) pbox_mark_all(pbox_step), pbox_step++;
+}
+
+// At each present (nvn_api_obj.c nvnQueuePresentTexture): the sheets stamped before a full build, stamped again.
+void prompt_sheets_present(void) {
+    pbox_present();
+    if (!__atomic_load_n(&sheet_nlater, __ATOMIC_RELAXED)) return;
+    plat_mutex_lock(&glyph_lock);
+    for (int i = 0; i < sheet_nlater;) {
+        vk_guest_written(sheet_later[i].cpu, sheet_later[i].size);
+        if (++sheet_later[i].presents < 2) i++;
+        else sheet_later[i] = sheet_later[--sheet_nlater];
+    }
+    __atomic_store_n(&sheet_nlater, sheet_nlater, __ATOMIC_RELAXED);
+    plat_mutex_unlock(&glyph_lock);
+}
+
 // The pass over one text at its draw; 1 when it asked for a build through bit 7 (the text's sheets prepared for it).
 static int prompt_glyphs_pass(uint64_t text, uint32_t gen) {
     if (__atomic_load_n(&glyph_npend, __ATOMIC_RELAXED) && glyph_pending_draw(text)) return 1;
     if (__atomic_load_n(&sheet_npend, __ATOMIC_RELAXED)) sheet_pending_draw(text);
-    // once per text after a change, and again whenever its quads are about to be built anew (bit 7: the game laid it
-    // out again, which takes its records back to the shaping's glyphs and sizes)
-    if (!glyph_text_first(text, gen) && !(g32(text + 0x180) & 0x80)) return 0;
+    // once per text after a change, and again whenever its quads are about to be built anew (bit 7, or the full build
+    // the state word asks for: the game laid it out again, which takes its records back to the shaping's glyphs and
+    // sizes). The full build had been left out: the pause screen's guide, laid out again when the screen opened again
+    // after a change made with it open, took its key from the glyph cache under the unmarked size, the old set's B
+    // beside the new set's cross (2026-11-29, scratch/n29/pr/prompts2.txt).
+    uint64_t stw = g64(text + 8);
+    int full = stw && !(stw & 3) && stw < RT_ADDRESS_LIMIT && (g32(stw) & 0x160000) == 0x100000;
+    if (!glyph_text_first(text, gen) && !(g32(text + 0x180) & 0x80) && !full) return 0;
     uint64_t pages = 0;
     uint32_t n = 0;
     uint8_t compact = 0;
@@ -876,7 +1828,12 @@ static int prompt_glyphs_pass(uint64_t text, uint32_t gen) {
             // same way, and a text the game built before is built again through the full build (sheet_request,
             // sheet_pending_draw); one it never built (the guide before the pause screen first opened) is built when
             // the game builds it.
-            int large = fs > 96.0f;
+            // A smaller glyph drawn by character (glyph 0: the pause screen's tab keys, size 90) in a text whose sheet in use
+            // is set up goes the same way. A build through bit 7 plotted the new key into that sheet (its texels changed),
+            // yet the screen kept the old key after the pause screen opened again, while the guide's keys, built again
+            // through the full build, changed (2026-11-28; scratch/w/loc/prompts.txt, a change of set with the screen shut).
+            uint64_t scpu, ssz;
+            int large = fs > 96.0f || (!glyph && !compact && sheet_at(text, g32(text + 0xa0), &scpu, &ssz));
             if (sheets_on < 0) sheets_on = rt_knob("PROMPT_SHEETS", "1");
             int forced = 0;   // rebuilt through the full build (sheet_request), never through bit 7
             if (large && sheets_on) {
@@ -902,18 +1859,29 @@ static int prompt_glyphs_pass(uint64_t text, uint32_t gen) {
                 // Drawn by character: the plot looks the character up in the table in use, but the glyph cache keys the
                 // picture by character, glyph 0 and size, so it gave the picture the character had when it was first
                 // drawn. So the record keeps 0 and its size (+0x1c and +0x20, the two floats the plot's size and the
-                // cache key come from: main+0x1512ea0) gets this change's mark in the lowest four bits of each: a key
-                // no earlier change used, at the same size to a millionth.
+                // cache key come from: main+0x1512ea0) gets this change's mark: k/64 of a pixel (k 1 to 15, so at most a
+                // quarter pixel larger), a size no earlier change used. The cache compares the exact floats, yet a mark
+                // in their lowest bits (a hundred-thousandth of a pixel) still drew the picture an earlier set left at
+                // that size: with the keyboard's prompts, then the pad's, the pause screen's guide showed the pad's
+                // stick and cross beside the keyboard's SHIFT for Back, and all three keyboard keys when the screen had
+                // been open under the keyboard before (2026-12-01, the owner; scratch/n29/pr/prompts4.txt). The
+                // sheet the game built held SHIFT under a key marked for the change; a mark k/64 px apart drew the
+                // circle. So the picture behind the cache is kept by a coarser size.
                 uint32_t sz[2], k = gen % 15 + 1;
                 memcpy(sz, rec + (size_t)size * i + 0x1c, 8);
-                uint32_t mk[2] = {(sz[0] & ~0xFu) | k, (sz[1] & ~0xFu) | k};
+                uint32_t mk[2];
+                for (int j = 0; j < 2; j++) {   // the mantissa bit worth 1/64 px at this exponent (bits 0..22)
+                    int e = (int)((sz[j] >> 23) & 0xff) - 127, b = 17 - e;
+                    b = b < 0 ? 0 : b > 19 ? 19 : b;
+                    mk[j] = (sz[j] & ~(0xFu << b)) | k << b;
+                }
                 if (mk[0] == sz[0] && mk[1] == sz[1]) continue;   // marked for this change already
                 if (!fixed && !large) {
                     uint64_t dp = 0;
                     if (plat_mem_read(text + 0x38, &dp, 8) && dp && !(dp & 7) && plat_mem_read(dp + 8ull * p, &drec, 8) && drec)
                         drec += 0xe0ull * i;
                 }
-                memcpy((void *)(uintptr_t)(at + 0x1c), mk, 8);
+                rk_gmemcpy((at + 0x1c), mk, 8);
                 if (++*count <= 4 && glyph_fixed < 32)
                     rt_log("prompt glyphs: text %#llx character %u U+%04X (size %.1f): drawn by character, its size marked "
                            "for this change%s", (unsigned long long)text, p * 1024 + i, cp, fs,
@@ -926,7 +1894,7 @@ static int prompt_glyphs_pass(uint64_t text, uint32_t gen) {
                     drec += 0xe0ull * i;
             }
             uint16_t v = (uint16_t)now;
-            memcpy((void *)(uintptr_t)(at + glyph_at), &v, 2);
+            rk_gmemcpy((at + glyph_at), &v, 2);
             if (++*count <= 4 && glyph_fixed < 32)
                 rt_log("prompt glyphs: text %#llx character %u U+%04X (size %.1f): glyph %u -> %u%s", (unsigned long long)text,
                        p * 1024 + i, cp, fs, glyph, now, large && !forced ? ", built when the game builds it" : forced ? ", rebuilt with its sheet" : "");
@@ -953,14 +1921,111 @@ static int prompt_glyphs_pass(uint64_t text, uint32_t gen) {
         }
     }
     plat_mutex_unlock(&glyph_lock);
-    memcpy((void *)(uintptr_t)(text + 0x180), &f, 4);
+    rk_gmemcpy((text + 0x180), &f, 4);
     return 1;
+}
+
+// DEBUG-PROMPTTRACE: REKARINA_PROMPT_TRACE=1: a text with a button character, at its first draw after each change and
+// every 240th draw, into the log (text, change, draws, flags +0x180, state word, ring, the character's glyph and size);
+// at most 800 lines.
+static float f0_of(uint32_t bits) {
+    float f;
+    memcpy(&f, &bits, 4);
+    return f;
+}
+// DEBUG-PROMPTTRACE: the texts of button sizes 80-100 (the pause screen's tab keys) watched at every text's draw: their
+// ring and sheet hashes into the log when they change, whichever text's draw saw it.
+static struct { uint64_t text, h[2]; uint32_t idx, flags; } pw_t[8];
+static int pw_n, pw_said;
+static void prompt_watch_add(uint64_t text) {
+    for (int i = 0; i < pw_n; i++)
+        if (pw_t[i].text == text) return;
+    if (pw_n < 8) pw_t[pw_n++].text = text;
+}
+static void prompt_watch(uint64_t drawn) {
+    if (!__atomic_load_n(&pw_n, __ATOMIC_RELAXED) || pw_said >= 300) return;
+    plat_mutex_lock(&glyph_lock);
+    for (int i = 0; i < pw_n; i++) {
+        uint64_t text = pw_t[i].text, sheets = g64(text + 0x68), h[2] = {0, 0};
+        uint32_t ns = g32(text + 0xa4), idx = g32(text + 0xa0), fl = g32(text + 0x180);
+        for (uint32_t s = 0; sheets && !(sheets & 7) && sheets < RT_ADDRESS_LIMIT && s < ns && s < 2; s++) {
+            uint64_t cpu = 0, sz = 0;
+            if ((cpu = sheet_cpu(sheets + 0x158ull * s, &sz))) h[s] = sheet_hash(cpu, sz);
+        }
+        if (h[0] == pw_t[i].h[0] && h[1] == pw_t[i].h[1] && idx == pw_t[i].idx && fl == pw_t[i].flags) continue;
+        pw_t[i].h[0] = h[0], pw_t[i].h[1] = h[1], pw_t[i].idx = idx, pw_t[i].flags = fl;
+        if (pw_said++ < 300)
+            rt_log("PROMPTWATCH text %#llx: ring %u/%u flags %#x sheets %016llx %016llx (seen at the draw of %#llx, %llu ms)",
+                   (unsigned long long)text, idx, ns, fl, (unsigned long long)h[0], (unsigned long long)h[1],
+                   (unsigned long long)drawn, (unsigned long long)(plat_now_ns() / 1000000));
+    }
+    plat_mutex_unlock(&glyph_lock);
+}
+
+static void prompt_trace(uint64_t text, uint32_t gen) {
+    static struct { uint64_t text, last; uint32_t gen, draws; } tt[256];   // last: plat_now_ns of its last draw
+    static int said;
+    if (said >= 800) return;
+    uint32_t n = 0;
+    uint64_t pages = 0, page = 0;
+    uint8_t compact = 0, rec[0xa0];
+    if (!plat_mem_read(text + 0xac, &n, 4) || !n || n > 4096 || !plat_mem_read(text + 0x30, &pages, 8) || !pages ||
+        (pages & 7) || !plat_mem_read(text + 0xd5, &compact, 1) || !plat_mem_read(pages, &page, 8) || !page)
+        return;
+    uint32_t size = compact ? 0x48 : 0xa0, code_at = compact ? 0 : 8, glyph_at = compact ? 0x3c : 0x94;
+    for (uint32_t i = 0; i < n && i < 64; i++) {
+        if (!plat_mem_read(page + (uint64_t)size * i, rec, size)) return;
+        uint32_t cp, fs[2] = {0, 0};
+        uint16_t glyph;
+        memcpy(&cp, rec + code_at, 4), memcpy(&glyph, rec + glyph_at, 2);
+        if (!compact) memcpy(fs, rec + 0x1c, 8);
+        if (cp - 0xE000u > 0xFFu) continue;
+        plat_mutex_lock(&glyph_lock);
+        uint32_t h = (uint32_t)((text >> 4) * 0x9E3779B1u) & 255, k = 0;
+        while (k < 256 && tt[(h + k) & 255].text && tt[(h + k) & 255].text != text) k++;
+        int log = 0;
+        uint32_t draws = 0;
+        if (k < 256) {
+            typeof(tt[0]) *t = &tt[(h + k) & 255];
+            uint64_t now = plat_now_ns();
+            if (t->text != text || t->gen != gen) t->text = text, t->gen = gen, t->draws = 0, log = 1;
+            else if (now - t->last > 1000000000ull) log = 1;   // drawn again after a second without: a screen shown again
+            t->last = now;
+            draws = ++t->draws;
+            if (draws % 240 == 0 || (f0_of(fs[0]) > 80.0f && f0_of(fs[0]) < 100.0f && draws <= 40)) log = 1;
+        }
+        if (log) said++;
+        if (f0_of(fs[0]) > 80.0f && f0_of(fs[0]) < 100.0f) prompt_watch_add(text);
+        plat_mutex_unlock(&glyph_lock);
+        if (log) {
+            uint64_t st = g64(text + 8);
+            uint32_t w = st && !(st & 3) && st < RT_ADDRESS_LIMIT ? g32(st) : 0;
+            float f0 = f0_of(fs[0]);
+            uint64_t hs[4] = {0, 0, 0, 0}, sheets = g64(text + 0x68);
+            uint32_t ns = g32(text + 0xa4);
+            for (uint32_t s = 0; sheets && !(sheets & 7) && s < ns && s < 4; s++) {
+                uint64_t cpu = 0, sz = 0;
+                if ((cpu = sheet_cpu(sheets + 0x158ull * s, &sz))) hs[s] = sheet_hash(cpu, sz);
+            }
+            rt_log("PROMPTTRACE text %#llx change %u draw %u: flags %#x state %#x ring %u/%u char %u U+%04X glyph %u size %.4f "
+                   "(%#x %#x)%s sheets %016llx %016llx", (unsigned long long)text, gen, draws, g32(text + 0x180), w,
+                   g32(text + 0xa0), ns, i, cp, glyph, f0, fs[0], fs[1], compact ? " compact" : "", (unsigned long long)hs[0],
+                   (unsigned long long)hs[1]);
+        }
+        return;
+    }
 }
 
 static void prompt_glyphs(Cpu *c) {
     uint32_t gen = romfs_text_generation();
     uint64_t text = c->x[0];
-    if (!gen || !text || (text & 7) || text >= RT_ADDRESS_LIMIT) return;
+    if (!text || (text & 7) || text >= RT_ADDRESS_LIMIT) return;
+    if (pbox_wanted()) pbox_note(text);   // kept before the first change too: the screens drawn then are the ones it is for
+    if (!gen) return;
+    prompt_sheets_build(text);
+    static int trace = -1;   // DEBUG-PROMPTTRACE
+    if (trace < 0) trace = cfg_env("REKARINA_PROMPT_TRACE") != NULL;
+    if (trace) prompt_trace(text, gen), prompt_watch(text);
     if (__atomic_load_n(&sheet_nstamp, __ATOMIC_RELAXED)) sheet_stamp_draw(text);   // the build of an earlier draw
     if (prompt_glyphs_pass(text, gen)) return;
     // the game asks for a build through bit 7 of a text this pass changed (it laid the text out again): its sheets too
@@ -979,8 +2044,23 @@ __attribute__((constructor)) static void oot_fps_register(void) {
     rt_register_host(HOST_MUSIC_FLAGS, music_flags);
     rt_register_host(HOST_SONG_CUE0, song_cue0);
     rt_register_host(HOST_SONG_CUE1, song_cue1);
+    rt_register_host(HOST_SOUND_MODULE0, sound_module0);
+    rt_register_host(HOST_SOUND_MODULE1, sound_module1);
+    rt_register_host(HOST_SOUND_SYSTEM, sound_system);
+    rt_register_host(HOST_SOUND_SKIP, sound_skip);
+    rt_register_host(HOST_SOUND_SYSTEM_TAIL, sound_system_tail);
+    rt_register_host(HOST_STOP_QUEUE_ADD, stop_queue_add);
     rt_register_host(HOST_HORSE_JUMP, horse_jump);
     rt_register_host(HOST_FLOOR_CARRY, floor_carry);
+    rt_register_host(HOST_STEER_RATE, steer_rate);
+    rt_register_host(HOST_COMPANION_TURN, companion_turn);
+    rt_register_host(HOST_CAMERA_FOLLOW, camera_follow);
+    rt_register_host(HOST_WAKE_COUNT0, wake_count0);
+    rt_register_host(HOST_WAKE_COUNT1, wake_count1);
+    rt_register_host(HOST_WAKE_WAIT, wake_wait);
+    rt_register_host(HOST_BARRIER_PASS, barrier_pass);
+    rt_register_host(HOST_BARRIER_OR, barrier_or);
+    rt_register_host(HOST_BARRIER_SLEEP, barrier_sleep);
     rt_register_host(HOST_SONG_PLAY, song_play);
     rt_register_host(HOST_SONG_RECORD, song_record);
     rt_register_host(HOST_SONG_DONE, song_done);
@@ -990,8 +2070,18 @@ __attribute__((constructor)) static void oot_fps_register(void) {
     rt_register_host(HOST_CLOTH_TIME, cloth_time);
     rt_register_host(HOST_WEB_STEPS, web_steps);
     rt_register_host(HOST_INPUT_STEP, input_step);
+    rt_register_host(HOST_DRIVE_X23, drive_x23);
+    rt_register_host(HOST_DRIVE_X24, drive_x24);
+    rt_register_host(HOST_JUMP_SPEED, jump_speed);
+    rt_register_host(HOST_SET_VELOCITY, set_velocity);
+    rt_register_host(HOST_PASS_PROBE, pass_probe);
+    rt_register_host(HOST_DEPTH_PROBE, depth_probe);
+    rt_register_host(HOST_LIST_PROBE, list_probe);
+    rt_register_host(HOST_DEPTH_KEEP, depth_keep);
     rt_register_host(HOST_DOF_SCALE, dof_scale);
     rt_register_host(HOST_PROMPT_GLYPHS, prompt_glyphs);
 }
 
+#elif defined(GAME_OOT)
+void prompt_sheets_present(void) {}
 #endif

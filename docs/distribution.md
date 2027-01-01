@@ -22,6 +22,13 @@ A release is five files:
 | `SHA256SUMS.sig` | The project key's Ed25519 signature over the bytes of `SHA256SUMS`, as 128 hex digits. |
 | `latest.json` | The release record the launcher reads from the site: version, notes, and the address, size and SHA-256 of each file. Its shape is GitHub's release record, so the launcher reads both with one reader. |
 
+The stable release on GitHub (`github.com/hooxielooxie/Rekarina`, where RecompLauncher's catalog takes its builds from)
+carries the first four, the Linux AppImage with `SHA256SUMS-linux`, and `Rekarina-<version>-windows-x64.zip`:
+`Rekarina.exe` as it is, `recomplauncher.json`, `LICENSE` and `THIRD_PARTY_NOTICES.md` at its top, the Windows build
+RecompLauncher installs. Its catalog reads `recomplauncher.json` only from a release archive, next to the program (or
+from an AppImage's root), never from a bare exe or from the repository (recomplauncher.com/sdk-files/guide.md, "Where
+the file goes"), and its picker ranks a file whose name says `windows` and `x64` and ends in `.zip` above the others.
+
 ## The site's layout
 
 The site is `https://rekarina.dev`: static files served by Cloudflare (Workers static assets), kept in
@@ -172,11 +179,69 @@ Wrangler needs a login that may deploy the site and write to R2 (`npx wrangler l
 `python -m unittest installer.launcher_test` covers the feed, the fallback to GitHub and every refusal of the
 signature check with a local server.
 
+## RecompLauncher
+
+RecompLauncher (recomplauncher.com) lists Rekarina and installs it from the releases on GitHub (hooxielooxie/Rekarina). The
+repository's `recomplauncher.json` tells it how (its schema: recomplauncher.com/schema/recomplauncher.json; its guide:
+github.com/elripalda/RecompLauncher, `docs/DEVELOPERS.md`), and the release tool puts the file at the root of the
+setup folder (`tools/make_rekarina_release.py` ROOT_FILES). The Windows zip holds that folder's files at its top, with
+no folder around them (`write_zip`), and the AppImage has the file at its root: the two places RecompLauncher's catalog
+reads it. A file only in the repository is never read, and one inside the zip's folder was not either (releases up to
+2.0.10-rc.25 had it there, and the catalog's health check said it was only in the repository).
+
+- **The copy:** the player's `.nup` (or its folder), checked by the main build id `e0f3ccfa`.
+- **The setup step** (`prepare`): the setup folder's Python runs `installer.oot` without a window into
+  `{data}/game` (`{data}` is `recompdata` inside the folder RecompLauncher installed, the only places it lets a game
+  write), with `--progress-lines`: "progress <0-1> <text>" lines instead of the JSON events
+  (`installer/progress_lines.py`), the reason of a failure last, and "progress 1 Already built" when a new release
+  changes nothing the folder was built from. NVIDIA's and AMD's libraries are ticks on its setup screen with their
+  licenses: the step passes `--vendor-library none`, and each tick adds its publisher.
+- **On Windows it installs `Rekarina.exe` alone**, the one file, not the zip (its rules take a file named like the
+  game). The step's program list ends with it, after the zip's and the AppImage's Python, and it takes the same
+  arguments: under `RECOMPLAUNCHER=1` with `-c` first, it unpacks itself into `{data}/setup` without a window and runs
+  that folder's Python with them, the folder in place of `{install}`, passing on what it prints and its exit code
+  (`installer/launcher/rekarina_single.c` prepare_step). The folder keeps its path from release to release, as our
+  own updates keep theirs, so the next build compiles only what changed; another version's files are cleared first,
+  all but its `temp`. Until 2.0.9 the list named only the Python of a folder, and Easy Setup on Windows stopped with
+  "Its setup program is missing".
+- **Play** starts `recompdata/game/Rekarina.exe` (Linux: `Rekarina`); the launcher window is the fallback, and on
+  Windows the one file is the last: with no folder chosen by the player, it takes `{data}` as Rekarina's folder,
+  asks nothing and offers `{data}/game`, where the step builds.
+  `"opens": "game"` says so to RecompLauncher: after Easy Setup no window of ours comes before the game. It is the
+  "Straight to Game" row of its Launcher Support box, and one of the four that make Full Support.
+- **Settings, saves, logs:** `{data}/game/rekarina.ini` (a few of its keys as rows on its settings screen),
+  `{data}/game/profile`, `{data}/game/logs`.
+- **Mods:** `mods` names the game's page on GameBanana, so the game's page in RecompLauncher has a Mods tab that installs
+  a mod with a click, into `{data}/game/mods` (`folders.mods`), one folder for each mod, which is how the game reads
+  them ([mods.md](mods.md)). `starts_with` tells it where a download's mod begins: the shallowest folder with `romfs`,
+  `exefs` or `cheats` in it. Checked on 2026-12-22 against the file lists of all 494 downloads of the page's 300 mods:
+  394 go in as they are, 46 hold several versions of one mod (it refuses those and says so; unpack the wanted one by
+  hand), and the other 54 are no mods of this kind (programs, saves, mods for another loader). A mod that changes the
+  game's code gets its rebuild from the game, as with every other install.
+- **Big Picture mode:** the game starts in fullscreen when RecompLauncher's full-screen view started it
+  (`RECOMPLAUNCHER_MODE=bigpicture`, `runtime/cfg.c` from_big_picture), unless the player chose otherwise.
+- **Discord:** the game shows its own status, so the launcher shows none of its own (`handles_discord_presence`).
+- **No self-update** under `RECOMPLAUNCHER=1`, which it sets for everything it starts: the launcher asks for no update
+  and installs none (`installer/update.py` under_recomplauncher), the game's notice asks nothing
+  (`runtime/update_note.c`), and the launcher's own files and the setup's timings go to `RECOMPLAUNCHER_DATA`.
+
+Its page of the game shows the README of `main` through a small Markdown reader of its own, some hours behind GitHub (five on 2026-12-22). What
+that reader does decides how the README is written, so that it looks right in both places:
+
+- A linked picture must be Markdown, `[![text](docs/media/x.svg)](https://...)`. The link around an HTML `<img>` is
+  dropped, and so is the picture's `width`: a button is an SVG file with a size of its own (`design/promo/kit.py buttons`,
+  264 pixels, three in a row). Several of them stand on one line of the file.
+- Tables are Markdown tables. An HTML table falls apart into a column.
+- A link to a place in the page (`#install`) is shown as plain text: write the whole address on GitHub.
+- `&nbsp;` appears as those six letters, and `*` inside `**` leaves the stars standing.
+- Badges (shields.io, anything with "badge" in its address) are left out, and a picture at the very top is shown small.
+
 ## Source repository
 
-The sources' home is the project's own Forgejo at `https://git.rekarina.dev`, with GitHub as a push mirror; how
-the server is set up and run: [deploy/forgejo/README.md](../deploy/forgejo/README.md). Work happens on the `dev`
-branch (pull requests go there); `main` moves to the sources of each release.
+The sources' home is GitHub, `https://github.com/hooxielooxie/Rekarina` (public since 2026-12-16): the public history
+(one commit per release), the `dev` branch for contributions, the releases with their files and the issues. Until
+2026-12-16 it was the project's own Forgejo at `https://git.rekarina.dev`; its releases and issues were copied over
+(issue texts with place and game names replaced), and its old links lead to GitHub.
 
 ## Community links
 

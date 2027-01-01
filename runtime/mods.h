@@ -24,7 +24,11 @@ typedef enum {
                         // whole mod stays off (its RomFS files may expect that code)
     MOD_EXEFS_LATER,    // has ExeFS patches for this game's main that the game was built without: the rebuild at the
                         // next start builds them in; the whole mod stays off until then
-    MOD_EXEFS_UNSUPPORTED,   // an ExeFS patch file the port cannot apply (note says why): the whole mod stays off
+    MOD_EXEFS_UNSUPPORTED,   // an ExeFS patch file the port cannot apply (note says why): its ExeFS patches are left
+                             // out, its RomFS files and cheats are used (a translation mod that 1.2.10 ran without
+                             // its code patch kept working there)
+    MOD_CODELESS_CRASHED,    // the same, and the game stopped in its first minutes with it on: the whole mod stays off in
+                             // this version of the port (mods_codeless_note)
     MOD_EXEFS_OTHER,    // only ExeFS patches, all for another game version
     MOD_BAD_NAME,       // its folder name holds '|', the separator of the order keys
 } ModProblem;
@@ -40,12 +44,16 @@ typedef struct {
     uint32_t other_version;                 // files for another game version (RomFS *.Product.<n>.*, ExeFS patches
                                             // for another build), not used
     char overridden_by[256];                // the first higher mod that took one of its files
-    char note[256];                         // MOD_EXEFS_UNSUPPORTED: why
+    char note[256];                         // MOD_EXEFS_UNSUPPORTED, MOD_CODELESS_CRASHED: why
     uint32_t pending, pending_key;          // ExeFS patch files the build lacks; FNV-1a of their names and contents
     int nsets;
     uint32_t sets[16];                      // the built patch sets mod_<hash> of its ExeFS patch files
     char overrides[256];                    // the port's own patch sets its patches replace, comma separated
 } ModInfo;
+
+// At a crash (report.c report_crash_notice): 1 when a mod was on without the code patch the port cannot apply and the game
+// stopped in its first minutes, its name in out; the next start keeps such a mod off (MOD_CODELESS_CRASHED).
+int mods_codeless_note(char *out, size_t cap);
 
 void mods_scan(void);              // once; later calls return at once
 const char *mods_dir(void);        // the folder scanned (default: <dir of rekarina.exe>/mods)

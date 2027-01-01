@@ -1,0 +1,43 @@
+#version 450
+// The mesh kernel's dispatch of an emulated draw under a task, cut down to the launches its tasks asked for
+// (vk_exec_draw.c emu_launches_fix). The task kernel (translator patch 0043) writes each task's launch count and
+// dispatch arguments of {64, tasks, 1}: workgroup (j, t) of the mesh kernel is launch j of task t and returns at once
+// past that task's count. The game's ground cover launches 1 to 4 a task, so nearly all of those workgroups only start
+// and stop, and on a GPU where the kernel's workgroup memory limits how many run at once (a Steam Deck) that took most
+// of the draw's time. This kernel puts the most launches of any task in place of the 64: the same workgroups do work.
+// One workgroup a plane of the emulation buffer (a batch's draws each have their own); planes without a task draw are
+// left alone (their bit of mask is clear).
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+
+layout(push_constant) uniform Push {
+    uvec2 base;     // plane 0's address
+    uint stride;    // bytes from one plane to the next
+    uint mask;      // the planes of task draws
+} pc;
+
+shared uint most;
+
+const uint ARGS = 32u / 4u;       // vk.h VK_MESH_EMU_MESH_ARGS_OFFSET: the mesh kernel's {x, y, z}
+const uint LAUNCH = 4096u / 4u;   // MeshStage.EmuLaunchOffset: each task's launch count
+const uint LAUNCHES = 64u;        // MeshStage.EmuTaskLaunches
+
+void main() {
+    uint plane = gl_WorkGroupID.x;
+    if (((pc.mask >> plane) & 1u) == 0u) return;   // the whole workgroup alike
+    uint off = plane * pc.stride;
+    uint lo = pc.base.x + off;
+    Words b = Words(uvec2(lo, pc.base.y + (lo < off ? 1u : 0u)));
+    if (gl_LocalInvocationID.x == 0u) most = 0u;
+    barrier();
+    uint tasks = b.w[ARGS + 1u];
+    uint m = 0u;
+    for (uint t = gl_LocalInvocationID.x; t < tasks; t += 64u) m = max(m, b.w[LAUNCH + t]);
+    atomicMax(most, m);
+    barrier();
+    if (gl_LocalInvocationID.x == 0u) b.w[ARGS] = min(most, LAUNCHES);
+}

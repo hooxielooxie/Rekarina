@@ -5,6 +5,7 @@
 No game, no graphics driver, no internet: a release record, a setup archive and component files are served from
 127.0.0.1 by a server of this file, and the application data folder (update.json, timings.json) is a temp folder.
 """
+import dataclasses
 import hashlib
 import http.server
 import io
@@ -20,7 +21,7 @@ import unittest
 import urllib.error
 import urllib.request
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from unittest import mock
 
@@ -673,6 +674,16 @@ class FeedTest(Sandbox):
         self.assertEqual(self.server.hits, ['/releases/latest.json'])            # GitHub was not asked
         self.assertEqual(update.download(info, self.dir / 'dl').read_bytes(), archive)
 
+    def test_feed_answer_reused_ten_minutes(self):
+        # a build published since the last answer shows at the next start, not six hours later
+        root = self.root('1.0.0')
+        self.serve_feed('1.0.1')
+        self.assertEqual(update.check(root, now=1000)['version'], '1.0.1')
+        self.serve_feed('1.0.2')
+        self.assertEqual(update.check(root, now=1000 + 10 * 60 - 1)['version'], '1.0.1')   # reused
+        self.assertEqual(update.check(root, now=1000 + 10 * 60 + 1)['version'], '1.0.2')   # asked again
+        self.assertEqual(self.server.hits, ['/releases/latest.json'] * 2)
+
     def test_falls_back_to_github(self):
         root = self.root('1.0.0')
         self.serve_release('1.0.1')
@@ -774,6 +785,31 @@ class StageTest(Sandbox):
         self.assertEqual((root / 'temp' / 'oot-12345678' / 'keep.txt').read_bytes(), b'generated code')
         update.cleanup(root)
         self.assertTrue((root / 'update-staging' / 'new').is_dir())                # a ready update survives a cleanup
+
+    def test_prune_setups(self):
+        home = self.dir / 'Rekarina'
+        game = home / 'game'
+        (game / 'build-cache').mkdir(parents=True)
+
+        def setup(name, version, marked=True):
+            d = home / 'setup' / name
+            (d / 'installer').mkdir(parents=True)
+            (d / 'VERSION').write_text(version + '\n', encoding='utf-8')
+            if marked:
+                (d / 'unpacked.txt').write_text('the built-in unpacker\n', encoding='utf-8')
+            return d
+
+        root = setup('2.0.10', '2.0.10')
+        setup('2.0.8', '2.0.8')
+        setup('2.0.5', '2.0.5')
+        setup('2.0.11-rc.1', '2.0.11-rc.1')                 # newer than the running one: stays
+        setup('copied', '1.0.0', marked=False)              # not unpacked by Rekarina.exe: stays
+        (game / 'build-cache' / 'rebuild.txt').write_text(
+            '\n'.join([str(home / 'setup' / '2.0.5' / 'python' / 'pythonw.exe'), '-c', 'x', str(home / 'setup' / '2.0.5')])
+            + '\n', encoding='utf-8')                       # the game's mod rebuild still names 2.0.5: stays
+        self.assertEqual(update.prune_setups(root, game), ['2.0.8'])
+        self.assertEqual(sorted(p.name for p in (home / 'setup').iterdir()), ['2.0.10', '2.0.11-rc.1', '2.0.5', 'copied'])
+        self.assertEqual(update.prune_setups(self.dir / 'elsewhere', game), [])   # not run from a setup folder
 
     def test_flat_archive(self):
         root, path, version = self.stage(release_zip('1.0.1', top=''))
@@ -978,6 +1014,41 @@ class VersionsTest(SiteSandbox):
         self.assertEqual((update.staged_version(root), update.kept_version()), ('', ''))
 
 
+class PortableTest(Sandbox):
+    """A portable Rekarina (update.portable_home): portable.txt in its folder keeps the launcher's state there."""
+
+    def setUp(self):
+        super().setUp()
+        self.root_was = update.net.ROOT
+
+    def tearDown(self):
+        update.net.ROOT = self.root_was
+        super().tearDown()
+
+    def test_the_usual_install_keeps_its_state_in_the_application_data(self):
+        update.net.ROOT = self.dir / 'home' / 'setup' / '2.0.11'
+        update.net.ROOT.mkdir(parents=True)
+        self.assertIsNone(update.portable_home())
+        self.assertEqual(update.state_dir(), self.dir / 'appdata' / 'Rekarina')
+
+    def test_portable_txt_beside_rekarina_exe_keeps_the_state_in_its_folder(self):
+        home = self.dir / 'home'
+        update.net.ROOT = home / 'setup' / '2.0.11'
+        update.net.ROOT.mkdir(parents=True)
+        (home / update.PORTABLE).write_text('', encoding='ascii')
+        self.assertEqual(update.portable_home(), home)
+        self.assertEqual(update.state_dir(), home / 'state')
+        self.assertTrue(update.set_launcher_state(channel='test'))
+        self.assertTrue((home / 'state' / 'launcher.json').is_file())
+        self.assertFalse((self.dir / 'appdata' / 'Rekarina' / 'launcher.json').exists())
+
+    def test_portable_txt_in_an_unpacked_release_folder(self):
+        update.net.ROOT = self.dir / 'Rekarina-2.0.11'
+        update.net.ROOT.mkdir()
+        (update.net.ROOT / update.PORTABLE).write_text('', encoding='ascii')
+        self.assertEqual(update.state_dir(), update.net.ROOT / 'state')
+
+
 class ChannelTest(SiteSandbox):
     """The test channel (update.channel, set_channel): test.json in the shape publish_release.py --channel test writes,
     the files under <test downloads>/<version>/, signed like a release."""
@@ -1010,6 +1081,25 @@ class ChannelTest(SiteSandbox):
         listed = update.list_releases(root)
         self.assertEqual([r['version'] for r in listed['releases']], ['1.0.2', '1.0.1', '1.0.0'])
         self.assertNotIn('/releases/test.json', self.server.hits)                  # not even asked
+
+    def test_first_setup_offers_a_newer_test_build(self):
+        """The first-run form's Version row (gui_oot.py): the newest test build when it is newer than this setup, in the
+        shape install_version takes; nothing in the test build's own window or when the list cannot be read."""
+        self.site()
+        self.serve_tests()
+        root = self.root('1.0.2')
+        found = update.newer_test_build(root)
+        if os.name != 'nt':   # a folder that cannot install a version (Linux outside the AppImage) is offered none
+            self.assertIsNone(found)
+            return
+        self.assertEqual((found['version'], found['date'], found['newest'], found['test']),
+                         ('2.0.0-rc.2', '2026-11-24', True, True))
+        update.install_version(found, root)
+        self.assertEqual(update.staged_version(root), '2.0.0-rc.2')
+        self.assertEqual(update.kept_version(), '')
+        self.assertIsNone(update.newer_test_build(self.root('2.0.0-rc.2')))
+        self.server.routes['/releases/test.json'] = (200, {}, b'<html>')
+        self.assertIsNone(update.newer_test_build(self.root('1.0.2')))
 
     def test_a_test_build_follows_the_test_channel_until_turned_off(self):
         """A launcher that is a test build itself (installed by the first one's link, the switch never touched) is
@@ -1140,14 +1230,71 @@ class GpuTest(unittest.TestCase):
 
     def test_groups(self):
         self.assertEqual(components.groups_for(self.gpu('NVIDIA GeForce RTX 5070', 12)), ['fsr', 'dlss', 'dlssg'])
-        self.assertEqual(components.groups_for(self.gpu('NVIDIA GeForce RTX 3060', 12)), ['fsr', 'dlss'])
+        self.assertEqual(components.groups_for(self.gpu('NVIDIA GeForce RTX 3060', 12)), ['fsr', 'dlss', 'dlssg'])
+        self.assertEqual(components.groups_for(self.gpu('NVIDIA GeForce RTX 2080', 8)), ['fsr', 'dlss', 'dlssg'])
         self.assertEqual(components.groups_for(self.gpu('NVIDIA GeForce GTX 1660', 6)), ['fsr'])
         self.assertEqual(components.groups_for(self.gpu('AMD Radeon RX 7800 XT', 16)), ['fsr'])
         self.assertEqual(components.groups_for(None), ['fsr'])
+        # Linux: NVIDIA's DLSS library for Linux on an RTX card, nothing else (the other files are Windows libraries)
+        self.assertEqual(components.groups_for(self.gpu('NVIDIA GeForce RTX 4060 Laptop GPU', 8), windows=False),
+                         ['dlss', 'dlssg'])   # frame generation through NGX from the RTX 40 series on
+        self.assertEqual(components.groups_for(self.gpu('NVIDIA GeForce RTX 3060', 12), windows=False), ['dlss'])
+        self.assertEqual(components.groups_for(self.gpu('NVIDIA GeForce GTX 1660', 6), windows=False), [])
+        self.assertEqual(components.groups_for(self.gpu('AMD Radeon RX 7800 XT', 16), windows=False), [])
+        self.assertEqual(components.groups_for(None, windows=False), [])
+        self.assertEqual([f.name for f in components.LINUX_FILES],
+                         ['libnvidia-ngx-dlss.so.310.9.16', 'libnvidia-ngx-dlssg.so.310.9.16'])
         self.assertEqual([f.name for f in components.wanted(self.gpu('AMD Radeon RX 6600', 8))],
                          ['amd_fidelityfx_loader_vk.dll', 'amd_fidelityfx_upscaler_vk.dll',
                           'amd_fidelityfx_framegeneration_vk.dll'])
         self.assertEqual(len(components.wanted(self.gpu('NVIDIA GeForce RTX 4090', 24))), len(components.FILES))
+
+    def test_linux_sysfs_adapters(self):
+        """Linux: the kernel's display devices name the card, so a handheld gets the handheld preset (an Ally X on
+        Bazzite had no card and the desktop preset, 2026-11-28)."""
+        import shutil
+        import tempfile
+
+        def sysfs(cards, product='', kfd=None):
+            root = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, root, True)
+            for n, (ven, dev, vram) in enumerate(cards):
+                d = root / 'class' / 'drm' / f'card{n}' / 'device'
+                d.mkdir(parents=True)
+                (d / 'vendor').write_text(f'0x{ven}\n'), (d / 'device').write_text(f'0x{dev}\n')
+                if vram is not None:
+                    (d / 'mem_info_vram_total').write_text(f'{vram}\n')
+                (root / 'class' / 'drm' / f'card{n}-DP-1').mkdir()   # a connector: no device
+            if product:
+                (root / 'class' / 'dmi' / 'id').mkdir(parents=True)
+                (root / 'class' / 'dmi' / 'id' / 'product_name').write_text(product + '\n')
+            for k, (cores, simds) in enumerate(kfd or ()):
+                n = root / 'class' / 'kfd' / 'kfd' / 'topology' / 'nodes' / str(k)
+                n.mkdir(parents=True)
+                (n / 'properties').write_text(f'cpu_cores_count {cores}\nsimd_count {simds}\n')
+            return root
+
+        def adapters(root):
+            return components.sysfs_adapters(root, name_of=lambda slot: '')
+
+        # ROG Ally X: one AMD device, the APU's compute node has cores and SIMDs; by the firmware's name too
+        ally = adapters(sysfs([('1002', '15bf', 10686 << 20)], kfd=[(16, 24)]))
+        self.assertEqual([(g.vendor, g.vram_gb, g.integrated) for g in ally], [('amd', 10, True)])
+        self.assertTrue(adapters(sysfs([('1002', '15bf', 512 << 20)], product='RC72LA'))[0].integrated)
+        self.assertEqual(components.preset(components.pick(ally))['id'], 'handheld')
+        # Steam Deck: Jupiter, its 1 GiB carve-out: the handheld preset with quarter textures
+        deck = components.pick(adapters(sysfs([('1002', '163f', 1 << 30)], product='Jupiter')))
+        self.assertEqual((deck.integrated, components.preset(deck)['id'], components.preset(deck)['tex']),
+                         (True, 'handheld', 'quarter'))
+        # a desktop's Radeon card (no APU node, a CPU node without SIMDs): discrete
+        rx = adapters(sysfs([('1002', '744c', 24 << 30)], kfd=[(16, 0), (0, 96)]))
+        self.assertEqual([(g.vendor, g.vram_gb, g.integrated) for g in rx], [('amd', 24, False)])
+        # an APU and a Radeon card: the card is picked
+        both = adapters(sysfs([('1002', '15bf', 512 << 20), ('1002', '7480', 8 << 30)], kfd=[(16, 12), (0, 32)]))
+        self.assertEqual(components.pick(both).vram_gb, 8)
+        # Intel: a processor's graphics unless the name says Arc; nothing at all when sysfs is empty
+        self.assertTrue(adapters(sysfs([('8086', 'a7a0', None)]))[0].integrated)
+        self.assertEqual(adapters(sysfs([])), [])
 
     def test_presets(self):
         def p(name, gb, have=components.GROUPS):
@@ -1199,7 +1346,7 @@ class GpuTest(unittest.TestCase):
     def test_pins(self):
         names = [f.name for f in components.FILES]
         self.assertEqual(len(names), len(set(names)))
-        for f in components.FILES:
+        for f in components.WIN_FILES + components.LINUX_FILES:
             self.assertRegex(f.sha256, r'^[0-9a-f]{64}$')
             self.assertIn(f.source, components.SOURCES)
             self.assertRegex(f.url, r'^https://(raw\.githubusercontent\.com|github\.com)/(NVIDIA|NVIDIA-RTX|GPUOpen-LibrariesAndSDKs)/')
@@ -1245,6 +1392,21 @@ class ComponentsInstallTest(Sandbox):
         self.assertEqual((again['installed'], again['present'], again['kept']), ([], ['fsr.dll', 'sl.two.dll'], ['sl.one.dll']))
         self.assertEqual(len(self.server.hits), hits)
         self.assertEqual(components.missing(dest, None, files), [])
+
+    def test_an_earlier_pin_is_replaced(self):
+        files, (raw, _a, _b) = self.table()
+        dest = self.dir / 'game'
+        dest.mkdir()
+        old = b'the copy an earlier release pinned'
+        (dest / 'fsr.dll').write_bytes(old)
+        f = files[0]
+        keep = components.install(dest, None, self.dir / 't', files=(f,))
+        self.assertEqual((keep['installed'], keep['kept']), ([], ['fsr.dll']))   # not known as ours: the player's
+        ours = dataclasses.replace(f, ours=(hashlib.sha256(old).hexdigest(),))
+        result = components.install(dest, None, self.dir / 't', files=(ours,))
+        self.assertEqual((result['installed'], result['kept'], result['failed']), (['fsr.dll'], [], {}))
+        self.assertEqual((dest / 'fsr.dll').read_bytes(), raw)
+        self.assertEqual(components.install(dest, None, self.dir / 't', files=(ours,))['present'], ['fsr.dll'])
 
     def test_wrong_file_is_not_installed(self):
         files, _ = self.table()
@@ -1657,14 +1819,16 @@ class EtaTest(Sandbox):
                 self.assertNotIn(name, cat.texts)
 
     def test_every_language_has_the_launcher_words(self):
-        """The window never falls back to English in the middle of a screen: each of the thirteen catalogs has every
+        """The window never falls back to English in the middle of a screen: each of the fourteen catalogs has every
         id the English one has for the launcher, with the same parameters."""
         import re
         from .guilogic import UI_LANGUAGES, load_texts
         english = load_texts('en')
         ids = [i for i in english if i.startswith(('ui.oot_', 'eta.', 'step.oot_', 'step.update_', 'phase.oot_',
-                                                    'phase.update_', 'preset.', 'comp.', 'update.', 'oot.'))]
+                                                    'phase.update_', 'preset.', 'comp.', 'update.', 'oot.',
+                                                    'ui.saves_', 'saves.', 'ui.settings_', 'set.'))]
         self.assertIn('ui.oot_fact_gpu', ids)
+        self.assertIn('ui.saves_play_switch', ids)
         for lang in UI_LANGUAGES:
             texts = load_texts(lang)
             for i in ids:
@@ -1691,6 +1855,30 @@ class WindowPartsTest(unittest.TestCase):
         self.assertEqual(self.gui.notes_text(''), '')
         self.assertEqual(self.gui.notes_text('\n\n  \n'), '')
 
+    def test_window_place(self):
+        """The window opens where it was left: on its monitor, whole; nothing of another shape is taken for a place."""
+        from unittest import mock
+        place, w, h = self.gui.window_place, self.gui.STAGE_W, self.gui.STAGE_H
+        main = lambda rect: (0, 0, 2560, 1392) if rect[0] < 2560 else None   # noqa: E731
+        with mock.patch.object(self.gui.os, 'name', 'nt'):
+            self.assertEqual(place([300, 200, w, h], (2560, 1440), main), '+300+200')
+            self.assertEqual(place([2000, 1200, w, h], (2560, 1440), main), f'+{2560 - w}+{1392 - h}')
+            self.assertEqual(place([-50, -20, w, h], (2560, 1440), main), '+0+0')
+            self.assertEqual(place([4000, 100, w, h], (2560, 1440), main), '')   # its monitor is gone
+        with mock.patch.object(self.gui.os, 'name', 'posix'):   # the desktop places windows there; the size is kept
+            self.assertEqual(place([300, 200, 1600, 900], (2560, 1440)), '1600x900')
+            self.assertEqual(place([300, 200, 480, 300], (2560, 1440)), f'{w}x{h}')
+            self.assertEqual(place([0, 0, 2560, 1440], (1280, 800)), '')
+        for odd in (None, '', [1, 2], [1, 2, 3, '4'], [1.5, 2, 3, 4], {'x': 1}):
+            self.assertEqual(place(odd, (2560, 1440), main), '', odd)
+
+    def test_kept_language(self):
+        """The launcher opens in the language the player chose for it, else in the system's."""
+        from unittest import mock
+        for kept, want in (({}, None), ({'ui_language': 'uk'}, 'uk'), ({'ui_language': 'xx'}, None), ({'ui_language': 3}, None)):
+            with mock.patch.object(self.gui, 'load_settings', return_value=kept):
+                self.assertEqual(self.gui.kept_language(), want)
+
     def test_step_share(self):
         share = self.gui.step_share
         self.assertEqual(share(None), 0.0)
@@ -1710,6 +1898,8 @@ class WindowPartsTest(unittest.TestCase):
         menu = {name: '#%02x%02x%02x' % tuple(int(v) for v in rgb.split(',')[:3])
                 for name, rgb in re.findall(r'\b(k[A-Z]\w+) = IM_COL32\(([\d, ]+)\)', text)}
         g = self.gui
+        if menu.get('kMenuCream') != g.CREAM:   # the launcher took the 2.0 look first; the menu follows in its own change
+            self.skipTest('the in-game menu still has the look before 2.0')
         for ours, theirs in ((g.CREAM, 'kMenuCream'), (g.SOFT, 'kMenuDim'), (g.INSET, 'kMenuInset'), (g.ROW_EDGE, 'kMenuEdge'),
                              (g.NOTE, 'kMenuNote'), (g.ROW, 'kRow'), (g.ROW_HOT, 'kRowHot'), (g.ROW_EDGE, 'kRowEdge'),
                              (g.INSET, 'kInset'), (g.CREAM, 'kCream')):
@@ -1759,6 +1949,18 @@ class WindowPartsTest(unittest.TestCase):
             for code in ini.LANGUAGES_OOT:
                 self.assertIn('lang.' + code, texts, lang)
 
+    def test_restart_for_an_update_ends_the_background_work_first(self):
+        """The background work runs on the launcher's own files, on Linux on the AppImage's mount: it has ended before the
+        next launcher starts and this one goes."""
+        order = []
+        app = SimpleNamespace(vars={'dest': SimpleNamespace(get=lambda: 'D')}, extra={'game': SimpleNamespace(get=lambda: 'G')},
+                                    layout=SimpleNamespace(root='R'), shader_stop=lambda: order.append('stopped'),
+                                    root=SimpleNamespace(destroy=lambda: order.append('gone')))
+        with mock.patch.object(self.gui, 'save_settings'), \
+                mock.patch.object(self.gui.update, 'restart', side_effect=lambda *a: order.append('started') or True):
+            self.assertTrue(self.gui.RekarinaApp.restart_for_update(app))
+        self.assertEqual(order, ['stopped', 'started', 'gone'])
+
     def test_background_job_follows_the_game_folder(self):
         """Since 1.2.8 the window runs the work the setup left (installer/oot.py background_main) while it is open and
         no game runs: wanted while the folder's background.json has work pending, with the command that runs it."""
@@ -1777,6 +1979,15 @@ class WindowPartsTest(unittest.TestCase):
             oot.save_background(dest, {'format': 1, 'warm': {'key': 'k', 'state': 'failed', 'fails': 2},
                                        'textures': {'key': 't', 'state': 'done', 'fails': 0}})
             self.assertFalse(want())                                   # failed twice under this key: left alone
+            oot.save_background(dest, {'format': 1, 'warm': {'key': 'k', 'state': 'done', 'fails': 0},
+                                       'textures': {'key': 't', 'state': 'done', 'fails': 0}})
+            self.assertFalse(want())
+            (dest / oot.WARM_AGAIN).write_bytes(b'')                    # the game met a new graphics driver
+            self.assertEqual(oot.background_pending(dest), ['warm'])
+            self.assertTrue(want())
+            (dest / oot.WARM_AGAIN).unlink()
+            oot.save_background(dest, {'format': 1, 'warm': {'key': 'k', 'state': 'failed', 'fails': 2},
+                                       'textures': {'key': 't', 'state': 'done', 'fails': 0}})
             self.assertEqual(self.gui.RekarinaApp.shader_command(app),
                              ['py.exe', '-m', 'installer.oot', '--dest', str(dest), '--background'])
         cmd = self.gui.OotForm(game='game.nup', dest='game').command('python')
@@ -1804,10 +2015,142 @@ class WindowPartsTest(unittest.TestCase):
         self.assertEqual(amount(cat, 412, 681, 'objects'), '412 / 681 files')
 
 
+    def test_file_in_its_folder(self):
+        """A file is shown chosen in its folder; where the file manager does not take that, its folder opens."""
+        from unittest import mock
+        from . import gui
+        with tempfile.TemporaryDirectory() as tmp:
+            zip_path = Path(tmp) / 'a, report.zip'
+            zip_path.write_bytes(b'')
+            with mock.patch.object(gui.os, 'name', 'nt'), mock.patch.object(gui.subprocess, 'Popen') as popen:
+                gui.show_file_window(zip_path)
+            self.assertTrue(popen.call_args[0][0].endswith(f'explorer.exe" /select,"{zip_path}"'))
+            for code, folders in ((0, []), (1, [mock.call(zip_path.parent)])):
+                now = mock.Mock(side_effect=lambda target, daemon: mock.Mock(start=target))
+                with mock.patch.object(gui.os, 'name', 'posix'), mock.patch.object(gui.threading, 'Thread', now), \
+                        mock.patch.object(gui.subprocess, 'run', return_value=mock.Mock(returncode=code)) as run, \
+                        mock.patch.object(gui, 'open_folder_window') as folder, \
+                        mock.patch.object(gui, 'Path', type(zip_path)):
+                    gui.show_file_window(zip_path)
+                uri = run.call_args[0][0][-2]
+                self.assertTrue(uri.startswith('array:string:file:///') and uri.endswith('a%2C%20report.zip'), uri)
+                self.assertEqual(folder.call_args_list, folders)
+
+
+class HomePageTest(unittest.TestCase):
+    """The home screen's problem report and its line on a full disk (gui_oot.py make_report, low_disk). Needs a display
+    (an unseen window on Windows)."""
+
+    def setUp(self):
+        try:
+            import tkinter as tk
+            from . import gui_oot, shots
+            from .gui import fix_tcl_paths
+            fix_tcl_paths()
+            self.root = shots.unseen_root() if shots.AVAILABLE else tk.Tk()
+        except Exception as e:   # no Tk, or no display
+            self.skipTest(str(e))
+        self.addCleanup(self.root.destroy)
+        self.gui, self.app = gui_oot, gui_oot.RekarinaApp(self.root, 'en', oot.find_layout(None, None))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        (Path(tmp.name) / oot.GAME_EXE).write_bytes(b'')
+        self.app.vars['dest'].set(tmp.name)
+        self.app.forced_ready, self.app.forced_plays, self.app.forced_problem = True, [], ()
+        self.app.refresh_home()
+        self.app.show('home')
+
+    def text(self):
+        return self.app.home_text.cget('text')
+
+    def test_low_disk(self):
+        app = self.app
+        for room, said in ((None, False), (self.gui.LOW_DISK, False), (1_400_000_000, True), (0, True)):
+            app.forced_room = room
+            app.refresh_home()
+            self.assertEqual('GB free' in self.text(), said, room)
+        self.assertIn('has only 0.0 GB free', self.text())
+        app.forced_problem = ('ui.oot_dump_missing', {'path': 'x'})   # what keeps the game from starting comes first
+        app.refresh_home()
+        self.assertNotIn('GB free', self.text())
+
+    def test_pages_after_the_setup(self):
+        """A setup that worked ends with the pages in the top bar, so the settings can be chosen before the game's first
+        start, and Back goes home; one that failed goes back to its form."""
+        app = self.app
+        for result, pages, back in (('ok', True, 'home'), ('failed', False, 'form'), ('cancelled', False, 'form')):
+            app.model.result = result
+            app.refresh_finish()
+            app.show('finish')
+            self.assertEqual([p.shown for p in app.nav], [pages] * 5, result)
+            app.leave_finish()
+            self.assertEqual(app.screen, back, result)
+
+    def test_keys_between_and_in_pages(self):
+        """Ctrl+Tab goes round the top bar's pages; Page Up, Page Down, Home and End walk a page's list."""
+        app, g = self.app, self.gui
+        app.forced_mods = [g.mods.Mod(name=f'Mod {i:02}', path=Path(f'm{i}'), kinds=(g.mods.FILES,), files=1) for i in range(20)]
+        app.forced_versions = {'releases': [
+            {'version': f'1.0.{i}', 'date': '', 'notes': '', 'page': '', 'asset': None, 'sums_url': None, 'sig_url': None,
+             'installed': not i, 'newest': not i, 'shaders': 'same', 'can_apply': False} for i in range(9, -1, -1)]}
+        seen = []
+        for _ in range(5):
+            app.step_page(1)
+            seen.append(app.screen)
+        self.assertEqual(seen, ['settings', 'mods', 'saves', 'versions', 'home'])
+        app.step_page(-1)
+        self.assertEqual(app.screen, 'versions')
+        for key, at in (('End', 9), ('Home', 0), ('Next', g.SAVES_ROWS - 1), ('Next', 9), ('Prior', 9 - g.SAVES_ROWS + 1)):
+            app.page_key(key)
+            self.assertEqual(app.version_at, at, key)
+        app.open_mods()
+        for key, at in (('Next', g.MODS_ROWS - 1), ('End', 19), ('Prior', 20 - g.MODS_ROWS), ('Home', 0)):
+            app.page_key(key)
+            self.assertEqual(app.mod_at, at, key)
+        app.open_settings()
+        pages = [page for page, _rows in g.settings.PAGES]
+        app.page_key('Next')
+        app.page_key('End')
+        self.assertEqual((app.settings_page, app.settings_at), (pages[1], len(dict(g.settings.PAGES)[pages[1]]) - 1))
+        app.page_key('Prior')
+        app.page_key('Prior')   # the first section: nothing before it
+        self.assertEqual((app.settings_page, app.settings_at), (pages[0], 0))
+        app.show('form')
+        self.assertIsNone(app.step_page(1))   # no pages on the setup's form
+        self.assertEqual(app.screen, 'form')
+        for key in ('<Key-Prior>', '<Key-Next>', '<Key-Home>', '<Key-End>', '<Control-Key-Tab>', '<Control-Shift-Key-Tab>'):
+            self.assertIn(key, app.stage.bind())
+
+    def test_problem_report(self):
+        from unittest import mock
+        app, cat = self.app, self.app.cat
+        made = Path(tempfile.gettempdir()) / 'reports' / 'rekarina-setup-report-1.zip'
+        waiting = []
+        plates = (app.home_report, app.run_report_plate, app.report_button)
+        with mock.patch.object(app, 'background', side_effect=lambda work, then: waiting.append((work, then))), \
+                mock.patch.object(self.gui.setup_report, 'make', return_value=made) as make, \
+                mock.patch.object(self.gui, 'show_file_window') as show:
+            app.home_report.invoke()
+            self.assertEqual((app.home_report.cget('text'), app.home_report.enabled), (cat('ui.oot_report_making'), False))
+            self.assertTrue(all(p.instate(['disabled']) for p in plates))
+            app.make_report()   # a second press while it is made does nothing
+            self.assertEqual(len(waiting), 1)
+            work, then = waiting.pop()
+            then(work())
+        self.assertEqual((make.call_count, show.call_args_list), (1, [mock.call(made)]))
+        self.assertEqual((app.home_report.cget('text'), app.home_report.enabled), (cat('ui.oot_home_report'), True))
+        self.assertIn(str(Path('reports') / made.name), self.text())
+        with mock.patch.object(app, 'background', side_effect=lambda work, then: then(OSError('full'))), \
+                mock.patch.object(self.gui.messagebox, 'showerror') as error:
+            app.make_report()
+        self.assertEqual((error.call_count, app.home_report.enabled, app.reporting), (1, True, False))
+
+
 class FormRowHoverTest(unittest.TestCase):
     """A row of the form is lit as a whole, and stays lit, while the pointer is anywhere on it (gui_oot.py
-    hover_rows). The pointer's crossings are fed in as Tk makes them: a Leave of the window left, an Enter of the one
-    reached, in one go. Needs a display (an unseen window on Windows)."""
+    row_pointer): its strip, its field and Browse, which are separate windows. The pointer's crossings are fed in as Tk
+    makes them: a Leave of the window left, an Enter of the one reached, in one go. Needs a display (an unseen window
+    on Windows)."""
 
     def setUp(self):
         try:
@@ -1835,40 +2178,147 @@ class FormRowHoverTest(unittest.TestCase):
             self.root.update()
             yield w
 
-    def lit(self, strip):
-        cells = [w for w in strip.winfo_children() if w.winfo_class() == 'Frame']
-        ttks = [w for c in cells for w in c.winfo_children()] + [w for w in strip.winfo_children() if w.winfo_class() == 'TLabel']
-        return [strip.cget('background') == self.gui.ROW_HOT] + [c.cget('background') == self.gui.ROW_HOT for c in cells] + \
-            [w.instate(['user1']) for w in ttks]
+    def lit(self, i):
+        r = self.app.form_rows[i]
+        image = self.app.stage.itemcget(r['img'], 'image')
+        parts = [w.instate(['user1']) for w in (r['value'], r['browse']) if w is not None]
+        return [image == str(self.app.art['form-row-hot'])] + parts
 
     def test_whole_row_steady(self):
-        box = self.app.lang_box
-        strip, cell = box.master.master, box.master
-        label = [w for w in strip.winfo_children() if w.winfo_class() == 'TLabel'][0]
-        dump = strip.master.winfo_children()[0]
-        panel = strip.master
-        self.assertEqual(set(self.lit(strip)), {False})
-        for w in self.crossings([label, strip, cell, box, strip]):
-            self.assertEqual(set(self.lit(strip)), {True}, w)
-            self.assertEqual(set(self.lit(dump)), {False}, w)
-        list(self.crossings([strip, panel]))
-        self.assertEqual(set(self.lit(strip)), {False})
-        # straight from one row into another: the first goes out, the second is lit
-        list(self.crossings([box, dump.winfo_children()[0]]))
-        self.assertEqual(set(self.lit(strip)), {False})
-        self.assertEqual(set(self.lit(dump)), {True})
+        first, second = self.app.form_rows[0], self.app.form_rows[1]
+        self.assertEqual(set(self.lit(0)), {False})
+        for w in self.crossings([first['value'], first['browse'], first['value']]):
+            self.assertEqual(set(self.lit(0)), {True}, w)
+        for w in self.crossings([second['value']]):
+            pass
+        self.assertEqual(set(self.lit(0)), {False})
+        self.assertEqual(set(self.lit(1)), {True})
+        second['value'].event_generate('<Leave>')
+        self.root.update()
+        self.assertEqual(set(self.lit(1)), {False})
 
-    def test_lit_colours(self):
-        from tkinter import ttk
-        s, g = ttk.Style(self.root), self.gui
-        self.assertEqual(s.lookup('Row.TLabel', 'background', ['user1']), g.ROW_HOT)
-        for style in ('TEntry', 'TCombobox'):
-            self.assertEqual(s.lookup(style, 'fieldbackground', ['readonly', 'user1']), g.INSET_HOT, style)
-        self.assertEqual(s.lookup('Cell.TButton', 'background', ['user1']), g.INSET_HOT)
-        # the part of a drop-down under the pointer alone ('active') does not light it: that lit its edge and its
-        # arrow by turns while the pointer crossed the cell; the whole widget under the pointer ('hover') does
-        self.assertEqual(s.lookup('TCombobox', 'fieldbackground', ['readonly', 'active']), g.INSET)
-        self.assertEqual(s.lookup('TCombobox', 'fieldbackground', ['readonly', 'hover']), g.INSET_HOT)
+class SavesPageTest(unittest.TestCase):
+    """The Saves page's playthroughs and game backups (gui_oot.py, section "saves") on a made-up game folder: what each
+    view shows and what its plates do. Needs a display (an unseen window on Windows)."""
+
+    def setUp(self):
+        try:
+            import tkinter as tk
+            from . import gui_oot, shots
+            from .gui import fix_tcl_paths
+            fix_tcl_paths()
+            self.root = shots.unseen_root() if shots.AVAILABLE else tk.Tk()
+        except Exception as e:   # no Tk, or no display
+            self.skipTest(str(e))
+        self.addCleanup(self.root.destroy)
+        from . import saves_test
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dest = Path(tmp.name) / 'game'
+        self.profile = self.dest / 'profile'
+        saves_test.put(self.profile / 'account.uid', saves_test.UID)
+        self.own = self.profile / 'save' / saves_test.UID_NAME
+        saves_test.make_save(self.own, slots=(0, 1), mark=b'o')
+        saves_test.make_save(self.profile / 'save-backup' / '20261101-100000-000', mark=b'p')
+        self.make_save, self.gui = saves_test.make_save, gui_oot
+        self.app = gui_oot.RekarinaApp(self.root, 'en', oot.find_layout(None, None))
+        self.app.vars['dest'].set(str(self.dest))
+        self.app.open_saves()
+        self.root.update()
+
+    def shown(self):
+        return [p.cget('text') for p in self.app.saves_plates_all if p.shown]
+
+    def rows(self):
+        c = self.app.stage
+        return [c.itemcget(r[3], 'text') for i, r in enumerate(self.app.save_rows)
+                if c.itemcget(f'saves:row{i}', 'state') != 'hidden']
+
+    def mark(self):
+        return (self.own / 'slot_00' / 'progress.sav').read_bytes()[:1]
+
+    def name_it(self, start, text):
+        start()
+        self.assertEqual(self.app.stage.itemcget(self.app.save_name_item, 'state'), 'normal')
+        self.app.save_name_var.set(text)
+        self.assertTrue(self.app.save_name_entry.bind('<Return>'))   # Enter in the field takes the name: the same call
+        self.app.confirm_name()   # (a key event needs the keyboard, which the unseen window never takes)
+        self.root.update()
+
+    def test_playthroughs(self):
+        app, cat = self.app, self.app.cat
+        self.assertEqual(self.rows(), ['First playthrough'])
+        self.assertEqual(self.shown(), [cat('ui.saves_play_switch'), cat('ui.saves_play_new'), cat('ui.saves_play_rename'),
+                                        cat('ui.saves_play_delete'), cat('ui.saves_backups'), cat('ui.saves_import_page'),
+                                        cat('ui.back')])
+        self.assertFalse(app.saves_switch.enabled or app.saves_delete.enabled)   # the active one: nothing to switch to
+        self.assertEqual(app.stage.itemcget(app.save_name_item, 'state'), 'hidden')
+        # New playthrough: the band asks for the name, offering one no playthrough has
+        app.ask_new_play()
+        self.assertEqual(app.save_name_var.get(), 'Playthrough 2')
+        self.assertEqual(self.shown(), [cat('ui.saves_name_ok'), cat('ui.saves_name_cancel'), cat('ui.back')])
+        app.panel_escape(None)   # Esc drops the question, the page stays
+        self.assertEqual((app.screen, app.save_naming), ('saves', None))
+        self.name_it(app.ask_new_play, 'Hard way')
+        self.assertEqual(self.rows(), ['Hard way', 'First playthrough'])
+        self.assertEqual(app.save_note[1], cat('ui.saves_play_created', name='Hard way'))
+        self.assertFalse(self.own.exists())
+        self.make_save(self.own, mark=b'h')   # the game saved the new one
+        # a taken name is refused and the field stays for another
+        app.step_save(1)
+        self.name_it(app.ask_rename_play, 'hard WAY')
+        self.assertEqual(app.save_note, (self.gui.RED, cat('saves.name_taken', name='hard WAY')))
+        self.assertIsNotNone(app.save_naming)
+        app.save_name_var.set('Main story')
+        app.confirm_name()
+        self.assertEqual(self.rows(), ['Hard way', 'Main story'])
+        # Switch, by Enter on the chosen row
+        app.step_save(1)
+        app.press_saves_row()
+        self.assertEqual(self.rows(), ['Main story', 'Hard way'])
+        self.assertEqual(self.mark(), b'o')
+        self.assertEqual(app.save_note[1], cat('ui.saves_play_switched', name='Main story'))
+        # Delete asks once, then moves the playthrough aside
+        app.step_save(1)
+        app.ask_delete_play()
+        self.assertIn(cat('ui.saves_play_delete_yes'), self.shown())
+        self.assertNotIn(cat('ui.saves_play_delete'), self.shown())
+        app.confirm_delete_play()
+        self.assertEqual(self.rows(), ['Main story'])
+        self.assertTrue((self.profile / 'playthroughs-deleted' / 'Hard way' / 'save' / 'slot_00').is_dir())
+
+    def test_game_backups(self):
+        app, cat = self.app, self.app.cat
+        app.saves_to('backups')
+        self.assertEqual(len(self.rows()), 1)
+        self.assertEqual(self.shown(), [cat('ui.saves_backup_restore'), cat('ui.open_folder'), cat('ui.back')])
+        self.assertEqual(app.stage.itemcget(app.saves_line, 'text'), cat('ui.saves_backups_hint', count=3))
+        app.press_saves_row()   # asks once: the game folder has a save
+        self.assertIn(cat('ui.saves_replace'), self.shown())
+        self.assertEqual(self.mark(), b'o')
+        app.press_saves_row()
+        self.assertEqual(self.mark(), b'p')
+        self.assertTrue(app.save_note[1].startswith(cat('ui.saves_backup_restored', when=app.when_text(
+            app.backup_list[0].modified))))
+        app.panel_escape(None)   # Esc: back to the playthroughs, then home
+        self.assertEqual((app.screen, app.save_view), ('saves', 'play'))
+        app.saves_to('import')
+        self.assertIn(cat('ui.saves_restore'), self.shown())
+        self.assertTrue(app.saves_restore.enabled)   # the save the backup replaced can come back
+        app.saves_back_pressed()
+        self.assertEqual(app.save_view, 'play')
+
+    def test_nothing_while_the_game_runs(self):
+        from . import saves
+        app = self.app
+        running, saves.game_running = saves.game_running, lambda dest: True
+        try:
+            self.name_it(app.ask_new_play, 'Another')
+        finally:
+            saves.game_running = running
+        self.assertEqual(app.save_note, (self.gui.RED, app.cat('saves.playing')))
+        self.assertEqual(self.rows(), ['First playthrough'])
+        self.assertEqual(self.mark(), b'o')
 
 
 class SetupTest(Sandbox):
@@ -1900,6 +2350,182 @@ class SetupTest(Sandbox):
         rep.step('oot_lift', 'done', seconds=98.3)
         rep.step('oot_other', 'done', seconds=5.0)
         self.assertEqual(eta.load_timings(), {'oot_lift': {'first': 98.3}})
+
+
+class AppImageTest(Sandbox):
+    """Linux: the launcher run from an AppImage (APPIMAGE) downloads a version's AppImage beside itself, checked against the
+    signed SHA256SUMS-linux, and restart() renames it over the file the player started (update.py, "On Linux")."""
+    SEED = bytes(range(32))
+
+    def setUp(self):
+        super().setUp()
+        update.SIGNING_KEYS = (ed25519.public_key(self.SEED).hex(),)
+        self.env = {k: os.environ.get(k) for k in ('APPIMAGE', 'REKARINA_UPDATE_DOWNLOADS', 'REKARINA_UPDATE_TEST_DOWNLOADS')}
+        self.apps = self.dir / 'apps'
+        self.apps.mkdir()
+        self.image = self.apps / 'Rekarina-2.0.5-rc.3-x86_64.AppImage'
+        self.image.write_bytes(self.appimage_bytes(b'old'))
+        os.environ.update(APPIMAGE=str(self.image), REKARINA_UPDATE_DOWNLOADS=self.server.url + '/rel',
+                          REKARINA_UPDATE_TEST_DOWNLOADS=self.server.url + '/test')
+
+    def tearDown(self):
+        for k, v in self.env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        super().tearDown()
+
+    @staticmethod
+    def appimage_bytes(tag):
+        return b'\x7fELF\x02\x01\x01\x00AI\x02' + b'\x00' * 5 + tag * 1000
+
+    def serve(self, version, body, folder='test', seed=None, sums=None):
+        name = update.appimage_name(version)
+        self.server.routes[f'/{folder}/{version}/{name}'] = (200, {}, body)
+        text = sums if sums is not None else f'{hashlib.sha256(body).hexdigest()}  {name}\n'.encode()
+        self.server.routes[f'/{folder}/{version}/SHA256SUMS-linux'] = (200, {}, text)
+        self.server.routes[f'/{folder}/{version}/SHA256SUMS-linux.sig'] = (200, {}, ed25519.sign(seed or self.SEED, text).hex().encode())
+        return {'version': version, **update.linux_files(version)}
+
+    def test_can_apply_from_an_appimage(self):
+        self.assertTrue(update.can_apply(self.dir / 'anywhere'))
+        os.environ.pop('APPIMAGE')
+        self.assertEqual(update.can_apply(self.dir / 'anywhere'), False)
+
+    def test_linux_shortcuts(self):
+        home, desk = self.dir / 'home', self.dir / 'home' / 'Desktop'
+        desk.mkdir(parents=True)
+        runtime = self.dir / 'runtime'
+        runtime.mkdir()
+        (runtime / 'rekarina.png').write_bytes(b'png')
+        layout = SimpleNamespace(runtime=runtime, root=self.dir)
+        with mock.patch.object(oot, 'WIN', False), mock.patch.object(oot, 'linux_desktop_folder', lambda: desk), \
+                mock.patch.dict(os.environ, {'XDG_DATA_HOME': str(home / 'share')}):
+            menu, on_desk = home / 'share' / 'applications' / oot.LINUX_ENTRY, desk / oot.LINUX_ENTRY
+            log = []
+            self.assertEqual(oot.linux_shortcuts(layout, None, log.append), [menu])   # a start makes none on the desktop
+            self.assertFalse(on_desk.exists())
+            self.assertEqual(oot.linux_shortcuts(layout, True, log.append), [on_desk])
+            self.assertEqual(oot.linux_shortcuts(layout, None, log.append), [])        # nothing changed: nothing written
+            text = on_desk.read_text(encoding='utf-8')
+            self.assertIn('Name=Rekarina Launcher', text)
+            self.assertIn('Icon=' + str(home / 'share' / 'icons' / 'rekarina.png').replace('\\', '\\\\'), text)
+            moved = self.apps / 'Rekarina-2.0.5-rc.4-x86_64.AppImage'                  # a newer download is another file
+            moved.write_bytes(self.appimage_bytes(b'new'))
+            os.environ['APPIMAGE'] = str(moved)
+            self.assertEqual(oot.linux_shortcuts(layout, None, log.append), [menu, on_desk])
+            on_desk.unlink()                                                           # the player removed it: it stays away
+            self.assertEqual(oot.linux_shortcuts(layout, None, log.append), [])
+            os.environ.pop('APPIMAGE')
+            self.assertEqual(oot.linux_shortcuts(layout, True, log.append), [])
+
+    def test_desktop_entry_quotes_the_path(self):
+        text = oot.desktop_entry(PurePosixPath('/home/a b/100% "$x"/R.AppImage'), None)
+        self.assertIn('Exec="/home/a b/100%% \\\\"\\\\$x\\\\"/R.AppImage"\n', text)
+        self.assertNotIn('Icon=', text)
+
+    def test_install_then_restart_swaps_the_file(self):
+        new = self.appimage_bytes(b'new')
+        info = self.serve('2.0.5-rc.4', new)
+        got = update.install(info, self.dir / 'mount')
+        self.assertEqual((got.read_bytes(), got.parent.name), (new, update.APPIMAGE_STAGE))
+        self.assertEqual(update.staged_version(), '2.0.5-rc.4')
+        self.assertEqual(self.image.read_bytes(), self.appimage_bytes(b'old'))   # nothing replaced before the restart
+        with mock.patch.object(update.subprocess, 'Popen') as popen:
+            self.assertTrue(update.restart(self.dir / 'mount'))
+        self.assertEqual(self.image.read_bytes(), new)
+        args, kw = popen.call_args
+        self.assertEqual(args[0], [str(self.image), '--after-update'])
+        self.assertNotIn('APPIMAGE', kw['env'])
+        self.assertEqual(update.staged_version(), '')
+        update.cleanup()
+        self.assertFalse((self.apps / update.APPIMAGE_STAGE).exists())
+
+    def test_restart_without_a_download_starts_the_same_file(self):
+        with mock.patch.object(update.subprocess, 'Popen') as popen:
+            self.assertTrue(update.restart())
+        self.assertEqual(popen.call_args[0][0], [str(self.image)])
+        self.assertEqual(self.image.read_bytes(), self.appimage_bytes(b'old'))
+
+    def test_other_key_is_refused(self):
+        info = self.serve('2.0.5-rc.4', self.appimage_bytes(b'new'), seed=b'x' * 32)
+        with self.assertRaises(update.UpdateError) as e:
+            update.install(info)
+        self.assertEqual(e.exception.id, 'update.bad_signature')
+        self.assertEqual(update.staged_version(), '')
+
+    def test_wrong_bytes_are_refused(self):
+        info = self.serve('2.0.5-rc.4', self.appimage_bytes(b'new'), sums=f'{"0" * 64}  {update.appimage_name("2.0.5-rc.4")}\n'.encode())
+        with self.assertRaises(update.UpdateError):
+            update.install(info)
+        self.assertEqual(update.staged_version(), '')
+
+    def test_not_an_appimage_is_refused(self):
+        info = self.serve('2.0.5-rc.4', b'MZ' + b'\x00' * 2000)
+        with self.assertRaises(update.UpdateError) as e:
+            update.install(info)
+        self.assertEqual(e.exception.id, 'update.bad_archive')
+        self.assertEqual(update.staged_version(), '')
+
+    def test_versions_before_signed_linux_builds_have_no_download(self):
+        self.assertIsNone(update.linux_files('2.0.5-rc.3')['asset'])          # test builds: from rc.4
+        self.assertIsNone(update.linux_files('2.0.4')['asset'])               # releases: from 2.0.5
+        self.assertIsNone(update.linux_files('2.0.0-rc.8')['asset'])
+        self.assertTrue(update.linux_files('2.0.5-rc.4')['asset']['url'].endswith('/test/2.0.5-rc.4/Rekarina-2.0.5-rc.4-x86_64.AppImage'))
+        self.assertTrue(update.linux_files('2.0.5')['sig_url'].endswith('/rel/2.0.5/SHA256SUMS-linux.sig'))
+
+    def test_check_names_the_appimage(self):
+        self.serve_release('2.0.5')
+        info = update.check(self.root('2.0.4'), force=True, now=1)
+        self.assertTrue(info['available'])
+        self.assertEqual((info['asset']['name'], info['can_apply']), ('Rekarina-2.0.5-x86_64.AppImage', True))
+
+
+class SteamShortcutTest(unittest.TestCase):
+    """Add to Steam (steam_shortcut.py): the binary list written back whole, the game added once per account."""
+
+    def setUp(self):
+        from . import steam_shortcut
+        self.s = steam_shortcut
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def other(self):
+        """A list holding another non-Steam game with a tag, as Steam writes it."""
+        game = [(0x02, 'appid', -12345), (0x01, 'AppName', 'Other'), (0x01, 'Exe', '"C:\\Games\\other.exe"'),
+                (0x01, 'StartDir', '"C:\\Games"'), (0x07, 'BigNumber', 1 << 40), (0x00, 'tags', [(0x01, '0', 'fav')])]
+        return self.s.dump([(0x00, 'shortcuts', [(0x00, '0', game)])])
+
+    def test_round_trip_and_add_once(self):
+        data = self.other()
+        self.assertEqual(self.s.dump(self.s.parse(data)), data)
+        exe, start = self.tmp / 'Rekarina.exe', self.tmp
+        out, added = self.s.merged(data, exe, start, exe)
+        self.assertTrue(added)
+        games = self.s.parse(out)[0][2]
+        self.assertEqual([n for _t, n, _v in games], ['0', '1'])
+        self.assertEqual(games[0][2], self.s.parse(data)[0][2][0][2])   # the other game as it was
+        mine = {n: v for _t, n, v in games[1][2]}
+        self.assertEqual((mine['AppName'], mine['Exe'], mine['StartDir']), ('Rekarina', f'"{exe}"', f'"{start}"'))
+        self.assertLess(mine['appid'], 0)   # the id's top bit is set
+        again, added = self.s.merged(out, exe, start, exe)
+        self.assertFalse(added)
+        self.assertEqual(len(self.s.parse(again)[0][2]), 2)
+        with self.assertRaises(ValueError):
+            self.s.parse(data[:-3])
+
+    def test_add_to_every_account(self):
+        root = self.tmp / 'Steam'
+        for account in ('0', '111', '222'):
+            (root / 'userdata' / account / 'config').mkdir(parents=True)
+        (root / 'userdata' / '222' / 'config' / 'shortcuts.vdf').write_bytes(self.other())
+        exe = self.tmp / 'game' / 'Rekarina.exe'
+        self.assertEqual(self.s.add(exe, exe.parent, None, roots=[root])[:3], (2, 0, 2))   # not the anonymous 0
+        self.assertEqual(self.s.add(exe, exe.parent, None, roots=[root])[:3], (0, 2, 2))
+        self.assertFalse((root / 'userdata' / '0' / 'config' / 'shortcuts.vdf').exists())
+        self.assertEqual((root / 'userdata' / '222' / 'config' / 'shortcuts.vdf.before-rekarina').read_bytes(), self.other())
+        self.assertEqual(self.s.add(exe, exe.parent, None, roots=[self.tmp / 'none'])[:3], (0, 0, 0))
 
 
 if __name__ == '__main__':

@@ -32,7 +32,13 @@ void plat_thread_detach(PlatThread *t);   // frees t; the thread runs on
 // Returns the previous mask, 0 on failure.
 uint64_t plat_thread_affinity(PlatThread *t, uint64_t mask);
 uint32_t plat_cpu_count(void);            // logical processors of the machine (system info)
+int plat_cpu_now(void);                   // the logical processor the calling thread runs on
+uint64_t plat_process_mask(void);         // the process's affinity mask (first group); 0 where there is none
+uint64_t plat_thread_unstick(uint32_t tid, int cpu, uint64_t mask);   // kernel.c unstick_main (win32.c says how)
 uint32_t plat_cpu_usable(void);           // the ones this process may run on (its affinity mask): size thread pools by it
+int plat_cpu_cycles(uint64_t *idle, uint64_t *proc, uint64_t *tsc, int *ncpu);   // DEBUG-STALLWATCH, perf.c ft_processors (win32.c)
+int plat_game_mode(uint32_t *cpus);        // the system runs this program as a game with *cpus processors kept for it (win32.c); -1 unknown
+int plat_cpu_dpc(uint64_t *dpc, uint64_t *intr, int max);   // DEBUG-CPUWATCH: per processor, ns so far (win32.c)
 uint64_t plat_thread_cpu_ns(uint32_t tid);  // CPU time of the thread with id tid (plat_thread_id) so far; 0 unknown
 // The logical processors the process may use (bit n = processor n, the first 64), into *all, and the lowest of each
 // physical core among them into *first; returns the number of physical cores, 0 when unknown.
@@ -46,8 +52,12 @@ uint32_t plat_cpu_weighted(void);         // fast + slow / 2, at most plat_cpu_u
 // DEBUG-HEAPCHECK: 1 when the process heap (the C runtime's malloc) is consistent. 0 when not: *at is then the end of
 // the last entry a walk of the heap read before the break (the broken header lies there), *n the entries walked.
 int plat_heap_check(uint64_t *at, uint64_t *n);
-// The calling thread's CPU time so far in ticks of the cycle counter (Windows: QueryThreadCycleTime); 0: unknown.
+// The calling thread's CPU time so far in ticks of the cycle counter (Windows: QueryThreadCycleTime; Linux: the
+// thread's CPU clock at the TSC's rate); 0: unknown.
 uint64_t plat_thread_cycles(void);
+// Of the calling thread so far: pages that had to be read in from a disk or a swap for it, and how often the system took
+// its processor away while it wanted to go on. 0 where the system does not say (Windows).
+int plat_thread_stalls(uint64_t *read_in, uint64_t *taken_off);
 // The calling thread does work nobody waits for (a reader in the background): on a processor with slower cores the
 // system may keep it on those and at low clock (Windows: the thread's EcoQoS), away from the cores the frame needs.
 // Does nothing on a processor with one kind of core.
@@ -59,7 +69,23 @@ uint32_t plat_spin_count(uint32_t ref);
 // The calling thread gets a physical core to itself within the process: it runs on that core's logical processors and
 // the process's other threads on the rest. Returns the core's index, or -1 where the system has no such placement
 // (one core, or no CPU sets).
+// Every logical processor of the last n physical cores; 0 with fewer than n + 2 cores, or where not known (Windows).
+uint64_t plat_cpu_last_cores(int n);
 int plat_thread_own_core(void);
+// On a processor with slower cores (platform.h plat_cpu_fast): 1 when the calling thread runs on one of them now, 0 on
+// a fast one; -1 where it cannot tell (one kind of core, no way to ask). REKARINA_CPU_SLOW fakes the slow ones as well.
+int plat_thread_on_slow_core(void);
+// The calling thread keeps to the fastest cores from now on (Windows: its selected CPU sets; the process's other
+// threads go on as before). 1 when placed, 0 where there is nothing to do or no way.
+int plat_thread_fast_cores(void);
+// The logical processors (of group 0, inside the process's affinity) under the largest level 3 cache, where that cache
+// is at least two and a half times the smallest and serves 8 or more of them: a Ryzen X3D with two CCDs, the 3D V-Cache
+// on one (96 MB against 32 MB). Not a laptop chip whose compact cores have half the cache of the others (16 MB against
+// 8 MB, 4 cores under the larger), nor two CCDs of one size. 0 everywhere else. Read once.
+uint64_t plat_cpu_cache_cores(void);
+// The calling thread keeps to those processors from now on (Windows: its selected CPU sets; Linux: its affinity).
+// 1 when placed, 0 where there is no such cache or no way.
+int plat_thread_cache_cores(void);
 int plat_process_affinity(uint64_t mask);   // every thread of the process to the processors in mask; 1 on success
 
 // Interrupting a thread (kernel.c's asynchronous preemption). A thread makes its own handle; another thread stops it
@@ -108,7 +134,7 @@ typedef struct { jmp_buf b; } PlatJmp;
 enum { PLAT_PRIO_IDLE = -15, PLAT_PRIO_LOWEST = -2, PLAT_PRIO_BELOW_NORMAL = -1, PLAT_PRIO_NORMAL = 0,
        PLAT_PRIO_ABOVE_NORMAL = 1, PLAT_PRIO_HIGHEST = 2, PLAT_PRIO_TIME_CRITICAL = 15 };
 void plat_thread_priority(int prio);
-void plat_process_priority(int level);    // the process's priority class: 0 normal, 1 above normal, 2 high
+void plat_process_priority(int level);    // the process's priority class: -1 below normal, 0 normal, 1 above normal, 2 high
 void plat_thread_set_priority(PlatThread *t, int prio);
 int plat_thread_priority_get(void);       // the calling thread's level
 void plat_yield(void);                    // gives the rest of the time slice to another ready thread
@@ -123,9 +149,10 @@ uint64_t plat_now_ns(void);               // monotonic, high resolution, arbitra
 uint64_t plat_counter(void);              // the OS's raw monotonic counter (QPC on Windows), plat_counter_hz per second
 uint64_t plat_counter_hz(void);
 int plat_power_full(void);                // opts out of power throttling; 0 when the OS has no such control
-// A soft minimum for the process's working set of mb MiB (Windows: trimmed below it only when memory is critically
-// short); 1 when set, 0 when refused or the OS has no such control (*err: the system's error code, 0 if none).
-int plat_ws_floor(uint64_t mb, unsigned long *err);
+// A minimum for the process's working set of mb MiB; 1 when set, 0 when refused or the OS has no such control (*err: the
+// system's error code, 0 if none). Soft (hard 0; Windows: trimmed below it when memory runs short) or hard (never
+// trimmed below it: the system takes other pages first).
+int plat_ws_floor(uint64_t mb, int hard, unsigned long *err);
 // Cold memory (memory.c "Cold memory given back"). plat_mem_resident: for each of n page addresses whether the page is
 // in the process's working set (out[i] 1 or 0); 0 when that cannot be asked (Linux). plat_mem_trim: the committed
 // pages of [addr, addr + n) leave the working set: they keep their contents and come back at their next use, from
@@ -133,6 +160,22 @@ int plat_ws_floor(uint64_t mb, unsigned long *err);
 // a page that is not committed (nothing is taken then) or the platform has no such call.
 int plat_mem_resident(const uint64_t *pages, uint32_t n, uint8_t *out);
 int plat_mem_trim(uint64_t addr, uint64_t n);
+// The whole pages of [addr, addr + n) hold nothing of use: all of it is about to be written over. What of them lies in the
+// page file is not read back for that, and what is in memory need not be written there first. Until they are written the
+// pages may read as anything. Committed private memory; 1 when the system took it, 0 where it has no such call.
+int plat_mem_renew(uint64_t addr, uint64_t n);
+// One pass over the executable's file pages (its code and constants: its mappings that are not writable): each page the
+// page cache holds is read once, so the system counts it as in use and takes other memory first when it runs short.
+// *kept: the pages read, *mapped: the bytes looked at. 0 where the platform has no such pass (Windows: the working
+// set's minimum, plat_ws_floor, keeps the game's pages).
+int plat_code_touch(uint64_t *kept, uint64_t *mapped);
+// The first want_mib MiB of the executable's code in the system's large pages (Linux; the linker puts the functions that
+// run first). Called before plat_code_touch and before the game's threads start. The MiB moved, with *large the MiB of
+// them that lie in large pages now; 0: nothing changed, why says the reason (empty where the platform has no such call).
+int plat_code_large_pages(uint32_t want_mib, uint32_t *large, char *why, size_t n);
+// The program's zeroed data (its static tables) advised for large pages (Linux); the MiB, 0 where nothing was done.
+// Called first in main: only blocks nothing has touched yet become large at their first use.
+int plat_data_large_pages(void);
 void plat_timer_1ms(void);                // asks the OS for timed waits accurate to 1 ms or better (call before threads)
 // t * num / den for a fixed num / den without a 128-bit division per call (__udivti3 took 5% of the game's running
 // samples through plat_now_ns and rt_ticks): t * q + (t * f >> 64) with q = num / den and f = (num % den) * 2^64 / den.
@@ -177,6 +220,21 @@ static inline int plat_cond_wait_ms(PlatCond *c, PlatMutex *m, uint32_t ms) {
 }
 void plat_cond_signal(PlatCond *c);
 void plat_cond_broadcast(PlatCond *c);
+// One thread's own sleep (only it parks, any thread unparks): plat_park sleeps until a plat_unpark, one before it included
+// (it is kept, once), or the timeout (0: none; whole milliseconds rounded up on Windows). No polling before the sleep, which
+// Windows' condition variables, SRW locks and WaitOnAddress do. plat_park_init: 0 when the system has no more handles.
+typedef struct { void *h; } PlatPark;
+int plat_park_init(PlatPark *p);
+void plat_park(PlatPark *p, uint64_t timeout_ns);
+void plat_unpark(PlatPark *p);
+// A wait on a 32-bit word: returns at once when *w differs from expect, else sleeps until plat_addr_wake_all(w), the
+// timeout (Windows counts whole milliseconds, rounded up) or a spurious wake; the caller looks at the word again.
+// 0 when the system has no such wait (the caller then waits its own way).
+int plat_addr_wait(uint32_t *w, uint32_t expect, uint64_t timeout_ns);
+void plat_addr_wake_all(uint32_t *w);
+// A loaded module's import of fn from dll (names; dll's case ignored) pointed at hook; *orig gets what it called before.
+// 1 when the module is loaded and imports fn by name, else 0 (always 0 on Linux). For a test's diagnostics.
+int plat_hook_import(const char *module, const char *dll, const char *fn, void *hook, void **orig);
 
 // A mutex the thread that holds it may take again; unlocked as many times as locked. Zero-initialised is unlocked.
 typedef struct { PlatMutex m; uint32_t owner, depth; } PlatRMutex;
@@ -271,6 +329,27 @@ int plat_mem_back(uint64_t addr, uint64_t n, int (*place)(void *ctx), void *ctx)
 // after the copy and must leave [addr, addr + n) mapped (a placed map's unmap with the reserve bit does). Protections
 // set meanwhile (plat_mem_protect) are kept. 0 and unchanged when release fails or a page is not backed.
 int plat_mem_unback(uint64_t addr, uint64_t n, int (*release)(void *ctx), void *ctx);
+// 1 when a page of [addr, addr + n) is driver-backed (plat_mem_back) or lies in a back or unback under way; 0 otherwise
+// and always on Windows. memory.c mem_freeze leaves such a region alone.
+int plat_mem_backed_any(uint64_t addr, uint64_t n);
+// Linux: driver-backed pages opened by whole runs and closings that failed, both at the process's limit of memory
+// mappings (linux.c bk_open_wide). Not on Windows.
+void plat_mem_map_limit_events(uint64_t *wide_opens, uint64_t *close_fails);
+// Linux: the write watch of driver-backed pages since the last call (linux.c, "Hot blocks" and the ds_ counters): write
+// faults and the time in their handler, closing protections and the pages they closed, resets' scans and their time,
+// pages reported while kept open, pages that turned hot; and the settings. Not on Windows.
+typedef struct {
+    uint64_t faults, fault_ns, closes, closed_pages, scans, scan_ns, kept_pages, heated_pages, cooled_pages;
+    int hot_after, hot_keep, block_pages;
+} PlatDirtyStats;
+void plat_mem_dirty_stats(PlatDirtyStats *s);
+// Linux: a driver-backed page reported written at `after` resets in a row stays open and reported written for `keep`
+// checks (0 after: every reset closes what it reports, as before 2.0.5-rc.8). Not on Windows.
+void plat_mem_dirty_hot(int after, int keep);
+// Linux: the pages of [addr, addr + n) never turn hot (the storage of a texture the GPU draws into, whose CPU writes
+// must count only when they happen). One hot now stays dirty until the next check reports it and closes it. Not on
+// Windows.
+void plat_mem_dirty_cold(uint64_t addr, uint64_t n);
 // A write that faulted on a read-only page at addr goes to fn first; fn returns 1 when it made the page writable and
 // the write should run again, 0 to let the fault go on (to the crash handler). One hook per process.
 void plat_mem_fault_hook(int (*fn)(uint64_t addr));
@@ -278,6 +357,9 @@ void plat_mem_fault_hook(int (*fn)(uint64_t addr));
 // and the faulting instruction's offset in the executable (~0 outside it); 1 retries the access. Registered last,
 // so it runs before the write hook above and the crash handler.
 void plat_mem_access_hook(int (*fn)(uint64_t addr, int kind, uint64_t rva));
+// Inside that hook, for a fault outside this executable: the offset in it of the faulting code's nearest caller here
+// (the first frame of this executable past the exception's dispatch), ~0 when none is found. A debugging aid.
+uint64_t plat_fault_caller_rva(void);
 // A read or write that faulted at addr goes to fn (a page left reserved to be committed at its first use); fn returns 1
 // when it committed the page and the access should run again. Registered after the write hook, so it runs before that
 // one and the crash handler; an access hook registered later runs first and passes a reserved page on. 1 when the
@@ -316,14 +398,23 @@ void plat_aligned_free(void *p);
 
 // ---- process
 _Noreturn void plat_exit(int code);       // ends the process at once: other threads stop, no atexit handlers run
+// A function plat_exit and plat_terminate call first (at most 8; each once, in the order given): what must be undone at
+// every orderly end, the crash handler's plat_exit(71) included (a process that dies without one leaves it undone).
+void plat_on_exit(void (*fn)(void));
+void plat_exit_hooks(void);
 // ends the process from any thread without the libraries' own ends (DLL detach): what plat_exit runs may wait on a
 // thread that never comes back (TerminateProcess on Windows, _exit on Linux)
 _Noreturn void plat_terminate(int code);
 int plat_setenv(const char *name, const char *value);    // value NULL removes it; 1 on success
+// called after each plat_setenv once set: cfg.c drops its memo of the settings' values (cfg_value)
+extern void (*volatile plat_env_hook)(void);
 uint32_t plat_process_id(void);
 // CPU time of the process since it started (user and kernel), and wall time since it started, in ns; 0 when unknown.
 uint64_t plat_process_cpu_ns(void);
 uint64_t plat_process_uptime_ns(void);
+// When the machine last started, in seconds since 1970 (the wall clock less the time since boot, sleep included); 0
+// when unknown. Two reads in one boot agree within a few seconds unless the clock was set in between.
+int64_t plat_boot_time_s(void);
 uint64_t plat_unix_time_ns(void);         // wall clock, ns since 1970
 void plat_local_time(struct tm *out);      // the wall clock now in the local time zone
 int plat_localtime(int64_t unix_s, struct tm *out);   // a POSIX time in the local time zone; 0 out of range
@@ -333,6 +424,7 @@ long plat_tz_west(void);                  // the local zone's standard offset, s
 // Runs this executable again with the same arguments and env_name=env_value added to its environment, for probes that
 // expect the child to stop with a fatal. Its stdout and stderr go into out (NUL-terminated, the rest discarded); waits
 // at most timeout_ms (0: no limit) and kills it after that. Returns the exit code, -1 when it could not start.
+int plat_run(const char *const *argv, char *out, size_t cap, uint32_t timeout_ms);   // Linux: a program of the system, by PATH
 int plat_run_self(const char *env_name, const char *env_value, char *out, size_t cap, uint32_t timeout_ms);
 
 // ---- randomness
@@ -341,6 +433,9 @@ int plat_random(void *out, size_t n);     // cryptographically random bytes; 1 o
 // ---- files. Paths are UTF-8 with either separator; each implementation converts to what the OS wants.
 int plat_file_exists(const char *path);                   // 1 for a file (not a directory)
 int plat_dir_exists(const char *path);                    // 1 for a directory
+// Calls fn for each entry of dir but "." and "..", with its UTF-8 name and whether it is a directory, until fn returns
+// nonzero; the count of entries passed to fn, -1 when dir cannot be read.
+int plat_dir_each(const char *dir, int (*fn)(const char *name, int is_dir, void *ctx), void *ctx);
 // path made absolute against the working directory (not resolved further); 0 when it does not fit cap.
 int plat_full_path(const char *path, char *out, size_t cap);
 void plat_file_mkdir_p(const char *path);                 // creates every missing directory of path, itself included
@@ -443,10 +538,48 @@ int plat_file_set_size(PlatFile *f, uint64_t size);       // PLAT_FS_*
 int plat_file_fsync(PlatFile *f);                         // the file's data to the disk; 1 on success
 int plat_temp_dir(char *out, size_t cap);                 // the user's temporary directory, no trailing separator
 int plat_exe_path(char *out, size_t cap);                 // path of the running executable; 0 on failure
+// Whether the disk holding path (a file or a folder) seeks: 1 a hard disk, 0 a solid-state one, -1 not known (Windows:
+// the volume's seek penalty; Linux: the block device's rotational flag).
+int plat_disk_seek_penalty(const char *path);
+int plat_disk_name(const char *path, char *out, size_t cap);   // its bus and model ("NVMe, <model>"); 0 where not known
+// The system's paging so far, every program's together, as counters that wrap: pages read in because a thread touched them
+// (out of the page file or a mapped file), the reads that took, pages written out to the page file. 0 where not known.
+// About a microsecond a call on Windows. Linux: this process's own major faults, nothing written.
+int plat_paging(uint32_t *in, uint32_t *reads, uint32_t *out);
+// What the disk holding path has done so far, for every program together: counters since the PC started (bytes, requests,
+// and the time the requests took, in ns, summed). idle_ns: the time it had nothing to do, against at_ns. 0 where not known.
+typedef struct { uint64_t at_ns, idle_ns, rd_bytes, wr_bytes, rd_ns, wr_ns; uint32_t rd_n, wr_n, queue; } PlatDiskLoad;
+int plat_disk_load(const char *path, PlatDiskLoad *d);
+// Every program so far: its processor cycles (the kernel's own process with them; the idle one is pid 0) and its reads and
+// writes on all disks and the network, cached or not. Milliseconds on Windows: not on a thread a frame waits for. 0 where not
+// known (Linux).
+typedef struct { uint32_t pid; uint64_t born, cycles, rd, wr; const char *name; } PlatProgram;
+int plat_programs(void (*add)(const PlatProgram *p, void *ctx), void *ctx);
+// The page files (Linux: the swap areas): add(name, MiB, MiB in use, ctx) for each. 0 where not known.
+int plat_page_files(void (*add)(const char *name, uint64_t mib, uint64_t used, void *ctx), void *ctx);
 uintptr_t plat_exe_base(void);                            // where the executable is loaded
+uintptr_t plat_code_func_start(uintptr_t addr);            // the start of the function holding addr (Windows unwind
+                                                          // table); 0 when not known (Linux)
+// The executable's own function table (Windows .pdata, Linux .eh_frame_hdr), read without any lock, so a thread that
+// holds another one stopped (plat_intr_stop) may look in it. plat_code_table_init finds it once, at a quiet moment
+// (on Linux it takes the loader lock): the number of functions in it, 0 if there is none. plat_code_table_start: the
+// start of the function holding pc, 0 if pc is in none of them (another module, or a function without an entry).
+size_t plat_code_table_init(void);
+uintptr_t plat_code_table_start(uintptr_t pc);
+// The rarely run blocks of a lifted function lie in a part of their own, far from it. plat_code_split_init reads which part
+// belongs to which function (how many; 0: no table, as on Linux) and takes memory once; plat_code_split_of: the function
+// whose part starts at start, 0 if none does. No lock is taken after the first call. plat_code_split_find: the same for a
+// crash report, on Linux from the program's symbols. plat_code_split_part: where the table's part i starts.
+size_t plat_code_split_init(void);
+uintptr_t plat_code_split_part(size_t i);
+uintptr_t plat_code_split_of(uintptr_t start);
+uintptr_t plat_code_split_find(uintptr_t start);
 // The module (executable or library) holding code address addr: its file name without directories into name, its load
 // address into *base. 0 when none.
 int plat_module_of(uintptr_t addr, char *name, size_t cap, uintptr_t *base);
+// The libraries in the process that neither the system (its graphics drivers included) nor the game's own folder holds:
+// overlays, recorders, Vulkan layers. Their file names without folders (a path can hold the user's name); how many.
+int plat_foreign_modules(char (*out)[64], int cap);
 #define PLAT_PATH_MAX 1024   // path buffers of the runtime
 #ifdef _WIN32
 #define PLAT_EXE_SUFFIX ".exe"   // of the programs the runtime starts (totk_xlate)
@@ -472,6 +605,8 @@ uint32_t plat_thread_id(void);                            // id of the calling t
 int plat_font_path(const char *lang, char *out, size_t cap);
 // The operating system and its build ("Windows 10.0.28000") into out; 0 when unknown.
 int plat_os_version(char *out, size_t cap);
+int plat_gpu_scheduling(void);   // Windows' hardware-accelerated GPU scheduling: 1 on, 0 off, -2 the driver cannot, -1 unknown
+const char *plat_gpu_scheduling_words(void);   // that answer for the log (", hardware-accelerated GPU scheduling on"), or ""
 int plat_machine_name(char *out, size_t cap);            // the firmware's product name (SMBIOS, DMI); 0: unknown
 int plat_is_wine(void);                                   // 1 when the Windows build runs under Wine; 0 elsewhere
 // The file the process's stderr (the log) goes to, as a UTF-8 path; 0 when stderr is not a file (a console, a pipe).
@@ -512,6 +647,9 @@ void plat_load_close(PlatLoad *l);
 // Since the previous call on l (the first call gives -1): CPU use of the machine and of this process, percent of all
 // logical processors, and the hottest ACPI thermal zone in degrees Celsius.
 void plat_cpu_load(PlatLoad *l, float *total_pct, float *proc_pct, float *temp_c);
+// The processors' time so far, in one unit of this machine's: every processor's (total), the part they ran something
+// (busy) and this process's part of it (own). 0 when it is not known. A few microseconds on Windows, about 50 on Linux.
+int plat_cpu_split(uint64_t *total, uint64_t *busy, uint64_t *own);
 // Since the previous call on l: the busiest GPU engine type in percent (as Task Manager shows it), and the adapter's
 // dedicated memory in use in MB. Any GPU vendor.
 void plat_gpu_load(PlatLoad *l, float *load_pct, float *vram_used_mb);
@@ -523,6 +661,20 @@ void plat_commit_info(double *proc_mb, double *used_mb, double *limit_mb);
 // This process's memory in bytes: resident (the working set) and private (Windows: committed private bytes; Linux: the
 // resident anonymous pages). 0 when unknown.
 void plat_process_memory(uint64_t *resident, uint64_t *private_bytes);
+// Linux: the C library's free memory goes back to the system (malloc_trim), the bytes it gave back in *gave (0 when
+// none or unknown); Windows: nothing. Holds the allocator's locks while it runs (tens of ms): at a loading step only.
+void plat_heap_trim(uint64_t *gave);
+// The C heaps' committed bytes: the heap malloc takes from (*own: Windows' process heap, which the C runtime uses) and
+// the other heaps of the process together (*other, in *n_other heaps: the ones drivers and system libraries made).
+// Takes each heap's lock for a moment. 0 when unknown (Linux).
+void plat_heaps_committed(uint64_t *own, uint64_t *other, int *n_other);
+// The process's private committed memory by allocation: the regions VirtualQuery finds, merged by their allocation's
+// base. The `cap` largest go into base[], bytes[] and regions[], largest first, and the count given is returned;
+// *total and *n_all count all of them, *below those whose base lies under `split` (the guest's addresses). Walks the
+// whole address space (tens of thousands of regions, milliseconds): for a diagnosis line only (vk_memory.c,
+// REKARINA_COMMIT_WALK). 0 on Linux.
+int plat_private_allocations(uint64_t *base, uint64_t *bytes, uint32_t *regions, int cap, uint64_t split,
+                             uint64_t *total, uint64_t *below, int *n_all);
 
 // ---- child processes: a program with stdin and stdout piped to us (stderr discarded), no console window.
 typedef struct PlatChild PlatChild;

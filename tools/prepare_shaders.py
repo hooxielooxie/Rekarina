@@ -51,6 +51,7 @@ import shader_list  # noqa: E402
 from shader_census import inventory  # noqa: E402
 
 STAGES = {'vs': 0, 'ps': 4, 'cs': 5, 'ts': 6, 'ms': 7}     # runtime/gfx.h GFX_STAGE_*
+MSC = 8                                                  # GFX_STAGE_MSC: a mesh program's emulation kernel
 TEX = [None, '1d', '1darray', 'buffer', '2d', '2darray', '2dms', '2dmsarray', '3d', 'cube', 'cubearray']
 FMT = [None, 'R8Unorm', 'R8Snorm', 'R8Uint', 'R8Sint', 'R16Float', 'R16Unorm', 'R16Snorm', 'R16Uint', 'R16Sint',
        'R32Float', 'R32Uint', 'R32Sint', 'R8G8Unorm', 'R8G8Snorm', 'R8G8Uint', 'R8G8Sint', 'R16G16Float', 'R16G16Unorm',
@@ -163,15 +164,17 @@ def bounds(control, code):
 def code_hash(stage, control, code, length, c1):
     """gfx_shader.c build_code_hash. Tags: an NVN2 mesh program with point output (nvn_ctl.h nvn2_ctl_mesh_points),
     and an NVN2 program whose VOTEU writes a uniform predicate other than UPT (nvn2_ctl_voteu_pred, translator patch
-    0042). The runtime's third tag, for mesh programs on devices that ask for whole index vectors, depends on the device
-    and is not written here."""
+    0042), and a mesh program with per-primitive outputs or its emulation kernel (control +0x68 bit 7, patch 0046). The
+    runtime's tag for mesh programs on devices that ask for whole index vectors depends on the device and is not written
+    here."""
     nvn2 = struct.unpack_from('<II', control, 0) == (0x98761234, 0xc9)
     tagged = stage == STAGES['ms'] and nvn2 and length > 0x35 and (control[0x5f] != 3 or code[0x35] & 0x0f)
     voteu = nvn2 and any(struct.unpack_from('<Q', code, o)[0] & 0xfff == 0x886 and
                          (struct.unpack_from('<Q', code, o + 8)[0] >> 17) & 7 != 7 for o in range(0, length - 15, 16))
+    prim = nvn2 and stage & 0xffff in (STAGES['ms'], MSC) and control[0x68] & 0x80
     return hashlib.sha256(struct.pack('<I', stage) + control + struct.pack('<Q', length) + code[:length] +
                           struct.pack('<I', len(c1)) + c1 + (b'TKMP\1\0\0\0' if tagged else b'') +
-                          (b'TKVU\1\0\0\0' if voteu else b'')).digest()
+                          (b'TKVU\1\0\0\0' if voteu else b'') + (b'TKPP\1\0\0\0' if prim else b'')).digest()
 
 
 def driver_crashed(out):

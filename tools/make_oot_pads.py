@@ -60,7 +60,7 @@ def variant_images(v):
 
 
 IMAGES = tuple(n for v in VARIANTS for n in variant_images(v))
-PADS = ('xbox', 'ps5', 'ps4', 'deck', 'sc', 'sc1')
+PADS = ('xbox', 'ps5', 'ps4', 'deck', 'sc', 'sc1', 'elite')
 DATA = Path(__file__).resolve().parent / 'data' / 'pads'
 BC4 = 0x1d01
 FILE = 'prompts-pads.bin'
@@ -426,7 +426,7 @@ SHADOW_SIGMA, SHADOW_LO, SHADOW_HI, SHADOW_MAX = 78.0, 0.10, 0.38, 172
 # hold a little more of it within 8-24 px of the outline (up to 1.8 points of darkening of the game's 16.7-19.3 %, the
 # Steam Deck's long edges 2.7, and 11.6 % against 10.4 % within 60 px). Each is that much lighter, so none is darker
 # than the game's at any distance.
-SHADOW_STRENGTH = {'xbox': 0.89, 'ps5': 0.90, 'ps4': 0.94, 'deck': 0.88, 'sc': 0.93, 'sc1': 0.93}
+SHADOW_STRENGTH = {'xbox': 0.89, 'ps5': 0.90, 'ps4': 0.94, 'deck': 0.88, 'sc': 0.93, 'sc1': 0.93, 'elite': 0.89}
 SHADOW_SCALE, SHADOW_X0, SHADOW_Y0 = 1.5, -80.0, -97.0
 
 
@@ -483,15 +483,17 @@ JOG = 12 / MOCK_S            # the mock-ups' step out of the face buttons' frame
 CONTROLS = {
     'xbox': ('LT', 'RT', 'LB', 'RB', 'VIEW', 'MENU'), 'ps5': ('L2', 'R2', 'L1', 'R1', 'CREATE', 'OPTIONS'),
     'ps4': ('L2', 'R2', 'L1', 'R1', 'SHARE', 'OPTIONS'), 'deck': ('L2', 'R2', 'L1', 'R1', 'VIEW', 'MENU'),
-    'sc': ('L2', 'R2', 'L1', 'R1', 'VIEW', 'MENU'), 'sc1': ('L2', 'R2', 'L1', 'R1', 'VIEW', 'MENU')}
+    'sc': ('L2', 'R2', 'L1', 'R1', 'VIEW', 'MENU'), 'sc1': ('L2', 'R2', 'L1', 'R1', 'VIEW', 'MENU'),
+    'elite': ('LT', 'RT', 'LB', 'RB', 'VIEW', 'MENU')}
 # The direction pad's frame: the radius (picture pixels, corner to centre) of a diamond around the pad's arms, a little
 # wider than the farthest corner of an arm (tools/pad_art.py: the cross's arm and length, or the four buttons' reach),
 # and clear of the left stick's line where that passes under it (the Steam Deck: a hair inside the arms' corners; the
-# first Steam Controller: the middle of the cross pressed into its track pad)
-DPAD_R = {'xbox': 93.4, 'ps5': 86.1, 'ps4': 92.0, 'deck': 47.0, 'sc': 88.0, 'sc1': 80.0}
+# first Steam Controller: the middle of the cross pressed into its track pad; the Xbox Elite: round its dish's tick ring)
+DPAD_R = {'xbox': 93.4, 'ps5': 86.1, 'ps4': 92.0, 'deck': 47.0, 'sc': 88.0, 'sc1': 80.0, 'elite': 121.0}
 # Where a bumper's line ends, picture pixels from its letter (the left one; the right one mirrored): out along the
 # bumper, so the line stands apart from the trigger's, which ends on the trigger's letter right above
-BUMPER = {'xbox': (-44, 2), 'ps5': (-40, 2), 'ps4': (-40, 3), 'deck': (-60, 0), 'sc': (-44, 4), 'sc1': (-44, 4)}
+BUMPER = {'xbox': (-44, 2), 'ps5': (-40, 2), 'ps4': (-40, 3), 'deck': (-60, 0), 'sc': (-44, 4), 'sc1': (-44, 4),
+          'elite': (-44, 2)}
 
 
 def diamond(cx, cy, r):
@@ -541,7 +543,7 @@ def guide_shapes(pad, parts):
     x, y = P['LS']
     r = row('move')
     turns = {'deck': (1286, 772), 'sc': (1290, 768), 'sc1': (1290, 818)}
-    if pad == 'xbox':
+    if pad in ('xbox', 'elite'):
         add('move', [(BAR_L, r), (x, r), (x, y)])
     elif pad in turns:
         tx, ty = frame(*turns[pad])

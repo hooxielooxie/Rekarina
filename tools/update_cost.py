@@ -27,7 +27,7 @@ STEPS = [
              'to the whole compile: 12 min on 16 threads, about an hour on a 16 GB laptop)',
      ['recomp/patches-oot-v111.txt', 'recomp', 'tools/cheats.py', 'tools/exefs_patches.py'], code_stamp),
     ('compile', 'the runtime compiled and linked again (30 s to 5 min when the lift stands)',
-     ['runtime', 'tools/build_game.py', 'data/pgo-oot.profdata'], tree_stamp),
+     ['runtime', 'tools/build_game.py', 'tools/coff_split.py', 'data/pgo-oot.profdata', 'data/pgo-oot-rt.profdata'], tree_stamp),
     ('prompts', 'about a minute: the button pictures are drawn again',
      ['tools/make_oot_prompts.py', 'tools/oot_hint_layout.py', 'tools/button_icons.py', 'tools/make_ext_font.py',
       'tools/make_oot_pads.py', 'tools/data/pads'], code_stamp),
@@ -35,9 +35,22 @@ STEPS = [
      ['tools/oot_prepare_shaders.py', 'tools/prepare_shaders.py', 'tools/oot_romfs.py', 'tools/shader_census.py',
       'tools/data/shader-answers-oot.bin.gz', 'bin/rekarina_xlate.id', 'bin/totk_xlate.id'], tree_stamp),
     ('package', 'the copy into the game folder (seconds)',
-     ['tools/package_oot.py', 'tools/pack_shader_cache.py', 'tools/oot_prepare_textures.py'], tree_stamp),
+     ['tools/package_oot.py', 'tools/pack_shader_cache.py', 'tools/oot_prepare_textures.py',
+      'tools/data/pipeline-keys-oot.bin.gz', 'tools/data/pipeline-keys-mesh-oot.bin.gz', 'tools/data/compute-used-oot.bin.gz',
+      'tools/data/pipeline-places-oot.bin.gz'],
+     tree_stamp),
 ]
 LONG = {'lift', 'shaders'}
+# The headers under runtime/ that the lifted C includes (ninja -t deps on a chunk: cpu.h, simd.h, simd_fp.h). The setup's
+# compile is incremental, so a change to one of them makes ninja compile every chunk of the game code again: the whole
+# compile, as a changed lift's worst case, not the runtime's 30 s to 5 min. 2.0.9-rc.16 changed simd_fp.h and its post
+# promised the short compile.
+CHUNK_HEADERS = ('runtime/cpu.h', 'runtime/simd.h', 'runtime/simd_fp.h')
+CHUNKS_COST = ('LONG: every chunk of the game code compiled again, because a header the lifted C includes changed (the '
+               'whole compile: 12 min on 16 threads, about an hour on a 16 GB laptop)')
+# So does a change to how tools/build_game.py calls the compiler for those chunks: the lines that name their flags, and
+# COFF_SPLIT, what tools/coff_split.py makes of them on Windows. 2.0.12-rc.45 brought that and was reported as a short one.
+CHUNK_FLAGS = re.compile(r'\bGEN_FLAGS\b|^COFF_SPLIT = |-fsplit-machine-functions')
 # Each step's key names its form ('oot-lift-4'); a new form (a key stamped another way) runs the step again whatever its
 # inputs say. The forms are read from each setup folder's installer/oot.py.
 FORMS = {'extract': 'oot-extract', 'lift': 'oot-lift', 'compile': 'oot-compile', 'prompts': 'oot-prompts',
@@ -77,11 +90,23 @@ def stamp(root, rel, how):
     return hashlib.sha256(repr(sorted(each.items())).encode()).hexdigest(), each
 
 
+def chunk_flags(root):
+    """The lines of build_game.py under root that say how the game code's chunks are compiled."""
+    try:
+        text = (root / 'tools' / 'build_game.py').read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return []
+    return sorted({line.split('  #')[0].strip() for line in text.splitlines() if CHUNK_FLAGS.search(line) and not line.lstrip().startswith('#')})
+
+
 def compare(old, new):
     """[(step, cost, [changed input lines])] for every step, changed or not."""
     out = []
     for name, cost, inputs, how in STEPS:
         changed = []
+        if name == 'compile' and (diff := set(chunk_flags(old)) ^ set(chunk_flags(new))):
+            cost = CHUNKS_COST.replace('because a header the lifted C includes changed', 'on Windows, Linux or both, because its flags changed')
+            changed.append('how the game code is compiled: ' + '; '.join(sorted(diff))[:300])
         form = form_change(old, new, name, inputs)
         if form:
             changed.append(form)
@@ -90,17 +115,26 @@ def compare(old, new):
             sn, fn = stamp(new, rel, how)
             if so != sn:
                 files = sorted(k for k in set(fo) | set(fn) if fo.get(k) != fn.get(k))
+                if name == 'compile' and set(files) & set(CHUNK_HEADERS):
+                    cost = CHUNKS_COST
+                    changed.append('headers of the lifted C: ' + ', '.join(sorted(set(files) & set(CHUNK_HEADERS))))
                 changed.append(f'{rel}: ' + (', '.join(files[:6]) + (f' (+{len(files) - 6} more)' if len(files) > 6 else '')
                                             if files else 'missing in one of them'))
         out.append((name, cost, changed))
     return out
 
 
+def is_long(name, cost):
+    """Whether the step as it runs this time is a long one: the lift and the shaders, and the compile when it takes every
+    chunk again (CHUNK_HEADERS)."""
+    return name in LONG or cost.startswith('LONG')
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('old', type=Path)
     ap.add_argument('new', type=Path)
-    ap.add_argument('--allow', default='', help='long steps that may run again, comma separated (lift, shaders)')
+    ap.add_argument('--allow', default='', help='long steps that may run again, comma separated (lift, shaders, compile)')
     a = ap.parse_args(argv)
     allow = {x for x in a.allow.split(',') if x}
     bad = []
@@ -109,7 +143,7 @@ def main(argv=None):
             print(f'[RUNS AGAIN] {name}: {cost}')
             for c in changed:
                 print(f'      {c}')
-            if name in LONG and name not in allow:
+            if is_long(name, cost) and name not in allow:
                 bad.append(name)
         else:
             print(f'[unchanged ] {name}')

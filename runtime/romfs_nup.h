@@ -17,3 +17,8 @@ void nup_acquire(uint64_t i);     // a handle to file i opened
 void nup_release(uint64_t i);     // closed: the last close frees its inflated bytes
 // The whole file i inflated (extent: its offset in the container, size: uncompressed); valid until its last release.
 const uint8_t *nup_inflated(PlatFile *f, uint64_t i, uint64_t extent, uint64_t size);
+// romfs.c: the game read len bytes of the container at off (the read ahead's note of what a session reads)
+void romfs_ahead_note(uint64_t off, uint64_t len);
+// romfs.c: up to n bytes of the container at off, at least one. A refused read is tried again for some seconds; then the
+// player is told what is wrong with the file and the game ends.
+int64_t romfs_container_read(PlatFile *f, void *buf, uint32_t n, uint64_t off);

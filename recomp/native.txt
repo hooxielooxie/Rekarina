@@ -1,0 +1,5 @@
+# System functions whose short way is a macro of runtime/os_fast.h: the symbol, the macro, the function it hands over to (-: none),
+# and what the macro was written from: <symbol>:<bytes>:<first 16 digits of the code's SHA-256>, the function itself first, then
+# the ones it calls. Where any of them is other code, the function is lifted as it is. recomp/gen.py native_functions reads it.
+_ZN2nn2os9LockMutexEPNS0_9MutexTypeE RT_OS_LOCK_MUTEX - _ZN2nn2os9LockMutexEPNS0_9MutexTypeE:76:3ab1bc65500eceb1 _ZN2nn2os6detail23InternalCriticalSection5EnterEv:28:09596340a5cfe434 _ZNK2nn2os6detail23InternalCriticalSection23IsLockedByCurrentThreadEv:28:c80bbbdcd6fc093f
+_ZN2nn2os11UnlockMutexEPNS0_9MutexTypeE RT_OS_UNLOCK_MUTEX _ZN2nn2os6detail23InternalCriticalSection5LeaveEv _ZN2nn2os11UnlockMutexEPNS0_9MutexTypeE:28:b0e27a61f0feccfb _ZN2nn2os6detail23InternalCriticalSection5LeaveEv:32:f6670f0e2c67999a

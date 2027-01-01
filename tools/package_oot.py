@@ -5,7 +5,7 @@ The folder holds the exe and its DLLs, the shader translator, the prepared shade
 exe loads (the uncompressed one, tools/nso_plain.py), the Nintendo extension shared fonts of each prompt style
 (tools/make_ext_font.py), the RomFS overlays (tools/make_oot_prompts.py: stand-ins for the dump's damaged textures, Xbox prompts) and a rekarina.ini that names the player's
 .nup as the RomFS (runtime/main.c portable_paths: REKARINA_ROMFS) with prompts = auto and the frame limit at the monitor's
-rate (runtime/frame_rate.c, at most 240). The RomFS stays in the .nup. Saves go to <folder>/profile. An existing
+rate (runtime/frame_rate.c). The RomFS stays in the .nup. Saves go to <folder>/profile. An existing
 rekarina.ini is kept (the player's settings; a totk.ini of an earlier package becomes it), as are profile and the shader cache's new entries. A new rekarina.ini also
 gets the --set lines: the setup's first graphics settings for the machine's graphics card (installer/components.py
 preset).
@@ -44,6 +44,7 @@ DLLS = ('SDL3.dll', 'libopus-0.dll', 'libiconv-2.dll', 'nvngx_dlss.dll', 'amd_fi
 SEED_KEYS = ROOT / 'tools' / 'data' / 'pipeline-keys-oot.bin.gz'   # tools/make_seed_keys.py writes it
 SEED_MESH_KEYS = ROOT / 'tools' / 'data' / 'pipeline-keys-mesh-oot.bin.gz'   # and the mesh pipelines' (vk_pipeline.c mk_open)
 SEED_COMPUTE = ROOT / 'tools' / 'data' / 'compute-used-oot.bin.gz'   # and the compute shaders dispatched (vk_pipeline.c cu_load)
+SEED_PLACES = ROOT / 'tools' / 'data' / 'pipeline-places-oot.bin.gz'   # and which places drew them (vk_pipeline.c place sets)
 RENAMED = {'totk_dlssg.dll': 'rekarina_dlssg.dll'}   # build name -> the name in the package
 OLD_NAMES = ('totk_xlate.exe', 'totk_xlate.id', 'totk_dlssg.dll')
 STATE = ('pipeline-cache.bin', 'pipeline-keys.bin', 'pipeline-keys-mesh.bin', 'shader-answers.bin', 'shader-programs.bin',
@@ -175,7 +176,7 @@ romfs = {nup.as_posix()}
 fullscreen = 1
 
 [frame rate]
-# 30, 40, 45, 60, 90, 120, 144, any whole rate from 30 to 240, or display. Unset (the line commented): display, the
+# 30, 40, 45, 60, 90, 120, 144, any whole rate from 30 up, none (no limit), or display. Unset (the line commented): display, the
 # monitor's rate, or a handheld's own limit (the Steam Deck's profile: 40, Windows handhelds: 60), which a line here
 # would override.
 # fps_limit = display
@@ -259,6 +260,18 @@ def main():
         (out / 'pipeline-keys-mesh-seed.bin').write_bytes(gzip.decompress(SEED_MESH_KEYS.read_bytes()))
     if SEED_COMPUTE.is_file():
         (out / 'compute-used-seed.bin').write_bytes(gzip.decompress(SEED_COMPUTE.read_bytes()))
+    # Which places drew them: a place's set is built while its map loads (runtime/vk_pipeline.c "place sets").
+    if SEED_PLACES.is_file():
+        (out / 'pipeline-places-seed.bin').write_bytes(gzip.decompress(SEED_PLACES.read_bytes()))
+    # The places the menu's Tools travel to (runtime/oot_warp.c, the place list): every map of the player's dump with
+    # its arrival points and the events its entrances play, a few seconds of reading. Without it the Tools reach the
+    # named places only, so a failure is said and the package goes on.
+    try:
+        import oot_places
+        oot_places.write(a.nup, out)
+    except Exception as e:   # noqa: BLE001 (a dump the reader does not take, a Python without zstd)
+        print(f'package_oot: no place list written ({type(e).__name__}: {e}): the menu\'s Tools reach the named places '
+              f'only', flush=True)
     n = 0
     for d in FOLDERS + tuple(d for d in OPTIONAL_FOLDERS if (build / d / 'manifest.tsv').is_file()):
         n += copy_tree(build / d, out / d)

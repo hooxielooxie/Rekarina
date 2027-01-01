@@ -245,7 +245,7 @@ static void h_prepo_event(Cpu *c) {   // os::SystemEvent *GetOverSaveFrequencyLi
     static uint64_t ev;
     if (!ev) {
         ev = (uint64_t)(uintptr_t)mem_kernel_alloc(0x80, 16);
-        memset((void *)(uintptr_t)ev, 0, 0x80);
+        rk_gmemset(ev, 0, 0x80);
         kern_bind_system_event(c, ev, 0);
     }
     ret_x(c, ev);

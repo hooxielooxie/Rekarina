@@ -6,7 +6,7 @@ Usage: gen.py --exefs build/extracted/v121/exefs --out generated/v121 [--modules
 
 Output, under --out:
   layout.h, layout.json        module bases (recomp/layout.py)
-  <mod>/<mod>_NNNN.c           one `void f_<addr>(Cpu *c)` per guest function, about --chunk-bytes of C per file
+  <mod>/<mod>_NNNN.c           one `void f_<addr>(RT_CPU c)` per guest function, about --chunk-bytes of C per file
   <mod>/<mod>_table.c          sorted <mod>_fn_addrs[] / <mod>_fn_ptrs[] / <mod>_fn_count for rt_dispatch
   <mod>/manifest.json          chunk list, function count, statistics and timings
   patches.h                    code patch sets for the runtime (recomp/patches.py; no sets without --patches)
@@ -24,10 +24,12 @@ the input; a chunk whose text did not change is not rewritten and keeps its mtim
 """
 import argparse
 import bisect
+import hashlib
 import json
 import multiprocessing as mp
 import os
 import re
+import subprocess
 import sys
 import time
 from collections import Counter
@@ -46,11 +48,18 @@ import patches  # noqa: E402
 import regs  # noqa: E402
 from check_content import GENERATED_MARKER  # noqa: E402
 from layout import layout, write as write_layout  # noqa: E402
-from lifter import hx  # noqa: E402
+from lifter import Insn, hx  # noqa: E402
 from module import Module  # noqa: E402
 
 TERMINATORS = ('b', 'br', 'ret', 'trap')
 SETJMP_NAMES = frozenset({'setjmp', '_setjmp', '__setjmp', 'sigsetjmp', '__sigsetjmp'})
+# Imports that never return: what follows a call to one is other code, with another stack frame (recomp-rs/src/slim.rs).
+NORETURN_NAMES = frozenset({'_Unwind_Resume', '_ZN2nn4diag6detail9AbortImplEPKNS_6ResultE',
+                            '_ZN2nn4diag6detail9AbortImplEv', '_ZN2nn6detail21UnexpectedDefaultImplEv',
+                            '_ZNSt3__122__libcpp_verbose_abortEPKcz', '_ZSt9terminatev',
+                            '__assert_fail', '__cxa_pure_virtual', '__cxa_rethrow', '__cxa_throw', 'abort', 'longjmp',
+                            'nndetailDiagAbortNoMessageImpl', 'quick_exit', 'exit', '_exit', '_Exit',
+                            '__stack_chk_fail'})
 MUSTTAIL = '__attribute__((musttail)) return'
 FN_HOOKS = '7000585bd0'   # gen.py --fn-hooks default: runtime/resolution.c SET_RENDER_SIZE
 
@@ -186,6 +195,225 @@ def estimate_sizes(mod, starts):
     return size
 
 
+HOST_NAMES = Path(__file__).resolve().parent / 'host-names.txt'
+R_JUMP_SLOT = 1026
+
+
+def bind_imports(mods, exefs, host_names):
+    """{module: ([(PLT stub, GOT slot, function)], [(PLT stub, GOT slot)])}, absolute addresses. First the imports whose
+    function is lifted code, found as the runtime's loader finds it (runtime/loader.c resolve): the module's own definition,
+    else the first module in load order that has one. The loader compares every one of them with the slot it filled
+    (imports.h) and stops the game at a difference. Second the others, the functions the runtime takes over by name
+    (host_names): the loader puts what they call into rt_imports. setjmp and what never returns keep their stubs, which the
+    emitter knows by their address."""
+    leave = SETJMP_NAMES | NORETURN_NAMES
+    loaded = [(name, Module(name, exefs / name, base, 'c')) for name, base, _ in mods]
+    defined = []
+    for _, m in loaded:
+        d = {}
+        for sym, info, shndx, value, _ in m.nso.syms:
+            if sym and shndx and (info & 0xF) == 2:
+                d.setdefault(sym, m.base + value)
+        defined.append(d)
+    out = {}
+    for k, (name, m) in enumerate(loaded):
+        slot_fn, loose = {}, set()
+        for off, typ, sym, _ in m.nso.relocs:
+            if typ != R_JUMP_SLOT or sym >= len(m.nso.syms):
+                continue
+            s = m.nso.syms[sym][0]
+            if not s or s in leave:
+                continue
+            a = None if s in host_names else defined[k].get(s) or next((d[s] for d in defined if s in d), None)
+            if a:
+                slot_fn[off] = a
+            else:
+                loose.add(off)
+        out[name] = ([(stub, m.base + slot, slot_fn[slot]) for stub, slot in m.plt_stubs(slot_fn)],
+                     [(stub, m.base + slot) for stub, slot in m.plt_stubs(loose)])
+    return out
+
+
+NATIVE = Path(__file__).resolve().parent / 'native.txt'
+
+
+def native_functions(mod):
+    """[(address, macro of runtime/os_fast.h, the function it hands over to or 0)] of the module's functions that recomp/native.txt
+    names, where their code is the one the macro was written from."""
+    have = {s: (value, size) for s, info, shndx, value, size in mod.nso.syms if s and shndx and (info & 0xF) == 2}
+    out = []
+    for line in NATIVE.read_text(encoding='utf-8').splitlines():
+        if not line or line[0] == '#':
+            continue
+        name, macro, helper, *known = line.split()
+        if name not in have:
+            continue
+        for k in known:
+            s, size, digest = k.split(':')
+            value, got = have.get(s, (0, 0))
+            if got != int(size) or hashlib.sha256(mod.image[value:value + got]).hexdigest()[:16] != digest:
+                print(f'{mod.name}: {s} is other code than {NATIVE.name} knows: {name} is lifted as it is', file=sys.stderr, flush=True)
+                break
+        else:
+            out.append((mod.base + have[name][0], macro, mod.base + have[helper][0] if helper != '-' else 0))
+    return out
+
+
+def bound_words(mod, bound):
+    """The module's words with every B and BL to a bound stub sent to the function itself, and the stub's own BR turned into a
+    B there. All modules lie within a B's reach of each other (layout.py)."""
+    w = mod.words.copy()
+    if not bound:
+        return w
+    to = {stub: fn for stub, _, fn in bound}
+    at = np.flatnonzero((w & 0x7C000000) == 0x14000000)
+    pc = mod.lo + 4 * at.astype(np.int64)
+    imm = (w[at] & 0x3FFFFFF).astype(np.int64)
+    imm -= (imm & 0x2000000) << 1
+    dst = pc + 4 * imm
+    for i, p, d in zip(at.tolist(), pc.tolist(), dst.tolist()):
+        if d in to:
+            w[i] = (int(w[i]) & 0xFC000000) | _branch(p, to[d])
+    for stub, _, fn in bound:
+        w[(stub + 12 - mod.lo) >> 2] = 0x14000000 | _branch(stub + 12, fn)
+    return w
+
+
+def _branch(pc, to):
+    d = (to - pc) >> 2
+    if not -(1 << 25) <= d < 1 << 25:
+        raise SystemExit(f'a branch from {pc:#x} to {to:#x} is out of reach')
+    return d & 0x3FFFFFF
+
+
+def imports_text(bound):
+    """imports.h: the GOT slots of the bound imports and the functions the lifted code calls for them, and the slots of the
+    others in the order of rt_imports (runtime/loader.c)."""
+    rows = [(slot, fn) for b, _ in bound.values() for _, slot, fn in b]
+    loose = [slot for _, x in bound.values() for _, slot in x]
+    return (header('bound imports') + '#pragma once\n#include <stdint.h>\n\n'
+            'static const struct { uint64_t slot, fn; } rt_bound_imports[] = {\n'
+            + ''.join(f'    {{{hx(s)}, {hx(f)}}},\n' for s, f in rows) + '    {0, 0}\n};\n'
+            'static const uint64_t rt_import_slots[] = {\n' + ''.join(f'    {hx(s)},\n' for s in loose) + '    0\n};\n')
+
+
+def write_job(path, mod, mod_path, abs_starts, ends, chunks, moddir, patched, spins, opts, bound, warm, loose, likely):
+    """The job file of one module for recomp-rs (recomp-rs/src/job.rs has the format): what the emitter needs beside the
+    words, which the Rust side lifts itself. Every br's jump table is resolved here (jumptables.py stays in Python),
+    in each function's own bounds, as Emitter.scan resolves it. Returns the path."""
+    image = path.with_suffix('.image')
+    image.write_bytes(bound_words(mod, bound).astype('<u4').tobytes())
+    w = mod.words
+    # The system modules hold the context switch, longjmp and the unwinder: of their functions only those that an execution
+    # profile saw run often are slim, and only with the bound imports, which are most of the calls they get.
+    slim = opts['slim'] if mod.name == 'main' or bound and warm is not None else 0
+    lines = [f'module {mod.name} {mod.lo:x} {mod.hi:x}', f'image {image}', f'outdir {moddir}',
+             f'opts {opts["reg_locals"]} {int(opts["callee_saved"])} {opts["kept_uses"]} '
+             f'{int(opts["temps_unsaved"])} {opts["inline_leaves"]}', *([f'slim {slim}'] if slim else []),
+             'hooks all' if opts['fn_hooks'] is None else 'hooks ' + ' '.join(f'{a:x}' for a in sorted(opts['fn_hooks']))]
+    for k in range(0, len(abs_starts), 4096):
+        lines.append('starts ' + ' '.join(f'{a:x}' for a in abs_starts[k:k + 4096].tolist()))
+    sj = sorted(mod.import_plts(SETJMP_NAMES))
+    if sj:
+        lines.append('setjmp ' + ' '.join(f'{a:x}' for a in sj))
+    if slim and mod.name != 'main':
+        old = [a for a in abs_starts.tolist() if a not in warm]
+        for k in range(0, len(old), 4096):
+            lines.append('old ' + ' '.join(f'{a:x}' for a in old[k:k + 4096]))
+    if bound:   # with the bound imports only: a call that goes through the dispatch table gains little by it
+        lines += [f'native {a:x} {macro} {helper:x}' for a, macro, helper in native_functions(mod)]
+    lines += [f'import {stub:x} {k}' for stub, k in loose]
+    known = set(abs_starts.tolist())
+    lines += [f'likely {a:x} {t:x}' for a, t in sorted(likely.items()) if mod.lo <= a < mod.hi and t in known]
+    ext = sorted({fn for _, _, fn in bound if not mod.lo <= fn < mod.hi})
+    for k in range(0, len(ext), 4096):
+        lines.append('ext ' + ' '.join(f'{a:x}' for a in ext[k:k + 4096]))
+    nr = sorted(mod.import_plts(NORETURN_NAMES))
+    if nr and slim:
+        lines.append('noreturn ' + ' '.join(f'{a:x}' for a in nr))
+    for b, h in sorted(spins.items()):
+        lines.append(f'spin {b:x} {h:x}')
+    # branch register (BR, BRAA/BRAB, BRAAZ/BRABZ); the lifter decides which are a 'br'. jumptables.py resolves a
+    # function as a whole, so the functions go to worker processes in groups (16 s on one core for main's 11,947 br).
+    cand = np.flatnonzero(((w >> 25) == 0x6B) & np.isin((w >> 21) & 0xF, (0, 8)))
+    by_fn = {}
+    for i in cand.tolist():
+        a = mod.lo + 4 * i
+        if mod.lift(a).kind != 'br':
+            continue
+        k = int(np.searchsorted(abs_starts, a, side='right')) - 1
+        if k >= 0:
+            by_fn.setdefault((int(abs_starts[k]), int(ends[k])), []).append(a)
+    groups = sorted(by_fn.items())
+    jobs = max(1, min(os.cpu_count() or 1, 16, len(groups) // 64 or 1))
+    found = {}
+    if jobs > 1:
+        parts = [groups[k::jobs] for k in range(jobs)]
+        with mp.get_context('spawn').Pool(jobs, initializer=_jt_init, initargs=(mod.name, str(mod_path), mod.base)) as pool:
+            for got in pool.imap_unordered(_jt_run, parts):
+                found.update(got)
+    else:
+        found = _jt_resolve(mod, groups)
+    for a in sorted(found):
+        kind, jt = found[a]
+        lines.append(f'resolved {a:x} ' + ' '.join(f'{t:x}' for t in jt) if kind == 'r' else f'computed {a:x}')
+    for a, alts in patched.items():
+        for k, words in alts:
+            if isinstance(words, patches.Cave):
+                lines.append(f'patch {a:x} {k} cave {words.base:x} ' + ' '.join(f'{x:x}' for x in words))
+            else:
+                lines.append(f'patch {a:x} {k} w ' + ' '.join(f'{x:x}' for x in words))
+    for number, (idx, _) in enumerate(chunks):
+        lines.append(f'chunk {number} ' + ' '.join(f'{e:x}:{n:x}' for e, n in
+                                                   zip(abs_starts[idx].tolist(), ends[idx].tolist())))
+    path.write_text('\n'.join(lines) + '\n', encoding='utf-8', newline='\n')
+    return path
+
+
+def _jt_resolve(mod, groups):
+    """{br address: ('r', targets) | ('c', None)} for groups [((entry, end), [br addresses])]: jumptables.resolve, and
+    is_computed where it finds no table (Emitter.scan's order)."""
+    out = {}
+    for (entry, end), brs in groups:
+        for a in brs:
+            jt = jumptables.resolve(mod, a, entry, end)
+            if jt:
+                out[a] = ('r', list(jt))
+            elif jumptables.is_computed(mod, a, entry):
+                out[a] = ('c', None)
+    return out
+
+
+_JT = {}
+
+
+def _jt_init(name, path, base):
+    _JT['mod'] = Module(name, path, base, 'c')
+
+
+def _jt_run(groups):
+    return _jt_resolve(_JT['mod'], groups)
+
+
+def read_run_list(path):
+    """{absolute address} of the functions an execution profile saw run: one hex address a line (an f_ prefix allowed),
+    '#' comments; .gz read through gzip (tools/run_list.py writes it)."""
+    import gzip
+    opener = gzip.open if path.suffix == '.gz' else open
+    with opener(path, 'rt', encoding='utf-8') as f:
+        return {int(w.removeprefix('f_'), 16) for w in (l.split()[0] for l in f if l.strip() and not l.startswith('#'))}
+
+
+def read_call_list(path):
+    """{address of a BLR: the function it nearly always calls}: two hex addresses a line, '#' comments; .gz read through
+    gzip (tools/call_targets.py writes it)."""
+    import gzip
+    opener = gzip.open if path.suffix == '.gz' else open
+    with opener(path, 'rt', encoding='utf-8') as f:
+        rows = (line.split() for line in f if line.strip() and not line.startswith('#'))
+        return {int(r[0], 16): int(r[1], 16) for r in rows}
+
+
 def partition(est, max_fns, max_bytes, big_fn):
     """Contiguous [i0, i1) function ranges: at most max_fns functions and about max_bytes of C each; a function
     estimated above big_fn gets a file of its own so large functions compile in parallel."""
@@ -204,6 +432,141 @@ def partition(est, max_fns, max_bytes, big_fn):
     if len(est) > i0:
         chunks.append((i0, len(est)))
     return chunks
+
+
+# ------------------------------------------------------------------------------------------------ shared write marks
+# Every plain store to guest memory marks the pages of its first and last byte (runtime/cpu.h, the soft write watch).
+# Stores through one base register at constant offsets (a structure filled in), with nothing between them but register
+# arithmetic and plain loads (passes), share one mark over all of their bytes, after the last one: no instruction
+# between them writes the base, calls, branches or orders memory, the span is at most 4096 bytes so its first and last
+# byte's pages hold every byte of it, and the mark still follows every store's data. A branch into the middle of a run
+# runs its later stores and a mark over all of them, pages included that it did not write: a page reported written
+# that was not costs a copy, never a picture. The marks are read where the guest submits or signals, never in the
+# middle of a run, which holds no call and no memory order. The first 400 functions of main mark 9,738 times where they
+# marked 14,357 (pairs already marked once; runs of adjacent stores alone: 11,615). recomp-rs/src/emit.rs share_marks
+# does the same, byte for byte.
+MARK_SPAN = 4096
+STORE_BYTES = {'ST8': 1, 'ST16': 2, 'ST32': 4, 'ST64': 8, 'ST128': 16, 'STP32': 8, 'STP64': 16, 'STP128': 32}
+
+
+def store_parts(code):
+    """(register, offset, name, values) of a plain marked store through c->x[n] at a constant offset, as the lifter
+    writes it (`{ uint64_t ea = c->x[n] + 8; ST64(ea, v); }`, a pair with two values), or None."""
+    pre = '{ uint64_t ea = c->x['
+    if not code.startswith(pre) or not code.endswith('); }'):
+        return None
+    rest = code[len(pre):-len('); }')]
+    i = rest.find('] ')
+    if i <= 0 or not rest[:i].isdigit():
+        return None
+    rn, rest = int(rest[:i]), rest[i + 2:]
+    if rest[:2] not in ('+ ', '- '):
+        return None
+    sign, rest = rest[0], rest[2:]
+    j = rest.find('; ')
+    if j <= 0:
+        return None
+    tok, rest = rest[:j], rest[j + 2:]
+    if tok.startswith('0x') and tok.endswith('ull') and len(tok) > 5 and all(ch in '0123456789abcdef' for ch in tok[2:-3]):
+        off = int(tok[2:-3], 16)
+    elif tok.isdigit():
+        off = int(tok)
+    else:
+        return None
+    if sign == '-':
+        off = -off
+    k = rest.find('(ea, ')
+    if k <= 0:
+        return None
+    name, values = rest[:k], rest[k + len('(ea, '):]
+    if name not in STORE_BYTES or ';' in values or '(ea' in values or 'ea ' in values:
+        return None
+    if name.startswith('STP') and values.count(', ') != 1:
+        return None
+    return rn, off, name, values
+
+
+def unmarked_store(name, values):
+    """The store's C without its mark (runtime/cpu.h STS*)."""
+    if name.startswith('STP'):   # STP<bits>: two values of that many bits
+        part = int(name[3:])
+        a, b = values.split(', ')
+        return f'STS{part}(ea, {a}); STS{part}(ea + {part // 8}, {b});'
+    return f'STS{name[2:]}(ea, {values});'
+
+
+# Between two stores of a run may stand instructions that neither store nor call, branch, order memory or write the
+# run's base: register arithmetic and plain loads. Their text holds none of PASS_STOP, and no write of c->x[<base>].
+PASS_STOP = ('ST', 'RK_MARK', '__atomic', 'rt_', 'goto', 'return', 'c->pc', 'asm', '(c)', '(c,', 'if ', 'if(', 'while',
+             'for (', 'switch', 'MUSTTAIL', '&c->', '&F')
+ASSIGN_OPS = ('+=', '-=', '|=', '&=', '^=', '*=', '/=', '%=')
+# The flag helpers and conditions of runtime/cpu.h take the Cpu but touch only c->nzcv: their calls do not stop a run.
+FLAG_CALLS = tuple(f'{n}{s}(c, ' for n in ('adds', 'subs', 'adc', 'sbc', 'adcs', 'sbcs', 'logic') for s in (32, 64)) + \
+    tuple(f'COND_{x}(c)' for x in ('EQ', 'NE', 'CS', 'CC', 'MI', 'PL', 'VS', 'VC', 'HI', 'LS', 'GE', 'LT', 'GT', 'LE'))
+
+
+def writes_reg(code, rn):
+    """Whether code may write c->x[rn]: an assignment to it, or its address taken."""
+    reg = f'c->x[{rn}]'
+    k = code.find(reg)
+    while k >= 0:
+        if k and code[k - 1] == '&':
+            return True
+        rest = code[k + len(reg):].lstrip(' ')
+        if (rest[:1] == '=' and rest[1:2] != '=') or rest[:2] in ASSIGN_OPS or rest[:3] in ('<<=', '>>='):
+            return True
+        k = code.find(reg, k + len(reg))
+    return False
+
+
+def passes(code, rn):
+    """Whether an instruction of this text may stand between two stores of a run through c->x[rn]."""
+    if writes_reg(code, rn):
+        return False
+    for f in FLAG_CALLS:
+        code = code.replace(f, '~')
+    return not any(s in code for s in PASS_STOP)
+
+
+def share_marks(insns, entry, patched, stats):
+    """insns with each run of two or more plain stores through one base sharing one mark (see above). New Insn
+    objects for the stores it changes."""
+    out = list(insns)
+    n = len(insns)
+    i = 0
+    while i < n:
+        p = store_parts(insns[i].code) if insns[i].kind == 'op' and entry + 4 * i not in patched else None
+        if not p:
+            i += 1
+            continue
+        rn, lo, hi, run = p[0], p[1], p[1] + STORE_BYTES[p[2]], [(i, p)]
+        j = i + 1
+        while j < n and insns[j].kind == 'op' and entry + 4 * j not in patched:
+            q = store_parts(insns[j].code)
+            if q is None:
+                if not passes(insns[j].code, rn):
+                    break
+                j += 1
+                continue
+            if q[0] != rn:
+                break
+            qlo, qhi = min(lo, q[1]), max(hi, q[1] + STORE_BYTES[q[2]])
+            if qhi - qlo > MARK_SPAN:
+                break
+            lo, hi = qlo, qhi
+            run.append((j, q))
+            j += 1
+        if len(run) > 1:
+            base = f'c->x[{rn}] + {lo}' if lo >= 0 else f'c->x[{rn}] - {-lo}'
+            for m, (k, q) in enumerate(run):
+                code = insns[k].code
+                head = code[:code.index('; ') + 2]   # '{ uint64_t ea = ...; '
+                tail = f' RK_MARK({base}, {hi - lo}); }}' if m == len(run) - 1 else ' }'
+                out[k] = Insn('op', head + unmarked_store(q[2], q[3]) + tail)
+            stats['shared_mark_runs'] += 1
+            stats['shared_mark_stores'] += len(run)
+        i = run[-1][0] + 1   # the instructions passed after the run's last store start the next look
+    return out
 
 
 # ------------------------------------------------------------------------------------------------ emission
@@ -273,9 +636,10 @@ class Emitter:
         for a in self.patched:   # a replacement's branch into the function needs its label
             if entry <= a < end:
                 for words in self.replacements(a):
-                    r = words[-1]
-                    if r.kind in ('b', 'bcond') and entry <= r.target < end:
-                        labels.add(r.target)
+                    for t in (self.cave_exits(words) if isinstance(words, patches.Cave) else
+                              [words[-1].target] if words[-1].kind in ('b', 'bcond') else []):
+                        if entry <= t < end:
+                            labels.add(t)
         return labels, tables
 
     def replacements(self, a):
@@ -283,6 +647,17 @@ class Emitter:
         alternative may branch (bl, b, b.cond / cbz / tbz, ret)."""
         out = []
         for _, words in self.patched[a]:
+            if isinstance(words, patches.Cave):   # lifted at the cave's own addresses (recomp/patches.py)
+                lifted = patches.Cave(words.base, [self.mod.lifter.lift(w, words.base + 4 * j)
+                                                   for j, w in enumerate(words)])
+                for j, r in enumerate(lifted):
+                    if r.kind not in ('op', 'bl', 'b', 'bcond', 'ret'):
+                        raise patches.PatchError(f'{a:#x}: cave word {words[j]:08x} at {words.base + 4 * j:#x} is a '
+                                                 f'{r.kind}')
+                if lifted[-1].kind not in ('b', 'ret'):
+                    raise patches.PatchError(f'{a:#x}: the cave at {words.base:#x} does not end in a b or a ret')
+                out.append(lifted)
+                continue
             lifted = [self.mod.lifter.lift(w, a) for w in words]
             for j, r in enumerate(lifted):
                 last = j == len(lifted) - 1
@@ -290,6 +665,19 @@ class Emitter:
                     raise patches.PatchError(f'{a:#x}: replacement word {words[j]:08x} is a {r.kind}')
             out.append(lifted)
         return out
+
+    @staticmethod
+    def cave_exits(cave):
+        """Targets of a lifted cave's branches that leave it (recomp/patches.py), in order, once each."""
+        out = []
+        for r in cave:
+            if r.kind in ('b', 'bcond') and not cave.base <= r.target < cave.base + 4 * len(cave) and r.target not in out:
+                out.append(r.target)
+        return out
+
+    def cave_site(self, a):
+        """Whether the patched site a has a cave alternative."""
+        return any(isinstance(words, patches.Cave) for _, words in self.patched[a])
 
     def flow(self, insns, entry, end, tables):
         """Successors of each instruction inside the function [entry, end). Index len(insns) stands for falling
@@ -316,7 +704,9 @@ class Emitter:
             a = entry + 4 * i
             if a in self.patched:
                 for words in self.replacements(a):
-                    s += [t for t in of(words[-1], i) if t not in s]
+                    more = ([x for t in self.cave_exits(words) for x in idx(t)] if isinstance(words, patches.Cave) else
+                            of(words[-1], i))
+                    s += [t for t in more if t not in s]
             succ.append(s)
         succ.append([])
         return succ
@@ -336,6 +726,8 @@ class Emitter:
             if a in self.patched:
                 effects.append(self.patched_effect(ins, a))
                 for words in self.replacements(a):
+                    if isinstance(words, patches.Cave):
+                        continue   # its exits leave c->nzcv as the cave left it (Emitter.function raw_patch)
                     r = words[-1]
                     if r.kind == 'bl':
                         calls.add(i)
@@ -348,7 +740,12 @@ class Emitter:
 
     def patched_effect(self, ins, a):
         """Flag effect of a patched site: every alternative (the original and each replacement) must write the same
-        flags, in at most one word each; the site reads flags when any alternative does (a b.cond reads them)."""
+        flags, in at most one word each; the site reads flags when any alternative does (a b.cond reads them). A site with
+        a cave alternative reads the flags and writes them packed (F.nz) in every alternative, whatever the words do."""
+        if self.cave_site(a):
+            if ins.kind != 'op':
+                raise patches.PatchError(f'{a:#x}: a cave site over a {ins.kind}')
+            return True, 'nz'
         alts = []
         for words in [[ins]] + self.replacements(a):
             fx = [flags.effect(w.code or '') if w.kind == 'op' else flags.effect(w.cond) for w in words
@@ -495,6 +892,7 @@ class Emitter:
         mod, starts = self.mod, self.starts
         insns = [mod.lift(a) for a in range(entry, end, 4)]
         labels, tables = self.scan(insns, entry, end)
+        insns = share_marks(insns, entry, self.patched, self.stats)
         refs = set()
         all_labels = 'all' in tables.values()
         if all_labels:
@@ -538,14 +936,14 @@ class Emitter:
             fb = f'fb_{entry:x}'
             cases = ' '.join(f'case {hx(t)}: goto L_{t:x};' for t in range(entry, end, 4))
             redispatch = f'{MUSTTAIL} {fb}(c);'
-            out = [f'static void {fb}(Cpu *c);',
-                   f'void {fname(entry)}(Cpu *c) {{', f'    {self.fn_enter(entry)}', f'    c->pc = {hx(entry)};',
+            out = [f'static void {fb}(RT_CPU c);',
+                   f'void {fname(entry)}(RT_CPU c) {{', f'    {self.fn_enter(entry)}', f'    c->pc = {hx(entry)};',
                    f'    {redispatch}', '}',
-                   f'static void {fb}(Cpu *c) {{', f'    switch (c->pc) {{ {cases} default: break; }}',
+                   f'static void {fb}(RT_CPU c) {{', f'    switch (c->pc) {{ {cases} default: break; }}',
                    f'    {MUSTTAIL} rt_dispatch(c);']
         else:
             redispatch = f'{MUSTTAIL} rt_dispatch(c);'
-            out = [f'void {fname(entry)}(Cpu *c) {{', f'    {self.fn_enter(entry)}']
+            out = [f'void {fname(entry)}(RT_CPU c) {{', f'    {self.fn_enter(entry)}']
             if fp.used:
                 out.append('    ' + fp.decl())
 
@@ -563,7 +961,7 @@ class Emitter:
                 if t in starts:
                     refs.add(t)
                 return (f'c->x[30] = {hx(a + 4)}; {spill}rt_setjmp_arm(c, &sj_{a:x}); '
-                        f'if (!plat_jmp_save(&sj_{a:x})) {{ {callee} }}{reload}')   # all: the guest longjmp
+                        f'if (!plat_jmp_save(&sj_{a:x})) {{ {callee} }} RT_CPU_FENCE(c);{reload}')   # all: the guest longjmp
                 # restores the callee-saved registers from its jmp_buf, so after the second return the Cpu holds
                 # them, not the locals (recomp/regs.py)
             if t in starts and self.inline_leaves and t != entry and self.leaf(t):
@@ -595,10 +993,64 @@ class Emitter:
                 return f'{spill}return;'
             raise patches.PatchError(f'{a:#x}: patched instruction is a {r.kind}')
 
+        def raw_patch(i, ins, a):
+            """A site with a cave alternative (recomp/patches.py): every alternative, the original included, runs on the
+            guest's flags packed in c->nzcv, the lifter's own form, and a way out of the site takes them back into F.nz
+            (patched_effect: the site writes 'nz'); a way out of the function leaves them in c->nzcv for the next one."""
+            planned = bool(fp and fp.used)
+            post = 'F.nz = c->nzcv; ' if planned else ''
+
+            def leave(t):
+                if entry <= t < end:
+                    return f'{post}goto L_{t:x};'
+                if t in starts:
+                    refs.add(t)
+                    return f'{spill}{MUSTTAIL} {fname(t)}(c);'
+                self.stats['external_branches'] += 1
+                return f'{spill}c->pc = {hx(t)}; {MUSTTAIL} rt_dispatch(c);'
+
+            def raw(r, wa, inside):
+                if r.kind == 'op':
+                    return f'{spill}{r.code}{reload}' if regs.ESCAPE.search(r.code) else r.code
+                if r.kind == 'bl':
+                    return call(r.target, wa)
+                if r.kind in ('b', 'bcond'):
+                    go = inside(r.target) or leave(r.target)
+                    return go if r.kind == 'b' else f'if ({r.cond}) {{ {go} }}'
+                if r.kind == 'ret':
+                    return f'{spill}return;'
+                raise patches.PatchError(f'{a:#x}: patched instruction is a {r.kind}')
+
+            def body(k, words):
+                if not isinstance(words, patches.Cave):
+                    return ' '.join(raw(r, a, lambda t: None) for r in words)
+                lo, hi = words.base, words.base + 4 * len(words)
+                targets = {r.target for r in words if r.kind in ('b', 'bcond') and lo <= r.target < hi}
+
+                def inside(t):
+                    return f'goto C_{a:x}_{k}_{t:x};' if lo <= t < hi else None
+                out = []
+                for j, r in enumerate(words):
+                    wa = lo + 4 * j
+                    if wa in targets:
+                        out.append(f'C_{a:x}_{k}_{wa:x}:;')
+                    out.append(raw(r, wa, inside))
+                return ' '.join(out)
+
+            line = f'    {{ c->nzcv = fnz_{fp.reader[i]}(&F);' if planned else '    {'
+            for (k, _), words in zip(self.patched[a], self.replacements(a)):
+                line += f' if (rt_patch_on[{k}]) {{ {body(k, words)} }} else'
+            self.uses_patches = True
+            self.stats['patched_sites'] += 1
+            self.stats['cave_sites'] += 1
+            return f'{line} {{ {raw(ins, a, lambda t: None)} }} {post}}}'
+
         def patch(i, ins, a):
             """if (switch) { replacement } else if ... else { original } for a patched site (recomp/patches.py)."""
             if ins.kind not in ('op', 'bl', 'b', 'bcond'):
                 raise patches.PatchError(f'{a:#x}: patched instruction is a {ins.kind}')
+            if self.cave_site(a):
+                return raw_patch(i, ins, a)
             line = '   '
             for (k, _), words in zip(self.patched[a], self.replacements(a)):
                 line += f' if (rt_patch_on[{k}]) {{ {" ".join(one(i, r, a) for r in words)} }} else'
@@ -671,7 +1123,7 @@ class Emitter:
         else:
             out += [line for _, line in body]
         if setjmps:   # the jump points live as long as the frame of the C function the body is in
-            at = out.index(f'static void fb_{entry:x}(Cpu *c) {{') + 1 if all_labels else 2
+            at = out.index(f'static void fb_{entry:x}(RT_CPU c) {{') + 1 if all_labels else 2
             out.insert(at, '    ' + ' '.join(f'PlatJmp sj_{a:x};' for a in setjmps))
         out.append('}')
         self.stats['functions'] += 1
@@ -694,20 +1146,20 @@ def chunk_text(name, number, emitter, fns):
         saved = Counter(emitter.stats)
         for t in sorted(emitter.clones):
             lines, _ = emitter.function(t, emitter.leaf(t))
-            assert lines[0] == f'void {fname(t)}(Cpu *c) {{', lines[0]
-            lines[0] = f'static inline __attribute__((always_inline)) void fi_{t:x}(Cpu *c) {{'
+            assert lines[0] == f'void {fname(t)}(RT_CPU c) {{', lines[0]
+            lines[0] = f'static inline __attribute__((always_inline)) void fi_{t:x}(RT_CPU c) {{'
             copies.append('\n'.join(lines))
         emitter.stats = saved
         emitter.stats['leaf_copies'] += len(copies)
     # Every referenced function gets a prototype, including ones defined later in this chunk.
-    protos = ''.join(f'void {fname(r)}(Cpu *c);\n' for r in sorted(refs))
-    protos += ''.join(f'static inline __attribute__((always_inline)) void fi_{t:x}(Cpu *c);\n'
+    protos = ''.join(f'void {fname(r)}(RT_CPU c);\n' for r in sorted(refs))
+    protos += ''.join(f'static inline __attribute__((always_inline)) void fi_{t:x}(RT_CPU c);\n'
                       for t in sorted(emitter.clones))
     if emitter.uses_patches:
         protos += 'extern RT_LOCAL uint8_t rt_patch_on[];\n'
     inc = '#include "cpu.h"\n#include "simd.h"\n'
     if emitter.uses_setjmp:
-        inc += '#include "platform/platform.h"\nvoid rt_setjmp_arm(Cpu *c, PlatJmp *j);\n'
+        inc += '#include "platform/platform.h"\nvoid rt_setjmp_arm(RT_CPU c, PlatJmp *j);\n'
     return (header(f'{name} chunk {number:04d}') + inc + '\n' + protos + '\n'
             + '\n\n'.join(copies + body) + '\n')
 
@@ -794,7 +1246,7 @@ def _emit_chunk(task):
 
 def table_text(name, addrs):
     lines = [header(f'{name} function table'), '#include "cpu.h"\n\n']
-    lines += [f'void {fname(a)}(Cpu *c);\n' for a in addrs]
+    lines += [f'void {fname(a)}(RT_CPU c);\n' for a in addrs]
     lines.append(f'\nconst uint64_t {name}_fn_addrs[] = {{\n')
     lines.append(',\n'.join(hx(a) for a in addrs))
     lines.append(f'\n}};\nconst GuestFn {name}_fn_ptrs[] = {{\n')
@@ -875,10 +1327,31 @@ def main():
     ap.add_argument('--kept-locals', type=int, default=0, metavar='USES',
                     help='also keep in C locals every callee-saved register (X19-X29, SP) a function names at least '
                          'USES times (recomp/regs.py plan; 0, the default: off)')
+    ap.add_argument('--run-list', type=Path, metavar='FILE',
+                    help='the functions an execution profile counted often (tools/run_list.py: one hex address a line, '
+                         'plain or .gz): the others go into chunks of their own, listed in the manifest as cold_chunks, which '
+                         'tools/build_game.py compiles at a cheaper level')
+    ap.add_argument('--call-list', type=Path, metavar='FILE',
+                    help='where indirect calls nearly always go (tools/call_targets.py: the address of the BLR and of the function, '
+                         'hex, one pair a line, plain or .gz): the call asks for that function first and calls it straight (with --rust)')
+    ap.add_argument('--slim', type=int, default=0, choices=(0, 1, 2),
+                    help='registers of main cross function boundaries only where they are read (recomp-rs/src/slim.rs); '
+                         '2: with its checks')
+    ap.add_argument('--rust', type=Path, metavar='EXE',
+                    help='rekarina-lift (recomp-rs) emits the chunks instead of the Python workers: the same C, from '
+                         'a job file per module (write_job)')
+    ap.add_argument('--host-names', type=Path, default=HOST_NAMES, metavar='FILE',
+                    help='the system functions the runtime takes over by name (rekarina --host-names). With it and --rust an '
+                         "import whose function is lifted code is called straight, not through its stub's slot and the "
+                         'dispatch table (bind_imports)')
+    ap.add_argument('--no-bind', action='store_true', help='every import goes through its stub, as before')
     args = ap.parse_args()
     opts = {'reg_locals': args.reg_locals, 'callee_saved': not args.no_callee_saved_trust, 'kept_uses': args.kept_locals,
             'inline_leaves': args.inline_leaves, 'temps_unsaved': not args.temps_saved,
-            'fn_hooks': None if args.fn_hooks == 'all' else {int(a, 16) for a in args.fn_hooks.split(',') if a}}
+            'fn_hooks': None if args.fn_hooks == 'all' else {int(a, 16) for a in args.fn_hooks.split(',') if a},
+            'slim': args.slim}
+    if args.slim and not args.rust:
+        raise SystemExit('--slim needs --rust')
 
     t0 = time.perf_counter()
     mods = layout(args.exefs)
@@ -890,7 +1363,22 @@ def main():
     if unknown:
         raise SystemExit(f'not in {args.exefs}: {", ".join(sorted(unknown))}')
 
-    paths, starts_abs, info, tasks = {}, {}, {}, []
+    bound = {}
+    if args.rust and not args.no_bind and args.host_names.exists():
+        names = {n for n in args.host_names.read_text(encoding='utf-8').split('\n') if n and n[0] != '#'}
+        bound = bind_imports([m for m in mods if m[0] in want], args.exefs, names)
+        print('bound imports: ' + ', '.join(f'{n} {len(b)} (the loader decides {len(x)})' for n, (b, x) in bound.items()),
+              file=sys.stderr, flush=True)
+    write_if_changed(args.out / 'imports.h', imports_text(bound))
+
+    likely = read_call_list(args.call_list) if args.call_list and args.rust else {}
+    order = {stub: k for k, stub in enumerate(stub for _, x in bound.values() for stub, _ in x)}   # as imports_text writes them
+
+    run = read_run_list(args.run_list) if args.run_list else None
+    if run is not None:
+        print(f'run list {args.run_list}: {len(run)} warm functions; the others go into cold chunks',
+              file=sys.stderr, flush=True)
+    paths, starts_abs, info, tasks, cold_files, rust_jobs = {}, {}, {}, [], {}, {}
     for name, base, _ in mods:
         if name not in want:
             continue
@@ -903,12 +1391,24 @@ def main():
         abs_starts = mod.lo + starts * 4
         n = len(starts) if not args.limit else min(args.limit, len(starts))
         ends = np.append(abs_starts[1:], mod.hi)
-        chunks = partition(est[:n], args.chunk_fns, args.chunk_bytes, args.big_fn)
+        # --run-list: the functions the profile counted often (tools/run_list.py) fill the chunks first, in address order
+        # as before; the others follow in chunks of their own (cold), which build_game.py compiles at a cheaper level. Without
+        # the list every function is in one group and the chunks are what they always were.
+        if run is None:
+            groups = [(np.arange(n), False)]
+        else:
+            ran = np.fromiter((a in run for a in abs_starts[:n].tolist()), dtype=bool, count=n)
+            groups = [(np.flatnonzero(ran), False), (np.flatnonzero(~ran), True)]
+        chunks = []   # [(function indices, cold)]
+        for idx, cold in groups:
+            for i0, i1 in partition(est[idx], args.chunk_fns, args.chunk_bytes, args.big_fn):
+                chunks.append((idx[i0:i1], cold))
         moddir = args.out / name
         moddir.mkdir(parents=True, exist_ok=True)
-        for number, (i0, i1) in enumerate(chunks):
-            fns = list(zip(abs_starts[i0:i1].tolist(), ends[i0:i1].tolist()))
-            tasks.append((int(est[i0:i1].sum()), (name, number, str(moddir / f'{name}_{number:04d}.c'), fns)))
+        for number, (idx, cold) in enumerate(chunks):
+            fns = list(zip(abs_starts[idx].tolist(), ends[idx].tolist()))
+            tasks.append((int(est[idx].sum()), (name, number, str(moddir / f'{name}_{number:04d}.c'), fns)))
+        cold_files[name] = [f'{name}_{number:04d}.c' for number, (_, cold) in enumerate(chunks) if cold]
         paths[name] = (str(path), base)
         starts_abs[name] = abs_starts
         info[name] = {'base': base, 'lo': mod.lo, 'hi': mod.hi, 'emitted': abs_starts[:n].tolist(),
@@ -916,6 +1416,13 @@ def main():
                       'moddir': moddir}
         print(f'{name}: {dstats["functions"]} functions ({dstats["seeds"]} seeds, {dstats["rounds"]} rounds), '
               f'{len(chunks)} chunks, discovery {time.perf_counter() - t:.1f}s', file=sys.stderr, flush=True)
+        if args.rust:   # the job the Rust emitter takes instead of the workers (write_job)
+            t = time.perf_counter()
+            rust_jobs[name] = write_job(args.out / f'.{name}.job', mod, path, abs_starts, ends, chunks, moddir,
+                                        table.for_module(name, base), table.spins_for(name, base), opts,
+                                        bound.get(name, ([], []))[0], run,
+                                        [(stub, order[stub]) for stub, _ in bound.get(name, ([], []))[1]], likely)
+            print(f'{name}: job for the Rust emitter in {time.perf_counter() - t:.1f}s', file=sys.stderr, flush=True)
         del mod
 
     # Largest chunks first, so the pool does not end on a long tail.
@@ -927,7 +1434,28 @@ def main():
     jobs, why = pick_jobs(args.jobs)
     pending = [t for _, t in tasks]
     emitted = 0
-    while True:
+    if args.rust:   # recomp-rs: the same chunks from one process with a thread a CPU
+        threads = args.jobs or os.cpu_count() or 1
+        files = [str(x) for job in rust_jobs.values() for x in (job, job.with_suffix('.results'))]
+        r = subprocess.run([str(args.rust), 'emit', str(threads), *files], capture_output=True, text=True)
+        if r.returncode:
+            raise SystemExit(f'{args.rust} emit: {(r.stdout + r.stderr).strip()[-2000:]}')
+        print((r.stdout + r.stderr).rstrip(), file=sys.stderr, flush=True)
+        for name, job in rust_jobs.items():
+            out = job.with_suffix('.results')
+            for line in out.read_text(encoding='utf-8').splitlines():
+                res = json.loads(line)
+                results[name].append(res)
+                if res['error']:
+                    errors.append(res['error'])
+            done_at[name] = time.perf_counter() - t_emit
+            print(f'{name}: {len(results[name])} chunks from the Rust emitter, {done_at[name]:.1f}s', file=sys.stderr,
+                  flush=True)
+            job.unlink(missing_ok=True)
+            out.unlink(missing_ok=True)
+            job.with_suffix('.image').unlink(missing_ok=True)
+        pending = []
+    while pending:
         print(f'emitting with {jobs} workers ({why})', file=sys.stderr, flush=True)
         try:
             # Chunk writes are atomic and idempotent, so a chunk lost with a failed pool is simply emitted again.
@@ -968,6 +1496,7 @@ def main():
             'text': [f'{d["lo"]:#x}', f'{d["hi"]:#x}'],
             'function_count': len(d['emitted']),
             'chunks': [r['file'] for r in rs],
+            'cold_chunks': cold_files.get(name, []),
             'table': f'{name}_table.c',
             'chunk_info': [{'file': r['file'], 'functions': r['functions'], 'bytes': r['bytes'],
                             'seconds': round(r['seconds'], 2)} for r in rs],

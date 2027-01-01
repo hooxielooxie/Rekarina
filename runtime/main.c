@@ -32,7 +32,9 @@
 #include "host.h"
 #include "platform/platform.h"
 #include "sha256.h"
+#include "sysinfo.h"
 #include "update_note.h"
+#include "oot_achievements.h"
 
 #define MAX_MODULES 16
 
@@ -54,6 +56,97 @@ static char g_log_early[32768];
 static size_t g_log_early_n;
 static uint64_t g_log_bytes;
 
+// The file's own thread. A line goes into a ring in memory, and the thread writes the ring to the file: a write waits as
+// long as the disk has others before it, and lines are written under locks the whole game needs. On a player's laptop (an
+// SSD without memory of its own, kept busy) the line that vk_texpool.c writes every ten seconds under the texture lock
+// stopped the game, its sound included, for 3, 15 and 22 seconds (2.0.12-rc.44 and rc.45). Nothing waits for the disk now: a full
+// ring leaves lines out and says how many. Every way out of the program waits until the thread has caught up, two
+// seconds at most (rt_log_flush); a crash writes its own lines itself after that (rt_log_direct), whatever the other
+// threads do. REKARINA_LOG_THREAD=0: every line is written where it is made, as before.
+#define LOG_RING (1u << 20)
+static struct {
+    PlatMutex m;          // the counters and the copy into the ring; never held over a write
+    PlatEvent ev;
+    uint64_t put, got;    // bytes ever put in, bytes the file has
+    uint32_t lost;        // lines left out since the last one that went in
+    int on;               // the thread runs and lines go through it
+} LR = {.m = PLAT_MUTEX_INIT};
+static char g_log_ring[LOG_RING];
+
+static void log_main(void *arg) {
+    (void)arg;
+    const char *te = cfg_env("REKARINA_TEST_LOG_SLOW_MS");   // a test: every write takes this long, as on a busy disk
+    const int slow = te && *te ? atoi(te) : 0;
+    for (;;) {
+        plat_event_wait(&LR.ev);
+        for (;;) {
+            plat_mutex_lock(&LR.m);
+            const uint64_t at = LR.got, n = LR.put - at;
+            plat_mutex_unlock(&LR.m);
+            if (!n) break;
+            const size_t o = (size_t)(at % LOG_RING), k = LOG_RING - o < n ? LOG_RING - o : (size_t)n;
+            const uint64_t t0 = plat_now_ns();
+            if (slow > 0) plat_sleep_ms(slow);
+            plat_append_write(g_log_file, g_log_ring + o, k);   // nobody writes over what `got` has not passed
+            const uint64_t took = plat_now_ns() - t0;
+            plat_mutex_lock(&LR.m);
+            __atomic_store_n(&LR.got, at + k, __ATOMIC_RELEASE);
+            plat_mutex_unlock(&LR.m);
+            if (took > 250000000ull)
+                rt_log("log: the disk took %.1f s for one write of %zu bytes: something keeps it busy", took / 1e9, k);
+        }
+    }
+}
+
+static void ring_copy(const char *p, size_t n) {   // LR.m held, room checked
+    const size_t o = (size_t)(LR.put % LOG_RING), k = LOG_RING - o < n ? LOG_RING - o : n;
+    memcpy(g_log_ring + o, p, k);
+    memcpy(g_log_ring, p + k, n - k);
+    __atomic_store_n(&LR.put, LR.put + n, __ATOMIC_RELEASE);
+}
+
+static void log_put(const char *p, size_t n) {
+    char note[96];
+    plat_mutex_lock(&LR.m);
+    const int k = LR.lost ? snprintf(note, sizeof note, "[host] log: %u lines left out: the disk was busy\n", LR.lost) : 0;
+    const int fits = LR.put - LR.got + (uint64_t)k + n <= LOG_RING;
+    if (fits) {
+        if (k) ring_copy(note, (size_t)k), LR.lost = 0;
+        ring_copy(p, n);
+    } else {
+        LR.lost++;
+    }
+    plat_mutex_unlock(&LR.m);
+    if (fits) plat_event_set(&LR.ev);
+}
+
+void rt_log_flush(int ms) {
+    for (int i = 0; i < ms && __atomic_load_n(&LR.on, __ATOMIC_ACQUIRE); i++) {
+        if (__atomic_load_n(&LR.got, __ATOMIC_ACQUIRE) == __atomic_load_n(&LR.put, __ATOMIC_ACQUIRE)) return;
+        plat_sleep_ms(1);
+    }
+}
+
+void rt_log_direct(void) {
+    rt_log_flush(2000);
+    __atomic_store_n(&LR.on, 0, __ATOMIC_RELEASE);
+}
+
+static void log_thread_start(void) {
+    const char *e = cfg_get("REKARINA_LOG_THREAD");
+    if (e && *e == '0') return;
+    plat_event_init(&LR.ev, 0, 0);
+    if (!plat_thread_spawn(log_main, NULL, "log", 0)) return;
+    __atomic_store_n(&LR.on, 1, __ATOMIC_RELEASE);
+    plat_on_exit(rt_log_direct);   // plat_exit and plat_terminate
+    atexit(rt_log_direct);         // a return from main (the preparation's modes)
+}
+
+static void log_file_put(const char *p, size_t n) {
+    if (__atomic_load_n(&LR.on, __ATOMIC_ACQUIRE)) log_put(p, n);
+    else plat_append_write(g_log_file, p, n);
+}
+
 void rt_log_raw(const char *p, size_t n) {
     fwrite(p, 1, n, stderr);
     int state = __atomic_load_n(&g_log_state, __ATOMIC_ACQUIRE);
@@ -63,10 +156,10 @@ void rt_log_raw(const char *p, size_t n) {
     } else if (state == LOG_FILE) {
         uint64_t at = __atomic_fetch_add(&g_log_bytes, n, __ATOMIC_RELAXED);
         if (at + n <= LOG_CAP) {
-            plat_append_write(g_log_file, p, n);
+            log_file_put(p, n);
         } else if (at <= LOG_CAP) {   // the first write past the cap says so, once
             static const char cut[] = "[host] log: the file reached 64 MiB, the rest of this run goes to stderr only\n";
-            plat_append_write(g_log_file, cut, sizeof cut - 1);
+            log_file_put(cut, sizeof cut - 1);
         }
     }
 }
@@ -100,28 +193,55 @@ const char *rt_log_path(void) {
     return __atomic_load_n(&g_log_state, __ATOMIC_ACQUIRE) == LOG_FILE ? g_log_path : NULL;
 }
 
+// The per-user folder a run's logs go to when the game folder's logs folder cannot be written (a read-only mount, a
+// logs folder that a run under sudo made): %LOCALAPPDATA%\Rekarina\logs on Windows, $XDG_STATE_HOME/rekarina/logs or
+// ~/.local/state/rekarina/logs elsewhere. report.c packs it too. 0 when the system names no such folder.
+int rt_log_user_folder(char *out, size_t n) {
+    char base[PLAT_PATH_MAX * 3];
+    int k = -1;
+#ifdef _WIN32
+    if (plat_getenv("LOCALAPPDATA", base, sizeof base)) k = snprintf(out, n, "%s/Rekarina/logs", base);
+#else
+    if (plat_getenv("XDG_STATE_HOME", base, sizeof base)) k = snprintf(out, n, "%s/rekarina/logs", base);
+    else if (plat_getenv("HOME", base, sizeof base)) k = snprintf(out, n, "%s/.local/state/rekarina/logs", base);
+#endif
+    return k > 0 && (size_t)k < n;
+}
+
+// Moves <dir>/<stem>.log on to <stem>.1.log ... <stem>.4.log and opens a new one there; 1 when it is open.
+static int log_open_in(const char *dir, const char *stem) {
+    char from[PLAT_PATH_MAX * 3 + 16], to[PLAT_PATH_MAX * 3 + 16];
+    plat_file_mkdir_p(dir);
+    for (int i = LOG_KEEP - 1; i > 0; i--) {   // <stem>.3.log -> <stem>.4.log, ..., <stem>.log -> <stem>.1.log
+        if (i > 1) snprintf(from, sizeof from, "%s/%s.%d.log", dir, stem, i - 1);
+        else snprintf(from, sizeof from, "%s/%s.log", dir, stem);
+        snprintf(to, sizeof to, "%s/%s.%d.log", dir, stem, i);
+        if (plat_file_exists(from)) plat_file_replace(from, to);
+    }
+    snprintf(g_log_path, sizeof g_log_path, "%s/%s.log", dir, stem);
+    g_log_file = plat_append_open(g_log_path);
+    return g_log_file != NULL;
+}
+
 // Opens the log file <stem>.log for a game run (RT_FILE_STEM) or the preparation's other modes (their own stems) and
 // writes the buffered lines to it; stem NULL drops them. Runs on the main thread before the boot starts other threads.
-static void log_open(const char *stem) {
-    int game = stem != NULL;
-    char dir[PLAT_PATH_MAX * 3], from[PLAT_PATH_MAX * 3 + 16], to[PLAT_PATH_MAX * 3 + 16];
+// A timed run (--seconds) whose output goes to a file of its own is a test harness's (`> run.log 2>&1`): that file is
+// its log, and it writes no logs/<stem>.log. Every other run writes logs/ beside the executable, its output sent to a
+// file or not: when what started a player's game sent the output to a file, his rekarina.log stayed the one from an
+// older run, and the problem report packed that one (2026-12-05). When that folder cannot be written, the logs go to
+// rt_log_user_folder instead of nowhere.
+static void log_open(const char *stem, int timed) {
+    int game = stem != NULL, moved = 0;
+    char dir[PLAT_PATH_MAX * 3];
     char *cut = NULL;
-    if (game && !plat_stderr_path(dir, sizeof dir) && plat_exe_path(dir, sizeof dir)) {
+    if (game && !(timed && plat_stderr_path(dir, sizeof dir)) && plat_exe_path(dir, sizeof dir)) {
         cut = plat_last_sep(dir);
         char *f = strrchr(dir, '/');
         if (f > cut) cut = f;
     }
     if (cut && (size_t)(cut - dir) + sizeof "/logs" <= sizeof dir) {
         strcpy(cut, "/logs");
-        plat_file_mkdir_p(dir);
-        for (int i = LOG_KEEP - 1; i > 0; i--) {   // <stem>.3.log -> <stem>.4.log, ..., <stem>.log -> <stem>.1.log
-            if (i > 1) snprintf(from, sizeof from, "%s/%s.%d.log", dir, stem, i - 1);
-            else snprintf(from, sizeof from, "%s/%s.log", dir, stem);
-            snprintf(to, sizeof to, "%s/%s.%d.log", dir, stem, i);
-            if (plat_file_exists(from)) plat_file_replace(from, to);
-        }
-        snprintf(g_log_path, sizeof g_log_path, "%s/%s.log", dir, stem);
-        g_log_file = plat_append_open(g_log_path);
+        if (!log_open_in(dir, stem) && rt_log_user_folder(dir, sizeof dir)) moved = log_open_in(dir, stem);
     }
     if (!g_log_file) {
         __atomic_store_n(&g_log_state, LOG_OFF, __ATOMIC_RELEASE);
@@ -131,8 +251,9 @@ static void log_open(const char *stem) {
     if (n > sizeof g_log_early) n = sizeof g_log_early;
     plat_append_write(g_log_file, g_log_early, n);
     g_log_bytes = n;
+    log_thread_start();
     __atomic_store_n(&g_log_state, LOG_FILE, __ATOMIC_RELEASE);
-    rt_log("log: %s", g_log_path);
+    rt_log("log: %s%s", g_log_path, moved ? " (the game folder's logs folder cannot be written)" : "");
 }
 
 static void parse_trace(void) {
@@ -222,6 +343,10 @@ static uint64_t lifted_function(uintptr_t rip) {
                 fn_rev[fn_rev_n++] = (FnRev){(uintptr_t)mods[i].fns[k], mods[i].addrs[k]};
         qsort(fn_rev, fn_rev_n, sizeof *fn_rev, by_host);
     }
+    {   // in the part of a function that holds its rarely run blocks: that function
+        const uintptr_t part = plat_code_func_start(rip), of = part ? plat_code_split_find(part) : 0;
+        if (of) rip = of;
+    }
     // The lifted code is one range with the host code outside it (kernel.c ap_init checks that); an address above the
     // last function start is taken for host code, which costs only the last function's body.
     if (!fn_rev_n || rip > fn_rev[fn_rev_n - 1].host) return 0;
@@ -231,14 +356,79 @@ static uint64_t lifted_function(uintptr_t rip) {
         if (fn_rev[mid].host <= rip) lo = mid + 1;
         else hi = mid;
     }
-    return lo ? fn_rev[lo - 1].guest : 0;
+    if (!lo) return 0;
+    // The hot code's order (the run list's layout) puts runtime functions between lifted ones: a function that starts
+    // after the nearest lifted start and before rip (the unwind table's, Windows) is the one rip is in, and it is host
+    // code. An RX 6000 tester's crash in vk_pipeline.c vertex_input_ was reported as the lifted sdk+0x875f80 (2.0.11-rc.35).
+    uintptr_t start = plat_code_func_start(rip);
+    if (start > fn_rev[lo - 1].host) return 0;
+    return fn_rev[lo - 1].guest;
 }
 
-static int readable(uint64_t a, uint64_t n) { return plat_mem_readable(a, n); }
+// The game's functions on a host stack from sp on, innermost first: what a report can say of who called whom. The lifted code keeps
+// no frame records on the game's own stack (recomp-rs/src/slim.rs), so the return addresses are looked for: words that point
+// behind a call in a lifted function. A word that an earlier call left there can name one too many.
+int rt_guest_stack(uint64_t sp, uint64_t *fn, int max) {
+    const uint64_t exe = plat_exe_base();
+    uint64_t w[512], last = 0;
+    int n = 0;
+    sp &= ~7ull;
+    for (int part = 0; part < 16 && n < max; part++, sp += sizeof w) {   // 64 KiB of it
+        size_t have = sizeof w;
+        while (have && !plat_mem_read(sp, w, have)) have /= 2;   // (the stack ends inside this piece)
+        for (size_t i = 0; i < have / 8 && n < max; i++) {
+            uint8_t b[7];
+            if (w[i] - exe >= 512u << 20 || w[i] == last || !plat_mem_read(w[i] - 7, b, sizeof b)) continue;
+            const int call = b[2] == 0xe8 || (b[5] == 0xff && ((b[6] & 0xf8) == 0xd0 || (b[6] & 0xf8) == 0x10)) ||
+                             (b[4] == 0xff && (b[5] & 0xf8) == 0x50) || (b[1] == 0xff && ((b[2] & 0xf8) == 0x90 || b[2] == 0x15));
+            const uint64_t f = call ? lifted_function((uintptr_t)w[i]) : 0;
+            if (f) fn[n++] = f, last = w[i];
+        }
+        if (have < sizeof w) break;
+    }
+    return n;
+}
+
+void rt_log_guest_stack(uint64_t sp) {
+    uint64_t fn[32];
+    char d[160];
+    const int n = rt_guest_stack(sp, fn, 32);
+    for (int i = 0; i < n; i++) rt_logf("  game function %2d: %s\n", i, ldr_describe(fn[i], d, sizeof d));
+}
+
+// The game's code kept in memory (Linux; platform.h plat_code_touch): a host thread at the lowest priority, holding no
+// virtual core, reads a byte of each resident page of the executable every 2 s, so the kernel takes other memory first
+// when it runs short. Without it the game's own reads (gigabytes of the game's archive in a session) pushed its code out
+// of the page cache on a 16 GB PC, and each fault on that code read it back from the disk, an SD card or the AppImage's
+// compressed image while the faulting guest thread kept its virtual core, the threads behind it waiting too: frames of
+// 100-500 ms in Longshot's measurements on such a PC (HOS_CODE_WARM, host/code_warm.c, read for its behaviour). A pass
+// reads only pages already cached, so a PC with memory to spare sees no change. REKARINA_CODE_WARM=0: no thread.
+static void code_warm_main(void *arg) {
+    (void)arg;
+    plat_thread_priority(PLAT_PRIO_IDLE);
+    for (uint64_t pass = 1;; pass++) {
+        uint64_t kept, mapped, t0 = plat_now_ns();
+        if (!plat_code_touch(&kept, &mapped)) {
+            rt_log("main: the executable's mappings were not found: its code is not kept in memory");
+            return;
+        }
+        if (pass == 1 || pass == 30 || pass % 900 == 0)
+            rt_log("main: code kept in memory: %.0f of %.0f MiB of the executable resident, read in %.2f ms (pass %llu, "
+                   "every 2 s; REKARINA_CODE_WARM)", kept * 4096.0 / 1048576.0, mapped / 1048576.0,
+                   (plat_now_ns() - t0) / 1e6, (unsigned long long)pass);
+#ifdef __linux__
+        int plat_mem_large_now(void);
+        if (pass == 30 || pass == 150)
+            rt_log("main: %d MiB of the process's memory in large pages after %llu s", plat_mem_large_now(), (unsigned long long)pass * 2);
+#endif
+        plat_sleep_ms(2000);
+    }
+}
 
 static void crash_handler(const PlatCrash *x) {
     static volatile int32_t busy;
     if (plat_xchg32(&busy, 1)) plat_exit(71);
+    rt_log_direct();
     char d[160];
     uintptr_t rip = x->rip;
     rt_logf("FATAL: %s (%#x) at host %p (", x->what, x->code, (void *)rip);
@@ -275,17 +465,12 @@ static void crash_handler(const PlatCrash *x) {
             rt_logf("  x%-2d %016llx%s", i, (unsigned long long)c->x[i], i % 4 == 3 ? "\n" : "");
         rt_logf("  sp  %016llx\n  pc  %016llx  lr %s\n", (unsigned long long)c->sp, (unsigned long long)c->pc,
                 ldr_describe(c->x[30], d, sizeof d));
-        uint64_t fp = c->x[29];
-        for (int n = 0; n < 32 && fp && !(fp & 7) && readable(fp, 16); n++) {
-            uint64_t next = LD64(fp), lr = LD64(fp + 8);
-            rt_logf("  guest frame %2d: %s\n", n, ldr_describe(lr, d, sizeof d));
-            if (next <= fp || next - fp > (64u << 20)) break;
-            fp = next;
-        }
+        if (x->sp) rt_log_guest_stack(x->sp);
     } else {
         rt_logf("  not on a guest thread\n");
     }
     kern_free_cores_note();
+    vk_drvguard_crashed();   // a shader the driver was compiling here is left out at the next start (vk_drvguard.c)
     fg_guard_crashed();      // a frame generation set-up that stopped the game is left out at the next start (report.c)
     fflush(stderr);
     report_crash_notice();   // the player is told where the log is and how to make a report (report.c)
@@ -381,6 +566,26 @@ static void check_layout(void) {
            (unsigned long long)g->kernel.base, (unsigned long long)g->hostfn.base);
     CHECK(g->alias.base + g->alias.size <= lay[0].base && g->heap.base + g->heap.size <= g->alias.base,
           "guest regions overlap");
+}
+
+// The part with a function's rare blocks leads back to that function (crash reports, the scheduler's preemption). A part of a
+// function without a frame has no entry in the function table and is counted only.
+static void check_split(void) {
+    const size_t n = plat_code_split_init();
+    size_t bad = 0, no_entry = 0;
+    for (size_t i = 0; i < n; i++) {
+        const uintptr_t part = plat_code_split_part(i);
+        if (plat_code_func_start(part) != part) { no_entry++; continue; }
+        // the lifted C's own helpers (runtime/simd_fp.h) have parts too: neither piece is a function of the game then
+        const uintptr_t f = plat_code_split_of(part);
+        const uint64_t g = lifted_function(f);
+        if (lifted_function(part + 1) != g || (g && (uintptr_t)rt_dispatch_lookup(g) != f)) bad++;
+    }
+    // most lifted functions have a frame, so most parts have an entry (tools/coff_split.py gives it them)
+    const int few = no_entry * 2 > n;
+    if (n) printf("  %zu functions have a part of its own for their rare blocks (%zu without a frame): %s\n", n, no_entry, bad || few ? "FAIL" : "ok");
+    CHECK(!bad, "%zu parts do not lead back to their function", bad);
+    CHECK(!few, "%zu of %zu parts have no unwind data", no_entry, n);
 }
 
 // Every function start dispatches to its own function. The word after a start (unless that is a start too), a
@@ -492,6 +697,7 @@ static int selftest(void) {
            n, (unsigned long long)s.lo, (unsigned long long)s.hi, (unsigned long long)s.slots,
            (double)s.table_bytes / (1 << 20), dt * 1e3);
     check_modules(mods, n);
+    check_split();
     CHECK(s.functions > 0, "no functions linked");
     Cpu *c = plat_aligned_alloc(sizeof(Cpu), 64);
     memset(c, 0, sizeof *c);
@@ -562,6 +768,42 @@ static const char *portable_path(const char *dir, const char *var, const char *s
     return plat_file_exists(probe) ? out : fallback;
 }
 
+// The dump's container the setup used, from the record it keeps beside the exe (rekarina-install.json, "oot": {"nup":
+// ...}, written by installer/state.py). rekarina.ini's [paths] romfs names it too, but a player who deleted the ini to
+// get the default settings back (a Deck player, 2.0.11-rc.35) had a game that stopped at its start with "this build has
+// no RomFS". JSON escapes in the path are undone (\\ \" \/); a \u escape gives up. 1 with the path in out.
+static int install_record_nup(const char *dir, char *out, size_t cap) {
+    char path[PLAT_PATH_MAX * 3];
+    snprintf(path, sizeof path, "%s/rekarina-install.json", dir);
+    uint64_t size = 0;
+    char *text = (char *)plat_file_read(path, &size);
+    if (!text) return 0;
+    int ok = 0;
+    const char *p = strstr(text, "\"oot\"");
+    p = p ? strstr(p, "\"nup\"") : NULL;
+    if (p) {
+        p += 5;
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+        if (*p++ == ':') {
+            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+            if (*p++ == '"') {
+                size_t n = 0;
+                for (; *p && *p != '"' && n + 1 < cap; p++) {
+                    if (*p == '\\') {
+                        p++;
+                        if (*p != '\\' && *p != '"' && *p != '/') break;
+                    }
+                    out[n++] = *p;
+                }
+                out[n] = 0;
+                ok = *p == '"' && n > 4 && plat_file_exists(out);
+            }
+        }
+    }
+    free(text);
+    return ok;
+}
+
 static void portable_paths(RtConfig *c) {
     char exe[PLAT_PATH_MAX * 2];
     int n = plat_exe_path(exe, sizeof exe);
@@ -569,11 +811,28 @@ static void portable_paths(RtConfig *c) {
     if (!cut) return;
     *cut = 0;
     c->exefs = portable_path(exe, "REKARINA_EXEFS", "exefs", "main.npdm", pp_exefs, sizeof pp_exefs, c->exefs);
+    const char *romfs_before = c->romfs;
     c->romfs = portable_path(exe, "REKARINA_ROMFS", "romfs", "romfs.bin", pp_romfs, sizeof pp_romfs, c->romfs);
+    // nothing names the container (no rekarina.ini, or one without [paths] romfs) and no romfs folder beside the exe:
+    // the setup's own record of it
+    if (c->romfs == romfs_before && install_record_nup(exe, pp_romfs, sizeof pp_romfs)) {
+        c->romfs = pp_romfs;
+        rt_log("main: no RomFS path in the settings; the container the setup used: %s (rekarina-install.json)", c->romfs);
+    }
     c->profile = portable_path(exe, "REKARINA_PROFILE_DIR", "profile", NULL, pp_profile, sizeof pp_profile, c->profile);
 }
 
+static void page_file_line(const char *name, uint64_t mib, uint64_t used, void *ctx) {
+    (void)ctx;
+    char d[96] = "";
+    const int k = plat_disk_seek_penalty(name);
+    plat_disk_name(name, d, sizeof d);
+    rt_log("main: the page file %s: %llu MiB, %llu in use, on %s%s%s%s", name, (unsigned long long)mib, (unsigned long long)used,
+           k < 0 ? "a disk not known" : k ? "a hard disk" : "a solid-state disk", *d ? " (" : "", d, *d ? ")" : "");
+}
+
 int main(int argc, char **argv) {
+    int data_large = plat_data_large_pages();   // before anything touches the tables
     mem_init();   // first: claim the guest address space before anything else can land there; reads totk.ini
     // Rekarina.exe opened from Explorer or a shortcut: the console Windows made for it showed the log in a second window
     // (and every line written to it costs the writing thread a console redraw). The launcher starts the game without one
@@ -599,11 +858,23 @@ int main(int argc, char **argv) {
         // The preparation's modes draw no frame, so they load no frame generation: with framegen = dlss in
         // rekarina.ini, Streamline asks every device for VK_NV_optical_flow, and on a Radeon vkCreateDevice failed, so the
         // setup's translation and the texture walk stopped with "no Vulkan device" (2026-11-21, the integrated Radeon).
+        // Nor the one made ready while the setting is off (vk_dlssg.c, REKARINA_DLSSG_PRELOAD, which the menu writes once a
+        // player has picked DLSS Frame Generation): the walk loaded Streamline and DLSS beside the running game for
+        // nothing, and when the driver crashed while it made the walk's device, that crash counted as one of frame
+        // generation's set-up (report.c fg_guard_crashed) and the game's next start went without it.
         static const char *const tool_modes[] = {"--prepare-shaders", "--warm-shaders", "--warm-libraries",
                                                  "--scan-textures", "--prepare-textures"};
         for (int i = 1; i < argc; i++)
             for (size_t k = 0; k < sizeof tool_modes / sizeof *tool_modes; k++)
-                if (!strcmp(argv[i], tool_modes[k])) plat_setenv("REKARINA_FRAMEGEN", "off");
+                if (!strcmp(argv[i], tool_modes[k])) {
+                    plat_setenv("REKARINA_FRAMEGEN", "off");
+                    plat_setenv("REKARINA_DLSSG_PRELOAD", "0");
+                }
+        for (int i = 1; i < argc; i++)   // the walk's few encoders need no upscaler either (the shader modes keep theirs)
+            if (!strcmp(argv[i], "--scan-textures")) {
+                plat_setenv("REKARINA_DLAA", "0");
+                plat_setenv("REKARINA_DLAA_PREP", "0");
+            }
     }
     vk_nvidia_cache_beside_exe();   // before anything can load the graphics driver
     // The build that wrote the log, at its top: an attached log from another install or version shows at a glance.
@@ -633,12 +904,55 @@ int main(int argc, char **argv) {
         uint64_t ram = total > 0 ? (uint64_t)total : 0, mb = ram / 4 > 4096 ? 4096 : ram / 4;
         const char *e = cfg_get("REKARINA_WS_FLOOR_MB");
         if (e && *e) mb = strtoull(e, NULL, 10), mb = mb > ram / 2 ? ram / 2 : mb;
-        unsigned long err = 0;
-        if (mb && plat_ws_floor(mb, &err))
+        // A hard minimum, the soft one where it is refused or with REKARINA_WS_HARD=0. A soft one did not hold on 16 GB PCs:
+        // Windows took a player's working set from 8.0 to 0.49 GB in one go with 11.8 GB of the game's memory committed,
+        // and every frame of 80 to 360 ms in that session came after it, the game's pages read back from the page file
+        // (rc.15 log, 2026-12-04). Another player looked at another window for 26 s: 7.8 GB became 1.4 under a soft
+        // minimum of 4, and the four minutes after it had 10 to 26 frames over 100 ms each, those before it none; the
+        // rest of the session ran at a steady 60 fps inside 1.5 to 2.6 GB (2.0.12-rc.45, 2026-12-28). A player with the hard
+        // one on for weeks never fell below it. It does not hold against a program that empties working sets on purpose (a
+        // memory cleaner): the player of the 26 s stuttered as before with it, and that PC had 5 GB free (perf.c ft_paging
+        // tells the two apart). Off until 2.0.12-rc.46.
+        unsigned long err = 0, herr = 0;
+        int hard = mb && rt_knob("WS_HARD", "1") && plat_ws_floor(mb, 1, &herr);
+        if (herr) rt_log("main: the working set's hard minimum of %llu MiB was refused (error %lu)", (unsigned long long)mb, herr);
+        if (hard)
+            rt_log("main: the working set's hard minimum is %llu MiB of the PC's %llu MiB (REKARINA_WS_HARD, "
+                   "REKARINA_WS_FLOOR_MB)", (unsigned long long)mb, (unsigned long long)ram);
+        else if (mb && plat_ws_floor(mb, 0, &err))
             rt_log("main: the working set's minimum is %llu MiB of the PC's %llu MiB (REKARINA_WS_FLOOR_MB)",
                    (unsigned long long)mb, (unsigned long long)ram);
         else if (mb && err)
             rt_log("main: the working set's minimum of %llu MiB was refused (error %lu)", (unsigned long long)mb, err);
+    }
+    {   // REKARINA_CODE_LARGE_PAGES=<MiB> (Linux; 0: off): the code that runs, in large pages (platform/linux.c)
+        const char *e = cfg_get("REKARINA_CODE_LARGE_PAGES");
+        uint32_t want = e && *e ? (uint32_t)strtoul(e, NULL, 10) : 32, large = 0;
+        char why[160] = "";
+        uint64_t t0 = plat_now_ns();
+        int moved = want && want <= 1024 ? plat_code_large_pages(want, &large, why, sizeof why) : 0;
+        if (moved)
+            rt_log("main: the first %d MiB of the code moved into large pages in %.0f ms, %u MiB of them large now "
+                   "(REKARINA_CODE_LARGE_PAGES)", moved, (plat_now_ns() - t0) / 1e6, large);
+        else if (*why) rt_log("main: the code stays in small pages: %s (REKARINA_CODE_LARGE_PAGES)", why);
+        if (data_large) rt_log("main: %d MiB of the program's tables asked for large pages", data_large);
+    }
+    {
+        uint64_t k, m;
+        if (rt_knob("CODE_WARM", "1") && plat_code_touch(&k, &m) && !plat_thread_spawn(code_warm_main, NULL, "code warm", 0))
+            rt_log("main: the thread keeping the code in memory could not start");
+    }
+    {   // the system, and Windows' GPU scheduling (testers' stutter came with it turned off: platform/win32.c)
+        char os[128];
+        if (plat_os_version(os, sizeof os))
+            rt_log("main: %s%s%s", os, plat_is_wine() ? " (Wine)" : "", plat_gpu_scheduling_words());
+        // the processor by name: a report of frames the CPU side holds back said only "16 usable logical processors"
+        char cpu[128];
+        sysinfo_cpu_name(cpu, sizeof cpu);
+        uint32_t slow = 0, fast = plat_cpu_fast(&slow);
+        if (slow) rt_log("main: CPU %s, %u logical processors (%u on fast cores, %u on slower ones)", cpu[0] ? cpu : "unknown",
+                         plat_cpu_count(), fast, slow);
+        else rt_log("main: CPU %s, %u logical processors", cpu[0] ? cpu : "unknown", plat_cpu_count());
     }
     mem_cold_start();
     cfg = (RtConfig){.exefs = rt_default_exefs, .romfs = rt_default_romfs, .profile = rt_default_profile,
@@ -680,7 +994,8 @@ int main(int argc, char **argv) {
     // logs beside the game's: the walk's stderr goes nowhere
     log_open(!mode ? RT_FILE_STEM
              : !strcmp(mode, "--warm-libraries") ? RT_FILE_STEM "-warm-libraries"
-             : !strcmp(mode, "--scan-textures") ? RT_FILE_STEM "-scan-textures" : NULL);
+             : !strcmp(mode, "--scan-textures") ? RT_FILE_STEM "-scan-textures" : NULL,
+             cfg.seconds > 0);
     if (mode && !strcmp(mode, "--make-report")) return report_main();   // the launcher's "Problem report" (report.c)
     if (mode && !strcmp(mode, "--memory-test")) {   // Linux: can the GPU share the game's memory? (memtest.c)
         int memtest_main(void);
@@ -689,6 +1004,23 @@ int main(int argc, char **argv) {
     if (!mode) {
         report_last_run_failed();   // read now, while logs/rekarina.1.log is the run before this one
         report_last_run_os_events();
+        {   // The disks the game reads from: on a hard disk every first read of a file or of a pipeline in the driver's
+            // cache costs milliseconds (GitHub #20: the game and its file on one, 4 to 15 ms a read), and the log of
+            // such a PC did not say so.
+            static const char *const kind[] = {"not known", "a solid-state disk", "a hard disk"};
+            char exe[1024], dg[96] = "", dr[96] = "";
+            const int has = plat_exe_path(exe, sizeof exe);
+            int g = has ? plat_disk_seek_penalty(exe) : -1;
+            int r = cfg.romfs ? plat_disk_seek_penalty(cfg.romfs) : -1;
+            if (has) plat_disk_name(exe, dg, sizeof dg);
+            if (cfg.romfs) plat_disk_name(cfg.romfs, dr, sizeof dr);
+            rt_log("main: the game's folder is on %s%s%s%s, the game's file on %s%s%s%s", kind[g + 1], *dg ? " (" : "", dg,
+                   *dg ? ")" : "", kind[r + 1], *dr ? " (" : "", dr, *dr ? ")" : "");
+            // Windows moves memory there when the PC runs out of it, and the game waits for every piece it needs again.
+            plat_page_files(page_file_line, NULL);
+            if (has) disk_report_begin(exe);
+            who_cpu_long(0);
+        }
         {   // The game above the desktop's other programs (process_priority = normal | above | high; above by default).
             // Its frame is some twelve busy threads on the machine's cores: with a sensor monitor, a browser and a
             // download client taking a quarter of an 8-core CPU at normal priority, the camera spin fell from 94 to
@@ -708,6 +1040,7 @@ int main(int argc, char **argv) {
         discord_init();   // the Rich Presence thread (discord_rpc.c); it reads rekarina.ini itself and idles while off
 #ifdef GAME_OOT
         update_note_start();   // asks once whether a newer release exists (update_note.c)
+        ach_init();            // the achievements' reader (oot_achievements.c); it idles while the setting is off
 #endif
         rt_boot();
         return 0;
@@ -722,12 +1055,21 @@ int main(int argc, char **argv) {
 #endif
     if (!strcmp(mode, "--probe-mods")) return probe_mods();
     if (!strcmp(mode, "--probe-discord")) return probe_discord();
+#ifdef GAME_OOT
+    if (!strcmp(mode, "--probe-achievements")) return probe_achievements();
+#endif
     if (!strcmp(mode, "--probe-kernel")) return probe_kernel();
     if (!strcmp(mode, "--probe-ipc")) return probe_ipc();
     if (!strcmp(mode, "--probe-services")) return probe_services();
     if (!strcmp(mode, "--probe-fs")) return probe_fs();
     if (!strcmp(mode, "--probe-gfx-abi")) return probe_gfx_abi();
     if (!strcmp(mode, "--probe-nvn")) return probe_nvn();
+    if (!strcmp(mode, "--host-names")) {   // recomp/host-names.txt: what gen.py must not bind to the lifted code
+        puts("# The system functions the runtime takes over by name (rekarina --host-names), for recomp/gen.py bind_imports.");
+        for (int k = 0; k < 2; k++)
+            for (int i = 0; i < hostfn_table_size(k); i++) puts(hostfn_table_name(k, i));
+        return 0;
+    }
     if (!strcmp(mode, "--probe-nvn-tex")) return probe_nvn_tex();
     if (!strcmp(mode, "--probe-window")) return probe_window();
     if (!strcmp(mode, "--probe-shader")) return probe_shader();

@@ -233,6 +233,52 @@ class InstallTest(unittest.TestCase):
             pass
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def key_exists(self):
+        try:
+            winreg.OpenKey(winreg.HKEY_CURRENT_USER, self.key).Close()
+            return True
+        except OSError:
+            return False
+
+    def test_nothing_left_removes_a_stale_entry(self):
+        # the game folder deleted by hand, no setup or application data left: the script takes the entry away
+        self.u.install(self.game, '1.2.5', setup=self.setup, key=self.key)
+        empty = self.tmp / 'empty'
+        (empty / 'Local').mkdir(parents=True)
+        (empty / 'Roaming').mkdir()
+        env = dict(os.environ, LOCALAPPDATA=str(empty / 'Local'), APPDATA=str(empty / 'Roaming'))
+        r = subprocess.run(['powershell', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+                            str(self.u.SCRIPT), '-GameDir', str(self.tmp / 'gone'), '-Yes',
+                            '-RegKey', 'HKCU:\\' + self.key, *self.own],
+                           env=env, capture_output=True, text=True, encoding='utf-8', timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('already gone', r.stdout)
+        self.assertFalse(self.key_exists())
+
+    def test_the_entry_without_its_script_removes_itself(self):
+        # Settings' Uninstall on an entry whose game folder was deleted: the command takes the entry away itself
+        self.u.install(self.game, '1.2.5', setup=self.setup, key=self.key)
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, self.key) as k:
+            command = winreg.QueryValueEx(k, 'UninstallString')[0]
+        (self.game / self.u.GAME_SCRIPT).unlink()
+        r = subprocess.run(command, env=dict(os.environ, REKARINA_UNINSTALL_TEST='1'), capture_output=True, text=True,
+                           timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(self.key_exists())
+        self.assertTrue((self.game / 'Rekarina.exe').is_file())   # nothing else is touched
+
+    def test_stale_finds_an_old_script_or_entry(self):
+        # the launcher's start writes the uninstaller again when its copy or the entry is not this setup's
+        self.assertTrue(self.u.stale(self.game, key=self.key))   # nothing written yet
+        self.u.install(self.game, '1.2.5', setup=self.setup, key=self.key)
+        self.assertFalse(self.u.stale(self.game, key=self.key))
+        (self.game / self.u.GAME_SCRIPT).write_bytes(b'an older uninstaller')
+        self.assertTrue(self.u.stale(self.game, key=self.key))
+        self.u.install(self.game, '1.2.5', setup=self.setup, key=self.key)
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, self.key, 0, winreg.KEY_SET_VALUE) as k:
+            winreg.SetValueEx(k, 'UninstallString', 0, winreg.REG_SZ, self.u.command_line(self.game / self.u.GAME_SCRIPT))
+        self.assertTrue(self.u.stale(self.game, key=self.key))   # an entry written by an older setup
+
     def test_install_writes_script_shortcut_and_entry(self):
         lines = []
         done = self.u.install(self.game, '1.2.5', setup=self.setup, key=self.key, log=lines.append)

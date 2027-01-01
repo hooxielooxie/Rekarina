@@ -72,6 +72,11 @@ typedef void (*PFN_nx2sl_multiplier)(int frames, int dynamic, float target_hz);
 // 5: what this card runs (after nx2sl_available): the most frames it generates per drawn one (1 on RTX 40, 3 on RTX 50)
 // and whether the dynamic mode runs. 0 when Streamline did not answer.
 typedef int (*PFN_nx2sl_caps)(int *max_frames, int *dynamic);
+// 5, asked by name (a library built before 2026-12-22 has neither): with parallel, Streamline holds none of the game's
+// queues while it generates (Vulkan alone), so the next frame is drawn beside it. The images the game tagged are then
+// read until *sem (a timeline) reaches *value, both of the present just made: nothing may write to them before.
+typedef void (*PFN_nx2sl_parallel)(int on);
+typedef int (*PFN_nx2sl_inputs_done)(VkSemaphore *sem, uint64_t *value);
 // The frames the display got, generated ones included, counted after each present (on the present thread)
 typedef uint64_t (*PFN_nx2sl_shown)(void);
 typedef void (*PFN_nx2sl_shutdown)(void);

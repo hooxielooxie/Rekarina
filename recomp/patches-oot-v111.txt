@@ -87,7 +87,7 @@ site res_fixed main 806420 52a7f009 @page:x9 b940f129   # mov w9, #0x3f800000 ->
 # Widescreen (runtime/widescreen.c writes the page and switches the sets): +96 the game image size and +104 the scene size as
 # {w, h} in one 64-bit word, +112 the 16:9 ratio a camera is matched against, +116 the ratio that replaces it, +120 the
 # tolerance, as floats; +144 the UI's full-screen orthographic projection, +160..+175 and +208..+223 the screens that keep
-# it, +176 the UI's horizontal squeeze in four lanes, +192 the movie's margin. The matrix-update, UI and movie sites:
+# it, +200 a fifth such screen (ldr d20, [x17, #0xc8]; cmeq d20, d16, d20; orr v18.8b, v18.8b, v20.8b: 0 matches none), +176 the UI's horizontal squeeze in four lanes, +192 the movie's margin. The matrix-update, UI and movie sites:
 # Copyright (c) 2026 Ivan0xFF (MIT; see THIRD_PARTY_NOTICES.md).
 # A picture narrower than 16:9 (16:10, 4:3; 2.0) keeps the HUD and the movies 16:9 across its whole width and squeezes
 # them vertically instead: +224 the UI's vertical squeeze in four lanes, which the wide_hud site multiplies the
@@ -111,7 +111,7 @@ site wide_aspect main 3485cc0 2d558400 2d558400 @page:x9 2d4e0d22 bd407924 7ea2d
 site wide_aspect main 4f1e8 2d558ea0 2d558ea0 @page:x9 2d4e1524 bd407922 7ea4d464 7e24e444 2ea41ca3 bd00b2a3   # inlined matrix update: ldp s0, s3, [x21, #0xac]
 site wide_aspect main 23b9a8 2d558c00 2d558c00 @page:x9 2d4e1524 bd407922 7ea4d464 7e24e444 2ea41ca3 bd00b003   # inlined matrix update: ldp s0, s3, [x0, #0xac]
 site wide_aspect main 33b82c 2d558440 2d558440 @page:x9 2d4e1123 bd407922 7ea3d423 7e23e443 2ea31c81 bd00b041   # inlined matrix update: ldp s0, s1, [x2, #0xac]
-site wide_hud main 774368 ad401041 ad401041 @page:x16 fd404a10 6e040431 6e0c2491 0ea0fa31 2eb08e31 2eb1ae31 0e040631 9e660231 d106e010 8a110210 8a310011 aa110210 fd400210 @page:x17 3dc02a32 3dc03633 4e080610 6ef28e12 6ef38e13 4eb31e52 6e124253 0eb31e52 0e721e31 4e040631 3dc02e33 6e33dc33 6eb11e61 3dc03a34 6e34dc94 6eb11e84   # 2D canvas: ldp q1, q4, [x2]
+site wide_hud main 774368 ad401041 ad401041 @page:x16 fd404a10 6e040431 6e0c2491 0ea0fa31 2eb08e31 2eb1ae31 0e040631 9e660231 d106e010 8a110210 8a310011 aa110210 fd400210 @page:x17 3dc02a32 3dc03633 fd406634 4e080610 6ef28e12 6ef38e13 7ef48e14 4eb31e52 6e124253 0eb31e52 0eb41e52 0e721e31 4e040631 3dc02e33 6e33dc33 6eb11e61 3dc03a34 6e34dc94 6eb11e84   # 2D canvas: ldp q1, q4, [x2]
 site wide_movie main 3b5c758 a941a269 d100a3b0 bd400a10 bd401211 1e303a32 @page:x17 bd40c233 1e330a52 1e322a10 1e323a31 bd000a10 bd001211 bd400e10 bd401611 1e303a32 bd40c633 1e330a52 1e322a10 1e323a31 bd000e10 bd001611 a941a269   # movie layer viewport: ldp x9, x8, [x19, #0x18]
 
 # The game's zstd decoder (BSD zstd, statically linked into main) through the host's libzstd (runtime/ov_zstd.c), as
@@ -227,6 +227,21 @@ site floorcarry main 13a068 1e270101 1e270101 95359b9e    # fmov s1, w8 -> the s
 site floorcarry main 13d708 1e270101 1e270101 95358df6
 site floorcarry main 389ac24 1e270101 1e270101 945818af
 
+set steerrate REKARINA_STEER_RATE 1
+
+# The steering update (main+0x261e8e0, its step in 60 Hz frames in s8; seven kinds of creature use it, the first
+# dungeon's boss among them) turns its owner and saves a rate for the next frame (+0x24), clamped to the turn it just
+# made: s0 = |the turn|, already the rate times the step, times -step (s1, kept at sp+0xc) and times step (s8), so the
+# saved rate is at most the rate times step squared. Above 60 fps the step is under 1 and a rate-limited turn kept less
+# of itself each frame (31 % at 110 fps): the boss kept circling her ceiling and never reached the place where the
+# fight goes on. With the set the two bounds divide by the step instead while it is under 1 (the rate itself, as at 60
+# fps), and are the game's products at a step of 1 or more. The first site calls the patch page (+0xc90), which writes
+# both s1 and s0; the second becomes a nop. The function saved x30 in its prologue and loads it after the sites. The
+# place and the arithmetic are from the Longshot project's pull request 1098 (git.magicbean.dev/MagicBeanDev/Longshot,
+# GPL-3.0; read for behaviour, the patch is ours), whose main is this one.
+site steerrate main 261eb18 1e210801 94a2085e   # fmul s1, s0, s1 -> bl page+0xc90
+site steerrate main 261eb1c 1e280800 d503201f   # fmul s0, s0, s8 -> nop
+
 set songrec REKARINA_SONG_RECORD 1
 
 # A song the hero records for a scarecrow and plays back to it: one counter of elapsed frames (+0x265fc of its object)
@@ -260,7 +275,8 @@ set clothtime REKARINA_CLOTH_TIME 1
 # of a step from its step context (x22+8), a 60th of a second whatever the frame, and splits it into substeps. Above 60
 # fps the cloth was still stepped a 60th each frame and swung fps / 60 times too fast. With the set the time is
 # multiplied by the step while the step is under 1: the cloth keeps the game's clock and is still solved every frame.
-# (Below 60 fps the same 60th makes the cloth slow; a step over 1 is left as the game has it here.)
+# Below 60 fps the same 60th made the cloth slow, so a step over 1 and at most 8 multiplies it too (the bound and the
+# rule below 60 are the Longshot project's); a longer step, a hitch or a load, keeps the 60th.
 site clothtime main 1b1ac68 fd4006c0 fd4006c0 94ce1882   # ldr d0, [x22, #8] -> the same; bl page+0xe70
 
 set webstep REKARINA_WEB_STEPS 1
@@ -277,6 +293,120 @@ set inputstep REKARINA_INPUT_STEP 1
 # fps it stayed 1 a frame and the repeat ran fps / 60 times too fast. With the set it is the frame's step (patch page
 # +8, the real-time step in 60 Hz frames) while that is under 1.
 site inputstep main 3b4eaf8 1e201820 1e201820 944d48d6   # fdiv s0, s1, s0 -> the same; bl page+0xe50
+
+set drivebody REKARINA_DRIVE_BODY 1
+
+# A rigid body driven to a target (main+0x4d5030, a body's update before the physics step; its path for a driven body
+# runs when the controller's flags +0x100 have 0x80, and hands the velocity to the world when they have 0x100 too): while
+# the hero pulls himself up a ledge his animation drives his body. Each update the game sets the controller's target
+# (+0x3c) to the body's position plus this frame's move and asks the physics for (target - position) / dt. At 60 fps the
+# body lands on the target; above it the physics' constraint solve, tuned to 60 fps frames, delivers only part of the
+# move (0.86 of it at 120 fps), and the next target starts from where the body ended up, so the pull-up fell short and the
+# hero slid back off the lip. With the set, on a frame under a 60 fps one, the hero's body (his character controller's
+# +0x20) is given last update's target plus this frame's move: what the physics left of the last one is carried, at most
+# three moves. The path is in the function twice, the body loaded into x23 or x24; the host runs after that load, before
+# the target is read (runtime/oot_fps.c drive_target). The place, the share and the carry are from the Longshot project
+# (git.magicbean.dev/MagicBeanDev/Longshot, GPL-3.0, game/oot_high_fps.h; read for what the game does).
+site drivebody main 4d51e4 f9407a97 f9407a97 95272f17   # ldr x23, [x20, #0xf0] -> the same; bl page+0xe40
+site drivebody main 4d5e9c f9407a98 f9407a98 95272bdd   # ldr x24, [x20, #0xf0] -> the same; bl page+0xe10
+
+set takeoff REKARINA_TAKEOFF 1
+
+# A jump's takeoff (main+0xb77d10 computes the takeoff speed of a jump of a given height, sqrt(2 g h) - g dt / 2 along
+# the character's up, into the vector at x19; the hero's jumps go through it). main+0x4d5030 then hands the physics the
+# hero's body velocity through the world's set-velocity call (its vtable +0x190; x2 the linear velocity, x19 the body's
+# object). On a side hop the next updates hand the takeoff speed less each step's gravity, which the variable step
+# already makes right; on a backflip the next update hands no vertical speed (the height is the animation's), so the body
+# rises by one step of the takeoff speed only, less above 60 fps (4.2 cm at 94 fps against 6.4 at 60), and a slope met
+# about 0.1 s into the backflip could make it take off a second time. With the set, on a frame under a 60 fps one, a body
+# handed an upward speed within 2 % of the takeoff speed in the takeoff's own update is watched for one update: when the
+# game then asks it for no vertical speed (within a tenth of the takeoff speed), it gets the rest of a 60 fps step's rise.
+# main+0xb77d10 restored x30 before its last store: the site keeps it in x16 (not read after it; the host puts it back).
+# The places and the rule are from the Longshot project (as above).
+site takeoff main b77da4 bd000a62 bd000a62 aa1e03f0 950ca423   # str s2, [x19, #8] -> the same; mov x16, x30; bl page+0xe30
+site takeoff main 4d6690 f940c908 f940c908 952729e4            # ldr x8, [x8, #0x190] -> the same; bl page+0xe20
+
+set compturn REKARINA_COMPANION_TURN 1
+
+# The companion's turn (main+0x895ff0, its rotation update): each frame it turns the companion's level heading (s0, s1,
+# s2) by the step's part toward its target, and its up vector (s8, s9, s10), banked while it turns, the same way, then
+# makes the rotation with two crosses, right = heading x up and forward = right x up. The second cross puts the heading
+# into up's plane, which swings it to the side by a fixed angle once a frame whatever the step. At 60 fps the turn
+# outweighs the swing; above 60 the turn is cut by the step and the swing is not, so at about 144 fps the companion
+# hung banked short of its target, never came within the angle that ends the turn, and what waits for it (the award of
+# a small chest) ran to its time limit. With the set, while the step is under 1, the heading reaches the crosses already
+# in up's plane and swung by the step's part of that angle, so they keep it (runtime/oot_fps.c companion_turn). The
+# place and the rule are from the Longshot project (as above). The function restores x30 in its epilogue.
+site compturn main 8969f0 1e2a0823 951828a4   # fmul s3, s1, s10 -> bl page+0xc80
+
+set camfollow REKARINA_CAMERA_FOLLOW 1
+
+# The follow camera's turn behind a running hero. The player camera's update (main+0x624c80), in its follow state,
+# makes the target of the speed it turns behind the hero by (+0x1bc) from how far the hero moved since its last update:
+# the horizontal distance between the hero's position and the last update's (main+0x6273f0 to +0x62740c, the square
+# root in s0) over a parameter (+0x1c0, in s4), capped at 1. Its eases of that speed and of the yaw are scaled by the
+# step, the distance is not: above 60 fps a frame's move is a part of a 60 fps frame's, so the target was too, and at
+# 120 fps the camera swung behind the hero at half the speed it has at 60. With the set the distance is divided by the
+# step while the step is under 1 (runtime/oot_fps.c camera_follow): the move of a 60 fps frame, as at 60. The site
+# keeps the square root and calls the patch page after it; the function saved x30 in its prologue. The place and the
+# rule are from the Longshot project (game/sites/sites.toml camera.followSpeed, GPL-3.0; read for behaviour, the patch
+# is ours), whose main is this one.
+site camfollow main 62740c 1e21c000 1e21c000 9521e5ed   # fsqrt s0, s0 -> the same; bl page+0xbc0
+
+set barrierwait REKARINA_BARRIER_WAIT 1
+
+# The game's parallel-for job (main+0x798a0) runs on the main thread and the job workers over one job block P (x0 at its
+# entry, kept at x29-0x60) and hands its items out through bitmasks at P+0x1d0 to P+0x208, one per phase, each bit ORed
+# in by an ldset. A thread with nothing to take sleeps 20 us (bl SleepThread at main+0x7a474) and goes back to the loop's
+# head, main+0x79a00. With the set (runtime/oot_fps.c, "set barrierwait") the head notes P's generation, every ldset into
+# P's masks in the function moves it and wakes the waiters, and the sleep waits until the generation moves (1 ms at
+# most) when nothing moved during its pass, on machines whose short sleeps yield (at most 12 logical processors; above,
+# the game's sleep spins and stays). The wait at the OR is the Longshot project's barrier rule; the pass note,
+# the sites (every ldset into the masks, not only the polled ones) and the registers below are read from this build.
+# x30 is dead after every site (each path reaches a bl or the epilogue's ldp before a read).
+site barrierwait main 79a00 b9803308 95389c9c   # ldrsw x8, [x24, #0x30] (the loop's head) -> bl page+0xc70
+site barrierwait main 79954 b8293108 95389cc3   # ldset w9, w8, [x8] (P+0x1d8) -> bl page+0xc60
+site barrierwait main 799b4 b8383108 95389cab   # ldset w24, w8, [x8] (P+0x1dc) -> bl page+0xc60
+site barrierwait main 799d4 b8383328 95389ca3   # ldset w24, w8, [x25] (P+0x1e0) -> bl page+0xc60
+site barrierwait main 7a394 b8373108 95389a33   # ldset w23, w8, [x8] (P+0x1e8) -> bl page+0xc60
+site barrierwait main 7a6a4 b8383108 9538996f   # ldset w24, w8, [x8] (P+0x1f0) -> bl page+0xc60
+site barrierwait main 7a6b0 b8373108 9538996c   # ldset w23, w8, [x8] (P+0x1f4) -> bl page+0xc60
+site barrierwait main 7a6c4 b8373108 95389967   # ldset w23, w8, [x8] (P+0x1fc) -> bl page+0xc60
+site barrierwait main 7a6e8 b8373108 9538995e   # ldset w23, w8, [x8] (P+0x200) -> bl page+0xc60
+site barrierwait main 7a714 b8373108 95389953   # ldset w23, w8, [x8] (P+0x1f8) -> bl page+0xc60
+site barrierwait main 7a738 b8293108 9538994a   # ldset w9, w8, [x8] (P+0x1d0) -> bl page+0xc60
+site barrierwait main 7a9ec b8293108 9538989d   # ldset w9, w8, [x8] (P+0x208) -> bl page+0xc60
+site barrierwait main 7b028 b8293108 9538970e   # ldset w9, w8, [x8] (P+0x1d0) -> bl page+0xc60
+site barrierwait main 7a474 94ef225b 953899f7   # bl SleepThread's stub (x0 20 us) -> bl page+0xc50
+
+set passprobe REKARINA_GRAPH_PROBE 0
+
+# DEBUG-PASSPROBE: the render graph's callback main+0x6402e0 (registered by the name hash 0x10518bd0) reads its node's
+# mode at +0x1c: 0 runs the pass list (main+0x640320, which dispatches its entries by type), 1 runs main+0x63fe30. The
+# water by the town's temple goes darker for a few frames when the frame's passes switch between two layouts above 60 fps
+# (docs/oot-notes.md); the host logs each present whose calls here differ from the present before (runtime/oot_fps.c).
+site passprobe main 6402ec b9401c28 b9401c28 952182c5   # ldr w8, [x1, #0x1c] -> the same; bl page+0xe00
+# Pass type 0 calls main+0x2667f0 every frame, which sets up the four depth-only 640x360 passes of the 42/44-clear
+# layout. Its head reads a view object (x12 = [[x3+8]+0x600]: +0x14 a mask, +0x2c a count) and its own flags (x23:
+# +0x30, +0x70, +0x74) and decides from them; the host logs those values per present where they change.
+site passprobe main 26686c b94032ea b94032ea 9530e961   # ldr w10, [x23, #0x30] -> the same; bl page+0xdf0
+# main+0x538e0 builds a view's category mask (+0x14) from the entries of its list (+0x20 pointers, +0x2c count) that the
+# culling jobs (main+0x7bb80) filled this frame; before its loop the host lists the entries whose category has bit 0x20000.
+site passprobe main 53ef4 f9401100 f9401100 95393387   # ldr x0, [x8, #0x20] -> the same; bl page+0xd10
+
+set depthkeep REKARINA_DEPTH_PASSES_KEEP 1
+
+# The water by the town's temple went darker for one to eight frames, a dozen to twenty times a thousand frames above 60
+# fps, when the camera turned. Pass type 0 (main+0x2667f0) sets up four depth-only 640x360 passes only while the view's
+# category mask (+0x14, the OR of [entry+8] over the entries the culling jobs put in its list, main+0x538e0) has bit
+# 0x20000 and its count (+0x2c) is above 0: at its head w8 = (mask & [x23+0x70]) != 0, w9 the same with [x23+0x74]. The
+# last object of that category leaving the view's list (three object classes, vtables main+0x4c0a130, +0x4c09760,
+# +0x4c124d0) switches the frame to a layout without the passes, and the water reads what they leave for a few frames.
+# Above 60 fps such an object leaves and comes back many times a minute (100-190 switches in a two-minute run against
+# 4-12 at a cap of 60). With the set the two tests are true whenever the view has entries, so the passes run every
+# frame: in the pond 0 to 0.8 dips a thousand frames against 15 to 20; the tour 113.6 / 67.8 and 112.9 / 67.8 fps against 112.8 / 64.5 and 111.9 / 64.5 (runtime/oot_fps.c
+# depth_keep). The passes draw the category's objects; with none in view they only set up their targets.
+site depthkeep main 26686c b94032ea b94032ea 9530e925   # ldr w10, [x23, #0x30] -> the same; bl page+0xd00
 
 set ringpost REKARINA_RING_POST 1
 
@@ -416,6 +546,13 @@ set textspeed REKARINA_TEXT_SPEED_PATCH 0
 # The function saved x30 in its prologue. Which function steps the letters is from the Longshot project's notes
 # (nx2/oot_patches.py, GPL-3.0, read for what the game does).
 site textspeed main afe1b4 7940de69 7940de69 950e8ae3   # ldrh w9, [x19, #0x6e] -> the same; bl page+0xd40
+# The texts read aloud on a white screen at the end of five temples keep the game's pace (oot_options.c text_opened):
+# the screen closes a fixed while after its last letter, so faster letters cut its voice off. main+0xa6c460 looks a
+# dialog screen's text up (main+0xa6b060, x20 the address of the message file's name pointer, w0 0 when found); the
+# site is the first instruction of the found path, after cbnz w0. It keeps its load and calls the patch page (+0xc40),
+# where the host notes whether the file is one of those five; text_speed leaves their letters' time alone. The
+# function saved x30 in its prologue. The finding and the lookup are the Longshot project's (sites.toml text.opened).
+site textspeed main a6c4b4 f941ce76 f941ce76 9510d1e3   # ldr x22, [x19, #0x398] -> the same; bl page+0xc40
 
 set camspeed REKARINA_CAMERA_SPEED_PATCH 0
 
@@ -479,6 +616,12 @@ set fov REKARINA_FOV_PATCH 0
 # factor (dead here: the next instruction writes s8). 100 % switches the set off. Which load to scale in this game is
 # from the ReLink project's notes (nx2/oot_fov.py, GPL-3.0, read for what the game does).
 site fov main 4c52f8 bd413e60 f81f0fea @page:x10 bd413e60 bd403d48 1e280800 f84107ea   # ldr s0, [x19, #0x13c] (camera update)
+# The same function reads the lens angle a second time at its end (main+0x4c53e8) and hands it, with the view matrix,
+# to main+0x4c5fc0, which keeps them and the previous frame's in another object of the renderer's ([x20, #0x28],
+# +0x258 now, +0x298 the frame before). With only the first site that object held the game's angle while the picture
+# had the other one; a tester saw foliage pop in and out beyond 85 % and 115 % then (clips at 70 % and 140 %,
+# 2026-11-29). The same words scale it: s8 is dead there (the epilogue restores d8 after the call).
+site fov main 4c53e8 bd413e60 f81f0fea @page:x10 bd413e60 bd403d48 1e280800 f84107ea   # ldr s0, [x19, #0x13c] (camera history)
 
 set sunfit REKARINA_SUNFIT_PATCH 1
 
@@ -497,6 +640,22 @@ set sunfit REKARINA_SUNFIT_PATCH 1
 site sunfit main 4729f0 121d7117 121d7117 9528b8e4   # and w23, w8, #0xfffffff8 -> the same; bl page+0xd80
 site sunfit main 71318c 1e204120 1e204120 951e3701   # fmov s0, s9 -> the same; bl page+0xd90
 site sunfit main 713efc 2d401aa7 2d401aa7 951e33a9   # ldp s7, s6, [x21] -> the same; bl page+0xda0
+# The cascades' splits (runtime/oot_sunfit.c sun_splits): the fit of all cascades (main+0x712f40, the view in x0) reads
+# where each slice begins and ends from the view's split array (a pointer at view+0x330: the near plane, the splits,
+# the far plane) and overlaps (a pointer at +0x378), which the game fills from the area's lighting. At main+0x712f68,
+# once the counts are loaded (w8, w9, which the host leaves alone), it moves the view into x19; the site keeps that and
+# calls +0xce0, where the host may move splits 1 and 2 before the fit reads them. The function saved x30 in its
+# prologue. That the fit is the one reader of the array, and the splits' effect, are from the Longshot project
+# (game/mods/shadows, splits.rs, GPL-3.0, read for behaviour), whose main is this one.
+site sunfit main 712f68 aa0003f3 aa0003f3 951e375e   # mov x19, x0 -> the same; bl page+0xce0
+# The far cascade held between frames (runtime/oot_sunfit.c, REKARINA_SUN_HOLD). After the culling main+0x712900 fits
+# each cascade of a view once more (main+0x7129e0) and with that its matrices are final: at main+0x7129a8 (the view in
+# x19, the count in w20, the cascades done less one in x22) the host decides whether the last cascade is drawn this
+# frame, and gives it back the matrices it was drawn with if not. The loop at main+0x26f770 then binds, clears and draws
+# each cascade's layer (w22 the count, x21 the one at hand, the view in x20): at its head, main+0x26f7c4, the host may
+# lower the count by the last one when the first is at hand. Both functions saved x30 in their prologues, and no flags live across the two places.
+site sunfit main 7129a8 910006d6 910006d6 951e386a   # add x22, x22, #1 -> the same; bl page+0xb50
+site sunfit main 26f7c4 f941ca89 f941ca89 9530c4e7   # ldr x9, [x20, #0x390] -> the same; bl page+0xb60
 
 set farshadow REKARINA_FAR_SHADOW_PATCH 1
 
@@ -520,3 +679,258 @@ set farshadow REKARINA_FAR_SHADOW_PATCH 1
 site farshadow main c30c2c 52860004 52860004 9509c065    # mov w4, #0x3000 -> the same; bl page+0xdc0
 site farshadow main 478530 bd494521 bd494521 9528a228    # ldr s1, [x9, #0x944] -> the same; bl page+0xdd0
 site farshadow main 31c5ba4 bd494500 bd494500 94736c8f   # ldr s0, [x8, #0x944] -> the same; bl page+0xde0
+
+set menumouse REKARINA_MENU_MOUSE_PATCH 1
+
+# The mouse in the game's own menus (runtime/oot_menu_mouse.c): every menu screen's update (main+0x2d1380, x0 the
+# screen, once a frame) calls the host after its prologue has made the frame (sub sp, sp, #0x870), where the host
+# keeps the screens seen, takes the one in front, and gives the button under the pointer the focus through the game's
+# own setter (main+0x86ffc0). Where the game keeps a screen's buttons and how it focuses one was read from the Longshot
+# project's game/oot_menu.c (GPL-3.0; read for behaviour, the code is ours), whose main is this one.
+site menumouse main 2d13a8 d121c3ff d121c3ff 952f3e52   # sub sp, sp, #0x870 -> the same; bl page+0xcf0
+
+set nopreload REKARINA_NO_PRELOAD 1
+
+# The neighbouring map preloaded during play. The preload manager's per-frame update (main+0x3299880, x19 the manager,
+# a virtual call) picks one of up to 16 neighbouring units the current map lists (+0x408, 0x128 bytes each) from the
+# hero's position and motion, asks for it (main+0x329a540) and lets go of every other unit asked for before
+# (main+0x329a400); its own thread then reads, unpacks and sets up that map's layouts, actor packs and models while the
+# game runs. On the console that is a spare core. Here every map it sets up is copied for the renderer and its textures
+# are made (ASTC to BC), and its threads take the game's virtual cores, all in frames the player sees; a choice that
+# flips between two neighbours loads them again and again. With the set the update goes on with no unit (bit 31 of
+# w21, the game's own "none in range"), so it asks for nothing and lets go of what it asked for before: a place loads
+# when it is entered, behind the game's own fade. A direct request (bit 0 of the manager's +0x28, the game's own explicit
+# load) keeps the game's choice. w8 is free here: both ways from the test load it before they read it.
+# The place, and what the update does, are from the Longshot project's pull request 2900 (git.magicbean.dev/MagicBeanDev/
+# Longshot, GPL-3.0; read for behaviour, the patch is ours), whose main is this one.
+# ldrb w8, [x19, #0x28]; and w8, w8, #1; sub w8, w8, #1; orr w21, w21, w8; tbnz w21, #31, (as before)
+site nopreload main 3299dc8 37f80235 3940a268 12000108 51000508 2a0802b5 37f80235
+
+set texcompact REKARINA_TEX_COMPACT 1
+
+# The texture heap's compaction (runtime/oot_texheap.c). The texture data manager's per-frame step (main+0x777240, x19
+# the manager) asks the heap's compaction thread for a round (+0x308 = 1) whenever none is running and its flag bit 1
+# (+0x3c0, set once at its setup) is set; each texture a round moves is made again at its new address, a new texture to
+# the renderer. In the Market the heap sits at its 5 % free line, a round came every few frames and each moved tens of
+# textures in one frame. With the set the host clears bit 1 of the flags just loaded unless the last round it let ask
+# for began REKARINA_TEX_COMPACT_MS ago (1000 by default): w8 is dead after the test (main+0x777288 loads it again).
+# The place and what the rounds cost are from the Longshot project's pull request 1478 (git.magicbean.dev/MagicBeanDev/
+# Longshot, GPL-3.0; read for behaviour, the patch is ours), whose main is this one.
+site texcompact main 777274 394f0268 394f0268 951ca68f   # ldrb w8, [x19, #0x3c0] -> the same; bl page+0xcb0
+
+set boxlight REKARINA_BOX_LIGHT_PATCH 1
+
+# A box light taken again from its pool starts neutral (runtime/oot_boxlight.c, REKARINA_BOX_LIGHT_RESET). The pool's
+# acquire (main+0x31caa90, the pool in x19) takes a free object into x20, locks it, calls its acquire callback (vtable
+# +0x98) and unlocks it (add x0, x20, #0x30; bl main+0x3c42470), then the pool. A box light keeps its previous owner's
+# rotation, half-extents, blend vectors and dimming factor across that, and an owner placed without parameters of its
+# own showed the old owner's box at its position: a dark square with a sharp edge on a room's floor. The site keeps the
+# unlock's address computation and calls the patch page (+0xca0), where the host gives a box light (vtable
+# main+0x4b8a5f8) the constructor's parameters while both locks are held. The function saved x30 in its prologue. The
+# cause and the place are from the Longshot project's pull request 2666 (git.magicbean.dev/MagicBeanDev/Longshot,
+# GPL-3.0; read for behaviour, the patch is ours), whose main is this one.
+site boxlight main 31cab10 9100c280 9100c280 94735864   # add x0, x20, #0x30 -> the same; bl page+0xca0
+
+set damage REKARINA_DAMAGE_PATCH 0
+
+# Damage taken (runtime/oot_options.c damage_taken, REKARINA_DAMAGE_TAKEN, the Game tab's Damage taken row; the set is
+# switched on there while the row is not 100 percent). An actor's damage (main+0x49d8c0, the actor in x19) writes its life
+# with a compare-and-swap: the life loaded (w10), the hit (w9, positive for damage), the new life clamped to 0 and to
+# the actor's most (w12), the life's field in x13 (the pointer at actor +0x1c10, plus 8); main+0x49dcf4 moves the life
+# loaded into w11 for the cas after it, and a failed cas comes back to main+0x49dcd0 with the life reloaded. The site
+# keeps that move and calls +0xcd0, where the host gives the hero's own damage (x19 the hero, w9 above 0) a new life
+# from the hit scaled. Healing takes the other path (main+0x49dec8) and is left alone. That this compare-and-swap is
+# the damage's is from the Longshot project (game/sites/sites.toml, player.lifeHit, GPL-3.0; read for behaviour), whose
+# main is this one. The function saved x30 in its prologue.
+site damage main 49dcf4 2a0a03eb 2a0a03eb 95280bf7   # mov w11, w10 -> the same; bl page+0xcd0
+
+set camcenter REKARINA_NO_CAMERA_CENTERING 0
+
+# Camera centering off (runtime/oot_options.c oot_options_live, REKARINA_NO_CAMERA_CENTERING, the Controls tab's Disable
+# camera centering row). The player camera's update (main+0x624c80), in its follow state, past the authored heading
+# override (the b.ne at main+0x62720c), takes a heading from the hero's movement at main+0x627210 and eases the camera's
+# yaw toward it: the camera turns by itself toward where the hero walks, against a mouse or a stick that has just
+# turned it. With the set that path is skipped: x25 takes its parameter base (x26), as the path itself does next, and
+# the update goes on at main+0x625ad8, where its other yaw paths join. The stick's own turning, the explicit recenter
+# and the authored overrides keep the game's code; pitch and the wall clearance follow as before. The place, the join
+# and what the game does there are from the Longshot project
+# (git.magicbean.dev/MagicBeanDev/Longshot, mods/camera-centering, GPL-3.0; read for behaviour, the patch is ours),
+# whose main is this one.
+site camcenter main 627210 aa1703e0 aa1a03f9 17fffa32   # mov x0, x23 -> mov x25, x26; b main+0x625ad8
+
+set wide_cam REKARINA_PATCH_WIDE_CAM 0
+
+# The follow camera's wall clearance at the game's 16:9 on a wider picture (runtime/widescreen.c switches the set on with
+# wide_aspect when the picture is wider than 16:9; a narrower one widens the vertical angle instead). The
+# camera update (main+0x71a4a0) keeps a sphere around the camera clear of walls and sizes it by its near plane:
+# h = tan(fov / 2) * near, w = h * aspect, sqrt(w * w + h * h), then a margin and a floor; the aspect is the camera's
+# +0x51c, which under wide_aspect holds the picture's ratio. At 32:9 the sphere was about 1.8 times the game's, too wide
+# for the crawl passages, so the camera stayed at a passage's mouth while the hero crawled away. Both reads (the
+# clearance and its follow-up path) take the page's 16:9 when the value is the picture's ratio within the page's
+# tolerance; the picture, its matrices and the culling keep the wide ratio. Each site: ldr s10 / s14, [x19, #0x51c];
+# adrp x9 / x10, page; ldp s1, s2, [x9, #112]; ldr s3, [x9, #120]; fabd s4, s10, s2; fcmge s4, s3, s4; bit v10, v1, v4.
+# s1..s4 and the x register are free at both: nothing reads them before the tanf call that follows (s0 at the second
+# site is that call's argument and stays). The read and the behaviour are from the Longshot project's pull request
+# 2009 (git.magicbean.dev/MagicBeanDev/Longshot, GPL-3.0; read for behaviour, the patch is ours).
+site wide_cam main 71a844 bd451e6a bd451e6a @page:x9 2d4e0921 bd407923 7ea2d544 7e24e464 2ea41c2a   # ldr s10, [x19, #0x51c]
+site wide_cam main 71b624 bd451e6e bd451e6e @page:x10 2d4e0941 bd407943 7ea2d5c4 7e24e464 2ea41c2e   # ldr s14, [x19, #0x51c]
+
+set cinematic REKARINA_CINEMATIC_PATCH 0
+
+# Skip cutscenes (runtime/oot_options.c skip_cinematics, REKARINA_SKIP_CINEMATICS, the Game tab's Skip cutscenes row;
+# the set is switched on there with the row). The event manager's tick of each running event (main+0x3b4b870, the
+# event's player in x23, its node's flags loaded into w8 from [x19+0xb8]) tests bit 2 at main+0x3b4bf60, the node's
+# skip: set, the game takes its own skip path (the node marked skipped, the player's +0xf24 set, its abort called). The
+# site is the load just before the test (main+0x3b4bf5c; a replacement may branch only in its last word): it loads w8,
+# then calls +0xcc0, where the host sets bit 2 of w8 for a story cutscene: the player's name ([x23+8]) starts with Dm_
+# and is not one of the door and gate walks (Dm_SY_BancChange), the hero exists, and the same event has been seen for
+# 0.75 s, so the fade into it is over and no black screen stays. The place, the test and the conditions are from the
+# Longshot project (game/sites/sites.toml, event.skip, GPL-3.0; read for behaviour), whose main is this one. The
+# function saved x30 in its prologue.
+site cinematic main 3b4bf5c b940ba68 b940ba68 944d5359   # ldr w8, [x19, #0xb8] -> the same; bl page+0xcc0
+
+set notekeys REKARINA_NOTE_KEYS_PATCH 1
+
+# The instrument's notes on keys of their own (runtime/oot_options.c note_wait, input.c note_layer, REKARINA_NOTE_KEYS).
+# The game's note-wait action ticks once a frame while it lasts (main+0x2889280, x0 the action) and first loads its
+# flags byte (+0x18, bit 1 while it runs) into w8; its input kind sits at +0x20, set at its start (main+0x2889190): 1 and
+# 3 the instrument played freely, 2 a song being taught, 7 and 9 song games (9 the one at the river, whose singers call
+# single notes), 10 and 11 a melody recorded and played back, 13 a dialogue's, whose buttons stay the game's. The host stamps the time of each running tick of a note kind, and the
+# note keys play notes while the last stamp is under 250 ms old. The action, its fields and the kinds are from the
+# Longshot project (game/sites/sites.toml, the note-wait sites; GPL-3.0, read for behaviour), whose main is this one.
+# The function saved x30 in its prologue.
+site notekeys main 2889298 39406008 39406008 94985e66   # ldrb w8, [x0, #0x18] -> the same; bl page+0xc30
+
+set soundheld REKARINA_SOUND_HELD 1
+
+# Phase 0 of the sound job (set soundjob) runs on every frame, with a step of 0 on the frames its 60 Hz gate holds, so
+# that a sound the game queues for one frame still plays. Its tail, main+0x415860, still ran in full on those frames: the
+# sound modules' two update loops, the sound system's update (main+0x10f9c0) and what follows it. That update counts its
+# own calls and hands work to the audio thread; above about 200 fps it ran faster than the audio thread's 200 frames a
+# second, finished voices were never retired, and within a minute or two no new sound effect or voice played. With the
+# set a held frame calls only the one-frame cues' module (its vtable main+0x4bd6cb0, vt+0x30 main+0xaa6780), and the
+# sound system's update and the rest of the function wait for the next whole step: the cue waits in the engine's queue.
+# The cause and the rule are the Longshot project's (fix 601e5c09, high_fps.rs sound_module_held_rule and
+# sound_system_held_rule; GPL-3.0, read for behaviour), whose main is this one.
+# The two loops' loads of the update from the vtable: the host loads it, or a host function that returns at once.
+site soundheld main 41589c f9401529 952a2ce1   # ldr x9, [x9, #0x28] -> bl page+0xc20 (x9: the update to call)
+site soundheld main 4158d0 f9401908 952a2cd0   # ldr x8, [x8, #0x30] -> bl page+0xc10 (x8: the update to call)
+# Before the sound system's update: the host does the load and sets x22 (free after the loops; the epilogue restores
+# it) on a held frame. The update itself (main+0x10f9c0) runs: besides its timed part it carries out the commands the
+# game queued for the sound system (its call of main+0x110600 with w1 0), and a sound driven by them went silent above
+# 60 fps when held frames skipped it (the drag of a pushed block stopped after two or three pulls). After it, cbnz x22
+# jumps to the epilogue at main+0x4159ac: the engine's two calls and the third module loop wait for the next whole step.
+# The function saved x30 in its prologue.
+site soundheld main 4158e4 f9400288 952a2cc7   # ldr x8, [x20] -> bl page+0xc00 (x8 as before, x22 = held)
+site soundheld main 415928 f0025368 f0025368 b5000436   # adrp x8, ... -> the same; cbnz x22, main+0x4159ac
+# Inside the update, after the queued commands and the release of its lock (x19 the system): on a held frame, for the
+# sound system phase 0 updates (the effects' system goes through the same function), the host sets x10 = 1 and x8 = its
+# call count (+0x998) - 1, and cbnz x10 jumps to the epilogue's first load at main+0x10fc50, whose add and store keep the
+# count. The flush (main+0x110600 with w1 1), the engine's vt+0x10 and vt+0x18, the clear of +0x50 and the count's step
+# stay at 60 Hz: the step is what ran ahead of the audio thread. Otherwise the host does the two loads (x8, x9) and sets
+# x10 = 0. x10 is free there (the call before it ends its life); the function saved x30 in its prologue. Where the queued
+# commands are and which parts may run on every frame are the Longshot project's (fix 21fca99e, #3648, the sites
+# sound.systemUpdate and sound.systemHeld; GPL-3.0, read for behaviour).
+site soundheld main 10fbc4 f9404668 95364403   # ldr x8, [x19, #0x88] -> bl page+0xbd0 (x8, x9, x10 = held)
+site soundheld main 10fbc8 f9404269 b500044a   # ldr x9, [x19, #0x80] -> cbnz x10, main+0x10fc50 (the host loaded x9)
+
+set soundqueue REKARINA_SOUND_QUEUE_LOCK 1
+
+# A module of the sound manager keeps a queue of sounds to stop (count +0x128, room +0x12c, nodes +0x130, free list
+# +0x138) under its own nn::os mutex (+0x30). The queue's update (main+0x3310fc0) and its other users lock it; the adder
+# (main+0x33116a0, from an actor's teardown through main+0x3356f60) takes a node off the free list and appends it with no
+# lock. On another thread while the update walks the queue, the update read a node not yet written (a read of guest 0)
+# or the free list lost a node: a crash on entering the adult woods in the Longshot project (fix 0bedaaad, #3455; GPL-3.0,
+# read for behaviour), whose main is this one. The host runs the adder with the mutex held (oot_fps.c stop_queue_add).
+site soundqueue main 3357068 17fee98e 146d26de   # b main+0x33116a0 (the adder, a tail call) -> b page+0xbe0
+
+set shadowside REKARINA_SHADOW_SIDE 1
+
+# A character's shadow map side. Each frame a character near the camera that casts a shadow gets a square depth map
+# whose side the code before main+0x47f1f0 computes from the camera's distance (a float product made an integer, at
+# least 1) and stores at +0x5e8 of the shadow object (x27). The side drifts by a few texels from frame to frame while the
+# camera or the character moves, so the game's render target cache took a target of a new size nearly every frame and
+# the runtime made a new image with its views for it. With the set the side is rounded up to a multiple of 64 before the
+# store: it keeps one size over many frames, and the target and its image stay. 384 and 768 are multiples of 64, so no
+# side crosses them. w8 is loaded again two instructions on. The site and the rounding are the Longshot project's
+# (4c1a3ac0, the site shadow.characterSide; GPL-3.0, read for behaviour), whose main is this one.
+site shadowside main 47f1f0 b905eb68 1100fd08 121a6508 b905eb68   # str w8, [x27, #0x5e8] -> add w8, w8, #63; and w8, w8, #~63; str
+
+set grassreach REKARINA_GRASS_SITE 1
+
+# How far the short grass blades reach (REKARINA_GRASS_DISTANCE). The foliage view (main+0x567c80, once a frame for each
+# view) makes the blades' radius (sp+0x204) and the reciprocals of their two fades (sp+0x190, sp+0x194) in a 0x430-byte
+# block at sp+0x168 and copies it to the view's constants (main+0x569d10 on), where all the programs of the blades read
+# them. With the set the host scales the three (oot_grass.c). The site is the first instruction after the call that
+# releases a mutex (main+0x569cb0), on the one way to the copy: no x0-x17 or v0-v7 is alive, and the function saved x30 in
+# its prologue. The three words and the place are the Longshot project's (game/mods/grass, the site foliage.grassReach;
+# GPL-3.0, read for behaviour), whose main is this one.
+site grassreach main 569cb4 b9040bfb b9040bfb 9524dbbf   # str w27, [sp, #0x408] -> the same; bl page+0xbb0
+
+set freecam REKARINA_FREECAM_SITE 0
+
+# The free camera (runtime/oot_freecam.c switches the set on for a flight only). The head of the loop over a camera's views
+# after the camera's own update: x20 is the view, its matrix at +8 and its eye and target at +96 and +120 just written. The
+# site is a load of x8 from x19, both kept over the call; the function saved x30 in its prologue, and no x0-x17 or v0-v7 is
+# alive at the head but x8, which the load sets. The place is the Longshot project's (game/sites, the site camera.view;
+# GPL-3.0, read for behaviour), whose main is this one.
+site freecam main 4c5068 f9401268 f9401268 95276ece   # ldr x8, [x19, #0x20] -> the same; bl page+0xba0 (x8 kept)
+
+set dofoff REKARINA_DOF_OFF 0
+
+# The depth of field left out (runtime/oot_options.c oot_options_live switches the set with REKARINA_DEPTH_OF_FIELD, the
+# Screen tab's Depth of field row). main+0x25f550 is the one entry of the effect's drawing, for the soft far scenery in
+# play (mode 0 at +0x7c0) and for the lens of conversations and cutscenes (mode 1, main+0x34f5de0): it reads the effect
+# object's enable byte (+0x10e0) into w8 and returns when that is not 1. With the set w8 is 0 before the compare, so the
+# function takes its own way out and no memory of the game changes. w8 is loaded again before any other use. The place
+# is the Longshot project's (game/mods/detail, the site dof.enable; GPL-3.0, read for behaviour), whose main is this one.
+site dofoff main 25f57c 7100051f 52800008 7100051f   # cmp w8, #1 -> mov w8, #0; cmp w8, #1
+
+set treereach REKARINA_TREE_SITE 0
+
+# How far the trees and bushes reach (REKARINA_TREE_DISTANCE; oot_options.c oot_options_live writes the factor to +512 of
+# the patch page and switches the set on while it is not 1). Once a frame for each view the foliage view (main+0x567c80)
+# has the area's distances in registers: at main+0x5692fc, where its normal, handheld, timeline and debug ways meet, those
+# of the small ornaments (s8), the shoots (s9), the low trees (s11) and their shadows (s12) and the two ranges between the
+# trees' models (s13, s0), before it clamps them against each other and stores them; at main+0x568c04 those of the
+# undergrowth (s8 near, s0 far), before their store. One factor for all keeps the order the clamps expect. x17 and s16 are
+# free at both. The two places are the Longshot project's (game/mods/detail, the sites foliage.lodDistances and
+# foliage.undergrowthDistances; GPL-3.0, read for behaviour), whose main is this one.
+site treereach main 5692fc 529ae148 @page:x17 bd420230 1e300908 1e300929 1e30096b 1e30098c 1e3009ad 1e300800 529ae148   # ldr s16, [x17, #512]; fmul of the six; mov w8, #0xd70a
+site treereach main 568c04 bd404e60 bd404e60 @page:x17 bd420230 1e300908 1e300800   # ldr s0, [x19, #0x4c]; ldr s16, [x17, #512]; fmul s8; fmul s0
+
+set impostorfade REKARINA_IMPOSTOR_FADE 1
+
+# The far trees change their flat picture with a fade. A tree far away is a picture of itself from the nearest of a few
+# directions, and as the camera moves the game swaps it for the next one, blending the two over some frames. In the mode the
+# game plays in here (a bit of the foliage object's byte +0x139) the foliage view (main+0x567c80) sets bit 16 of its flags
+# for the frame, which ends every such change at once: the trees jumped a little all over the background while the camera
+# moved, more so away from the usual field of view (a tester's clip, 2026-11-30). The site leaves the flags as the area has
+# them (w9 is a copy of w8 here, so without the instruction it keeps the area's own bit), an area that asks for no fade
+# included. What the bit does was found by the Longshot project (its site foliage.impostorFlags; GPL-3.0, read for
+# behaviour), whose main is this one.
+site impostorfade main 568010 32100129 d503201f   # orr w9, w9, #0x10000 -> nop
+
+set wakecount REKARINA_WAKE_COUNT 1
+
+# The job workers wake one helper at a time. The game's two job pools (the worker loops main+0x2ab40 and main+0x5fe40) have
+# a sleeping state per worker, and a worker that takes an item then wakes one sleeper for every item still waiting. It
+# does not count the sleepers woken a moment ago that have not reached the queue yet, so short items wake a second and a
+# third helper for the same item: in the field 142 of 348 waits a frame came right after a wake-up that had found nothing
+# to do. With the set (runtime/oot_fps.c, "set wakecount") the workers' waits note who waits, and a worker wakes a helper
+# only when none is on its way; the helper wakes the next. x30 is dead after every site.
+site wakecount main 2b11c b9803288 9539d69d   # ldrsw x8, [x20, #0x30] (the first pool's workers) -> bl page+0xb90
+site wakecount main 60204 b9803a88 9539025f   # ldrsw x8, [x20, #0x38] (the second pool's) -> bl page+0xb80
+site wakecount main 2af48 94f05f5a 9539d70a   # bl the event wait's stub (x0 the worker's event) -> bl page+0xb70
+site wakecount main 2e8f8 94f050ee 9539c89e   # the same
+site wakecount main 60184 94ef8acb 9539027b   # the same
+
+set emptyslots REKARINA_EMPTY_SLOTS 1
+
+# A scan of 5,000 slots, once a frame (main+0x344080, wherever the hero is): each slot has a mutex of its own, and the loop takes it,
+# reads the slot's count (+0x2c), finds it below 1 and gives it back, 5,000 pairs of the 17,500 a frame has in a town. With the
+# set the count is read first and an empty slot is passed over without its mutex; a slot in use is locked and read
+# again as before. A slot that another thread is filling at that very moment counts as empty for this frame, as it does when
+# the scan is a moment earlier. The count is below 1 where count - 1 is negative, which leaves the flags alone.
+# mov x0, x23; ldr w8, [x23, #0x2c]; sub w8, w8, #1; tbnz w8, #31, main+0x344208 (the loop's next pass)
+site emptyslots main 34423c aa1703e0 aa1703e0 b9402ee8 51000508 37fffe68

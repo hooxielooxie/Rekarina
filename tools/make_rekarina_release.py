@@ -6,8 +6,8 @@
 
 The folder is what installer/oot.py calls a release (find_layout): its own Python, compiler and tools, so the machine
 needs nothing installed. The player starts Rekarina-Launcher.exe; the game it builds is Rekarina.exe in the game
-folder the player chooses. Its root holds Rekarina-Launcher.exe, LICENSE, THIRD_PARTY_NOTICES.md, VERSION and the
-folders below, nothing else.
+folder the player chooses. Its root holds Rekarina-Launcher.exe, LICENSE, THIRD_PARTY_NOTICES.md, VERSION,
+recomplauncher.json and the folders below, nothing else.
 
     Rekarina-Launcher.exe   installer/launcher/rekarina.c, built here with the folder's llvm: the launcher and setup
                             window (python\\pythonw.exe -m installer.gui_oot), and the swap of a downloaded update
@@ -24,6 +24,9 @@ folders below, nothing else.
                             and deps/: headers, import libraries and DLLs of SDL3, Opus, libvpx, Vulkan and VMA
                             (toolchain/deps-mingw)
     recomp/, tools/, installer/, THIRD_PARTY_NOTICES.md, LICENSE, VERSION
+    recomplauncher.json     the repository's, for RecompLauncher: at the top of the zip and at the AppImage's root, where
+                            it reads it (its docs/DEVELOPERS.md), and at the top of the tarball's one folder
+    data/pgo-oot-rt.profdata   the runtime's own profile, from a later training (tools/build_game.py runtime_profile)
     data/pgo-oot.profdata   the execution profile the exe is compiled with (build/pgo; counts per lifted function, no
                             game bytes), when there is one
 
@@ -40,7 +43,8 @@ setup's components step from their vendors (installer/components.py), and a copy
 left out here (VENDOR_DLLS).
 
 --dist writes what a release of the launcher's update (installer/update.py) expects into a folder:
-Rekarina-Setup-<version>-windows.zip (the version is the VERSION file's) and SHA256SUMS with a line for it and for
+Rekarina-Setup-<version>-windows.zip (the version is the VERSION file's; the folder's files at its top, no folder
+around them, the way --zip writes it) and SHA256SUMS with a line for it and for
 every other file already in that folder (a --single program written there, for one). --sign <key file> adds
 SHA256SUMS.sig (tools/release_sign.py: the launcher takes an update only with it once installer/update.py names the
 public key). --site-url <address> adds latest.json, the record the launcher reads from the project's own site: the
@@ -55,6 +59,7 @@ import argparse
 import fnmatch
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -68,8 +73,9 @@ SKIP_DIRS = {'__pycache__', '.pytest_cache', '.git'}
 SKIP_SUFFIXES = {'.pyc', '.orig', '.rej', '.tmp', '.obj', '.o'}
 # NVIDIA's and AMD's libraries: theirs to distribute, not ours (installer/components.py downloads them at install)
 VENDOR_DLLS = ('nvngx_*.dll', 'sl.*.dll', 'NvLowLatencyVk.dll', 'amd_fidelityfx*.dll')
-ROOT_FILES = ('Rekarina-Launcher.exe', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'VERSION')
-LINUX_ROOT_FILES = ('AppRun', 'rekarina.desktop', 'rekarina.png', '.DirIcon', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'VERSION')
+ROOT_FILES = ('Rekarina-Launcher.exe', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'VERSION', 'recomplauncher.json')
+LINUX_ROOT_FILES = ('AppRun', 'rekarina.desktop', 'rekarina.png', '.DirIcon', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'VERSION',
+                    'recomplauncher.json')
 APPRUN = '''#!/bin/sh
 # The AppImage entry: Rekarina's launcher window, run by the bundled Python from the read-only mount.
 HERE="$(dirname "$(readlink -f "$0")")"
@@ -127,7 +133,7 @@ def dlssg_version_problem(dll):
     return None
 
 
-def linux_release(base, out, appimage=None):
+def linux_release(base, out, appimage=None, renhdrum=None):
     """The Linux folder (see the module text), from the folder tools/make_release_linux.py made. 0 when complete."""
     need = [base / 'python' / 'bin' / 'python3', base / 'llvm' / 'bin' / 'clang', base / 'llvm' / 'sysroot',
             base / 'bin' / 'ninja', base / 'bin' / 'totk_xlate', base / 'bin' / 'libSDL3.so.0', base / 'runtime' / 'deps' / 'include',
@@ -149,6 +155,49 @@ def linux_release(base, out, appimage=None):
                      ('libSDL3.so.0', 'libSDL3.so.0')):
         if (base / 'bin' / src).is_file():
             shutil.copy2(base / 'bin' / src, out / 'bin' / dst)
+    # RenHDrum's library for the DualSense's voice coils and speaker, Xbox and Pro Controller rumble (tools/build_renhdrum.py
+    # on Linux makes build/oot/renhdrum.so); the components step puts it beside the game. Without it the setup still works
+    # and every controller keeps its own rumble.
+    haptics = renhdrum or ROOT / 'build' / 'oot' / 'renhdrum.so'
+    if haptics.is_file():
+        import build_renhdrum
+        bad, _ = build_renhdrum.problems(haptics)
+        if bad:
+            sys.exit(f'make_rekarina_release: {haptics} is not usable: ' + '; '.join(bad))
+        shutil.copy2(haptics, out / 'bin' / 'renhdrum.so')
+        rh_lic = haptics.parent / 'renhdrum-licenses'
+        if not rh_lic.is_dir():
+            sys.exit(f'make_rekarina_release: {rh_lic} is missing: the library goes nowhere without its licences')
+        print(f'make_rekarina_release: RenHDrum: {haptics}')
+    else:
+        rh_lic = None
+        print('make_rekarina_release: no renhdrum.so: the Linux release goes without RenHDrum')
+    # The lifter's C emission in Rust (tools/build_lift_rs.py on Linux makes build/oot/rekarina-lift); the setup's lift
+    # hands it to recomp/gen.py --rust (installer/oot.py lift_rs_exe). Without it the setup lifts with Python alone.
+    lift_rs = ROOT / 'build' / 'oot' / 'rekarina-lift'
+    if lift_rs.is_file():
+        shutil.copy2(lift_rs, out / 'bin' / 'rekarina-lift')
+        os.chmod(out / 'bin' / 'rekarina-lift', 0o755)
+    else:
+        print('make_rekarina_release: no build/oot/rekarina-lift (tools/build_lift_rs.py): the setup lifts with Python '
+              'alone')
+    # AMD FSR 3.1 frame generation for Linux (tools/build_ffx_linux.py makes build/oot/libamd_fidelityfx_vk.so from the
+    # FidelityFX SDK 1.1.4 sources); the components step puts it beside the game. Without it the setup still works and
+    # the menu offers no AMD frame generation (runtime/vk_fg.cpp vk_fg_offered).
+    ffx = ROOT / 'build' / 'oot' / 'libamd_fidelityfx_vk.so'
+    ffx_lic = None
+    if ffx.is_file():
+        import build_ffx_linux
+        bad = build_ffx_linux.problems(ffx)
+        if bad:
+            sys.exit(f'make_rekarina_release: {ffx} is not usable: ' + '; '.join(bad))
+        ffx_lic = ffx.parent / 'ffx-linux-licenses'
+        if not ffx_lic.is_dir():
+            sys.exit(f'make_rekarina_release: {ffx_lic} is missing: the library goes nowhere without its licences')
+        shutil.copy2(ffx, out / 'bin' / ffx.name)
+        print(f'make_rekarina_release: AMD frame generation for Linux: {ffx}')
+    else:
+        print('make_rekarina_release: no libamd_fidelityfx_vk.so: the Linux release goes without AMD frame generation')
     counts['runtime'] = copy_tree(ROOT / 'runtime', out / 'runtime')
     counts['deps'] = copy_tree(base / 'runtime' / 'deps', out / 'runtime' / 'deps', whole=True)
     counts['recomp'] = copy_tree(ROOT / 'recomp', out / 'recomp')
@@ -156,13 +205,24 @@ def linux_release(base, out, appimage=None):
     counts['installer'] = copy_tree(ROOT / 'installer', out / 'installer')
     if (base / 'licenses').is_dir():
         counts['licenses'] = copy_tree(base / 'licenses', out / 'licenses')
-    for name in ('THIRD_PARTY_NOTICES.md', 'LICENSE', 'VERSION'):
+    if ffx_lic:   # AMD's MIT licence of the FidelityFX SDK and xplane-fsr3's
+        (out / 'licenses').mkdir(exist_ok=True)
+        for f in sorted(ffx_lic.glob('*.txt')):
+            shutil.copy2(f, out / 'licenses' / f.name)
+    if rh_lic:   # RenHDrum's MIT and Apache texts, its NOTICE and the libopus licence inside it
+        (out / 'licenses').mkdir(exist_ok=True)
+        for f in sorted(rh_lic.glob('*.txt')):
+            shutil.copy2(f, out / 'licenses' / f.name)
+    for name in ('THIRD_PARTY_NOTICES.md', 'LICENSE', 'VERSION', 'recomplauncher.json'):
         if (ROOT / name).is_file():
             shutil.copy2(ROOT / name, out / name)
     pgo = ROOT / 'build' / 'pgo' / 'pgo-oot.profdata'
     if pgo.is_file():
         (out / 'data').mkdir(exist_ok=True)
         shutil.copy2(pgo, out / 'data' / pgo.name)
+        own = pgo.with_name(pgo.stem + '-rt.profdata')   # the runtime's own (tools/build_game.py runtime_profile)
+        if own.is_file():
+            shutil.copy2(own, out / 'data' / own.name)
     (out / 'AppRun').write_text(APPRUN, encoding='utf-8')
     (out / 'AppRun').chmod(0o755)
     (out / 'rekarina.desktop').write_text(DESKTOP, encoding='utf-8')
@@ -193,17 +253,59 @@ def players(name):
 
 
 def write_zip(out, path):
+    """The folder's files at the top of the zip, without the folder: RecompLauncher's catalog takes recomplauncher.json
+    only from the top of a release zip (until 2.0.10-rc.26 it sat in the zip's one folder, and the catalog's health check
+    said the file was only in the repository). The launcher's update unpacks either layout (installer/update.py stage,
+    which drops a single top folder only when everything is inside it)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for f in sorted(out.rglob('*')):
             if f.is_file() and not players(f.relative_to(out).parts[0]):
-                z.write(f, Path(out.name) / f.relative_to(out))
+                z.write(f, f.relative_to(out))
     print(f'make_rekarina_release: {path}: {path.stat().st_size / 2**20:.0f} MiB')
 
 
+_commit_times = None
+
+
+def commit_times():
+    """{a tracked file's path from ROOT, '/'-separated: the time of the last commit on HEAD that changed it}, without the
+    files the working tree has changed. The release's file times are these, not the working tree's: a player's update
+    unpacks the files with the archive's times (installer/update.py stage), and the game's build (Ninja) makes every
+    object again whose header is newer than it. A header checked out again with the same bytes (2.0.11-rc.27 and rc.28:
+    runtime/cpu.h, simd.h and simd_fp.h after a branch switch) made every player's update compile all of the game's code
+    again, 41 to 51 minutes on an 8-core laptop, where a runtime-only update takes about a minute. A file whose bytes did
+    change is made again by tools/build_game.py's content check whatever its time."""
+    global _commit_times
+    if _commit_times is None:
+        _commit_times = {}
+        try:
+            log = subprocess.run(['git', '-C', str(ROOT), 'log', '--format=@%ct', '--name-only', '--no-renames', 'HEAD',
+                                  '--', 'runtime', 'recomp', 'tools', 'installer'],
+                                 capture_output=True, text=True, errors='replace', timeout=600)
+            dirty = subprocess.run(['git', '-C', str(ROOT), 'status', '--porcelain', '--untracked-files=no', '--no-renames'],
+                                   capture_output=True, text=True, errors='replace', timeout=600)
+        except (OSError, subprocess.SubprocessError):
+            return _commit_times
+        if log.returncode or dirty.returncode:
+            return _commit_times
+        when = None
+        for line in log.stdout.splitlines():
+            if line.startswith('@'):
+                when = int(line[1:])
+            elif line and when is not None:
+                _commit_times.setdefault(line, when)
+        for line in dirty.stdout.splitlines():
+            _commit_times.pop(line[3:].strip().strip('"'), None)
+        print(f'make_rekarina_release: file times from git for {len(_commit_times)} files')
+    return _commit_times
+
+
 def copy_tree(src, dst, skip=(), whole=False):
-    """whole: a third-party tree, copied as it is (a compiler's own start-up objects are .o files)."""
+    """whole: a third-party tree, copied as it is (a compiler's own start-up objects are .o files). A tracked file that
+    the working tree has not changed gets its last commit's time (commit_times)."""
     n = 0
+    times = {} if whole else commit_times()
     for p in sorted(src.rglob('*')):
         rel = p.relative_to(src)
         if not whole and (any(part in SKIP_DIRS for part in rel.parts) or p.suffix in SKIP_SUFFIXES or rel.parts[0] in skip):
@@ -213,6 +315,12 @@ def copy_tree(src, dst, skip=(), whole=False):
         else:
             (dst / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(p, dst / rel)
+            try:
+                when = times.get(p.resolve().relative_to(ROOT.resolve()).as_posix())
+            except ValueError:
+                when = None
+            if when is not None:
+                os.utime(dst / rel, (when, when))
             n += 1
     return n
 
@@ -328,7 +436,8 @@ def main():
     a = ap.parse_args()
     base, out = a.base.resolve(), a.out.resolve()
     if (base / 'python' / 'bin' / 'python3').is_file():   # the Linux toolchain folder
-        return linux_release(base, out, a.appimage.resolve() if a.appimage else None)
+        return linux_release(base, out, a.appimage.resolve() if a.appimage else None,
+                             a.renhdrum.resolve() if a.renhdrum and not a.no_renhdrum else None)
     if a.only_single:
         if not a.single or not (out / 'Rekarina-Launcher.exe').is_file():
             sys.exit('--only-single needs --single and a finished --out folder')
@@ -387,6 +496,14 @@ def main():
         print('make_rekarina_release: --no-renhdrum: the release goes without RenHDrum')
     else:
         shutil.copy2(haptics, out / 'bin' / 'renhdrum.dll')
+    # The lifter's C emission in Rust (tools/build_lift_rs.py): the setup's lift hands it to recomp/gen.py --rust, the
+    # same C as the Python workers' in a fraction of the time; without it the setup lifts with Python alone.
+    lift_rs = ROOT / 'build' / 'oot' / 'rekarina-lift.exe'
+    if lift_rs.is_file():
+        shutil.copy2(lift_rs, out / 'bin' / 'rekarina-lift.exe')
+    else:
+        print('make_rekarina_release: no build/oot/rekarina-lift.exe (tools/build_lift_rs.py): the setup lifts with '
+              'Python alone')
     counts['runtime'] = copy_tree(ROOT / 'runtime', out / 'runtime')
     counts['deps'] = copy_tree(ROOT / 'toolchain' / 'deps-mingw', out / 'runtime' / 'deps', whole=True)
     counts['recomp'] = copy_tree(ROOT / 'recomp', out / 'recomp')
@@ -398,7 +515,7 @@ def main():
         (out / 'licenses').mkdir(exist_ok=True)
         for f in sorted((haptics.parent / 'renhdrum-licenses').glob('*.txt')):
             shutil.copy2(f, out / 'licenses' / f.name)
-    for name in ('THIRD_PARTY_NOTICES.md', 'LICENSE', 'VERSION'):
+    for name in ('THIRD_PARTY_NOTICES.md', 'LICENSE', 'VERSION', 'recomplauncher.json'):
         if (ROOT / name).is_file():
             shutil.copy2(ROOT / name, out / name)
     pgo = ROOT / 'build' / 'pgo' / 'pgo-oot.profdata'
@@ -406,6 +523,9 @@ def main():
         profile_check(pgo)
         (out / 'data').mkdir(exist_ok=True)
         shutil.copy2(pgo, out / 'data' / pgo.name)
+        own = pgo.with_name(pgo.stem + '-rt.profdata')   # the runtime's own (tools/build_game.py runtime_profile)
+        if own.is_file():
+            shutil.copy2(own, out / 'data' / own.name)
 
     # the launcher, with the folder's own compiler
     llvm = out / 'llvm' / 'bin'

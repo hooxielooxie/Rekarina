@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "dispatch.h"
 #include "host.h"
 #include "ftrace.h"
 #include "platform/platform.h"
@@ -85,7 +86,8 @@ void hostfn_add_override(const char *name, GuestFn fn) {
     added[nadded++] = (RtHostEntry){name, fn};
 }
 
-static void hostfn_entry(Cpu *c);
+void hostfn_entry(Cpu *c);
+uint64_t hostfn_span;   // dispatch.c dispatch_slow
 int rt_counts_exact = 1;   // host.h
 
 static uint64_t slot_addr(int i) { return RT_HOSTFN_BASE + 16ull * (uint64_t)i; }
@@ -96,6 +98,7 @@ uint64_t hostfn_register(const char *name, GuestFn fn) {
     for (int i = 0; i < nslots; i++)
         if (slots[i].fn == fn && !strcmp(slots[i].name, name)) return slot_addr(i);
     if (nslots == MAX_HOSTFN) rt_fatal("hostfn_register: more than %d host functions", MAX_HOSTFN);
+    rt_hostfn_place();   // (some are registered before main)
     uint64_t a = slot_addr(nslots);
     if (a >= RT_RET_HOST) rt_fatal("hostfn_register: host-function window full");
     slots[nslots] = (Slot){.name = name, .fn = fn, .blocking = !strncmp(name, "_ZN2nn2fs", 9)};
@@ -118,6 +121,12 @@ const char *hostfn_name(uint64_t addr) {
     return slots[i].name;
 }
 
+const char *hostfn_name_of(void *fn) {   // the first name registered with that function, for the log
+    for (int i = 0; i < nslots; i++)
+        if ((void *)slots[i].fn == fn) return slots[i].name;
+    return "?";
+}
+
 __attribute__((noinline, noreturn, cold)) static void bad_entry(Cpu *c) {
     char lr[96];
     rt_fatal("host function call at %#llx: no host function registered there (lr %s)", (unsigned long long)c->pc,
@@ -130,6 +139,7 @@ __attribute__((noinline)) static void hostfn_tracked(Cpu *c, GuestFn fn) {
     void *t = c->thread;
     int *d = kern_host_depth(t);
     __atomic_store_n(d, *d + 1, __ATOMIC_RELAXED);
+    __atomic_store_n(kern_host_fn(t), (void *)fn, __ATOMIC_RELAXED);
     fn(c);
     // fn may have been SwitchToFiber, and this context resumed on another thread (SDK 22's nn::async migrates its
     // fibers): the depth to lower is that of the thread running it now, which kernel.c fiber_switch_to gave this
@@ -151,7 +161,7 @@ __attribute__((noinline)) static void hostfn_blocking(Cpu *c, GuestFn fn) {
     kern_core_back(&away);
 }
 
-static void hostfn_entry(Cpu *c) {
+void hostfn_entry(Cpu *c) {
     uint64_t i = (c->pc - RT_HOSTFN_BASE) >> 4;
     if (__builtin_expect((c->pc & 15) || i >= (uint64_t)nslots, 0)) bad_entry(c);
     Slot *s = &slots[i];
@@ -175,12 +185,20 @@ static void hostfn_entry(Cpu *c) {
     } else if (__builtin_expect(!__atomic_load_n(&s->calls, __ATOMIC_RELAXED), 0)) {
         __atomic_store_n(&s->calls, 1, __ATOMIC_RELAXED);
     }
-    if (__builtin_expect(ftrace_on, 0)) {   // DEBUG-HOSTTRACE: a host call of 100 us or longer: NOTE 63, its slot, microseconds, lr
+    if (__builtin_expect(ftrace_on | (slowcall_ns != 0), 0)) {   // DEBUG-HOSTTRACE: a host call of 100 us or longer: NOTE 63, its slot, microseconds, lr
         uint64_t lr = c->x[30], t0 = plat_now_ns();
         if (s->blocking) hostfn_blocking(c, s->fn);
         else s->fn(c);
         uint64_t dt = plat_now_ns() - t0;
-        if (dt >= 100000) {
+        if (slowcall_ns && (int64_t)dt >= slowcall_ns) {   // DEBUG-SLOWCALL (ftrace.h)
+            static volatile int32_t said;
+            extern uint64_t rt_present_count(void);
+            if (plat_inc32(&said) <= 4000)
+                rt_log("SLOWCALL host %s %.2f ms at %.1f ms, present %llu, thread %u, lr %#llx", s->name, dt / 1e6,
+                       plat_process_uptime_ns() / 1e6, (unsigned long long)rt_present_count(), plat_thread_id(),
+                       (unsigned long long)lr);
+        }
+        if (dt >= 100000 && ftrace_on) {
             static uint8_t named[MAX_HOSTFN];
             if (!named[i]) named[i] = 1, rt_log("HOSTSLOT %llu %s", (unsigned long long)i, s->name);
             FT(FT_NOTE, 63 + (i << 8), dt / 1000, lr);
@@ -198,6 +216,45 @@ static void hostfn_entry(Cpu *c) {
     __attribute__((musttail)) return s->fn(c);
 }
 
+// ---- REKARINA_HOST_DIRECT (1 on, the default; 0 off): short, frequent host functions without hostfn_entry
+// The game calls host functions some 38,000 times a frame at the Market: 8,400 memcpy, 2,700 nvnCommandBufferBindUniformBuffer,
+// 2,400 nvnBufferGetAddress, 2,000 nvnCommandBufferCallCommands and their like, from the six threads whose work the frame waits for. Each
+// went through rt_dispatch, dispatch_slow, hostfn_entry and hostfn_tracked, four shared jumps that the processor predicts badly: 1.7 %
+// of all processor time on the stand-in for a Steam Deck, 4 % of the game's threads'. From the first present on (the calls
+// are counted until then) the dispatch table names these functions themselves, and the game's call site calls them.
+// What they go without is the thread's host depth, which keeps asynchronous preemption out of a thread with our frames below the
+// game's code: none of them calls the game's code back, waits for the disk, ends its thread or switches fibers, and
+// a thread stopped inside one is not in the game's code (kernel.c ap_rip_lifted).
+static const char *const direct_groups[] = {   // names begin so
+    "nvn:nvnCommandBuffer", "nvn:nvnBuffer", "nvn:nvnBlendState", "nvn:nvnColorState", "nvn:nvnChannelMaskState",
+    "nvn:nvnDepthStencilState", "nvn:nvnPolygonState", "nvn:nvnMultisampleState", "nvn:nvnVertexAttribState",
+    "nvn:nvnVertexStreamState", "nvn:nvnTextureView", "nvn:nvnMemoryPoolGet", "nvn:nvnMemoryPoolFlushMappedRange",
+    "nvn:nvnDeviceGetTextureHandle", "nvn:nvnDeviceGetImageHandle", "nvn:nvnDeviceGetSeparate", "memcpy",
+};
+static const char *const direct_not[] = {   // these may run the game's memory callback
+    "nvn:nvnCommandBufferBeginRecording", "nvn:nvnCommandBufferEndRecording",
+};
+static int direct_ok(const Slot *s) {
+    if (s->blocking || s->original) return 0;
+    for (size_t k = 0; k < sizeof direct_not / sizeof *direct_not; k++)
+        if (!strcmp(s->name, direct_not[k])) return 0;
+    for (size_t k = 0; k < sizeof direct_groups / sizeof *direct_groups; k++)
+        if (!strncmp(s->name, direct_groups[k], strlen(direct_groups[k]))) return 1;
+    return 0;
+}
+void hostfn_go_direct(void) {
+    static uint64_t at[MAX_HOSTFN];
+    static GuestFn fn[MAX_HOSTFN];
+    int n = 0;
+    // the tracers of host calls want every one of them
+    if (!rt_knob("HOST_DIRECT", "1") || (rt_trace & RT_TRACE_HOSTCALL) || ftrace_on || slowcall_ns || cfg_env("REKARINA_WHOCALL")) return;
+    for (int i = 0; i < nslots; i++)
+        if (direct_ok(&slots[i])) at[n] = slot_addr(i), fn[n++] = slots[i].fn;
+    n = rt_dispatch_rebind(at, fn, n);
+    ldr_imports_fill();
+    rt_log("host calls: %d functions are called without a detour (REKARINA_HOST_DIRECT)", n);
+}
+
 // A guest jump to the rt_call return sentinel: guest code used x30 as data, which a lifted RET never does.
 static void return_sentinel(Cpu *c) {
     rt_fatal("guest code jumped to the host return address %#llx (x0 %#llx)", (unsigned long long)RT_RET_HOST,
@@ -211,6 +268,8 @@ void hostfn_seal(void) {
     sealed = 1;
     int n = rt_linked_modules(mods, 16);
     rt_dispatch_init(mods, n);
+    ldr_imports_fill();
+    hostfn_span = 16ull * (uint64_t)nslots;
 }
 
 uint64_t hostfn_calls(void) {

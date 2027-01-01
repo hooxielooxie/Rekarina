@@ -1,0 +1,82 @@
+#version 450
+// One piece of an emulated draw under a task that launches more meshlets than its mesh kernel has room for (vk_exec_draw.c
+// emu_split_piece). The room is the emulation buffer's vertex region over the size of a meshlet's vertices (translator
+// patch 0043), so a colour kernel, with ten vec4s a vertex, holds 2048 meshlets where its depth kernel holds 11096. What
+// a draw launched past that was dropped, whichever meshlets came last on the GPU: the far trees of a hillside were in
+// the depth picture and missing from the colour one, white and changing from frame to frame.
+// The task kernel wrote each task's launch count. This kernel, run before each piece's mesh kernel, leaves the counts of
+// the tasks of its piece and puts 0 for the others: whole tasks, in order, as many as fit (a task launches 64 at most).
+// The mesh kernel then runs as it always did and starts its slots at 0 again. The first piece keeps the counts aside for
+// the later ones and tells the runtime how many meshlets the draw launched, which decides how many pieces the draw is
+// recorded in from then on. A piece no task is left for runs and draws nothing.
+// A draw without a task whose workgroups the GPU counts (the top bit of piece): the count is at from, or the runtime
+// copied it into the draw's head (from 0); a piece's dispatch takes its share, room workgroups a piece, and the runtime
+// moves its first one on.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+
+layout(push_constant) uniform Push {
+    uvec2 base;     // the draw's arguments in the emulation buffer
+    uvec2 told;     // the runtime's word for this draw: the most meshlets it launched
+    uint piece;
+    uint room;      // the meshlets the mesh kernel holds
+    uvec2 from;     // the count of a draw without a task
+} pc;
+
+const uint COUNT = 0u;             // the indexed draw's index count
+const uint ARGS = 32u / 4u;        // vk.h VK_MESH_EMU_MESH_ARGS_OFFSET: the mesh kernel's {x, y, z}
+const uint TAKEN = 48u / 4u;       // vk.h VK_MESH_EMU_COUNTER_OFFSET: the slots taken
+const uint LAUNCH = 4096u / 4u;    // MeshStage.EmuLaunchOffset: each task's launch count
+const uint GROUPS = 52u / 4u;      // vk_exec_draw.c EMU_SPLIT_COUNT_OFFSET: the workgroups of a draw without a task
+const uint KEPT = 34816u / 4u;     // half of that table on: the counts as the task kernel wrote them
+const uint LAUNCHES = 64u;         // MeshStage.EmuTaskLaunches
+
+void main() {
+    Words b = Words(pc.base);
+    if ((pc.piece & 0x80000000u) != 0u) {
+        uint i = pc.piece & 0xffu, n = pc.from == uvec2(0u) ? b.w[GROUPS] : Words(pc.from).w[0], first = i * pc.room;
+        b.w[ARGS] = n > first ? min(n - first, pc.room) : 0u;
+        b.w[ARGS + 1u] = 1u;
+        b.w[ARGS + 2u] = 1u;
+        if (i == 0u) Words(pc.told).w[0] = n;
+        else b.w[COUNT] = 0u;
+        return;
+    }
+    uint tasks = b.w[ARGS + 1u];
+    uint all = 0u, sum = 0u, at = 0u, most = 0u;
+    if (tasks > KEPT - LAUNCH) {   // an indirect draw of more tasks than half the table: no room to keep the counts, one piece
+        for (uint t = 0u; pc.piece == 0u && t < tasks; t++) most = max(most, min(b.w[LAUNCH + t], LAUNCHES));
+        b.w[ARGS] = most;
+        if (pc.piece != 0u) b.w[COUNT] = 0u;
+        return;
+    }
+    for (uint t = 0u; t < tasks; t++) {
+        uint n;
+        if (pc.piece == 0u) {
+            n = min(b.w[LAUNCH + t], LAUNCHES);
+            b.w[KEPT + t] = n;
+        } else {
+            n = b.w[KEPT + t];
+        }
+        all += n;
+        if (sum + n > pc.room) {
+            at++;
+            sum = 0u;
+        }
+        sum += n;
+        bool mine = at == pc.piece;
+        b.w[LAUNCH + t] = mine ? n : 0u;
+        if (mine) most = max(most, n);
+    }
+    b.w[ARGS] = most;
+    if (pc.piece == 0u) {
+        atomicMax(Words(pc.told).w[0], max(all, 1u));   // 0: not told yet
+    } else {
+        b.w[COUNT] = 0u;
+        b.w[TAKEN] = 0u;
+    }
+}

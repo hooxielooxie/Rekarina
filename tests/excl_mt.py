@@ -138,7 +138,7 @@ def main():
         src = Path(tmp) / 'excl_mt.c'
         exe = Path(tmp) / ('excl_mt.exe' if os.name == 'nt' else 'excl_mt')
         src.write_text(SRC)
-        subprocess.check_call([compiler(), '-O2', '-march=x86-64-v3', '-fno-strict-aliasing', '-I', str(args.runtime),
+        subprocess.check_call([compiler(), '-O2', '-march=x86-64-v3', '-fno-strict-aliasing', '-DRK_NO_WMARK', '-I', str(args.runtime),
                                str(src), '-o', str(exe), '-lpthread'], env=env)
         return subprocess.run([str(exe), str(args.threads), str(args.iters)], env=env).returncode
 

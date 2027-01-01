@@ -30,12 +30,10 @@ GPL projects (yuzu, suyu, OpenSmash-Ultimate, Unicorn inside the game binary) ca
 
 ## Reporting bugs
 
-Use the issue form. Include the port version and game update from the title line of the settings menu (F1), your GPU and driver (Copy system info in the menu's Advanced tab copies them), the log (`logs\rekarina.log` next to `Rekarina.exe`; after a crash, copy it before you start the game again), and the steps to reproduce. Screenshots are fine; recordings of long gameplay are not needed.
-
-## Branches
-
-- `dev` is where the work happens: base your branch on it and open your pull request against it.
-- `main` holds the released sources and moves to each release; it takes no pull requests.
+In the game: Esc, Menu, *Make a problem report*. It writes one zip with the logs, your settings and your hardware, without
+your saves or your user name. Attach it to [an issue](https://github.com/hooxielooxie/Rekarina/issues/new/choose) with what
+you did, what you saw, and a screenshot if it is about the picture. If the game closed by itself, make the report the next
+time it starts: the logs of the last runs are in it.
 
 ## Pull requests
 

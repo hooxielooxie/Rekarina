@@ -142,6 +142,7 @@ typedef struct {
     double fraction;
     int32_t loops_done;
     uint64_t played;
+    uint64_t dry_at;               // the render frame (+1) at which a stream ran out of buffers mid-play; 0: it did not
     uint32_t consumed, drops;
     struct { int16_t history[2]; int32_t buffer; uint64_t at; } adpcm;   // DSP-ADPCM decode cursor (buffer slot, next sample) and history
     float biquad_state[2][6][2];   // filter, channel: transposed direct-form II delays
@@ -157,6 +158,13 @@ typedef struct AudioRenderer {
     int logged;
     uint64_t behavior_flags, elapsed_frames;
     uint64_t stop_released, empty_played, flushed, logged_released;
+    // The sound's health, for the log once a minute (audren.c health_tick): the game's RequestUpdate calls (its audio
+    // thread's cadence: a gap is the game late to hand the renderer new sound), the render tick's own lateness and its
+    // wait for the lock the game's calls hold
+    uint64_t upd_last_ns, upd_gap_max_ns, upd_gaps_20;   // written under lock by request_update
+    uint64_t tick_gap_max_ns, tick_lock_max_ns, tick_late;   // render thread
+    uint64_t health_at_frame, health_logged, upd_logged;
+    uint32_t voice_gaps, voice_gap_max;   // streams that ran dry and got their next buffer later (render frames)
     ServerVoice *voices;
     AudrenPoolIn *pools;
     AudrenMixIn *mixes;
@@ -184,6 +192,10 @@ void audio_mixer_render(AudioRenderer *r, double seconds);   // after audio_voic
 // many ns (the ring is at its target), -1 leaves the pace to the render thread's timer (no device, renderer stopped,
 // device stalled).
 int64_t audio_mixer_pace_ns(AudioRenderer *r, uint64_t now);
+// The output's counters since the start (render thread): device requests the ring could not fill, the frames missing
+// from them, frames skipped after a device stall. 0 without a device.
+void audio_mixer_health(AudioRenderer *r, uint64_t *underruns, uint64_t *missing, uint64_t *skipped);
+uint64_t audio_mixer_period_ns(AudioRenderer *r);   // the device's period, 0 without a device
 uint64_t audio_voice_consumed(const AudioRenderer *r, ServerVoice *v, int frames);   // source samples over one frame; advances v->fraction
 int audio_buffer_empty(const AudrenWaveBuffer *b);   // no samples to decode: played as soon as it is reached
 void audio_device_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs);   // IAudioDevice

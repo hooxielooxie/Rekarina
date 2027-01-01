@@ -62,7 +62,7 @@ HOME = 'https://rekarina.dev/'
 HISTORY = PUBLIC / 'releases' / 'releases.json'
 TEST_HISTORY = PUBLIC / 'releases' / 'test.json'
 RELEASES_PAGE = PUBLIC / 'releases' / 'index.html'
-REPO_RELEASES = 'https://git.rekarina.dev/rekarina/rekarina/releases'
+REPO_RELEASES = 'https://github.com/hooxielooxie/Rekarina/releases'
 MONTHS = ('January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October',
           'November', 'December')
 # The site's protection refuses urllib's own User-Agent with 403 (as it would any script that does not say what it is),

@@ -7,6 +7,9 @@
 // Down=15) and the stick directions (StickLLeft..Down 16-19, StickRLeft..Down 20-23, derived from the sticks).
 // Sticks are -32767..32767, up is +y. REKARINA_INPUT=none reports no input. Callable from any thread.
 void input_poll(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry);
+// input_poll for the game's own controller read (ov_input.c): a gamepad button pressed and let go again since the last
+// such read reads as held this once (input.c pad_latch), so a quick tap between two of the game's reads is not lost.
+void input_poll_game(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry);
 // 1 when keyboard and mouse are the device the player used last, 0 when the gamepad is: what is shown for pointing
 // (menu_cursor.c shows the pointer in the game's menus only for the keyboard and mouse)
 int input_kbm_last(void);
@@ -25,6 +28,8 @@ void input_direct_mouse_radial(int32_t dx, int32_t dy, float sensitivity, float 
 typedef struct { float distance; uint64_t pulse_until, neutral_until; int direction; } InputMouseRow;
 void input_direct_mouse_row(int32_t dx, float sensitivity, uint64_t now, InputMouseRow *row, int32_t out[2]);
 int input_direct_mouse_selector_active(void);
+int input_direct_mouse_selector(void);   // 0 none, 1 the radial wheel, 2..4 the horizontal quick lists
+void input_wheel_spare(int notches);     // oot_menu_mouse.c: the wheel's notches no menu took (input.c mouse_camera)
 // OoT: the camera update runs but the direct mouse cannot turn its camera (swimming): the HID stick takes the mouse
 // through the game's curve at the direct mouse's speed (input_mouse_stick_curved). deg_per_count: the direct turn.
 int input_direct_mouse_stick_curve(double *deg_per_count, double *full_deg_s);
@@ -46,7 +51,7 @@ void input_menu(int open);
 // Minus+Plus combo and the neutral pad while the menu is open (input_map.c, window-system free): *held is the caller's memory
 // of the combo, sticks are lx, ly, rx, ry. Returns 1 in the poll where the combo goes down (toggle the menu once).
 int input_menu_gate(int *held, int menu_open, uint64_t *buttons, int32_t sticks[4]);
-int input_overlay_gate(int *held, uint64_t *buttons);   // L3+R3: 1 in the poll both go down
+int input_overlay_gate(int *held, uint64_t *buttons, uint64_t pad);   // the pad's L3+R3: 1 in the poll both go down
 int input_pad_read(uint64_t *buttons, int32_t *lx, int32_t *ly);
 // The gamepad layout in effect (PAD_LAYOUT_*, input_map.h; REKARINA_PAD_LAYOUT, live); -1 without a gamepad. Any thread.
 int input_pad_layout(void);
@@ -94,6 +99,10 @@ int input_capture(int reset, int *id);
 uint32_t input_key_char(int key);
 // F8, the flight recorder's key (no KEY_ id), held while the game window is in front.
 int input_flight_key(void);
+// Fast forward's hold (frame_rate.c): how = a key id (input_map.h KEY_*), counted with the game window in front, or
+// INPUT_FF_TRIGGERS, the gamepad's two triggers together; 0 off. Never while the menu or a text entry has the input.
+#define INPUT_FF_TRIGGERS (-1)
+int input_fast_forward_held(int how);
 
 // Mouse camera and cursor (input_win.c, Win32 window thread). The window procedure calls input_window_msg first for raw
 // mouse input, cursor hiding and confinement; it returns 1 with *res set when the message is handled. input_cursor_suspend(1)

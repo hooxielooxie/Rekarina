@@ -14,11 +14,12 @@
     static void nvn_impl_##n(Cpu *c);                                                                                \
     void nvnp_##n(Cpu *c) {                                                                                          \
         static uint8_t seen;                                                                                         \
-        nvn_called(&seen, #n);                                                                                       \
+        if (__builtin_expect(!seen | nvn_counting, 0)) nvn_called(&seen, #n);                                        \
         nvn_impl_##n(c);                                                                                             \
     }                                                                                                                \
     static void nvn_impl_##n(Cpu *c)
-void nvn_called(uint8_t *seen, const char *name);          // the counting prologue of NVN_API
+void nvn_called(uint8_t *seen, const char *name);          // the counting prologue of NVN_API: first calls, and every one
+extern int nvn_counting;                                   // while this is 1 (until the first present, or with a trace)
 #define NVN_LOG(...) do { if (rt_trace & RT_TRACE_GFX) rt_log("nvn: " __VA_ARGS__); } while (0)   // REKARINA_TRACE=gfx
 // A wait for the GPU, the display or another thread gives the virtual core up until the end of the enclosing scope.
 #define NVN_BLOCKING() __attribute__((cleanup(kern_core_back))) int nvn_away_ = kern_core_away()
@@ -52,6 +53,8 @@ typedef struct {                                           // NVNmappingRequest 
 _Static_assert(sizeof(nvn_mapping_t) == 0x28, "NVNmappingRequest stride");
 
 const pool_t *nvn_pool_find(uint64_t addr, uint64_t len);  // GPU-visible pool holding [addr, addr+len], NULL if none
+int nvn_prog_snap_on(void);                                // nvn_api_obj.c: binds record prog_t.snap (REKARINA_PROG_SNAP)
+extern uint64_t nvn_prog_snaps;                           // nvn_api_obj.c: program copies made so far
 uint64_t nvn_new_serial(void);                             // next tex_t / prog_t serial, from 1
 uint64_t nvn_fence_last(void);                             // fence value of the newest submit (0 before the first)
 int nvn_depth_minus_w(void);                               // 1 after DeviceSetDepthMode(NEAR_IS_MINUS_W), else 0
@@ -59,6 +62,8 @@ void nvn_guest_written(uint64_t addr, uint64_t size);      // the host or the ga
 // REKARINA_TRACE=perf: MemoryPoolFlushMappedRange [0] and BufferFlushMappedRange [1] calls [0] and bytes [1] by the pool's
 // CPU class (0 CPU_CACHED, 1 CPU_UNCACHED, 2 other) since the previous call.
 void nvn_flush_stats(uint64_t out[2][3][2]);
+// A submission's recordings with those that are lists of pieces laid out (nvn_api_cmd.c, REKARINA_CMD_PIECES); weak: as they are.
+int nvn_submit_pieces(const uint64_t *h, int n, uint64_t **out);
 void nvn_submit_prepare(const uint64_t *handles, int n);   // weak no-op; the command-buffer slice reads deferred binds
 // Asynchronous replay: as nvn_submit_prepare, writing the handles to replay to out (a clone where a still queued
 // submission uses the same recording with other deferred binds)
@@ -96,6 +101,12 @@ typedef struct { volatile uint32_t *val; uint32_t mode, value; } p_signal_event;
 typedef struct { volatile uint32_t *val; uint32_t mode, value; } p_wait_event;     // OP_WAIT_EVENT; mode: NVNeventWaitMode
 int nvn_event_cpu_signalled(const volatile uint32_t *val);   // nvn_api_core.c: the CPU has signalled this event word
 uint64_t nvn_event_cpu_signal_ns(const volatile uint32_t *val);   // when it last did (plat_now_ns), 0 never
+// its newest signal for a log line: when, the guest thread and its caller, the value it left; 0 when it never signalled
+int nvn_event_cpu_last(const volatile uint32_t *val, uint64_t *ns, uint64_t *thr, uint64_t *lr, uint32_t *value);
+uint64_t nvn_event_cpu_seq(void);   // the count of the CPU's signals so far (all words)
+// whether the CPU left the word meeting the wait (mode, value) when the count was `since`, or in a signal since
+int nvn_event_cpu_met_since(const volatile uint32_t *val, uint64_t since, uint32_t mode, uint32_t value);
+uint64_t nvn_event_cpu_setter(const volatile uint32_t *val, uint32_t mode, uint32_t value);
 typedef struct { uint64_t type, addr; } p_report_counter;  // OP_REPORT_COUNTER: NVNcounterType, NVNcounterData address
 typedef struct { uint64_t type; } p_reset_counter;         // OP_RESET_COUNTER
 typedef struct { uint64_t src, dst, size; } p_copy_b2b;    // OP_COPY_B2B: GPU addresses
@@ -115,8 +126,14 @@ static inline const op_hdr *nvn_op_next(const op_hdr *h) { return (const op_hdr 
 static inline const void *nvn_op_payload(const op_hdr *h) { return h + 1; }
 int nvn_handle_live(uint64_t handle);                      // 1 while the handle's copy exists (its control memory was
                                                            // not added again)
-uint64_t nvn_handle_bytes(uint64_t handle);                // bytes of the copy, OP_BEGIN to OP_END; 0 if not live
+uint64_t nvn_handle_bytes(uint64_t handle);                // bytes of a live copy or a submission's piece, OP_BEGIN to OP_END
 uint64_t nvn_submit_count(void);                           // QueueSubmitCommands calls so far
+// The records of a finished recording that its submission needs, noted while it was recorded (nvn_api_cmd.c, "notes"):
+// each is a NVN_NOTE_* kind and the record's offset from the recording's start. NULL: none were kept, look at every record.
+enum { NVN_NOTE_UBO, NVN_NOTE_DEFERRED, NVN_NOTE_WAIT, NVN_NOTE_PIN };
+#define NVN_NOTE_KIND(v) ((v) >> 28)
+#define NVN_NOTE_AT(v) ((v) & 0xfffffffu)
+const uint32_t *nvn_recording_notes(uint64_t handle, uint32_t *n);
 // Submits a texture pin outlives its last tex_pin and the release of the last recording copy naming it: about 20 s at
 // one submit a frame (MacNativeGames frees after two 600-submit windows).
 #define NVN_PIN_AGE 1200

@@ -1,0 +1,230 @@
+Without float atomics (RDNA 1 and 2 Radeons, the Steam Deck), RED / ATOMG .ADD.F32.FTZ.RN where every active lane adds to one word is
+summed over the subgroup and added once, by the subgroup's first active lane, instead of every lane running patch 0022's compare-and-swap
+loop against all the others: OoT's visibility sums (75d59321f3269834, acc70d7fd4a21a9b, 771730611bd67472) took 0.33 ms a dispatch on a
+Deck, about 2.6 ms of the Market's frame. Each lane gets the word as it would have been with the lanes before it added first. Lanes that
+add to different words keep the loop, and so do fragment shaders (their helper lanes take part in subgroup operations, not in atomics).
+Only where the job says "subgroup_arith" (tools/xlate/Program.cs); the arithmetic capability is declared only in modules that sum, so
+every other translation stays the same to the byte.
+
+--- a/src/Ryujinx.Graphics.Shader/CodeGen/Glsl/Instructions/InstGenHelper.cs
++++ b/src/Ryujinx.Graphics.Shader/CodeGen/Glsl/Instructions/InstGenHelper.cs
+@@ -126,6 +126,10 @@
+             Add(Instruction.UnpackHalf2x16,           InstType.Special);
+             Add(Instruction.VectorExtract,            InstType.Special);
+             Add(Instruction.VoteAll,                  InstType.CallUnary,      "allInvocationsARB");
++            Add(Instruction.SubgroupBroadcastFirst,   InstType.CallUnary,      "subgroupBroadcastFirst");
++            Add(Instruction.SubgroupElect,            InstType.CallNullary,    "subgroupElect");
++            Add(Instruction.SubgroupFAdd,             InstType.CallUnary,      "subgroupAdd");
++            Add(Instruction.SubgroupFAddExclusive,    InstType.CallUnary,      "subgroupExclusiveAdd");
+             Add(Instruction.VoteAllEqual,             InstType.CallUnary,      "allInvocationsEqualARB");
+             Add(Instruction.VoteAny,                  InstType.CallUnary,      "anyInvocationARB");
+ #pragma warning restore IDE0055
+--- a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/CodeGenContext.cs
++++ b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/CodeGenContext.cs
+@@ -32,6 +32,7 @@
+         public Dictionary<int, Instruction> StorageBuffers { get; } = new();
+         public Dictionary<int, Instruction> StorageBuffersF32 { get; } = new();   // TOTK: float aliases for OpAtomicFAddEXT (Instructions.StorageBufferF32)
+         public bool UsesFloatAtomicAdd { get; set; }
++        public bool UsesSubgroupArithmetic { get; set; }                          // TOTK: GroupNonUniformArithmetic is declared (Instructions.SubgroupArithmetic)
+         public bool UsesCooperativeMatrix { get; set; }   // TOTK: its capabilities and extension are declared (MatrixMultiplyAddShared)                              // TOTK: its capability and extension are declared
+         public bool UsesCooperativeMatrixKhr { get; set; }   // TOTK: the same for MatrixMultiplyAddSharedKhr
+ 
+--- a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Instructions.cs
++++ b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Instructions.cs
+@@ -145,6 +145,10 @@
+             Add(Instruction.UnpackHalf2x16,           GenerateUnpackHalf2x16);
+             Add(Instruction.VectorExtract,            GenerateVectorExtract);
+             Add(Instruction.VoteAll,                  GenerateVoteAll);
++            Add(Instruction.SubgroupBroadcastFirst,   GenerateSubgroupBroadcastFirst);
++            Add(Instruction.SubgroupElect,            GenerateSubgroupElect);
++            Add(Instruction.SubgroupFAdd,             GenerateSubgroupFAdd);
++            Add(Instruction.SubgroupFAddExclusive,    GenerateSubgroupFAddExclusive);
+             Add(Instruction.VoteAllEqual,             GenerateVoteAllEqual);
+             Add(Instruction.VoteAny,                  GenerateVoteAny);
+ #pragma warning restore IDE0055
+@@ -1991,6 +1995,44 @@
+             return new OperationResult(AggregateType.Bool, result);
+         }
+ 
++        // TOTK: the subgroup's active lanes (InstEmitAmpereMem.AFloatAdd). BroadcastFirst and Elect come with GroupNonUniformBallot, which every
++        // module declares; the arithmetic capability only where a sum is taken, so every other module stays as it was.
++        private static OperationResult GenerateSubgroupBroadcastFirst(CodeGenContext context, AstOperation operation)
++        {
++            SpvInstruction execution = context.Constant(context.TypeU32(), Scope.Subgroup);
++            SpvInstruction result = context.GroupNonUniformBroadcastFirst(context.TypeU32(), execution, context.GetU32(operation.GetSource(0)));
++            return new OperationResult(AggregateType.U32, result);
++        }
++
++        private static OperationResult GenerateSubgroupElect(CodeGenContext context, AstOperation operation)
++        {
++            SpvInstruction execution = context.Constant(context.TypeU32(), Scope.Subgroup);
++            return new OperationResult(AggregateType.Bool, context.GroupNonUniformElect(context.TypeBool(), execution));
++        }
++
++        private static OperationResult GenerateSubgroupFAdd(CodeGenContext context, AstOperation operation)
++        {
++            return SubgroupArithmetic(context, operation, GroupOperation.Reduce);
++        }
++
++        private static OperationResult GenerateSubgroupFAddExclusive(CodeGenContext context, AstOperation operation)
++        {
++            return SubgroupArithmetic(context, operation, GroupOperation.ExclusiveScan);
++        }
++
++        private static OperationResult SubgroupArithmetic(CodeGenContext context, AstOperation operation, GroupOperation groupOperation)
++        {
++            if (!context.UsesSubgroupArithmetic)   // the module keeps capabilities in a list: once
++            {
++                context.UsesSubgroupArithmetic = true;
++                context.AddCapability(Capability.GroupNonUniformArithmetic);
++            }
++
++            SpvInstruction execution = context.Constant(context.TypeU32(), Scope.Subgroup);
++            SpvInstruction result = context.GroupNonUniformFAdd(context.TypeFP32(), execution, groupOperation, context.GetFP32(operation.GetSource(0)));
++            return new OperationResult(AggregateType.FP32, result);
++        }
++
+         private static OperationResult GenerateVoteAllEqual(CodeGenContext context, AstOperation operation)
+         {
+             SpvInstruction execution = context.Constant(context.TypeU32(), Scope.Subgroup);
+--- a/src/Ryujinx.Graphics.Shader/IGpuAccessor.cs
++++ b/src/Ryujinx.Graphics.Shader/IGpuAccessor.cs
+@@ -235,6 +235,11 @@
+         // (VK_EXT_shader_atomic_float shaderBufferFloat32AtomicAdd): RED / ATOMG .ADD.F32 become OpAtomicFAddEXT, not a compare-and-swap loop.
+         bool QueryHostSupportsFloatAtomicAdd() => false;
+ 
++        // TOTK: true when the host's subgroups have the basic, ballot and arithmetic operations in every stage (the job's "subgroup_arith"):
++        // without float atomics, a float add every active lane makes to one word is summed over the subgroup and added once
++        // (InstEmitAmpereMem.AFloatAdd).
++        bool QueryHostSupportsSubgroupArithmetic() => false;
++
+         // TOTK: true when the host runs 16 x 8 x 16 f16 cooperative matrices at subgroup scope (VK_NV_cooperative_matrix):
+         // HMMA.16816 with an f16 accumulator then uses the tensor cores (HelperFunctionManager.GenerateHmma16816F16).
+         bool QueryHostSupportsCooperativeMatrix() => false;
+--- a/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereMem.cs
++++ b/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereMem.cs
+@@ -400,6 +400,53 @@
+                 return context.Add(Instruction.AtomicAdd | Instruction.FP32, StorageKind.GlobalMemory, Local(), lo, hi, value);
+             }
+ 
++            // (not in fragment shaders: their helper lanes take part in subgroup operations but their atomics have no effect, so the sum
++            // would count them and a helper chosen to add it would drop the whole subgroup's)
++            if (!context.TranslatorContext.GpuAccessor.QueryHostSupportsSubgroupArithmetic() ||
++                context.TranslatorContext.Definitions.Stage == ShaderStage.Fragment)
++            {
++                return AFloatAddLoop(context, lo, hi, value);
++            }
++
++            // TOTK: without float atomics a reduction into one word retried every lane against all the others, a subgroup's lanes one after
++            // another: OoT's visibility sums (75d59321f3269834, acc70d7fd4a21a9b, 7717306...) took 0.33 ms a dispatch on a Steam Deck's
++            // RDNA 2 GPU, 64 rounds of the loop a wave, about 2.6 ms of the Market's frame. When every active lane adds to the same word, the
++            // subgroup sums the values and its first active lane runs the loop once with the sum; each lane gets the word as it would have
++            // been with the lanes before it added first (the first lane's word plus the sum of those lanes' values). Lanes that add to more
++            // than one word keep the loop each. The address stays each lane's own, so GlobalToStorage still finds its storage buffer.
++            Operand result = Local();
++            Operand lblEach = Label();
++            Operand lblEnd = Label();
++
++            Operand firstLo = context.SubgroupBroadcastFirst(lo);
++            Operand firstHi = context.SubgroupBroadcastFirst(hi);
++            Operand differ = context.BitwiseOr(context.BitwiseExclusiveOr(lo, firstLo), context.BitwiseExclusiveOr(hi, firstHi));
++
++            context.BranchIfFalse(lblEach, context.VoteAll(context.ICompareEqual(differ, Const(0))));
++
++            Operand total = context.SubgroupFAdd(value);
++            Operand before = context.SubgroupFAddExclusive(value);
++            Operand leaderOld = Local();
++            Operand lblJoin = Label();
++
++            context.Copy(leaderOld, Const(0));
++            context.BranchIfFalse(lblJoin, context.SubgroupElect());
++            context.Copy(leaderOld, AFloatAddLoop(context, lo, hi, total));
++            context.MarkLabel(lblJoin);
++
++            context.Copy(result, context.FPAdd(context.SubgroupBroadcastFirst(leaderOld), before));
++            context.Branch(lblEnd);
++
++            context.MarkLabel(lblEach);
++            context.Copy(result, AFloatAddLoop(context, lo, hi, value));
++            context.MarkLabel(lblEnd);
++
++            return result;
++        }
++
++        // The compare-and-swap loop of one lane's float add (FTZ): returns the word before the add
++        private static Operand AFloatAddLoop(EmitterContext context, Operand lo, Operand hi, Operand value)
++        {
+             Operand lblLoop = Label();
+             context.MarkLabel(lblLoop);
+ 
+--- a/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/Instruction.cs
++++ b/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/Instruction.cs
+@@ -133,6 +133,12 @@
+         MatrixMultiplyAddShared,
+         // TOTK: the same on VK_KHR_cooperative_matrix's 16 x 16 x 16 matrices, from and into a 384-word block
+         MatrixMultiplyAddSharedKhr,
++        // TOTK: the active lanes of the subgroup (InstEmitAmpereMem.AFloatAdd's float add aggregated over a subgroup): the first
++        // active lane's value, whether this lane is that one, the float sum of every active lane's value, and of the lanes before this one
++        SubgroupBroadcastFirst,
++        SubgroupElect,
++        SubgroupFAdd,
++        SubgroupFAddExclusive,
+ 
+         Count,
+ 
+--- a/src/Ryujinx.Graphics.Shader/StructuredIr/AstOptimizer.cs
++++ b/src/Ryujinx.Graphics.Shader/StructuredIr/AstOptimizer.cs
+@@ -87,6 +87,10 @@
+                 case Instruction.VoteAll:
+                 case Instruction.VoteAllEqual:
+                 case Instruction.VoteAny:
++                case Instruction.SubgroupBroadcastFirst:
++                case Instruction.SubgroupElect:
++                case Instruction.SubgroupFAdd:
++                case Instruction.SubgroupFAddExclusive:
+                     return true;
+             }
+ 
+--- a/src/Ryujinx.Graphics.Shader/StructuredIr/InstructionInfo.cs
++++ b/src/Ryujinx.Graphics.Shader/StructuredIr/InstructionInfo.cs
+@@ -131,6 +131,10 @@
+             Add(Instruction.UnpackHalf2x16,           AggregateType.FP32,   AggregateType.U32);
+             Add(Instruction.VectorExtract,            AggregateType.Scalar, AggregateType.Vector4, AggregateType.S32);
+             Add(Instruction.VoteAll,                  AggregateType.Bool,   AggregateType.Bool);
++            Add(Instruction.SubgroupBroadcastFirst,   AggregateType.U32,    AggregateType.U32);
++            Add(Instruction.SubgroupElect,            AggregateType.Bool);
++            Add(Instruction.SubgroupFAdd,             AggregateType.FP32,   AggregateType.FP32);
++            Add(Instruction.SubgroupFAddExclusive,    AggregateType.FP32,   AggregateType.FP32);
+             Add(Instruction.VoteAllEqual,             AggregateType.Bool,   AggregateType.Bool);
+             Add(Instruction.VoteAny,                  AggregateType.Bool,   AggregateType.Bool);
+             Add(Instruction.MatrixMultiplyAddShared,  AggregateType.Void,   AggregateType.S32,     AggregateType.U32);
+--- a/src/Ryujinx.Graphics.Shader/Translation/EmitterContextInsts.cs
++++ b/src/Ryujinx.Graphics.Shader/Translation/EmitterContextInsts.cs
+@@ -1063,6 +1063,27 @@
+             return context.Add(Instruction.VoteAllEqual, Local(), a);
+         }
+ 
++        // TOTK: the subgroup's active lanes (Instruction.SubgroupBroadcastFirst and the three after it)
++        public static Operand SubgroupBroadcastFirst(this EmitterContext context, Operand a)
++        {
++            return context.Add(Instruction.SubgroupBroadcastFirst, Local(), a);
++        }
++
++        public static Operand SubgroupElect(this EmitterContext context)
++        {
++            return context.Add(Instruction.SubgroupElect, Local());
++        }
++
++        public static Operand SubgroupFAdd(this EmitterContext context, Operand a)
++        {
++            return context.Add(Instruction.SubgroupFAdd, Local(), a);
++        }
++
++        public static Operand SubgroupFAddExclusive(this EmitterContext context, Operand a)
++        {
++            return context.Add(Instruction.SubgroupFAddExclusive, Local(), a);
++        }
++
+         public static Operand VoteAny(this EmitterContext context, Operand a)
+         {
+             return context.Add(Instruction.VoteAny, Local(), a);

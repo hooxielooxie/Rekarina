@@ -13,16 +13,24 @@ to try again.
                                        amd_fidelityfx_framegeneration_vk.dll (FSR SDK 2.4: FSR Upscaling 4.1 on the
                                        Radeon cards that run it, FSR 3.1 on every other card, and frame generation)
     dlss     NVIDIA RTX 20 or newer    nvngx_dlss.dll (DLSS Super Resolution, DLAA)
-    dlssg    NVIDIA RTX 40 or newer    nvngx_dlssg.dll, the Streamline libraries and NvLowLatencyVk.dll (DLSS Frame
-                                       Generation and Reflex); needs the dlss group
+    dlssg    NVIDIA RTX 20 or newer    nvngx_dlssg.dll, the Streamline libraries and NvLowLatencyVk.dll (DLSS Frame
+                                       Generation and Reflex); needs the dlss group. NVIDIA's runtime refuses RTX 20 and
+                                       30 cards by itself; a mod lets it run there (installer/fgmod.py), and the game
+                                       asks Streamline
 
     python -m installer.components [--dest DIR] [--fetch] [--gpu "NAME;VRAM_GB"]
         prints the detected card, its groups, its preset and, with --dest, the files that folder lacks; --fetch
         downloads them there
 
+On Linux the FSR group is built, not downloaded (build_linux_fsr): AMD ships FSR 4 for Vulkan as a Windows library
+only, so the setup builds fsr4up-vk (tools/vendor/fsr4up-vk, MIT: a native Linux implementation of FSR 4.1.2 over AMD's
+own shaders and network) into amd_fidelityfx_upscaler_vk.so beside the game, from AMD's upscaler DLL of the same SDK,
+downloaded and pinned like the Windows file and read as data only. FSR 4 on every card that can run it: the Radeon
+models AMD picks, its INT8 network on NVIDIA and Intel cards.
+
 detect() names the card: Win32_VideoController through PowerShell for the adapters present, the display class
 registry key for the real video memory (the WMI value is a 32-bit number and stops at 4 GiB), nvidia-smi when the
-driver brought it. preset() is the table of first settings; package_oot.py writes them into a new rekarina.ini only.
+driver brought it; on Linux the kernel's display devices (sysfs_adapters) with nvidia-smi's names and sizes. preset() is the table of first settings; package_oot.py writes them into a new rekarina.ini only.
 """
 import argparse
 import hashlib
@@ -63,11 +71,14 @@ class File:
     member: str = ''           # the path inside the archive, when url is one
     archive_size: int = 0
     archive_sha256: str = ''
+    # SHA-256s of the copies earlier releases pinned under this name: such a file is ours, so a new pin replaces it
+    # (any other file there is the player's own and stays)
+    ours: tuple = ()
 
 
 SOURCES = {
-    'dlss': Source('NVIDIA DLSS', '310.9.1', 'NVIDIA RTX SDKs License',
-                   'https://github.com/NVIDIA/DLSS/blob/v310.9.1/LICENSE.txt'),
+    'dlss': Source('NVIDIA DLSS', '310.9.16', 'NVIDIA RTX SDKs License',
+                   'https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt'),
     'dlssg': Source('NVIDIA DLSS Frame Generation', '310.9.16', 'NVIDIA RTX SDKs License',
                     'https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt'),
     'streamline': Source('NVIDIA Streamline', '2.14.16', 'MIT License (Streamline), NVIDIA RTX SDKs License (Reflex)',
@@ -76,6 +87,7 @@ SOURCES = {
                   'https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v2.4.0/Kits/FidelityFX/docs/license.md'),
 }
 DLSS_RAW = 'https://raw.githubusercontent.com/NVIDIA/DLSS/v{}/lib/Windows_x86_64/rel/{}'
+DLSS_RAW_LINUX = 'https://raw.githubusercontent.com/NVIDIA/DLSS/v{}/lib/Linux_x86_64/rel/{}'
 FSR_RAW = 'https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.0/Kits/FidelityFX/signedbin/{}'
 SL_ZIP = 'https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip'
 SL_ZIP_SIZE = 276016170
@@ -97,8 +109,9 @@ FILES = (
          '4a7e895af6e0b615d40a84d59eb8c2b1054ad91cdd0c739567940270d51bdab7'),
     File('amd_fidelityfx_framegeneration_vk.dll', 'fsr', 'fsr', FSR_RAW.format('amd_fidelityfx_framegeneration_vk.dll'),
          36806928, 'd002dabff8c5e71eaa715fc99438cd4dc81230262a7897b16bc402efec3498b4'),
-    File('nvngx_dlss.dll', 'dlss', 'dlss', DLSS_RAW.format('310.9.1', 'nvngx_dlss.dll'), 58956912,
-         '3975567b8943c53acce397f2b72380092f84f162d00b0d2c7d08a1025c563983'),
+    File('nvngx_dlss.dll', 'dlss', 'dlss', DLSS_RAW.format('310.9.16', 'nvngx_dlss.dll'), 58956912,
+         'd00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e',
+         ours=('3975567b8943c53acce397f2b72380092f84f162d00b0d2c7d08a1025c563983',)),   # 310.9.1: 1.0.0 to 2.0.0-rc.20
     File('nvngx_dlssg.dll', 'dlssg', 'dlssg', DLSS_RAW.format('310.9.16', 'nvngx_dlssg.dll'), 7506544,
          '8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7'),
     streamline('sl.interposer.dll', 652928, 'b1d7395aebd7b9722841d64dcf7433680020b6a8e421f851c16d5ba0c2182edf'),
@@ -109,6 +122,28 @@ FILES = (
     streamline('NvLowLatencyVk.dll', 57840, '2a77dc3e1c724b7eea5755be0ae7423752e79a2459fae72181a9f00e3507e5d6'),
 )
 GROUPS = ('fsr', 'dlss', 'dlssg')
+# Off Windows the FSR group is a Linux build of AMD's FSR 4 upscaler (fsr4up-vk) beside the game, which
+# runtime/vk_ffx.cpp loads: the setup builds it there (build_linux_fsr), or the player put their own there. It is never
+# in FILES: no Linux library is downloaded for it.
+LINUX_FSR = 'amd_fidelityfx_upscaler_vk.so'
+# What the build reads besides the vendored sources: AMD's upscaler DLL of FSR SDK 2.4.0, the same pinned file as on
+# Windows (fsr4up-vk's scripts check the same SHA-256 and take its shaders and network data out of it).
+LINUX_FSR_INPUT = next(f for f in FILES if f.name == 'amd_fidelityfx_upscaler_vk.dll')
+WIN_FILES = FILES
+# Linux: NVIDIA's DLSS library for Linux from the same repository and tag, which NGX (the driver's libnvidia-ngx.so.1)
+# loads from beside the game (runtime/vk_dlaa.c; runtime/resolution.c dlss_dll takes any libnvidia-ngx-dlss.so.<version>
+# there, so a later pin must also take the older file away). AMD's SDK and Streamline are Windows libraries: on Linux
+# FSR is the game's own (a player's report, 2026-11-28: no DLSS on Linux at all). DLSS Frame Generation runs on Linux
+# through NGX itself (runtime/vk_dlaa.c vk_ngxfg_*, runtime/vk_ngxsc.c) with NVIDIA's frame generation library
+# for Linux from the same tag, which NGX loads from beside the game like the DLSS one.
+LINUX_FILES = (
+    File('libnvidia-ngx-dlss.so.310.9.16', 'dlss', 'dlss', DLSS_RAW_LINUX.format('310.9.16', 'libnvidia-ngx-dlss.so.310.9.16'),
+         59481944, '30982c937afed85c96b8d313323de9a650a2eec6de1bb0f714b21750f4ce98f6'),
+    File('libnvidia-ngx-dlssg.so.310.9.16', 'dlssg', 'dlssg',
+         DLSS_RAW_LINUX.format('310.9.16', 'libnvidia-ngx-dlssg.so.310.9.16'),
+         7391232, '574839cae01c835de4d5845c36ca9cf75361f8160bd52397142c36a24e29e6f7'),
+)
+FILES = WIN_FILES if WIN else LINUX_FILES
 
 
 def pins_digest(files=FILES):
@@ -296,6 +331,85 @@ def registry_adapters():
     return found
 
 
+# The machines whose firmware names a handheld (runtime/cfg.c on_steam_deck, on_windows_handheld): their graphics are
+# the processor's own, whatever the GPU's name says.
+HANDHELD_PRODUCTS = ('Jupiter', 'Galileo', 'ROG Ally', 'RC71L', 'RC72LA', 'RC73', 'Legion Go', '83E1', '83L3', '83N0',
+                     '83N1', 'Claw')
+
+
+def _read(path):
+    try:
+        return Path(path).read_text(encoding='ascii', errors='replace').strip()
+    except OSError:
+        return ''
+
+
+def handheld_machine(root='/sys'):
+    """The firmware's product name is a known handheld's (Linux: /sys/class/dmi/id/product_name)."""
+    p = _read(Path(root) / 'class' / 'dmi' / 'id' / 'product_name')
+    return bool(p) and any(n in p for n in HANDHELD_PRODUCTS)
+
+
+def kfd_apu(root='/sys'):
+    """amdgpu's compute topology has a node with both processor cores and GPU units: an AMD processor's own graphics."""
+    for props in sorted(Path(root, 'class', 'kfd', 'kfd', 'topology', 'nodes').glob('*/properties')):
+        vals = {}
+        for line in _read(props).splitlines():
+            k, _, v = line.partition(' ')
+            vals[k] = v.strip()
+        try:
+            if int(vals.get('cpu_cores_count') or 0) > 0 and int(vals.get('simd_count') or 0) > 0:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def lspci_name(slot):
+    """'Vendor Device' as lspci names the PCI device at slot ('0000:c4:00.0'); '' without lspci."""
+    parts = re.findall(r'"([^"]*)"', run_quiet(['lspci', '-mm', '-s', slot], 5))
+    return f'{parts[1]} {parts[2]}'.strip() if len(parts) >= 3 else ''
+
+
+def sysfs_adapters(root='/sys', name_of=lspci_name):
+    """Linux: the display devices the kernel's DRM drivers run (/sys/class/drm/cardN/device): the vendor by its PCI id,
+    amdgpu's video memory (mem_info_vram_total: the carve-out of an AMD processor's graphics), the name lspci gives,
+    and integrated for a processor's own graphics: on a known handheld, an AMD device when amdgpu's compute topology
+    names an APU and it is the only AMD one, an Intel one that is no Arc card, or by its name. Without this a Steam
+    Deck or a ROG Ally on Linux had no card (nvidia-smi alone answered there) and got the desktop preset, whose keys in
+    the new rekarina.ini overrode the device profile's handheld ones (2026-11-28, an Ally X on Bazzite)."""
+    found = []
+    for card in sorted(Path(root, 'class', 'drm').glob('card*')):
+        if not card.name[4:].isdigit():
+            continue   # card0-DP-1 and the like are connectors
+        dev = card / 'device'
+        ven = _read(dev / 'vendor').lower().removeprefix('0x').upper()
+        if not ven:
+            continue
+        did = _read(dev / 'device').lower().removeprefix('0x')
+        vram = _read(dev / 'mem_info_vram_total')
+        try:
+            slot = dev.resolve().name
+        except OSError:
+            slot = ''
+        found.append((ven, did, PCI_VENDORS.get(ven, 'other'), int(vram) if vram.isdigit() else 0, slot))
+    hand, amd = handheld_machine(root), sum(1 for f in found if f[2] == 'amd')
+    gpus = []
+    for ven, did, vendor, vram, slot in found:
+        name = (name_of(slot) if slot else '') or \
+            f"{ {'nvidia': 'NVIDIA', 'amd': 'AMD', 'intel': 'Intel'}.get(vendor, 'Other') } GPU {ven}:{did.upper()}"
+        if vendor == 'amd':
+            integrated = hand or is_integrated(name, vendor) or (amd == 1 and kfd_apu(root))
+        elif vendor == 'intel':
+            integrated = hand or is_integrated(name, vendor)
+        else:
+            integrated = False
+        gpu = Gpu(name, vendor, vram, integrated)
+        if gpu not in gpus:
+            gpus.append(gpu)
+    return gpus
+
+
 def detect_all():
     """Every display adapter of this machine (see the module text); [] when nothing could be asked."""
     cim = []
@@ -307,7 +421,10 @@ def detect_all():
                                    '-Command', script]))
     smi = parse_nvidia_smi(run_quiet(['nvidia-smi', '--query-gpu=name,memory.total', '--format=csv,noheader,nounits'], 10))
     gpus = combine(cim, registry_adapters(), smi)
-    if not gpus and smi:   # not Windows, or neither WMI nor the registry answered
+    if not gpus and not WIN:   # Linux: the kernel's devices, NVIDIA's named and sized by nvidia-smi when it answers
+        nv = [Gpu(name if 'NVIDIA' in name.upper() else 'NVIDIA ' + name, 'nvidia', vram) for name, vram in smi.items()]
+        gpus = [g for g in sysfs_adapters() if not (nv and g.vendor == 'nvidia')] + nv
+    if not gpus and smi:   # neither WMI nor the registry answered
         gpus = [Gpu(name if 'NVIDIA' in name.upper() else 'NVIDIA ' + name, 'nvidia', vram) for name, vram in smi.items()]
     return gpus
 
@@ -323,17 +440,18 @@ def gpu_key(gpu):
 
 # ---- what a card gets ---------------------------------------------------------------------------------------------
 
-def groups_for(gpu):
-    """The groups this card can use. An unknown card gets FSR 3.1 only: it runs on any Vulkan card. Off Windows none:
-    every file here is a Windows library (AMD's FSR SDK, NVIDIA's DLSS and Streamline), which the game cannot load there
-    (a Linux setup downloaded 100 MB of them; DLSS on Linux goes through the driver's own NGX library, runtime/vk_dlaa.c)."""
-    if os.name != 'nt':
-        return []
-    groups = ['fsr']
+def groups_for(gpu, windows=None):
+    """The groups this card can use. An unknown card gets FSR 3.1 only: it runs on any Vulkan card. Off Windows (windows:
+    False; None asks this machine) only NVIDIA's, for an RTX card: LINUX_FILES has NVIDIA's DLSS library for Linux and,
+    from the RTX 40 series on (where NVIDIA's driver runs it), its frame generation library; the Windows libraries (AMD's
+    FSR SDK, Streamline) cannot load there (a Linux setup once downloaded 100 MB of them)."""
     rtx = gpu.rtx if gpu else None
+    if not (WIN if windows is None else windows):
+        return (['dlss', 'dlssg'] if rtx >= 40 else ['dlss']) if rtx and rtx >= 20 else []
+    groups = ['fsr']
     if rtx and rtx >= 20:
         groups.append('dlss')
-    if rtx and rtx >= 40:
+    if rtx and rtx >= 20:   # RTX 20 and 30: for the mod that lets NVIDIA's runtime run there (module text)
         groups.append('dlssg')
     return groups
 
@@ -355,6 +473,8 @@ def usable(dest, files=FILES):
             and all((dest / f.name).is_file() for f in files if f.group == g)}
     if 'dlss' not in have:
         have.discard('dlssg')   # frame generation runs on DLSS's motion vectors
+    if not WIN and (dest / LINUX_FSR).is_file():
+        have.add('fsr')
     return have
 
 
@@ -412,6 +532,76 @@ def preset(gpu, have=GROUPS):
 
 
 # ---- downloading --------------------------------------------------------------------------------------------------
+
+# The SHA-256 of the library build_linux_fsr made last, beside it: a library there without this note, or with another
+# digest, is the player's own and stays as it is.
+LINUX_FSR_NOTE = '.' + LINUX_FSR + '.sha256'
+
+
+def linux_fsr_is_ours(dest):
+    dest = Path(dest)
+    so, note = dest / LINUX_FSR, dest / LINUX_FSR_NOTE
+    if not so.is_file():
+        return True   # (nothing there: the build may put it there)
+    try:
+        return note.read_text(encoding='ascii').strip() == file_sha256(so)
+    except OSError:
+        return False
+
+
+def build_linux_fsr(dest, temp, src, llvm, include, python, sysroot=None, log=None, cancel=None, progress=None):
+    """FSR 4 for Linux: amd_fidelityfx_upscaler_vk.so in dest, built from fsr4up-vk's sources (src:
+    tools/vendor/fsr4up-vk) and AMD's upscaler DLL of FSR SDK 2.4.0 (LINUX_FSR_INPUT, downloaded into temp and checked)
+    with the release's clang++ against its Steam Runtime sysroot, libstdc++ linked in (the library then needs glibc
+    2.27 and nothing else). fsr4up-vk's tools/setup.py takes AMD's SPIR-V and network data out of the DLL (Python's
+    standard library only). A library already in dest that is not ours (linux_fsr_is_ours) stays. Returns None when
+    the library is there, else the reason it is not; raises nothing but net.Cancelled. A few seconds of compiling."""
+    dest, temp, src = Path(dest), Path(temp), Path(src)
+    log = log or (lambda text: None)
+    if not linux_fsr_is_ours(dest):
+        log(f'components: {LINUX_FSR} in the game folder is the player\'s own: kept as it is')
+        return None
+    f = LINUX_FSR_INPUT
+    work = temp / 'fsr4'
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+    try:
+        src_info = SOURCES[f.source]
+        log(f'components: {LINUX_FSR} is built here from fsr4up-vk (tools/vendor/fsr4up-vk, MIT) and {f.name} from '
+            f'{f.url}: {src_info.title} {src_info.version}, {src_info.license}, {src_info.link}')
+        dll = work / f.name
+        net.fetch_file(f.url, dll, f.size, f.sha256, cancel=cancel, log=log,
+                       progress=(lambda n, _t: progress('fsr', n, f.size)) if progress else None)
+        gen = work / 'gen'
+        r = subprocess.run([str(python), '-I', str(src / 'tools' / 'setup.py'), '--dll', str(dll), '--out', str(gen)],
+                           capture_output=True, text=True, errors='replace')
+        if r.returncode or not (gen / 'assets.bin').is_file():
+            return f'the shader extraction failed: {(r.stderr or r.stdout).strip()[-300:]}'
+        if cancel and cancel():
+            raise net.Cancelled
+        out = work / LINUX_FSR
+        cmd = [str(Path(llvm) / 'bin' / 'clang++'), *(['--target=x86_64-linux-gnu', f'--sysroot={sysroot}'] if sysroot else []),
+               '-std=c++20', '-O2', '-fPIC', '-shared', '-fvisibility=hidden', '-fvisibility-inlines-hidden',
+               '-ffp-contract=off', '-w', '-I', str(src / 'third_party' / 'amd-fidelityfx-api'), '-I', str(include),
+               '-I', str(gen), f'-Wa,-I{gen}', str(src / 'src' / 'fsr4up.cpp'), str(src / 'src' / 'assets.S'),
+               '-fuse-ld=lld', '-static-libstdc++', '-static-libgcc', '-Wl,--no-undefined', '-Wl,-z,defs', '-ldl', '-lm',
+               '-o', str(out)]
+        r = subprocess.run(cmd, capture_output=True, text=True, errors='replace')
+        if r.returncode or not out.is_file():
+            return f'the compile failed: {(r.stderr or r.stdout).strip()[-300:]}'
+        dest.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(out, dest / (LINUX_FSR + '.part'))
+        os.replace(dest / (LINUX_FSR + '.part'), dest / LINUX_FSR)
+        (dest / LINUX_FSR_NOTE).write_text(file_sha256(dest / LINUX_FSR) + '\n', encoding='ascii')
+        log(f'components: {LINUX_FSR} built ({(dest / LINUX_FSR).stat().st_size} bytes)')
+        return None
+    except net.DownloadError as e:
+        return str(e)
+    except OSError as e:
+        return f'{type(e).__name__}: {e}'
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
 
 def file_sha256(path):
     h = hashlib.sha256()
@@ -477,8 +667,8 @@ def fetch_members(files, dest, temp, step, cancel=None, tries=net.TRIES, log=Non
 
 def install(dest, gpu, temp, progress=None, log=None, cancel=None, files=FILES):
     """Put the files this card can use into dest. A file that is there already stays: the pinned one counts as
-    present, any other as the player's own ('kept'). Nothing here raises for a failed download: the result says what
-    is missing and why.
+    present, a copy an earlier release pinned (File.ours) is downloaded again in the new version, any other is the
+    player's own ('kept'). Nothing here raises for a failed download: the result says what is missing and why.
 
     progress(group, done bytes, total bytes); log(text). Returns {'groups', 'installed', 'present', 'kept',
     'failed': {name: reason}, 'untrusted': [the failed names that stopped on the certificate check, Python's and
@@ -494,6 +684,8 @@ def install(dest, gpu, temp, progress=None, log=None, cancel=None, files=FILES):
             need.append(f)
         elif target.stat().st_size == f.size and file_sha256(target) == f.sha256:
             result['present'].append(f.name)
+        elif f.ours and file_sha256(target) in f.ours:
+            need.append(f)   # an earlier release's copy: the download replaces it, and a failed one leaves it
         else:
             result['kept'].append(f.name)
     if not need:
