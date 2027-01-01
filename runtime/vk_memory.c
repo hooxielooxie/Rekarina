@@ -4968,16 +4968,19 @@ static int sparse_on(void) {
         // arrivals with the use check, a run beside a program holding 8 GB: 666 MiB of pools kept 312 MiB resident, the
         // frame rate as before). Other drivers are below; 1 turns it on anywhere.
         const char *sm = cfg_get("REKARINA_MIRROR_SPARSE");   // (a number: rt_knob would read 2 as 1)
-        // auto: NVIDIA's driver (hw_policy.c), and AMD's Windows driver on cards of 6 GiB or less. An RX 580 of 4 GB
-        // (Skadi, 2.0.11 with mirror_sparse = 1, 2026-12-17) held the mirrors at 469 MiB of device memory against 714
-        // without, at a budget of about 3.2 GiB: the white surfaces in the forest were gone and the graveyard, where the
-        // GPU had hung twice in a lighting shader at 3.1 of 2.95 GiB, played through. Larger AMD cards are not short
-        // of that memory and keep whole mirrors until one is measured.
+        // auto: NVIDIA's driver (hw_policy.c), and AMD's driver on a device-local heap of 6 GiB or less, proprietary
+        // or Mesa: an RX 580 of 4 GB (Skadi, 2.0.11 with mirror_sparse = 1, 2026-12-17) held the mirrors at 469 MiB of
+        // device memory against 714 without, at a budget of about 3.2 GiB: the white surfaces in the forest were gone
+        // and the graveyard, where the GPU had hung twice in a lighting shader at 3.1 of 2.95 GiB, played through. A
+        // unified-memory handheld needs this most (a Ryzen Z2 Go, RADV, 5.7 GiB heap: 608 MiB of mirrors, of them 92
+        // MiB CPU_UNCACHED and 64 MiB SHADER_CODE, pools the bindings cover in small part): the pages a piece leaves
+        // out are the game's own, the same physical memory on such a GPU, so the GPU reads them in place instead of a
+        // copy being kept. Larger AMD cards are not short of that memory and keep whole mirrors until one is measured.
         uint64_t local = 0;
         for (uint32_t h = 0; c && h < c->mem_props.memoryHeapCount && h < VK_MAX_MEMORY_HEAPS; h++)
             if ((c->mem_props.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && c->mem_props.memoryHeaps[h].size > local)
                 local = c->mem_props.memoryHeaps[h].size;
-        int amd_small = c && hw_pol.amd_prop && local && local <= (6ull << 30) + (256ull << 20);
+        int amd_small = c && hw_pol.amd && (hw_pol.amd_prop || hw_pol.mesa) && local && local <= (6ull << 30) + (256ull << 20);
         int want = sm && *sm && strcmp(sm, "auto") ? atoi(sm) : c && (hw_pol.mirror_sparse || amd_small);
         SP.on = want && c && c->has_sparse_buffer && c->has_buffer_device_address && !mirror_verify;
         sp_zero_test = SP.on && want == 2;
@@ -5388,16 +5391,19 @@ static void mirror_create(PoolRec *r) {
     plat_mutex_unlock_shared(&pool_lock);
     if (i < 0) return;   // finalized meanwhile
     if (!alone) return refuse(r, MR_OVERLAP, "it overlaps another pool");
-    {   // REKARINA_MIRROR_CODE=0 (the default on an integrated GPU): a pool of the shader-code kind over 32 MiB gets no
-        // mirror (it is read in place), and its bindings are counted (DEBUG-CODEPOOL, code_use_note). OoT's shader
-        // archive lies in one such pool of 244 MiB, mirrored whole at its first binding. An integrated GPU reads the
-        // PC's own memory either way, bindings cover 28 MiB of the archives, and the game writes them only when it
-        // loads them: the copy would take 244 MiB of a PC whose memory is short for a second set of the same bytes.
+    {   // REKARINA_MIRROR_CODE=0 (the default on an integrated GPU): a pool of the shader-code kind gets no mirror (it
+        // is read in place), and its bindings are counted (DEBUG-CODEPOOL, code_use_note). OoT's shader archive lies in
+        // one such pool of 244 MiB, mirrored whole at its first binding. An integrated GPU reads the PC's own memory
+        // either way, bindings cover 28 MiB of the archives, and the game writes them only when it loads them: the copy
+        // would take 244 MiB of a PC whose memory is short for a second set of the same bytes. Every size counts: a
+        // Ryzen Z2 Go (RADV, 5.7 GiB heap) held 64 MiB of smaller shader-code mirrors (flags 0x64 and 0x62) beside the
+        // archive, and what a shader binds from them are its own constants, written when the archive loads and not
+        // again while its shaders draw (vk_mem_use: their bindings do not cost the results point).
         static int code = -1;
         if (code < 0) code = rt_knob("MIRROR_CODE", mem_uma ? "0" : "1");
-        if (!code && (r->flags & NVN_MEMORY_POOL_FLAGS_SHADER_CODE) && n > (32u << 20)) {
+        if (!code && (r->flags & NVN_MEMORY_POOL_FLAGS_SHADER_CODE)) {
             code_pool = r;
-            return refuse(r, MR_OVERLAP, "a shader archive, read in place (REKARINA_MIRROR_CODE=0)");
+            return refuse(r, MR_OVERLAP, "shader code, read in place (REKARINA_MIRROR_CODE=0)");
         }
     }
     uint64_t r0 = r->import_lo >> SNAP_SHIFT, r1 = (r->import_hi - 1) >> SNAP_SHIFT;
