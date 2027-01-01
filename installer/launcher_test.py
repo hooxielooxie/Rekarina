@@ -1235,6 +1235,9 @@ class GpuTest(unittest.TestCase):
         self.assertEqual(components.groups_for(self.gpu('NVIDIA GeForce GTX 1660', 6)), ['fsr'])
         self.assertEqual(components.groups_for(self.gpu('AMD Radeon RX 7800 XT', 16)), ['fsr'])
         self.assertEqual(components.groups_for(None), ['fsr'])
+        # Intel's XeSS on Intel's graphics, a card or a processor's own
+        for name in ('Intel(R) Arc(TM) B580 Graphics', 'Intel(R) Arc(TM) B390 GPU', 'Intel(R) Iris(R) Xe Graphics'):
+            self.assertEqual(components.groups_for(self.gpu(name, 8)), ['fsr', 'xess'], name)
         # Linux: NVIDIA's DLSS library for Linux on an RTX card, nothing else (the other files are Windows libraries)
         self.assertEqual(components.groups_for(self.gpu('NVIDIA GeForce RTX 4060 Laptop GPU', 8), windows=False),
                          ['dlss', 'dlssg'])   # frame generation through NGX from the RTX 40 series on
@@ -1242,12 +1245,14 @@ class GpuTest(unittest.TestCase):
         self.assertEqual(components.groups_for(self.gpu('NVIDIA GeForce GTX 1660', 6), windows=False), [])
         self.assertEqual(components.groups_for(self.gpu('AMD Radeon RX 7800 XT', 16), windows=False), [])
         self.assertEqual(components.groups_for(None, windows=False), [])
+        self.assertEqual(components.groups_for(self.gpu('Intel(R) Arc(TM) B580 Graphics', 12), windows=False), [])
         self.assertEqual([f.name for f in components.LINUX_FILES],
                          ['libnvidia-ngx-dlss.so.310.9.16', 'libnvidia-ngx-dlssg.so.310.9.16'])
         self.assertEqual([f.name for f in components.wanted(self.gpu('AMD Radeon RX 6600', 8))],
                          ['amd_fidelityfx_loader_vk.dll', 'amd_fidelityfx_upscaler_vk.dll',
                           'amd_fidelityfx_framegeneration_vk.dll'])
-        self.assertEqual(len(components.wanted(self.gpu('NVIDIA GeForce RTX 4090', 24))), len(components.FILES))
+        self.assertEqual(components.wanted(self.gpu('NVIDIA GeForce RTX 4090', 24)),
+                         [f for f in components.FILES if f.group != 'xess'])
 
     def test_linux_sysfs_adapters(self):
         """Linux: the kernel's display devices name the card, so a handheld gets the handheld preset (an Ally X on
@@ -1343,13 +1348,22 @@ class GpuTest(unittest.TestCase):
                 self.assertIn(key.upper(), table, key)
                 self.assertIn(value, table[key.upper()].split('|'), f'{key} = {value}')
 
+    def test_vendor_groups(self):
+        """RecompLauncher's ticks (recomplauncher.json, prepare.options): each publisher's adds its groups."""
+        def asked(*names):
+            return oot.vendor_groups(SimpleNamespace(options=SimpleNamespace(vendor_library=list(names) or None)))
+        self.assertIsNone(asked())
+        self.assertEqual(asked('none'), set())
+        self.assertEqual(asked('none', 'intel'), {'xess'})
+        self.assertEqual(asked('none', 'fsr', 'nvidia', 'intel'), set(components.GROUPS))
+
     def test_pins(self):
         names = [f.name for f in components.FILES]
         self.assertEqual(len(names), len(set(names)))
         for f in components.WIN_FILES + components.LINUX_FILES:
             self.assertRegex(f.sha256, r'^[0-9a-f]{64}$')
             self.assertIn(f.source, components.SOURCES)
-            self.assertRegex(f.url, r'^https://(raw\.githubusercontent\.com|github\.com)/(NVIDIA|NVIDIA-RTX|GPUOpen-LibrariesAndSDKs)/')
+            self.assertRegex(f.url, r'^https://(raw\.githubusercontent\.com|github\.com)/(NVIDIA|NVIDIA-RTX|GPUOpen-LibrariesAndSDKs|intel)/')
         self.assertNotEqual(components.pins_digest(), components.pins_digest(components.FILES[:-1]))
 
 

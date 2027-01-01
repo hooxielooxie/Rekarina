@@ -22,6 +22,7 @@ double res_fixed_scene_share(void);
 int vk_dlaa_available(void);
 int vk_dlaa_fsr1(void);
 int vk_dlaa_fsr3(void);
+int vk_dlaa_xess(void);
 int vk_dlaa_dlss_offered(void);
 double frame_step_limit_hz(void);
 }
@@ -115,7 +116,7 @@ static float draw_pipeline(const char *key, ImDrawList *dl, float x, float y, fl
     bool temporal = cfg_bool("REKARINA_DLAA") && vk_dlaa_available();
     s[1][0] = 0;
     if (temporal) {
-        snprintf(v[1], 64, "%s", vk_dlaa_fsr1() ? "AMD FSR 1" : vk_dlaa_fsr3() ? "AMD FSR" : "NVIDIA DLSS");
+        snprintf(v[1], 64, "%s", vk_dlaa_fsr1() ? "AMD FSR 1" : vk_dlaa_fsr3() ? "AMD FSR" : vk_dlaa_xess() ? "Intel XeSS" : "NVIDIA DLSS");
         static const struct { const char *mode; UiTextId name; } modes[] = {
             {"dlaa", UI_MENU_DLSS_DLAA}, {"quality", UI_MENU_DLSS_QUALITY}, {"balanced", UI_MENU_DLSS_BALANCED},
             {"performance", UI_MENU_DLSS_PERFORMANCE}, {"ultra_performance", UI_MENU_DLSS_ULTRA}};

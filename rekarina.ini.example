@@ -306,8 +306,10 @@
 # framegen = off
 # DLSS Frame Generation: the pictures shown for each one the game draws, 2 to 6 (3 and more on RTX 50 cards). At once.
 # framegen_mult = 2
-# OoT: the upscaler dlaa = 1 runs: dlss (NVIDIA RTX cards), fsr3 (AMD FSR 3.1 or 4, any card) or fsr1 (AMD FSR 1, which
-# keeps no earlier frames). Unset: dlss on an RTX card, else fsr3. Changes while the game runs take effect at once.
+# OoT: the upscaler dlaa = 1 runs: dlss (NVIDIA RTX cards), fsr3 (AMD FSR 3.1 or 4, any card), xess (Intel XeSS, on
+# Windows with libxess.dll next to rekarina.exe, which the setup downloads for Intel graphics; without it fsr3 runs) or
+# fsr1 (AMD FSR 1, which keeps no earlier frames). Unset: dlss on an RTX card, else fsr3. Changes while the game runs
+# take effect at once.
 # taa =
 # OoT: which FSR runs with taa = fsr3: auto (4 where the card has it, else 3.1), 4 or 3. At once.
 # fsr_version = auto

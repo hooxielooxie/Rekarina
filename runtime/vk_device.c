@@ -14,6 +14,7 @@
 #include "vk.h"
 #include "platform/platform.h"
 #include "vk_dlaa.h"
+#include "vk_xess.h"
 #include "vk_fsr3own.h"
 #include "vk_fg.h"
 #include "vk_dlssg.h"
@@ -1148,6 +1149,7 @@ static int create_device(void) {
     OPTIONAL_EXT(has_vrs, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME, vrs, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR);
 #endif
     vk_dlaa_device_exts(ep, ne, ext, &n_ext, 40);   // NGX's; the eight slots after it stay for the eight below
+    if (vk_dlaa_xess_prep()) vk_xess_device_exts(g_vk.instance, g_vk.phys, ep, ne, ext, &n_ext, 40);   // Intel XeSS's
     // FSR 3.1 (vk_ffx.cpp): its Vulkan back end looks vkGetBufferMemoryRequirements2KHR up by that name, which resolves
     // only with the extension enabled (the core function has no suffix); without it the back end called address 0
     // (whichever upscaler runs at start: the menu takes FSR in the running game, vk_dlaa.c up_live)
@@ -1548,7 +1550,8 @@ static int create_device(void) {
                                               .queueFamilyIndex = g_vk.awb_family, .queueCount = ncomp,
                                               .pQueuePriorities = prio_all};
     else g_vk.awb_family = UINT32_MAX, fg_compute = fg_async = fg_cq = 0;
-    VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &c->f2, .queueCreateInfoCount = nqi,
+    void *features = vk_xess_device_features(g_vk.instance, g_vk.phys, &c->f2);   // last: nothing takes one back after it
+    VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = features, .queueCreateInfoCount = nqi,
                              .pQueueCreateInfos = qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
     if (ndc.flags) ndc.pNext = di.pNext, di.pNext = &ndc;
     VkResult r = vk_dlssg_create_device(g_vk.instance, g_vk.phys, &di, &g_vk.device);

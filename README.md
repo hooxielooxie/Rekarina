@@ -177,7 +177,7 @@ It also builds on the projects below; what was taken from each, with its license
 - [SDL 3](https://libsdl.org), [Dear ImGui](https://github.com/ocornut/imgui), [dav1d](https://code.videolan.org/videolan/dav1d),
   [Opus](https://opus-codec.org), [Zstandard](https://github.com/facebook/zstd),
   [Vulkan Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator)
-- NVIDIA DLSS and Streamline, AMD FidelityFX: downloaded from their publishers at install, under their own licenses
+- NVIDIA DLSS and Streamline, AMD FidelityFX, Intel XeSS: downloaded from their publishers at install, under their own licenses
 - [Switchbrew](https://switchbrew.org) and the Switch homebrew community
 
 ## License

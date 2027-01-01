@@ -1,9 +1,9 @@
 """Graphics components by hardware: which upscaler libraries this machine can use, where they come from, and the
 first settings that suit its graphics card.
 
-The game loads DLSS, DLSS Frame Generation and AMD FSR from libraries that lie beside Rekarina.exe. They are NVIDIA's
-and AMD's, under their licenses, so no Rekarina release carries them: the setup's components step (oot.py,
-Components) downloads the ones the detected graphics card can use, each from its vendor's own public repository at a
+The game loads DLSS, DLSS Frame Generation, AMD FSR and Intel XeSS from libraries that lie beside Rekarina.exe. They
+are NVIDIA's, AMD's and Intel's, under their licenses, so no Rekarina release carries them: the setup's components step
+(oot.py, Components) downloads the ones the detected graphics card can use, each from its vendor's own public repository at a
 pinned version, and checks every file against the size and SHA-256 pinned below. Without them the game runs in its
 base mode (the sharp picture with FSR 1), so a machine that is offline still gets a game; the launcher then offers
 to try again.
@@ -17,6 +17,7 @@ to try again.
                                        Generation and Reflex); needs the dlss group. NVIDIA's runtime refuses RTX 20 and
                                        30 cards by itself; a mod lets it run there (installer/fgmod.py), and the game
                                        asks Streamline
+    xess     Intel                    libxess.dll (XeSS Super Resolution)
 
     python -m installer.components [--dest DIR] [--fetch] [--gpu "NAME;VRAM_GB"]
         prints the detected card, its groups, its preset and, with --dest, the files that folder lacks; --fetch
@@ -63,7 +64,7 @@ class Source:
 @dataclass(frozen=True)
 class File:
     name: str                  # the file name beside Rekarina.exe
-    group: str                 # fsr | dlss | dlssg
+    group: str                 # fsr | dlss | dlssg | xess
     source: str                # key of SOURCES
     url: str                   # the file itself, or the archive that holds it
     size: int
@@ -85,6 +86,8 @@ SOURCES = {
                          'https://github.com/NVIDIA-RTX/Streamline/blob/v2.14.16/license.txt'),
     'fsr': Source('AMD FSR SDK (FSR 4.1 and 3.1)', '2.4.0', 'MIT License',
                   'https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v2.4.0/Kits/FidelityFX/docs/license.md'),
+    'xess': Source('Intel XeSS', '3.0.2', 'Intel Simplified Software License',
+                   'https://github.com/intel/xess/blob/v3.0.2/LICENSE.txt'),
 }
 DLSS_RAW = 'https://raw.githubusercontent.com/NVIDIA/DLSS/v{}/lib/Windows_x86_64/rel/{}'
 DLSS_RAW_LINUX = 'https://raw.githubusercontent.com/NVIDIA/DLSS/v{}/lib/Linux_x86_64/rel/{}'
@@ -92,6 +95,8 @@ FSR_RAW = 'https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX
 SL_ZIP = 'https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip'
 SL_ZIP_SIZE = 276016170
 SL_ZIP_SHA256 = '32041e51db0cab709a271b72a352281b690c2abbd669a827809401a5dd23956b'   # the digest GitHub lists for it
+
+XESS_ZIP = 'https://github.com/intel/xess/releases/download/v3.0.2/XeSS_SDK_3.0.2.zip'
 
 
 def streamline(name, size, sha256):
@@ -120,8 +125,11 @@ FILES = (
     streamline('sl.pcl.dll', 360064, '5698c38e722318681f215c9fe68e45b9bedd51378acc699d8eee26e961e57770'),
     streamline('sl.reflex.dll', 388736, '443577e869352436ff7ec8f4d9c90418d3e95368436ce219261e0f4f07a38122'),
     streamline('NvLowLatencyVk.dll', 57840, '2a77dc3e1c724b7eea5755be0ae7423752e79a2459fae72181a9f00e3507e5d6'),
+    # read out of Intel's SDK archive (the archive's digest is the one GitHub lists for it)
+    File('libxess.dll', 'xess', 'xess', XESS_ZIP, 77795704, '251659dd84a3e84de67c886a4186e01f3eca49b00641906fe38bb6b807e5d5b7',
+         'bin/libxess.dll', 76839749, '88b8a373f30e33f3558a77a93e634f11b8132fc3047ea1a8edeead32b8471990'),
 )
-GROUPS = ('fsr', 'dlss', 'dlssg')
+GROUPS = ('fsr', 'dlss', 'dlssg', 'xess')
 # Off Windows the FSR group is a Linux build of AMD's FSR 4 upscaler (fsr4up-vk) beside the game, which
 # runtime/vk_ffx.cpp loads: the setup builds it there (build_linux_fsr), or the player put their own there. It is never
 # in FILES: no Linux library is downloaded for it.
@@ -444,7 +452,8 @@ def groups_for(gpu, windows=None):
     """The groups this card can use. An unknown card gets FSR 3.1 only: it runs on any Vulkan card. Off Windows (windows:
     False; None asks this machine) only NVIDIA's, for an RTX card: LINUX_FILES has NVIDIA's DLSS library for Linux and,
     from the RTX 40 series on (where NVIDIA's driver runs it), its frame generation library; the Windows libraries (AMD's
-    FSR SDK, Streamline) cannot load there (a Linux setup once downloaded 100 MB of them)."""
+    FSR SDK, Streamline, Intel's XeSS) cannot load there (a Linux setup once downloaded 100 MB of them). Intel's XeSS for
+    Intel's graphics only: 78 MB other cards have no need of; the game offers it on any card that has the file."""
     rtx = gpu.rtx if gpu else None
     if not (WIN if windows is None else windows):
         return (['dlss', 'dlssg'] if rtx >= 40 else ['dlss']) if rtx and rtx >= 20 else []
@@ -453,6 +462,8 @@ def groups_for(gpu, windows=None):
         groups.append('dlss')
     if rtx and rtx >= 20:   # RTX 20 and 30: for the mod that lets NVIDIA's runtime run there (module text)
         groups.append('dlssg')
+    if gpu and gpu.vendor == 'intel':
+        groups.append('xess')
     return groups
 
 

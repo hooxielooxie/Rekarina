@@ -65,7 +65,7 @@ PAGES = (
     )),
     ('upscale', (
         _s('dlaa', 'display', '0', SWITCH),
-        _s('taa', 'display', '', (('dlss', 'NVIDIA DLSS'), ('fsr3', 'AMD FSR'), ('fsr1', 'AMD FSR 1'))),
+        _s('taa', 'display', '', (('dlss', 'NVIDIA DLSS'), ('fsr3', 'AMD FSR'), ('xess', 'Intel XeSS'), ('fsr1', 'AMD FSR 1'))),
         _s('dlss', 'display', 'dlaa',
            (('dlaa', 'set.mode_dlaa'), ('quality', 'set.mode_quality'), ('balanced', 'set.mode_balanced'),
             ('performance', 'set.mode_performance'), ('ultra_performance', 'set.mode_ultra'))),
@@ -285,7 +285,9 @@ class Values:
         if key == 'dlaa' and framegen:   # frame generation needs it and turns it on (runtime/cfg.c)
             value = '1'
         if key == 'taa':   # what runs here in its place (menu.cpp taa_in_effect)
-            if value not in ('dlss', 'fsr3', 'fsr1') or value == 'dlss' and not self.dlss_here():
+            if value == 'xess' and 'xess' not in self.machine.have:
+                value = 'fsr3'
+            if value not in ('dlss', 'fsr3', 'xess', 'fsr1') or value == 'dlss' and not self.dlss_here():
                 value = 'dlss' if self.dlss_here() else 'fsr3' if self.machine.fsr_default else 'fsr1'
             if value == 'fsr1' and framegen:   # it has no motion vectors to give
                 value = 'fsr3'
@@ -298,7 +300,7 @@ class Values:
         values = list(s.values)
         if key == 'taa':
             fg = self.value('framegen') != 'off'
-            runs = {'dlss': self.dlss_here(), 'fsr3': True, 'fsr1': not fg}
+            runs = {'dlss': self.dlss_here(), 'fsr3': True, 'xess': 'xess' in m.have, 'fsr1': not fg}
             values = [v for v in values if runs[v[0]]]
         elif key == 'framegen':
             dlss = 'dlssg' in m.have and (not m.known or rtx >= 40 or (rtx >= 20 and m.fg_mod))

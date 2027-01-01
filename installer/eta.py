@@ -80,7 +80,8 @@ PHASES = {
     'oot_check': (('zbic', 0.3), ('dump', 0.5), ('space', 0.2)),
     'oot_lift': (('discover', 0.4), ('emit', 0.6)),
     'oot_compile': (('compile', 0.95), ('link', 0.05)),
-    'oot_components': (('detect', 0.05), ('fsr', 0.95), ('dlss', 0.95), ('dlssg', 0.95)),   # one byte counter over the three
+    'oot_components': (('detect', 0.05), ('fsr', 0.95), ('dlss', 0.95), ('dlssg', 0.95),
+                       ('xess', 0.95)),   # one byte counter over them all
     'oot_prompts': (('prompts', 1.0),),
     'oot_prepare': (('seed', 0.05), ('translate', 0.9), ('pack', 0.05)),
     'oot_package': (('pack', 0.2), ('copy', 0.8)),
@@ -88,7 +89,7 @@ PHASES = {
     'update_download': (('download', 1.0),),
     'update_unpack': (('unpack', 1.0),),
 }
-SHARED_COUNTER = {'oot_components': ('fsr', 'dlss', 'dlssg')}   # phases that continue one counter
+SHARED_COUNTER = {'oot_components': ('fsr', 'dlss', 'dlssg', 'xess')}   # phases that continue one counter
 # A counter's pace is taken over the last half of the time it has counted, and at least over RATE_WINDOW seconds: a
 # long phase answers a slow stretch of a few minutes with a few per cent, and forgets a fast start (shaders the cache
 # already held) by the time it is half way. Until 1.2.9 the window stood at two minutes, and a player's translation at

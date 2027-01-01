@@ -89,6 +89,22 @@
           "name": "MIT License (AMD FidelityFX SDK)",
           "url": "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v2.4.0/Kits/FidelityFX/docs/license.md"
         }
+      },
+      {
+        "id": "intel",
+        "label": "Intel XeSS upscaling",
+        "note": "For Intel graphics. Downloads Intel's XeSS library from Intel during the setup, so the game's menu offers it. On another maker's card it downloads nothing.",
+        "os": [
+          "windows"
+        ],
+        "args": [
+          "--vendor-library",
+          "intel"
+        ],
+        "license": {
+          "name": "Intel Simplified Software License",
+          "url": "https://github.com/intel/xess/blob/v3.0.2/LICENSE.txt"
+        }
       }
     ]
   },

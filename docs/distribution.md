@@ -8,9 +8,9 @@ steps of publishing one. The launcher's side is `installer/update.py`; the files
 
 Only the recompiler and its launcher. No game file is in a release, none is downloaded, and none is uploaded: the
 player points the launcher at their own dump and the setup builds the game from it on their machine.
-`tools/check_content.py` runs over the release folder when it is made and fails the build on a hit. NVIDIA's and
-AMD's libraries (DLSS, Streamline, FidelityFX) are not ours to hand out either: the setup's components step
-downloads them from their publishers (`installer/components.py`).
+`tools/check_content.py` runs over the release folder when it is made and fails the build on a hit. NVIDIA's,
+AMD's and Intel's libraries (DLSS, Streamline, FidelityFX, XeSS) are not ours to hand out either: the setup's
+components step downloads them from their publishers (`installer/components.py`).
 
 A release is five files:
 
@@ -194,8 +194,8 @@ reads it. A file only in the repository is never read, and one inside the zip's 
   `{data}/game` (`{data}` is `recompdata` inside the folder RecompLauncher installed, the only places it lets a game
   write), with `--progress-lines`: "progress <0-1> <text>" lines instead of the JSON events
   (`installer/progress_lines.py`), the reason of a failure last, and "progress 1 Already built" when a new release
-  changes nothing the folder was built from. NVIDIA's and AMD's libraries are ticks on its setup screen with their
-  licenses: the step passes `--vendor-library none`, and each tick adds its publisher.
+  changes nothing the folder was built from. NVIDIA's, AMD's and Intel's libraries are ticks on its setup screen
+  with their licenses: the step passes `--vendor-library none`, and each tick adds its publisher.
 - **On Windows it installs `Rekarina.exe` alone**, the one file, not the zip (its rules take a file named like the
   game). The step's program list ends with it, after the zip's and the AppImage's Python, and it takes the same
   arguments: under `RECOMPLAUNCHER=1` with `-c` first, it unpacks itself into `{data}/setup` without a window and runs
