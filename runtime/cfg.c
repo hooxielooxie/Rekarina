@@ -121,7 +121,7 @@ static const char *const known[] = {
     "BOX_LIGHT_RESET", "C0_DIM_AT", "CAMLOG", "CAMSCAN", "CASLOG", "CHUNK_ASOF", "CHUNK_STATE", "CODE_PARK_DELAY_S",
     "COLD_TRIM", "COLD_TRIM_MB", "COLD_SWEEP_MB", "COLD_EARLY_MB", "MEM_RENEW", "STREAM_AHEAD", "HOLE_HOLD", "COLOR_TAIL_BIND", "COMMIT_TIGHT_MB", "COMMIT_WALK", "COMPACT_LOG", "COMPACT_STRESS",
     "COMPACT_TIGHT_PCT", "CONSOLE", "CPUPAGES", "CS_BUILD_DELAY_MS", "DEBUG_DPI_AWARENESS", "DEBUG_SC_EXTENT",
-    "DEPTH_EQ", "DISPATCH_BARRIER", "DISPLOG", "DISPLR", "DLAA_CAM_DROP", "DLAA_FEAT_OR", "DLAA_JSIGN",
+    "DEPTH_EQ", "DISPATCH_BARRIER", "DISPLOG", "DISPLR", "DLAA_CAM_DROP", "DLAA_FEAT_OR", "DLAA_JSIGN", "XESS_JSIGN",
     "DLAA_PATHLOG", "DLAA_PJLOG", "DLAA_PJ_KINDS", "DLSSG_DLL", "DLSS_BIAS_EXTRA", "DLSS_RELOAD", "DOF_LOG", "DRAWIN",
     "DRAWLIST", "DRAWTIME", "DRAWTIME_DIR", "DUMP_AFTER_CLEARS", "DUMP_CLEARS", "DUMP_EMPTY", "DUMP_ON_DARK",
     "DUMP_SKIP_RUNS", "DUMP_TEX", "DUMP_UBO", "EMU_GAP", "EVENT_EARLY", "EVENT_HELD", "STOP_WATCH", "EVENT_LAG", "EVENT_WAIT_MS", "EVICT_HOLD_FREE_PCT", "EVLOG",
@@ -401,7 +401,7 @@ static const CfgMeta metas[] = {
     {"LOD_GUARD", "1", "0|1", RESTART}, {"FIX_C0", "1", "0|1", RESTART}, {"FIX_ZERO", "1", "0|1", RESTART},
     // TAA: no fixed default, the device's own: unset runs as dlss did, DLSS where it runs and AMD FSR in its place
     // elsewhere (vk_dlaa.c vk_dlaa_init); the menu shows and marks that one (ui/menu.cpp rows_upscale)
-    {"TAA", "", "dlss|fsr3|fsr1", RESTART}, {"GAME_ASPECT", "16:9", "16:9|window|16:10|21:9|32:9", RESTART}, {"HUD_EDGES", "1", "0|1", RESTART}, {"GAME_RES", "1440", "720|800|900|1080|1440|1800|2160|2880|window", RESTART}, {"FRAMEGEN", "off", "off|fsr3|dlss", RESTART}, {"FRAMEGEN_MULT", "2", "2|3|4|5|6", LIVE}, {"REFLEX", "0", "0|1|2", LIVE}, {"ANTILAG", "0", "0|1", LIVE}, {"BIND_SKIP", "1", "0|1", RESTART}, {"SHADER_MEMO", "1", "0|1", RESTART}, {"PIPE_MEMO", "1", "0|1", RESTART}, {"TEX_MEMO", "1", "0|1", RESTART},
+    {"TAA", "", "dlss|fsr3|xess|fsr1", RESTART}, {"GAME_ASPECT", "16:9", "16:9|window|16:10|21:9|32:9", RESTART}, {"HUD_EDGES", "1", "0|1", RESTART}, {"GAME_RES", "1440", "720|800|900|1080|1440|1800|2160|2880|window", RESTART}, {"FRAMEGEN", "off", "off|fsr3|dlss", RESTART}, {"FRAMEGEN_MULT", "2", "2|3|4|5|6", LIVE}, {"REFLEX", "0", "0|1|2", LIVE}, {"ANTILAG", "0", "0|1", LIVE}, {"BIND_SKIP", "1", "0|1", RESTART}, {"SHADER_MEMO", "1", "0|1", RESTART}, {"PIPE_MEMO", "1", "0|1", RESTART}, {"TEX_MEMO", "1", "0|1", RESTART},
     {"DESC_TEMPLATE", "1", "0|1", RESTART},
     {"FAST_RETIRE", "1", "0|1", RESTART},
     {"GMEM_NOINLINE", "0", "0..4096", RESTART},

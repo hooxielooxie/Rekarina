@@ -1412,7 +1412,7 @@ extern "C" const char *vk_dlss5_note(void);     // ... why not, or what it does;
 extern "C" int vk_dlss5_missing(void);          // ... an RTX 40 or 50 card without NVIDIA's file
 
 // The upscaler REKARINA_TAA gives on this device at the next start (vk_dlaa.c fsr3, fsr1, vk_dlaa_init): "dlss",
-// "fsr3" or "fsr1". dlss, unset (the device's own) and a value the runtime does not know take DLSS where it runs and AMD
+// "fsr3", "xess" or "fsr1". dlss, unset (the device's own) and a value the runtime does not know take DLSS where it runs and AMD
 // FSR in its place elsewhere; fsr1 with frame generation asked takes FSR 3.1, whose motion vectors the generation needs.
 // On Linux AMD ships no FSR 3 (vk_ffx.cpp vk_ffx_load): a Linux build of FSR 4 beside the game (or named by fsr_lib)
 // that this card runs is the temporal choice and the device's own; else FSR 3.1 runs as the runtime's own passes
@@ -1434,10 +1434,12 @@ static bool fsr3_is_default(void) {   // the temporal FSR is the device's own wh
     return vk_ffx_sdk2() != 0;
 #endif
 }
+extern "C" int vk_xess_offered(void);   // vk_xess.c: Intel's library is beside the game (Windows), and the device takes it
 static const char *taa_in_effect(bool dlss_here, bool fg) {
     const char *v = cfg_value("REKARINA_TAA");
     const char *fsr = fsr3_here_now() ? "fsr3" : "fsr1";
     if (!strcmp(v, "fsr1")) return fg ? fsr : "fsr1";
+    if (!strcmp(v, "xess")) return vk_xess_offered() ? "xess" : fsr;
     if (!strcmp(v, "fsr3")) return fsr;
     return dlss_here ? "dlss" : fg || fsr3_is_default() ? fsr : "fsr1";
 }
@@ -1459,10 +1461,11 @@ static void rows_upscale(void) {
     opt_toggle("REKARINA_DLAA", dlss_here ? UI_MENU_DLAA : UI_MENU_DLAA_FSR,
                dlss_here ? UI_MENU_DLAA_DESC : UI_MENU_DLAA_DESC_FSR);
     {   // NVIDIA DLSS where it runs; FSR 1 not while frame generation is asked (FSR 3.1 runs then, and the row says so)
-        const char *values[3], *names[3];
+        const char *values[4], *names[4];
         int n = 0, cur = -1;
         if (dlss_here) values[n] = "dlss", names[n++] = "NVIDIA DLSS";
         if (fsr3_here_now()) values[n] = "fsr3", names[n++] = "AMD FSR";
+        if (vk_xess_offered()) values[n] = "xess", names[n++] = "Intel XeSS";
         if (!fg || !fsr3_here_now()) values[n] = "fsr1", names[n++] = "AMD FSR 1";
         for (int i = 0; i < n; i++)
             if (!strcmp(values[i], taa)) cur = i;
@@ -3250,6 +3253,7 @@ extern "C" double res_fixed_scene_share(void);
 extern "C" int vk_dlaa_available(void);
 extern "C" int vk_dlaa_fsr1(void);
 extern "C" int vk_dlaa_fsr3(void);
+extern "C" int vk_dlaa_xess(void);
 // Fills labels and v (room for 7 rows of 64 bytes) and returns the number of rows.
 static int perf_picture(const MenuTarget *t, double own_fps, const UiTextId **labels_out, char v[7][64]) {
     unsigned out[2], scene[2];
@@ -3264,7 +3268,7 @@ static int perf_picture(const MenuTarget *t, double own_fps, const UiTextId **la
         snprintf(v[2], 64, menu_text(UI_MENU_OV_FMT_SCENE), scene[0], scene[1], scene[0] * 100.0 / out[0]);
     if (share > 0 && share < 0.999 && vk_dlaa_available() && cfg_bool("REKARINA_DLAA")) {   // what scales the scene up
         size_t n = strlen(v[2]);
-        snprintf(v[2] + n, 64 - n, " \xc2\xb7 %s", vk_dlaa_fsr1() ? "FSR 1" : vk_dlaa_fsr3() ? "FSR" : "DLSS");
+        snprintf(v[2] + n, 64 - n, " \xc2\xb7 %s", vk_dlaa_fsr1() ? "FSR 1" : vk_dlaa_fsr3() ? "FSR" : vk_dlaa_xess() ? "XeSS" : "DLSS");
     }
     if (t->scaler == 2) {
         int s = cfg_int("REKARINA_SHARPNESS");
