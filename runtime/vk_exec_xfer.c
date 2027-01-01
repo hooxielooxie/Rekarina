@@ -1179,6 +1179,7 @@ void vk_exec_oq_draw_lost(VkExec *ex) {
 
 // DEBUG-OQLOG: REKARINA_OQLOG=<frame>: for three frames from <frame>, every samples-passed reset and report, every render
 // condition with how it was decided, and every draw a condition skipped while samples were counted.
+int vk_oqlog_enabled = -1;   // -1 not read, 0 off, 1 REKARINA_OQLOG set (read by the draw hot path)
 int vk_oqlog_on(void) {
     static int on = -1;
     static uint64_t from, n = 3;   // REKARINA_OQLOG=<frame>[:<frames>]
@@ -1188,6 +1189,7 @@ int vk_oqlog_on(void) {
         char *end = NULL;
         from = on ? strtoull(e, &end, 0) : 0;
         if (on && end && *end == ':') n = strtoull(end + 1, NULL, 0);
+        __atomic_store_n(&vk_oqlog_enabled, on, __ATOMIC_RELEASE);
     }
     if (!on) return 0;
     uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);

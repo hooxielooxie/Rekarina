@@ -87,7 +87,7 @@ _Static_assert(sizeof(samp_par) == 44, "TOTK sampler parameters");
 // the program as it was bound, as the console's command memory holds it, and the game may set or end the object at once.
 // ext: what the back end keeps with these shaders (vk_exec_draw.c "draw kits"), new at every SetShaders; the copy names
 // the same one.
-typedef struct prog_ext { struct DrawKit *kits; uint64_t retired; struct prog_ext *next; struct DrawKit *at[4]; uint64_t pad; } prog_ext;
+typedef struct prog_ext { struct DrawKit *kits; uint64_t retired; struct prog_ext *next; struct DrawKit *at[32]; uint64_t pad; } prog_ext;
 typedef struct prog_s {
     uint32_t magic, nstage;
     NVNshaderData sd[6];

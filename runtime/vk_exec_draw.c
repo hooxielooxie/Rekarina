@@ -205,6 +205,9 @@ static _Thread_local struct {
 // The draw marks (below, vk_exec_op_draw): on / off / not decided (-1), and the prepared draw's shaders into its record.
 static int dc_on;
 static void draw_crumb_shaders(const VkExec *ex, int mesh, const GfxShader *a, const GfxShader *b, const GfxShader *c);
+extern int vk_oqlog_enabled;          // vk_exec_xfer.c: -1 not read, 0 off, 1 REKARINA_OQLOG names a frame and count
+int vk_oqlog_on(void);
+void vk_oqlog_note(const char *what, int a, int b);
 
 // DEBUG-C3PROBE: REKARINA_C3_PROBE=1: once per shader (up to 400), words 44-47 and 75 of c3 (uniform binding 0) as the
 // draw's stage reads them, with the shader's cache key.
@@ -5619,7 +5622,9 @@ static int pipe_memo_on(void) {
 // the far end of each kit, one after the other down the list: the first use of the processor's time inside prepare_draw, 1.8 %
 // of the whole process's cycles on the stand-in for a Steam Deck (2.0.12-rc.50's profile). Now each has the hash of all that in its first
 // cache line, beside the shaders and the pipelines (64 bits of a good mix stand for the state itself), and the program's note points at
-// the ones found last (prog_ext.at, by two bits of the hash), so the usual draw reads two lines of its kit and no other kit.
+// the ones found last (prog_ext.at, by five bits of the hash: 32 places; four places still collided for programs with
+// several kits and sent the draw down the whole list, the hottest point of prepare_draw in the handheld's profile),
+// so the usual draw reads two lines of its kit and no other kit.
 #define KIT_TYPES 14
 // The part of the queue's state that decides the shaders or the pipeline, unused entries zero (kit_state): the rest is
 // dynamic state, set for each draw whatever the kit.
@@ -5759,7 +5764,7 @@ static DrawKit *kit_find(VkExec *ex, int prim, int restart, int noclamp, uint32_
     prog_ext *x = ex->prog->ext;
     if (!x || !__atomic_load_n(&x->kits, __ATOMIC_ACQUIRE)) return NULL;
     const uint64_t h = kit_hash(&ex->pipe, prim, restart, noclamp);
-    DrawKit **at = &x->at[h >> 62], *was = __atomic_load_n(at, __ATOMIC_ACQUIRE), *k = was;
+    DrawKit **at = &x->at[h >> 59], *was = __atomic_load_n(at, __ATOMIC_ACQUIRE), *k = was;
     if (__builtin_expect(!k || k->hash != h || !kit_types(ex, k, gen), 0)) {
         for (k = __atomic_load_n(&x->kits, __ATOMIC_ACQUIRE); k; k = k->next)
             if (k->hash == h && k != was && kit_types(ex, k, gen)) break;
@@ -11277,12 +11282,12 @@ void vk_exec_op_draw(VkExec *ex, uint32_t op, const void *payload) {
                                             vk_exec_draw_marks_report(r, f);
         }
     }
-    if (op == OP_DRAW || op == OP_DRAW_IDX || op == OP_DRAW_IDX_IND
+    if ((op == OP_DRAW || op == OP_DRAW_IDX || op == OP_DRAW_IDX_IND
 #ifdef GAME_NS2
-        || op == OP_DRAW_MESH || op == OP_DRAW_MESH_IND
+         || op == OP_DRAW_MESH || op == OP_DRAW_MESH_IND
 #endif
-    ) {   // DEBUG-OQLOG: every draw op the game made while samples were counted
-        void vk_oqlog_note(const char *what, int a, int b);
+         ) && __builtin_expect(vk_oqlog_enabled != 0, 0)) {   // DEBUG-OQLOG: every draw op the game made while samples were counted
+        if (vk_oqlog_enabled < 0) vk_oqlog_on();
         vk_oqlog_note(nvn_op_name(op), ex->render_disabled, op == OP_DRAW_IDX ? ((const p_draw_idx *)payload)->count : -1);
     }
     switch (op) {

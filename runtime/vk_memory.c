@@ -1579,7 +1579,6 @@ uint32_t vk_mem_cold_pools(uint64_t *lo, uint64_t *size, uint32_t max) {
 }
 
 int vk_mem_resolve(uint64_t addr, uint64_t size, VkMemSpan *out) {
-    memset(out, 0, sizeof *out);
     uint64_t g = __atomic_load_n(&pool_gen, __ATOMIC_ACQUIRE), end = addr + size;
     ResolveHit *h = rhit_slot(addr);
     if (end >= addr && !(h->gen == g && addr >= h->lo && end <= h->hi))
@@ -1593,9 +1592,9 @@ int vk_mem_resolve(uint64_t addr, uint64_t size, VkMemSpan *out) {
         out->offset = addr - h->base;
         out->avail = h->end - addr;
         out->alloc = h->alloc;
+        out->alloc_offset = h->alloc ? out->offset : 0;
         out->cls = h->cls;
         out->pool = h->pool;
-        if (h->alloc) out->alloc_offset = out->offset;
         if (shadow_on && h->pool && !((PoolRec *)h->pool)->stouched) shadow_touch(h->pool);
         if (resolve_check_on()) {
             VkMemSpan s;
