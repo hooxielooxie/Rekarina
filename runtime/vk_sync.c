@@ -1248,6 +1248,8 @@ typedef struct {
     int q;                     // SQ_GFX, SQ_TAIL or SQ_DLSS
     uint64_t t_put;            // DEBUG-SQTIME: when it was queued
     uint64_t beside;           // the work beside the recording posted before it (vk_batch.c): done before the driver gets it
+    void (*run)(void *);       // a queue operation (vk_sync_queue_call); when set, no vkQueueSubmit2 is made for this job
+    void *run_arg;
 } SubJob;
 // The flags of the parts that ended without a wait, taken in turn: a part's flag is read before 256 more parts end.
 static volatile int32_t part_ended[256];
@@ -1363,16 +1365,28 @@ static void sq_main(void *arg) {
         plat_mutex_unlock(&sq_lock);
         uint64_t q0 = plat_now_ns();   // DEBUG-SQTIME
         rt_drag(DRAG_SUBMIT);   // DEBUG-DRAG
-        wait_ended(j->ended);
-        vk_batch_wait_all(j->beside);
-        uint64_t q1 = plat_now_ns();
-        vk_queue_lock();
-        uint64_t q2 = plat_now_ns();
-        vk_drv_urgent(1);   // queue work first in the driver (gfx_present.c "driver turns")
-        VkResult r = queue_submit(sq_queue(c, j->q), j->n, j->si, j->vkfence, j->fence, 1);
-        vk_drv_urgent(-1);
-        vk_queue_unlock();
-        sqtime_note(j, q0, q1, q2, plat_now_ns());
+        VkResult r = VK_SUCCESS;
+        if (j->run) {
+            uint64_t q1 = plat_now_ns();
+            vk_queue_lock();
+            uint64_t q2 = plat_now_ns();
+            vk_drv_urgent(1);
+            j->run(j->run_arg);
+            vk_drv_urgent(-1);
+            vk_queue_unlock();
+            sqtime_note(j, q0, q1, q2, plat_now_ns());
+        } else {
+            wait_ended(j->ended);
+            vk_batch_wait_all(j->beside);
+            uint64_t q1 = plat_now_ns();
+            vk_queue_lock();
+            uint64_t q2 = plat_now_ns();
+            vk_drv_urgent(1);   // queue work first in the driver (gfx_present.c "driver turns")
+            r = queue_submit(sq_queue(c, j->q), j->n, j->si, j->vkfence, j->fence, 1);
+            vk_drv_urgent(-1);
+            vk_queue_unlock();
+            sqtime_note(j, q0, q1, q2, plat_now_ns());
+        }
         if (r != VK_SUCCESS) {
             vk_device_fault_report(r);
             rt_fatal("vk: vkQueueSubmit2 of value %llu failed (%d)", (unsigned long long)j->fence, (int)r);
@@ -1424,7 +1438,7 @@ static VkResult submit_batches(VkCtx *c, int q, uint32_t n, const VkSubmitInfo2 
     while (sq_put - sq_done == SQ_N) plat_cond_wait(&sq_work, &sq_lock);
     SubJob *j = &sq[sq_put % SQ_N];
     j->n = n, j->q = q, j->fence = fence, j->ended = ended, j->vkfence = VK_NULL_HANDLE, j->t_put = plat_now_ns();
-    j->beside = vk_batch_posted();
+    j->beside = vk_batch_posted(), j->run = NULL, j->run_arg = NULL;
     for (uint32_t k = 0; k < n; k++) {
         j->si[k] = si[k];
         if (si[k].waitSemaphoreInfoCount > SQ_SEMS || si[k].signalSemaphoreInfoCount > SQ_SEMS || si[k].commandBufferInfoCount > CHAIN_MAX + 1)
@@ -1454,6 +1468,7 @@ uint64_t vk_sync_submit_upload(VkCommandBuffer cb, VkFence vkfence) {
     while (sq_put - sq_done == SQ_N) plat_cond_wait(&sq_work, &sq_lock);
     SubJob *j = &sq[sq_put % SQ_N];
     j->n = 1, j->q = SQ_GFX, j->fence = 0, j->ended = NULL, j->vkfence = vkfence, j->t_put = plat_now_ns(), j->beside = 0;
+    j->run = NULL, j->run_arg = NULL;
     uint32_t nw = 0;
     if (__atomic_load_n(&tail_up_need, __ATOMIC_ACQUIRE) && __atomic_exchange_n(&tail_up_need, 0, __ATOMIC_ACQ_REL))
         j->waits[0][nw++] = sem_info(tl_sem, __atomic_load_n(&tl_val, __ATOMIC_ACQUIRE));   // it writes what a frame's end reads
@@ -1473,6 +1488,24 @@ void vk_sync_upload_wait(uint64_t job) {
     plat_mutex_lock(&sq_lock);
     while (sq_done < job) plat_cond_wait(&sq_work, &sq_lock);   // sq_main broadcasts it after every batch
     plat_mutex_unlock(&sq_lock);
+}
+
+// A queue operation that is not a vkQueueSubmit2 (the sparse mirror binds, vk_memory.c vk_mem_sparse_flush) through the
+// submitter: the replay thread used to call vkQueueBindSparse itself behind vk_queue_lock, which drained every queued
+// part and then held the queue lock while the driver took the call (4.9 ms a call on average and 154.8 ms at most on a
+// Ryzen Z2 Go's benchmark, 2027-01-01). In the submitter's queue the bind goes after every batch queued before it and
+// before the prologue whose submission waits for its semaphore; the replay thread only queues the job.
+int vk_sync_queue_call(void (*run)(void *), void *arg) {
+    if (!run || !sq_enabled() || sq_me) return 0;
+    plat_mutex_lock(&sq_lock);
+    while (sq_put - sq_done == SQ_N) plat_cond_wait(&sq_work, &sq_lock);
+    SubJob *j = &sq[sq_put % SQ_N];
+    j->n = 0, j->q = SQ_GFX, j->fence = 0, j->ended = NULL, j->vkfence = VK_NULL_HANDLE;
+    j->t_put = plat_now_ns(), j->beside = 0, j->run = run, j->run_arg = arg;
+    sq_put++;
+    plat_cond_broadcast(&sq_work);
+    plat_mutex_unlock(&sq_lock);
+    return 1;
 }
 
 // ---- A part of several command buffers (vk_exec.c "Draw stretches on worker threads")

@@ -5148,21 +5148,52 @@ static void sparse_clip(void) {
     free(in);
 }
 
-// Replay thread, with the part recorded and before its prologue is submitted: the extents made since the last call get
-// their memory. One vkQueueBindSparse for all of them, on the graphics queue under its lock. A binding is ordered
-// against the submissions after it only through a fence or a semaphore: the bind signals the next value of a timeline
-// semaphore and the prologue's submission waits for it (vk_mem_sparse_wait, vk_sync.c), so the queue keeps the order
-// and the replay thread does not wait. Waiting here for the bind (REKARINA_SPARSE_WAIT=1, the first version) took 3.8 ms
+// A flush's bind, run on the submitter thread (or the calling thread when there is none, vk_sync_queue_call) under the
+// queue lock: one vkQueueBindSparse for all the extents made since the last flush, on the graphics queue. A binding is
+// ordered against the submissions after it only through a fence or a semaphore: the bind signals the next value of a
+// timeline semaphore and the prologue's submission waits for it (vk_mem_sparse_wait, vk_sync.c), so the queue keeps the
+// order and its caller does not wait. Waiting here for the bind (REKARINA_SPARSE_WAIT=1, the first version) took 3.8 ms
 // a call: the GPU reaches a bind in queue order, after the work submitted before it.
+typedef struct {
+    VkBindSparseInfo si;
+    VkTimelineSemaphoreSubmitInfo ts;
+    uint64_t val, n;
+    VkSemaphore sem;
+    VkSparseMemoryBind *mb;
+    VkSparseBufferMemoryBindInfo *bb;
+} SparseBind;
+
+int vk_sync_queue_call(void (*run)(void *), void *arg);   // vk_sync.c: run(arg) on the submitter thread, in batch order
+
+static void sparse_bind_run(void *arg) {   // queue lock held
+    SparseBind *s = arg;
+    VkCtx *c = vk_ctx();
+    uint64_t t0 = plat_now_ns();
+    VkResult res = vkQueueBindSparse(c->gfx_queue, 1, &s->si, VK_NULL_HANDLE);
+    uint64_t dt = plat_now_ns() - t0;
+    if (res != VK_SUCCESS)
+        rt_fatal("mem: vkQueueBindSparse of %llu mirror extents failed (%d)", (unsigned long long)s->n, (int)res);
+    SP.bind_ns += dt, SP.flushes++;
+    if (dt > SP.bind_max_ns) SP.bind_max_ns = dt;
+    plat_add64(&SP.binds, (int64_t)s->n);
+    free(s->mb), free(s->bb), free(s);
+}
+
+// Replay thread, with the part recorded and before its prologue is submitted: the extents made since the last call get
+// their memory. The bind is queued on the submitter thread behind the batches queued before it and ahead of the part's
+// submission, which waits on its timeline semaphore; the replay thread used to call vkQueueBindSparse itself behind
+// vk_queue_lock, draining every queued part and holding the lock through the driver's call (4.9 ms a call and 154.8 ms
+// at most on a Ryzen Z2 Go's benchmark, 2027-01-01).
 void vk_mem_sparse_flush(void) {
     if (SP.on <= 0 || !SP.npend) return;
     VkCtx *c = vk_ctx();
     plat_mutex_lock(&SP.lock);
     int n = SP.npend;
+    SparseBind *s = calloc(1, sizeof *s);
     VkSparseMemoryBind *mb = malloc(sizeof *mb * (size_t)n);
     VkSparseBufferMemoryBindInfo *bb = malloc(sizeof *bb * (size_t)n);
+    if (!s || !mb || !bb) rt_fatal("mem: out of memory (partial mirrors, %d binds)", n);
     uint32_t nb = 0;
-    if (!mb || !bb) rt_fatal("mem: out of memory (partial mirrors, %d binds)", n);
     for (int i = 0; i < n; i++) {
         PoolRec *r = SP.pend[i].r;
         VmaAllocationInfo info;
@@ -5174,28 +5205,26 @@ void vk_mem_sparse_flush(void) {
     }
     SP.npend = 0;
     plat_mutex_unlock(&SP.lock);
-    uint64_t v = ++SP.sem_val;
-    VkTimelineSemaphoreSubmitInfo ts = {.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
-                                        .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &v};
-    VkBindSparseInfo si = {.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, .pNext = &ts, .bufferBindCount = nb, .pBufferBinds = bb,
-                           .signalSemaphoreCount = 1, .pSignalSemaphores = &SP.sem};
-    uint64_t t0 = plat_now_ns();
+    s->mb = mb, s->bb = bb, s->n = (uint64_t)n, s->sem = SP.sem, s->val = ++SP.sem_val;
+    s->ts = (VkTimelineSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+                                            .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &s->val};
+    s->si = (VkBindSparseInfo){.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, .pNext = &s->ts, .bufferBindCount = nb,
+                               .pBufferBinds = bb, .signalSemaphoreCount = 1, .pSignalSemaphores = &s->sem};
+    uint64_t v = s->val;
+    if (!SP.block && vk_sync_queue_call(sparse_bind_run, s)) {
+        SP.wait_val = v;   // the prologue's submission waits for it
+        return;
+    }
     vk_queue_lock();
-    VkResult res = vkQueueBindSparse(c->gfx_queue, 1, &si, VK_NULL_HANDLE);
+    sparse_bind_run(s);
     vk_queue_unlock();
-    if (res != VK_SUCCESS) rt_fatal("mem: vkQueueBindSparse of %d mirror extents failed (%d)", n, (int)res);
     if (SP.block) {
         VkSemaphoreWaitInfo wi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &SP.sem, .pValues = &v};
-        res = vkWaitSemaphores(c->device, &wi, 10000000000ull);
+        VkResult res = vkWaitSemaphores(c->device, &wi, 10000000000ull);
         if (res != VK_SUCCESS) rt_fatal("mem: the binding of %d mirror extents did not complete (%d)", n, (int)res);
     } else {
         SP.wait_val = v;   // the prologue's submission waits for it
     }
-    uint64_t dt = plat_now_ns() - t0;
-    SP.bind_ns += dt, SP.flushes++;
-    if (dt > SP.bind_max_ns) SP.bind_max_ns = dt;
-    plat_add64(&SP.binds, n);
-    free(mb), free(bb);
 }
 
 // The wait the next prologue's submission takes for the binds made since the last call; 0: none.
