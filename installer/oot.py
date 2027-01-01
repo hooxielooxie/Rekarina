@@ -1740,6 +1740,12 @@ def stop_background(dest, proc=None, grace=BACKGROUND_GRACE + 0.5):
                 proc.wait(timeout=10)
             except (subprocess.TimeoutExpired, OSError):
                 pass
+            if not WIN:   # a child in no process group of the job's stays alive after it
+                for pid in tree & set(shaderjob.process_table()):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
             # Every process of the tree gone before the game starts: a killed Rekarina.exe still alive holds the
             # driver's cache file, and the game would then get an empty one of its own (vk_pipeline.c
             # vk_pipeline_prewarm). It was still listed right after taskkill returned.

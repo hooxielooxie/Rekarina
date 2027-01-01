@@ -1088,11 +1088,7 @@ static void test_apply_sets(uint64_t frame) {
         if (!strcmp(t.key, "REKARINA_SAVE")) rt_log("menu: test hook: cfg_save %s", cfg_save() ? "wrote" : "failed");
         else if (!strcmp(t.key, "REKARINA_FOCUS")) opt_focus_key(t.value);
         else {   // the environment's value would hold over the setting's (cfg_get): a test run sets its start values there
-#ifdef _WIN32
-            _putenv_s(t.key, "");
-#else
-            unsetenv(t.key);
-#endif
+            plat_setenv(t.key, NULL);
             cfg_set(t.key, t.value);
         }
     }

@@ -628,13 +628,8 @@ void progress_text(char *out, size_t n, const AchStat &st, int64_t v, int64_t of
 
 // A date in the menu language's order (UI_ACH_DATE: YYYY, MM, DD).
 void date_text(char *out, size_t n, int64_t at) {
-    time_t tt = (time_t)at;
     struct tm tmv;
-#ifdef _WIN32
-    localtime_s(&tmv, &tt);
-#else
-    localtime_r(&tt, &tmv);
-#endif
+    if (!plat_localtime(at, &tmv)) memset(&tmv, 0, sizeof tmv);
     const char *f = menu_text(UI_ACH_DATE);
     size_t o = 0;
     for (; *f && o + 5 < n; f++) {

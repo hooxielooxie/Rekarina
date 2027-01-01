@@ -33,13 +33,9 @@
 #define PB_MAGIC "RKPBIN01"
 #define PB_REC 0x31524250u   // "PBR1"
 #define PB_KEY VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR
-#ifdef _WIN32   // the files pass 2 GiB on a card whose binaries are large: 64-bit offsets
-#define pb_seek(f, o, w) _fseeki64(f, (long long)(o), w)
-#define pb_tell(f) _ftelli64(f)
-#else
-#define pb_seek(f, o, w) fseeko(f, (off_t)(o), w)
-#define pb_tell(f) ftello(f)
-#endif
+// (the files pass 2 GiB on a card whose binaries are large: 64-bit offsets)
+#define pb_seek(f, o, w) plat_fseek64(f, (int64_t)(o), w)
+#define pb_tell(f) plat_ftell64(f)
 
 typedef struct {
     uint8_t key[PB_KEY];

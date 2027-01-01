@@ -58,13 +58,14 @@ def process_table():
             k.CloseHandle(snap)
         return table
     try:
-        out = subprocess.run(['ps', '-e', '-o', 'pid=,ppid=,comm='], capture_output=True, text=True, timeout=10).stdout
+        out = subprocess.run(['ps', '-e', '-o', 'pid=,ppid=,stat=,comm='], capture_output=True, text=True, timeout=10).stdout
     except (OSError, subprocess.SubprocessError):
         return table
     for line in out.splitlines():
-        parts = line.split(None, 2)
-        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
-            table[int(parts[0])] = (int(parts[1]), parts[2])
+        parts = line.split(None, 3)
+        # (Z: ended, and nobody asked for its result yet: gone, as far as its files and its memory go)
+        if len(parts) == 4 and parts[0].isdigit() and parts[1].isdigit() and not parts[2].startswith('Z'):
+            table[int(parts[0])] = (int(parts[1]), parts[3])
     return table
 
 
