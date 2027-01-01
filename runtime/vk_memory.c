@@ -9898,8 +9898,10 @@ void vk_upload_end(void) { plat_rmutex_unlock(&cmd_lock); }
 // default pools VMA creates a block under the lock of its memory type (VmaBlockVector::Allocate), so a block made by
 // the headroom thread (vk_headroom.c) or a burst of uploads held every staging allocation of the render thread: one
 // took 47-50 ms, for a few bytes, in the first frame after a save load. Larger buffers than a block go to the default
-// pool.
-#define STG_BLOCK (64ull << 20)
+// pool. The two kept blocks are 32 MiB on a unified-memory handheld: 64 MiB blocks kept 128 MiB of a 5.7 GiB heap
+// forever (Ryzen Z2 Go, RADV, 2027-01-01) for uploads that are mostly a few MiB; a buffer up to 32 MiB minus room for
+// its alignment still takes the pool, so the same requests fit.
+#define STG_BLOCK (32ull << 20)
 #define STG_MIN_BLOCKS 2
 static VmaPool stg_pool;
 static int stg_pool_tried;
@@ -9919,9 +9921,9 @@ static int stg_pool_tried;
 // a block made and freed again each frame of an arrival costs less than the run.
 // A buffer allocated from a kept block is an ordinary VMA allocation: its owner frees it with vmaDestroyBuffer as before.
 // REKARINA_STAGING_KEEP=0: the pool alone, VMA making and freeing its blocks, as before.
-#define STG_KEPT_MAX 96          // kept blocks at most (6 GiB): past it the default pool takes the request
-#define STG_KEPT_IDLE_MAX 24     // idle kept blocks at most (1.5 GiB), fewer when the commit has less than 4x that left
-#define STG_KEPT_IDLE_TIGHT 8    // the same where memory is tight (512 MiB)
+#define STG_KEPT_MAX 96          // kept blocks at most (3 GiB): past it the default pool takes the request
+#define STG_KEPT_IDLE_MAX 24     // idle kept blocks at most (768 MiB), fewer when the commit has less than 4x that left
+#define STG_KEPT_IDLE_TIGHT 8    // the same where memory is tight (256 MiB)
 #define STG_KEEP_S 30
 #define STG_KEEP_TIGHT_S 2
 #define STG_COMMIT_ROOM_MB 3072
@@ -10174,7 +10176,7 @@ static void *staging_get(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc,
     int starved = must == 2 && __atomic_load_n(&stg_starved_frame, __ATOMIC_RELAXED) ==
                                    __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
     VkResult r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-    int small = stg_pool && bi.size <= STG_BLOCK / 2;
+    int small = stg_pool && bi.size <= STG_BLOCK - (256u << 10);
     if (small && stg_keep()) {
         stg_kept_tick(c);
         r = stg_kept_alloc(c, &bi, &aci, !starved, &b, &a, &info);

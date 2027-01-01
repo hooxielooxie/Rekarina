@@ -2256,8 +2256,10 @@ static struct {
 // host-visible video memory, and VMA gave a block back once it went empty and made a new one at the next growth: in the
 // benchmark tour the replay thread made 2 to 5 blocks of 16 MiB at arrivals, 4 to 17 ms each, one of them a 42 ms frame
 // in the village (RTX 5070, 2.0.11-rc.41, scratch n58 la3). A pool of their own keeps GMEM_POOL_MIN blocks from the
-// first table on, made while the game loads. REKARINA_GMEM_POOL=0: VMA's own blocks, as before.
-#define GMEM_POOL_BLOCK (32ull << 20)
+// first table on, made while the game loads. A table is 3.6 to 4.4 MiB (gmem_buf_take), so 8 MiB blocks hold the same
+// three tables in 24 MiB where 32 MiB blocks kept 96: on a Ryzen Z2 Go's 5.7 GiB heap (RADV, 2027-01-01) the pool's
+// 96 MiB counted against the budget for about 12 MiB of tables. REKARINA_GMEM_POOL=0: VMA's own blocks, as before.
+#define GMEM_POOL_BLOCK (8ull << 20)
 #define GMEM_POOL_MIN 3
 static VmaPool gmem_pool_for(const VkBufferCreateInfo *bi, const VmaAllocationCreateInfo *ai) {   // replay thread
     static int state;   // 0 not tried yet, 1 made, -1 none
@@ -2291,7 +2293,7 @@ static VkBuffer gmem_buffer(VkDeviceSize size, VmaAllocation *a, uint8_t **map, 
     VkBuffer b = VK_NULL_HANDLE;
     VmaAllocator vma = vk_ctx()->vma;
     VmaAllocationCreateInfo pai = ai;
-    pai.pool = size <= GMEM_POOL_BLOCK / 2 ? gmem_pool_for(&bi, &ai) : NULL;
+    pai.pool = size <= GMEM_POOL_BLOCK - (1u << 20) ? gmem_pool_for(&bi, &ai) : NULL;
     if ((!pai.pool || vmaCreateBuffer(vma, &bi, &pai, &b, a, &info) != VK_SUCCESS) &&
         vmaCreateBuffer(vma, &bi, &ai, &b, a, &info) != VK_SUCCESS) return VK_NULL_HANDLE;
     if (!info.pMappedData) {
