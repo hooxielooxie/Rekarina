@@ -2288,8 +2288,22 @@ double vk_mem_room_gib_now(void) {
 // rule that evicts asks this budget. Here the budget is at most what the game holds in device memory now plus what the
 // system has available, less UMA_LINUX_KEEP (or 6 % of the PC's memory if more) left to the system, never below 40 % of
 // heapBudget; read at most every 250 ms. Below it the textures no draw used lately go first, as on a card at its budget.
-// REKARINA_VRAM_UMA_RAM=0 turns it off (the same switch as the Windows rule).
+// REKARINA_VRAM_UMA_RAM=0 turns it off (the same switch as the Windows rule). REKARINA_UMA_KEEP_MB names the keep in
+// MiB (default 1536; at least 256): on a 16 GB handheld the rule cut the budget to 2.9-3.3 GB of 5.2 GB and evicted
+// textures of the map the player was in at every dip of MemAvailable (a Ryzen Z2 Go, 2026-12-31). The room goes down
+// at once and rises by an eighth of the gap every 250 ms, as the Windows rule does in one-second steps: an instant rise
+// after a short dip gave the room back, the next allocation took it, and the dip came again.
 #define UMA_LINUX_KEEP (1536ull << 20)
+static uint64_t uma_linux_keep_bytes(void) {
+    static int64_t kb = -1;
+    if (kb < 0) {
+        const char *e = cfg_get("REKARINA_UMA_KEEP_MB");
+        kb = e && *e ? strtoll(e, NULL, 10) : (int64_t)(UMA_LINUX_KEEP >> 20);
+        if (kb < 256) kb = 256;
+        if (kb > 65536) kb = 65536;
+    }
+    return (uint64_t)kb << 20;
+}
 static uint64_t uma_room_linux(VkCtx *c, uint64_t used, uint64_t budget) {
     static int on = -1;
     static uint64_t at, room, said_at;
@@ -2303,9 +2317,12 @@ static uint64_t uma_room_linux(VkCtx *c, uint64_t used, uint64_t budget) {
     plat_mem_info(&used_mb, &total_mb, &proc_mb);
     if (total_mb <= 0 || used_mb < 0) return 0;
     uint64_t total = (uint64_t)total_mb << 20, avail = total > ((uint64_t)used_mb << 20) ? total - ((uint64_t)used_mb << 20) : 0;
-    uint64_t keep = total / 100 * 6 > UMA_LINUX_KEEP ? total / 100 * 6 : UMA_LINUX_KEEP;
+    const uint64_t keep_floor = uma_linux_keep_bytes();
+    uint64_t keep = total / 100 * 6 > keep_floor ? total / 100 * 6 : keep_floor;
     uint64_t r = used + avail > keep ? used + avail - keep : 0, floor = budget / 10 * 4;
     if (r < floor) r = floor;
+    const uint64_t prev = __atomic_load_n(&room, __ATOMIC_RELAXED);
+    if (prev && r > prev) r = prev + (r - prev) / 8 + 1;   // down at once, up over about two seconds
     __atomic_store_n(&room, r, __ATOMIC_RELAXED);
     if (r < budget && (!said || (now - said_at > 10000000000ull && said < 64))) {
         said++, said_at = now;
