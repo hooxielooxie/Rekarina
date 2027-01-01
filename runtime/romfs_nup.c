@@ -185,9 +185,10 @@ uint8_t *nup_index(PlatFile *f, const char *nup, size_t *index_size, uint64_t *c
     uint64_t cnt = n, so = soff;
     memcpy(ix + 8, &cnt, 8);
     memcpy(ix + 16, &so, 8);
-    size_t at = 0;
+    size_t at = 0, packed = 0, packed_sounds = 0;   // stored compressed: dumps differ in it, by the program that made them
     for (size_t i = 0; i < n; i++) {
         const Row *r = &T.rows[i];
+        if (r->codec == 1) packed++, packed_sounds += !strncmp(r->path, "Sound/Resource/Stream/", 22);
         uint32_t len = (uint32_t)strlen(r->path) + 1, name = (uint32_t)at;
         uint8_t *row = ix + 24 + i * 24;
         memcpy(row, &r->extent, 8);
@@ -202,6 +203,7 @@ uint8_t *nup_index(PlatFile *f, const char *nup, size_t *index_size, uint64_t *c
     free(T.rows);
     free(toc);
     memset(&T, 0, sizeof T);
+    rt_log("NUP: %zu of %zu files are stored compressed, %zu of them streamed sounds", packed, n, packed_sounds);
     extras = ex;
     nextras = n;
     inflated = calloc(n ? n : 1, sizeof *inflated);

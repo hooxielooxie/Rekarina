@@ -78,6 +78,7 @@ static const uint8_t *take(Reader *in, uint32_t n, const char *what) {
 }
 
 static void voice_reset(ServerVoice *v) {
+    v->born++;
     memset(v->valid, 0, sizeof v->valid);
     memset(v->pending, 0, sizeof v->pending);
     v->state = SV_STOPPED;

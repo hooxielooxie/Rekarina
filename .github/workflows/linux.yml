@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: python3 tools/check_content.py
       - run: python3 tools/check_platform.py
-      - name: Platform layer: driver-backed memory
+      - name: "Platform layer: driver-backed memory"
         run: |
           mkdir -p build
           clang -O1 tests/mem_backed_check.c runtime/platform/linux.c runtime/platform/common.c -Iruntime/platform \

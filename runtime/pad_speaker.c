@@ -298,6 +298,7 @@ void pad_speaker_start(void) {   // whatever the settings say: the music's volum
 static atomic_int modes[R_COUNT + 1], volume_pct = 100, gain_set = 4, any_on;
 static atomic_int mute_health, mute_voice;   // kinds of sound turned off for the whole game
 static atomic_int music_pct = 100;           // the background music's volume
+static atomic_uint music_reads, music_voices;   // for the log: pieces of music the game read, voices known as music, so far
 static atomic_uint modes_version = ~0u;
 static void modes_read(void) {
     unsigned v = cfg_version();
@@ -316,7 +317,10 @@ static void modes_read(void) {
     atomic_store_explicit(&mute_health, !cfg_bool("REKARINA_LOW_HEALTH_ALARM"), memory_order_relaxed);
     atomic_store_explicit(&mute_voice, !cfg_bool("REKARINA_COMPANION_VOICE"), memory_order_relaxed);
     int mus = cfg_int("REKARINA_MUSIC_VOLUME");
-    atomic_store_explicit(&music_pct, mus < 0 ? 0 : mus > 100 ? 100 : mus, memory_order_relaxed);
+    mus = mus < 0 ? 0 : mus > 100 ? 100 : mus;
+    if (atomic_exchange_explicit(&music_pct, mus, memory_order_relaxed) != mus)
+        rt_log("audio: the music's volume %d %%: %u pieces of music read by the game and %u voices known as music so far%s", mus,
+               atomic_load(&music_reads), atomic_load(&music_voices), pad_speaker_tracking() ? "" : "; the sound archives are not read");
     atomic_store_explicit(&modes_version, v, memory_order_release);
 }
 
@@ -430,6 +434,7 @@ static PlatMutex sread_lock = PLAT_MUTEX_INIT;
 void pad_speaker_stream_read(const char *name, uint64_t buf, uint64_t n) {
     if (!n) return;
     uint8_t music = !strncmp(name, "BGM_", 4);
+    if (music) atomic_fetch_add_explicit(&music_reads, 1, memory_order_relaxed);
     if (music && trace_on()) rt_log("pad speaker: the game reads %llu bytes of %s to %#llx", (unsigned long long)n, name, (unsigned long long)buf);
     plat_mutex_lock(&sread_lock);
     int old = 0, put = -1;
@@ -456,7 +461,10 @@ static int stream_route(uint64_t data) {   // R_BGM, 0 another streamed sound, -
 // The music of the places is laid together by the game: voices of four small buffers (8 KiB each) that it fills with
 // pieces of the streams' blocks. So a buffer of no stream's place is held against the music's blocks as they lie in
 // memory: the same 64 bytes at the start of one of their pieces. Silence says nothing (the next buffer is asked then).
-int pad_speaker_copy_of_music(uint64_t data) {
+// A piece starts at a multiple of its size in a block only while the music plays from its beginning. Music that goes on where it
+// was left starts at any frame, and its volume then did nothing (Kikox11 in the Goron city, 2.0.13-rc.2; the trace, which every
+// test of it had on, looked at every frame and hid that): any looks at every frame, by its first eight bytes.
+int pad_speaker_copy_of_music(uint64_t data, int any) {
     enum { HEAD = 64, PIECE = 0x2000 };
     if (!readable(data, HEAD)) return 0;
     const uint8_t *p = (const uint8_t *)(uintptr_t)data;
@@ -470,11 +478,13 @@ int pad_speaker_copy_of_music(uint64_t data) {
     plat_mutex_lock(&sread_lock);
     for (int i = 0; i < SREADS && !found; i++) {
         if (!sreads[i].music || sreads[i].end - sreads[i].at < HEAD || !readable(sreads[i].at, sreads[i].end - sreads[i].at)) continue;
-        uint64_t step = trace_on() ? 8 : PIECE;   // (traced: any frame, to see where the pieces start)
-        for (uint64_t a = sreads[i].at; a + HEAD <= sreads[i].end && !found; a += step)
-            if (!memcmp((const void *)(uintptr_t)a, p, HEAD)) found = 1, where = a - sreads[i].at;
+        uint64_t first;
+        memcpy(&first, p, 8);
+        for (uint64_t a = sreads[i].at; a + HEAD <= sreads[i].end && !found; a += any ? 8 : PIECE)
+            if (*(const uint64_t *)(uintptr_t)a == first && !memcmp((const void *)(uintptr_t)a, p, HEAD)) found = 1, where = a - sreads[i].at;
     }
     plat_mutex_unlock(&sread_lock);
+    if (found) atomic_fetch_add_explicit(&music_voices, 1, memory_order_relaxed);
     if (found && trace_on()) rt_log("pad speaker: a voice plays a copy of music, from %#llx of a block", (unsigned long long)where);
     return found;
 }
@@ -483,6 +493,7 @@ int pad_speaker_route_of(uint64_t data, int near) {
     const Table *t = atomic_load_explicit(&table, memory_order_acquire);
     if (!t || !data) return -1;
     if (near && stream_route(data) == R_BGM) {   // (another stream's piece says nothing new: its voice keeps its route)
+        atomic_fetch_add_explicit(&music_voices, 1, memory_order_relaxed);
         if (trace_on()) rt_log("pad speaker: a voice plays a piece of music at %#llx", (unsigned long long)data);
         return R_BGM;
     }
@@ -651,7 +662,7 @@ int pad_speaker_live(void) { return 0; }
 int pad_speaker_muting(void) { return 0; }
 int pad_speaker_tracking(void) { return 0; }
 int pad_speaker_music(void) { return 0; }
-int pad_speaker_copy_of_music(uint64_t data) { (void)data; return 0; }
+int pad_speaker_copy_of_music(uint64_t data, int any) { (void)data, (void)any; return 0; }
 float pad_speaker_gain(int route) { (void)route; return 1.0f; }
 int pad_speaker_route_of(uint64_t data, int near) { (void)data, (void)near; return -1; }
 int pad_speaker_mode(int route) { (void)route; return PAD_SPK_OFF; }

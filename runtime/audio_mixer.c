@@ -89,7 +89,7 @@ typedef struct Mixer {
     float *depop; float depop_decay;               // per mix buffer: what stopped voices left, decaying into it
     // the controller's speaker (pad_speaker.c), per voice: the buffer last looked at, its sound's route, whether the
     // voice played last frame (a voice that starts again starts without a route), a far look still to make
-    uint64_t *spk_addr; int8_t *spk_route; uint8_t *spk_seen, *spk_far;
+    uint64_t *spk_addr; uint32_t *spk_born, *spk_asked; int8_t *spk_route; uint8_t *spk_seen, *spk_far;
     float *spk_gain;                               // what the player left of each voice's loudness last frame (pad_speaker_gain)
     int spk_was;                                   // the speaker took sound last frame
     float spk_frame[MAX_FRAME];                    // this frame's sounds for the pad, mono
@@ -471,11 +471,13 @@ void audio_mixer_open(AudioRenderer *r) {
     m->depop = calloc((size_t)m->nbuf, sizeof(float));
     if (!m->ramp || !m->chan_prev || !m->chan_primed || !m->depop) rt_fatal("audio ramp state allocation");
     m->spk_addr = calloc(nch / 6, sizeof *m->spk_addr);
+    m->spk_born = calloc(nch / 6, sizeof *m->spk_born);
+    m->spk_asked = calloc(nch / 6, sizeof *m->spk_asked);
     m->spk_route = calloc(nch / 6, 1);
     m->spk_seen = calloc(nch / 6, 1);
     m->spk_far = calloc(nch / 6, 1);
     m->spk_gain = calloc(nch / 6, sizeof *m->spk_gain);
-    if (!m->spk_addr || !m->spk_route || !m->spk_seen || !m->spk_far || !m->spk_gain) rt_fatal("audio speaker state allocation");
+    if (!m->spk_addr || !m->spk_born || !m->spk_asked || !m->spk_route || !m->spk_seen || !m->spk_far || !m->spk_gain) rt_fatal("audio speaker state allocation");
     pad_speaker_start();   // the sound archives read on a worker (nothing when the speaker is off)
     m->depop_decay = m->rate == 48000 ? 0.962189f : 0.943695f;   // Ryujinx DepopForMixBuffersCommand (32 kHz otherwise)
     rt_log("audio: volume ramps and depop %s (REKARINA_AUDIO_RAMP)", m->ramps ? "on" : "off");
@@ -519,6 +521,8 @@ void audio_mixer_close(AudioRenderer *r) {
     free(m->chan_primed);
     free(m->depop);
     free(m->spk_addr);
+    free(m->spk_born);
+    free(m->spk_asked);
     free(m->spk_route);
     free(m->spk_seen);
     free(m->spk_far);
@@ -1052,7 +1056,9 @@ uint32_t audio_mixer_sink_written(AudioRenderer *r,int id) {Mixer *m=r->mixer;re
 // wave's first channel right behind its header; a second, for the voices it left, finds a later channel through the
 // channel table the first look kept (a stereo sound's two voices start in the same frame, in either order), else as
 // far back as a header can be (deep: while a kind of sound goes to the pad or is turned down; else the channel table alone).
-// A buffer of no sound's start (a streamed sound's next one) keeps the voice's route.
+// A buffer of no sound's start (a streamed sound's next one) keeps the voice's route. Another sound in the same voice starts
+// without one. A streamed voice's small buffers of no known place are held against the music's blocks, its first ones at every
+// frame of them and then one in sixteen (pad_speaker_copy_of_music: about half a millisecond each on a fast processor).
 static void speaker_routes(AudioRenderer *r, Mixer *m, int deep) {
     int far = 0;
     for (int i = 0; i < r->param.voice_count; i++) {
@@ -1060,13 +1066,15 @@ static void speaker_routes(AudioRenderer *r, Mixer *m, int deep) {
         int now = v->in.in_use && v->state == SV_STARTED && v->in.sample_rate && v->valid[v->index];
         m->spk_far[i] = 0;
         if (!now) { m->spk_seen[i] = 0; continue; }
-        if (!m->spk_seen[i]) m->spk_route[i] = 0, m->spk_addr[i] = 0, m->spk_seen[i] = 1;
+        if (!m->spk_seen[i] || m->spk_born[i] != v->born) m->spk_route[i] = 0, m->spk_addr[i] = 0, m->spk_seen[i] = 1, m->spk_born[i] = v->born, m->spk_asked[i] = 0;
         uint64_t a = v->buffers[v->index].address;
         if (a == m->spk_addr[i]) continue;
         m->spk_addr[i] = a;
         int route = pad_speaker_route_of(a, 1);
         if (route >= 0) m->spk_route[i] = (int8_t)route;
-        else if (!m->spk_route[i] && pad_speaker_copy_of_music(a)) m->spk_route[i] = (int8_t)pad_speaker_music();
+        else if (!m->spk_route[i] &&
+                 pad_speaker_copy_of_music(a, v->buffers[v->index].size <= 0x4000 && (++m->spk_asked[i] <= 4 || !(m->spk_asked[i] & 15))))
+            m->spk_route[i] = (int8_t)pad_speaker_music();
         else m->spk_far[i] = 1, far = 1;
     }
     for (int i = 0; far && i < r->param.voice_count; i++) {

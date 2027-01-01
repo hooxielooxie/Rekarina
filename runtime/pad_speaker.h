@@ -24,9 +24,10 @@ int pad_speaker_live(void);
 int pad_speaker_route_of(uint64_t data, int near);
 // The game reads n bytes of the streamed sound name (Sound/Resource/Stream/<name>.bwav) to buf, before they are there. Any thread.
 void pad_speaker_stream_read(const char *name, uint64_t buf, uint64_t n);
-// 1 when the samples at data are a piece the game copied out of a block of music it read. For a voice of no route yet.
+// 1 when the samples at data are a piece the game copied out of a block of music it read. For a voice of no route yet. any: a
+// piece from anywhere in a block (music that goes on where it was left), which looks at every frame of them: now and then only.
 // Render thread.
-int pad_speaker_copy_of_music(uint64_t data);
+int pad_speaker_copy_of_music(uint64_t data, int any);
 int pad_speaker_music(void);   // the route of the background music
 // A route's mode now (PAD_SPK_*). Render thread.
 int pad_speaker_mode(int route);

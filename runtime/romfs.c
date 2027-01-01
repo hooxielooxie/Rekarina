@@ -3475,6 +3475,14 @@ uint32_t romfs_read(uint64_t *out, uint64_t h, int64_t offset, void *buffer, uin
     __atomic_fetch_add(&game_reads_now, 1, __ATOMIC_RELAXED);   // out in fs_stat
     int32_t on0 = __atomic_load_n(&other_io_n, __ATOMIC_RELAXED);
     int64_t ob0 = __atomic_load_n(&other_io_bytes, __ATOMIC_RELAXED);
+#ifdef GAME_OOT
+    {   // a streamed sound's piece: which it is, for the music's volume (pad_speaker.c). Before every way a
+        // read is served: a dump whose sounds are stored compressed went past it until 2.0.13-rc.3, and the slider did nothing there
+        static const char dir[] = "Sound/Resource/Stream/";
+        const char *p = romfs_entry(handles[h - ROMFS_HANDLE_BASE] - 1, NULL, NULL);
+        if (p && !strncmp(p, dir, sizeof dir - 1)) pad_speaker_stream_read(p + sizeof dir - 1, (uintptr_t)buffer, n);
+    }
+#endif
     if (nup_mode && f == image) {   // a zstd-stored file of the .nup: served from its inflated bytes
         uint64_t row = handles[h - ROMFS_HANDLE_BASE] - 1;
         if (nup_compressed(row)) {
@@ -3489,13 +3497,6 @@ uint32_t romfs_read(uint64_t *out, uint64_t h, int64_t offset, void *buffer, uin
     }
     if (src_mode() == 3) src_new((uintptr_t)buffer, n);
     mem_renew((uintptr_t)buffer, n);
-#ifdef GAME_OOT
-    {   // a streamed sound's piece: which it is, for the music's volume (pad_speaker.c)
-        static const char dir[] = "Sound/Resource/Stream/";
-        const char *p = romfs_entry(handles[h - ROMFS_HANDLE_BASE] - 1, NULL, NULL);
-        if (p && !strncmp(p, dir, sizeof dir - 1)) pad_speaker_stream_read(p + sizeof dir - 1, (uintptr_t)buffer, n);
-    }
-#endif
     if (f == image) romfs_ahead_note(base + (uint64_t)offset, n);   // the read ahead's note (ra_init)
     if (f == image) sa_note(h, base, (uint64_t)offset, n, fsize);
     if (f == image && image_map) {

@@ -1,6 +1,29 @@
 {
  "releases": [
   {
+   "version": "2.0.13-rc.4",
+   "date": "2027-01-02",
+   "notes": "## Rekarina 2.0.13-rc.4 (test build)\n\n**Fixed: the music volume did nothing for some players**\n- Game dumps aren't all stored the same way. With some of them the game's music was never recognised as music, and the slider under Esc, Sound had no effect. Music that goes on from the middle of a piece is recognised now too. Thanks Kikox11!\n\n**From 2.0.13-rc.1 to rc.3**\n- The game could stand still for good, mostly when the next area loaded (thanks gbril).\n- 1.1 to 1.5 GB less video memory at 4K, and up to 4 to 5 GB less RAM on cards that are tight.\n- A volume for the music of its own: Esc, Sound, \"Music volume\".\n\n**Updating**\n- From 2.0.12 or rc.48 and newer: a few minutes. The game's code isn't compiled again.\n\nSomething broken? Esc, Menu, Make a problem report, and post the zip in #testing.\n",
+   "files": [
+    {
+     "name": "Rekarina.exe",
+     "size": 172268201,
+     "sha256": "84e967a43d06b10d4baa6e892decd20065537f3978a4db1e805b2140e51233b6"
+    },
+    {
+     "name": "Rekarina-Setup-2.0.13-rc.4-windows.zip",
+     "size": 171720817,
+     "sha256": "72585d5c138609379bb7b9ddd84552ffbbb58e65b157c1bf6e7d83d143dfe7d7"
+    },
+    {
+     "name": "SHA256SUMS",
+     "size": 184,
+     "sha256": "a5445b533c925ab8231dd8b12b4f4eab791aef4b0db82968819487b7804fdc64"
+    }
+   ],
+   "xlate_id": "b9d1309569a87e96595514e3e1eccb56e907a0b67a1bac3577ae00acd9c8e726"
+  },
+  {
    "version": "2.0.13-rc.3",
    "date": "2027-01-01",
    "notes": "## Rekarina 2.0.13-rc.3 (test build)\n\n**Fixed: the picture stands still for good**\n- On rare occasions, mostly when the next area loaded, the game stopped and never went on: one of its jobs kept its place on the processor, and the job everything else waited for never got a turn. It could happen on any PC, and 2.0.12 made it more likely than before. Found in gbril's report, thank you!\n\n**From 2.0.13-rc.1 and rc.2**\n- 1.1 to 1.5 GB less video memory at 4K, and up to 4 to 5 GB less RAM on cards that are tight.\n- A volume for the music of its own: Esc, Sound, \"Music volume\".\n\n**Updating**\n- From 2.0.12 or rc.48 and newer: a few minutes. The game's code isn't compiled again.\n\nSomething broken? Esc, Menu, Make a problem report, and post the zip in #testing. If the game ever stands still, please make the report right after you start it again: the log of the run before is in it.\n",
