@@ -1596,7 +1596,9 @@ static VkImage ma_take(const tex_t *t, const VkImageCreateInfo *ci, VmaAllocatio
 // A 64 MiB block held 9 blocks (576 MiB) with 137 MiB of live squares on a Ryzen Z2 Go's 5.7 GiB heap (RADV,
 // 2027-01-01): every block had a square or two left and could not go back. 16 MiB blocks halve what a stranded block
 // keeps and take the small maps (900x900 to 938x938, 3.1-3.4 MiB at 4 bytes) four or five to a block; the two pools
-// keep at most one empty block each (VMA's hysteresis), 48 MiB together.
+// keep at most one empty block each (VMA's hysteresis), 48 MiB together. The plain allocation size decides the class:
+// the largest map (2896x2896 at 4 bytes) fills a 32 MiB block to its last bytes, and adding the alignment would put it
+// past the block and back onto the old way; the first allocation in an empty block starts at 0.
 #define SQ_MAX_BYTES (32ull << 20)    // 2896x2896 at 4 bytes; the far map (12288x12288, 288 MiB) and 4096x4096 stay out
 #define SQ_BLOCK_SMALL (16ull << 20)
 #define SQ_BLOCK_LARGE (32ull << 20)
@@ -1768,9 +1770,8 @@ static VkImage sq_make(VkCtx *c, const VkImageCreateInfo *ci, VmaAllocation *out
     if (vkCreateImage(c->device, ci, NULL, &img) != VK_SUCCESS) return VK_NULL_HANDLE;
     VkMemoryRequirements mr;
     vkGetImageMemoryRequirements(c->device, img, &mr);
-    uint64_t need = mr.size + mr.alignment;   // the alignment sits inside the block too
-    int cls = need <= SQ_BLOCK_SMALL ? 0 : need <= SQ_BLOCK_LARGE ? 1 : -1;
-    if (cls < 0 || mr.size > SQ_MAX_BYTES || !(mr.memoryTypeBits >> SQ.type & 1)) {
+    int cls = mr.size > SQ_MAX_BYTES ? -1 : mr.size <= SQ_BLOCK_SMALL ? 0 : 1;
+    if (cls < 0 || !(mr.memoryTypeBits >> SQ.type & 1)) {
         vkDestroyImage(c->device, img, NULL);
         *out = NULL;
         SQ.other++;
