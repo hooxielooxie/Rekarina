@@ -68,12 +68,12 @@ RENHDRUM = 'renhdrum.dll' if WIN else 'renhdrum.so'   # RenHDrum's controller ha
 # AMD FSR 3.1 frame generation for Linux (tools/build_ffx_linux.py, runtime/vk_ffx.cpp vk_ffx_fg_load); Windows takes AMD's own
 FFX_FG = 'libamd_fidelityfx_vk.so'
 STYLES = (('switch', 'switch'), ('xbox', 'xbox'), ('xbox-label', 'xbox-label'))   # shared-fonts-<folder>, --style
-# Libraries the game loads when they lie beside it (DLSS, FSR 3.1, frame generation). They are not ours to ship: the
-# components step downloads them from their vendors; --dlls names a folder with the player's own copies, which then
-# take the place of the downloaded ones.
+# Libraries the game loads when they lie beside it (DLSS, FSR 3.1, frame generation, XeSS). They are not ours to ship: the
+# components step downloads them from their vendors, all but Intel's libxess.dll, which the player puts there; --dlls
+# names a folder with the player's own copies, which then take the place of the downloaded ones.
 OPTIONAL_DLLS = ('nvngx_dlss.dll', 'amd_fidelityfx_vk.dll', 'amd_fidelityfx_loader_vk.dll', 'amd_fidelityfx_upscaler_vk.dll',
                  'amd_fidelityfx_framegeneration_vk.dll', SHIM, 'totk_dlssg.dll', 'sl.interposer.dll', 'sl.common.dll',
-                 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'nvngx_dlssg.dll', 'NvLowLatencyVk.dll')
+                 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'nvngx_dlssg.dll', 'NvLowLatencyVk.dll', 'libxess.dll')
 NEED_DEST = 14 << 30   # the exe, the shader and driver caches, the overlays
 NEED_TEMP = 9 << 30    # the generated C, the objects, the build's copy of the caches
 

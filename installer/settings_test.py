@@ -262,6 +262,10 @@ class InEffect(unittest.TestCase):
         self.assertEqual(self.row('taa', {'taa': 'dlss'}, AMD).value, 'fsr3')   # what runs in its place
         linux = replace(AMD, have=frozenset(), fsr_default=False)
         self.assertEqual((self.row('taa', machine=linux).value, self.offers('taa', machine=linux)), ('fsr1', ['fsr3', 'fsr1']))
+        xess = replace(AMD, have=AMD.have | {'xess'})   # Intel's library beside the game, on any card
+        self.assertEqual(self.offers('taa', machine=xess), ['fsr3', 'xess', 'fsr1'])
+        self.assertEqual((self.row('taa', {'taa': 'xess'}, xess).value, self.row('taa', {'taa': 'xess'}, AMD).value), ('xess', 'fsr3'))
+        self.assertEqual(self.row('taa', {'taa': 'xess', 'framegen': 'fsr3'}, xess).value, 'xess')   # it has motion vectors
         self.assertEqual((self.row('dlaa').label, self.row('dlaa', machine=AMD).label), ('set.dlaa', 'set.dlaa_fsr'))
         self.assertEqual((self.row('dlss').name, self.row('dlss', machine=AMD).name), ('set.mode_dlaa', 'set.mode_native'))
         self.assertEqual(self.row('dlaa', machine=replace(PC, have=frozenset())).label, 'set.dlaa_fsr')   # no DLSS file

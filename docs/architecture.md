@@ -169,6 +169,10 @@ Every guest thread is a host thread. TotK assumes Horizon's scheduler: three app
   that computes last frame's position from last frame's blocks (the game writes them into two copies that take turns;
   the uniform snapshot keeps both) and writes the difference into the motion image. `REKARINA_MV_CHECK` measures the
   vectors against the picture, `REKARINA_DLAA_TIMES` times the passes on the GPU. `fxaa` switches the game's own FXAA pass.
+- Intel XeSS (`vk_xess.c`, `taa = xess`): in DLSS's place with the same inputs, through Intel's `libxess.dll`, which the
+  player puts beside the executable; Windows only. No SDK code is compiled in. What the library needs of the Vulkan
+  device is asked for when the device is made, wherever the file is there, so the menu can switch to it in the running
+  game; where it cannot run, AMD FSR takes its place.
 - Occlusion queries never block the CPU; a result that is not ready counts as visible.
 - ASTC textures are uploaded as they are where the device reports `textureCompressionASTC_LDR`, and decoded by a compute shader everywhere else (`vk_astc.c`, `REKARINA_ASTC`). The CPU decoder (`tex_astc*.c`) is the fallback and the test oracle.
 - Draw state. A draw whose program, bound state and textures repeat reuses the previous draw's shaders and skips rebuilding its descriptor sets; descriptor sets are written through update templates (`vk_exec_draw.c`, `vk_pipeline.c`).
