@@ -1589,16 +1589,25 @@ static VkImage ma_take(const tex_t *t, const VkImageCreateInfo *ci, VmaAllocatio
 // 3.5 ms each, the slowest 109 ms (2026-11-23, lane O2); 320 in four minutes, 740 ms in all, 168 ms the slowest
 // (2026-11-25). A store of such blocks handed back by the GPU (tried the same day) cut the slowest to 13-21 ms in two
 // runs and left 101 ms in a third: new sizes still went to the driver.
-// Now a square of up to SQ_MAX_BYTES takes its memory from a pool of SQ_BLOCK blocks (vmaAllocateMemoryForImage with
-// a VmaPool): a new map is placed in a block the pool already holds, and the driver is asked only when the pool grows.
-// Its entry frees it into the pool as any image's (destroy_tex, vk_defer_image once the GPU is past it). A device
-// whose square images want a memory type the pool lacks takes the old way.
+// Now a square of up to SQ_MAX_BYTES takes its memory from a pool of blocks (vmaAllocateMemoryForImage with a VmaPool):
+// a new map is placed in a block the pool already holds, and the driver is asked only when the pool grows. Its entry
+// frees it into the pool as any image's (destroy_tex, vk_defer_image once the GPU is past it). A device whose square
+// images want a memory type the pools lack takes the old way. Two sizes: maps that fit 16 MiB and maps up to 32 MiB.
+// A 64 MiB block held 9 blocks (576 MiB) with 137 MiB of live squares on a Ryzen Z2 Go's 5.7 GiB heap (RADV,
+// 2027-01-01): every block had a square or two left and could not go back. 16 MiB blocks halve what a stranded block
+// keeps and take the small maps (900x900 to 938x938, 3.1-3.4 MiB at 4 bytes) four or five to a block; the two pools
+// keep at most one empty block each (VMA's hysteresis), 48 MiB together. The plain allocation size decides the class:
+// the largest map (2896x2896 at 4 bytes) fills a 32 MiB block to its last bytes, and adding the alignment would put it
+// past the block and back onto the old way; the first allocation in an empty block starts at 0.
 #define SQ_MAX_BYTES (32ull << 20)    // 2896x2896 at 4 bytes; the far map (12288x12288, 288 MiB) and 4096x4096 stay out
-#define SQ_BLOCK (64ull << 20)
+#define SQ_BLOCK_SMALL (16ull << 20)
+#define SQ_BLOCK_LARGE (32ull << 20)
+#define SQ_POOLS 2
 static struct {
-    VmaPool pool;
+    VmaPool pool[SQ_POOLS];       // by SQ_BLOCK_SMALL and SQ_BLOCK_LARGE
     uint32_t type;
-    int failed;
+    int type_set, type_ok;
+    unsigned pool_bad;            // bits: a pool VMA refused
     uint64_t pooled, other, ns, max_ns;   // under the texture lock (sq_make)
 } SQ;
 static uint64_t sq_rel_live, sq_rel_alone;   // squares released beside a live entry at their address, or not (release_key)
@@ -1748,22 +1757,36 @@ static int sq_kind(const VkImageCreateInfo *ci) {   // a square depth target wit
 }
 static VkImage sq_make(VkCtx *c, const VkImageCreateInfo *ci, VmaAllocation *out) {   // create_tex
     uint64_t t0 = plat_now_ns();
-    if (!SQ.pool && !SQ.failed) {   // the pool, at the first square: the memory type such an image takes here
+    if (!SQ.type_set) {   // the pools, at the first square: the memory type such an image takes here
+        SQ.type_set = 1;
         VmaAllocationCreateInfo want = {.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT};
-        VmaPoolCreateInfo pi = {.blockSize = SQ_BLOCK, .priority = VK_PRIO_FRAME};
-        SQ.failed = vmaFindMemoryTypeIndexForImageInfo(c->vma, ci, &want, &SQ.type) != VK_SUCCESS ||
-                    (pi.memoryTypeIndex = SQ.type, vmaCreatePool(c->vma, &pi, &SQ.pool)) != VK_SUCCESS;
-        rt_log("vk: square depth targets take their memory from a pool of %llu MiB blocks%s (REKARINA_SQ_MEM)",
-               (unsigned long long)(SQ_BLOCK >> 20), SQ.failed ? ": NOT made, the old way" : "");
+        SQ.type_ok = vmaFindMemoryTypeIndexForImageInfo(c->vma, ci, &want, &SQ.type) == VK_SUCCESS;
+        rt_log("vk: square depth targets take their memory from pools of %llu and %llu MiB blocks%s (REKARINA_SQ_MEM)",
+               (unsigned long long)(SQ_BLOCK_SMALL >> 20), (unsigned long long)(SQ_BLOCK_LARGE >> 20),
+               SQ.type_ok ? "" : ": NOT made, the old way");
     }
-    if (SQ.failed) return VK_NULL_HANDLE;
+    if (!SQ.type_ok) return VK_NULL_HANDLE;
     VkImage img = VK_NULL_HANDLE;
     if (vkCreateImage(c->device, ci, NULL, &img) != VK_SUCCESS) return VK_NULL_HANDLE;
     VkMemoryRequirements mr;
     vkGetImageMemoryRequirements(c->device, img, &mr);
-    VmaAllocationCreateInfo ai = {.pool = SQ.pool};
-    if (mr.size > SQ_MAX_BYTES || !(mr.memoryTypeBits >> SQ.type & 1) ||
-        vmaAllocateMemoryForImage(c->vma, img, &ai, out, NULL) != VK_SUCCESS) {
+    int cls = mr.size > SQ_MAX_BYTES ? -1 : mr.size <= SQ_BLOCK_SMALL ? 0 : 1;
+    if (cls < 0 || !(mr.memoryTypeBits >> SQ.type & 1)) {
+        vkDestroyImage(c->device, img, NULL);
+        *out = NULL;
+        SQ.other++;
+        return VK_NULL_HANDLE;
+    }
+    if (!SQ.pool[cls] && !(SQ.pool_bad & (1u << cls))) {
+        VmaPoolCreateInfo pi = {.memoryTypeIndex = SQ.type,
+                                .blockSize = cls ? SQ_BLOCK_LARGE : SQ_BLOCK_SMALL, .priority = VK_PRIO_FRAME};
+        if (vmaCreatePool(c->vma, &pi, &SQ.pool[cls]) != VK_SUCCESS) {
+            SQ.pool[cls] = VK_NULL_HANDLE;
+            SQ.pool_bad |= 1u << cls;
+        }
+    }
+    VmaAllocationCreateInfo ai = {.pool = SQ.pool[cls]};
+    if (!SQ.pool[cls] || vmaAllocateMemoryForImage(c->vma, img, &ai, out, NULL) != VK_SUCCESS) {
         vkDestroyImage(c->device, img, NULL);
         *out = NULL;
         SQ.other++;
@@ -1782,9 +1805,16 @@ static VkImage sq_make(VkCtx *c, const VkImageCreateInfo *ci, VmaAllocation *out
     SQ.ns += ns;
     if (ns > SQ.max_ns) SQ.max_ns = ns;
     if (!(SQ.pooled & 63)) {
-        VmaDetailedStatistics st;
-        vmaCalculatePoolStatistics(c->vma, SQ.pool, &st);
-        // The squares the pool holds by state (an RX 6900 XT's pool grew from 1 to 66 blocks, 3.98 GiB, in half a minute
+        uint32_t sq_blocks = 0;
+        uint64_t sq_used = 0;
+        for (int k = 0; k < SQ_POOLS; k++) {
+            if (!SQ.pool[k]) continue;
+            VmaDetailedStatistics st;
+            vmaCalculatePoolStatistics(c->vma, SQ.pool[k], &st);
+            sq_blocks += st.statistics.blockCount;
+            sq_used += st.statistics.allocationBytes;
+        }
+        // The squares the pools hold by state (an RX 6900 XT's pool grew from 1 to 66 blocks, 3.98 GiB, in half a minute
         // in the desert with few releases, 2.0.2, 2026-11-29; not met here): live, released and waiting in sq_pend, or
         // released among the rest; and how many sides there are among the live ones (the sun's map at another size
         // every frame), with the lookups' age of the live ones.
@@ -1809,8 +1839,8 @@ static VkImage sq_make(VkCtx *c, const VkImageCreateInfo *ci, VmaAllocation *out
                "waiting %u (%.0f MiB), released %u (%.0f MiB); written over at their address and let go %llu (%.0f MiB; "
                "a draw made %llu again, the texture pool held back %llu; the live ones %.0f MiB at most; REKARINA_SQ_SUP)",
                (unsigned long long)SQ.pooled,
-               (unsigned long long)SQ.other, SQ.ns / 1e6, SQ.max_ns / 1e6, st.statistics.blockCount,
-               st.statistics.allocationBytes / 1048576.0, (unsigned long long)sq_rel_live, (unsigned long long)sq_let_go,
+               (unsigned long long)SQ.other, SQ.ns / 1e6, SQ.max_ns / 1e6, sq_blocks,
+               sq_used / 1048576.0, (unsigned long long)sq_rel_live, (unsigned long long)sq_let_go,
                SQ_LET_GO, (unsigned long long)sq_rel_alone, nl, bl / 1048576.0, sides, sides == 32 ? " or more" : "", old, np,
                bp / 1048576.0, nr, br / 1048576.0, (unsigned long long)sq_sup_n, sq_sup_bytes / 1048576.0,
                (unsigned long long)sq_sup_back, (unsigned long long)sq_sup_held, sq_sup_peak / 1048576.0);

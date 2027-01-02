@@ -9898,8 +9898,11 @@ void vk_upload_end(void) { plat_rmutex_unlock(&cmd_lock); }
 // default pools VMA creates a block under the lock of its memory type (VmaBlockVector::Allocate), so a block made by
 // the headroom thread (vk_headroom.c) or a burst of uploads held every staging allocation of the render thread: one
 // took 47-50 ms, for a few bytes, in the first frame after a save load. Larger buffers than a block go to the default
-// pool.
-#define STG_BLOCK (64ull << 20)
+// pool. The two kept blocks are 16 MiB on a unified-memory handheld (32 MiB elsewhere): 64 MiB blocks kept 128 MiB
+// of a 5.7 GiB heap forever (Ryzen Z2 Go, RADV, 2027-01-01), then 32 MiB blocks kept 64 MiB, for uploads that are
+// mostly a few MiB; 16 MiB blocks keep 32 MiB. A buffer up to the block size minus room for its alignment still
+// takes the pool; larger requests go to VMA's default pool.
+static uint64_t stg_block = 32ull << 20;
 #define STG_MIN_BLOCKS 2
 static VmaPool stg_pool;
 static int stg_pool_tried;
@@ -9919,9 +9922,9 @@ static int stg_pool_tried;
 // a block made and freed again each frame of an arrival costs less than the run.
 // A buffer allocated from a kept block is an ordinary VMA allocation: its owner frees it with vmaDestroyBuffer as before.
 // REKARINA_STAGING_KEEP=0: the pool alone, VMA making and freeing its blocks, as before.
-#define STG_KEPT_MAX 96          // kept blocks at most (6 GiB): past it the default pool takes the request
-#define STG_KEPT_IDLE_MAX 24     // idle kept blocks at most (1.5 GiB), fewer when the commit has less than 4x that left
-#define STG_KEPT_IDLE_TIGHT 8    // the same where memory is tight (512 MiB)
+#define STG_KEPT_MAX 96          // kept blocks at most (3 GiB): past it the default pool takes the request
+#define STG_KEPT_IDLE_MAX 24     // idle kept blocks at most (768 MiB), fewer when the commit has less than 4x that left
+#define STG_KEPT_IDLE_TIGHT 8    // the same where memory is tight (256 MiB)
 #define STG_KEEP_S 30
 #define STG_KEEP_TIGHT_S 2
 #define STG_COMMIT_ROOM_MB 3072
@@ -9971,7 +9974,7 @@ static VkResult stg_kept_alloc(VkCtx *c, const VkBufferCreateInfo *bi, const Vma
     }
     if (r != VK_SUCCESS && maker) {
         // the block is made outside the kept blocks' lock (a driver call of milliseconds), then put in a free place
-        VmaPoolCreateInfo pi = {.memoryTypeIndex = stg_type, .blockSize = STG_BLOCK, .minBlockCount = 1, .maxBlockCount = 1};
+        VmaPoolCreateInfo pi = {.memoryTypeIndex = stg_type, .blockSize = stg_block, .minBlockCount = 1, .maxBlockCount = 1};
         VmaPool p = NULL;
         if (vmaCreatePool(c->vma, &pi, &p) == VK_SUCCESS) {
             // the request's room first, while the block is this thread's alone: in the list an empty block may go at the
@@ -10035,13 +10038,13 @@ static void stg_kept_tick(VkCtx *c) {
         plat_commit_info(&proc, &used, &limit);
         double room = limit > 0 && used > 0 ? limit - used - STG_COMMIT_ROOM_MB : 1e9;
         tight = (h->budget && h->usage > h->budget / 100 * 85) || room < 0 || stg_keep_on == 2;
-        if (room < 1e9 && room / 4 / (STG_BLOCK >> 20) < spare) spare = (int)(room / 4 / (STG_BLOCK >> 20));   // a quarter
+        if (room < 1e9 && room / 4 / (stg_block >> 20) < spare) spare = (int)(room / 4 / (stg_block >> 20));   // a quarter
         if (tight || spare < STG_KEPT_IDLE_TIGHT) spare = STG_KEPT_IDLE_TIGHT;
         // within STG_COMMIT_ROOM_MB of the commit limit: a quarter of what is left past STG_COMMIT_LAST_MB, down to none
         // (a 16 GB PC's run ended at an arrival with 6 MB of commit left while idle blocks were kept)
         if (room < 0) {
             double last = room + STG_COMMIT_ROOM_MB - STG_COMMIT_LAST_MB;
-            int n = last > 0 ? (int)(last / 4 / (STG_BLOCK >> 20)) : 0;
+            int n = last > 0 ? (int)(last / 4 / (stg_block >> 20)) : 0;
             if (n < spare) spare = n;
         }
     }
@@ -10152,15 +10155,16 @@ static void *staging_get(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc,
         plat_rmutex_lock(&cmd_lock);
         if (!stg_pool_tried) {
             uint32_t type;
+            stg_block = c->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 16ull << 20 : 32ull << 20;
             // with the kept blocks (stg_kept_alloc) the pool makes no block past its two
-            VmaPoolCreateInfo pi = {.blockSize = STG_BLOCK, .minBlockCount = STG_MIN_BLOCKS,
+            VmaPoolCreateInfo pi = {.blockSize = stg_block, .minBlockCount = STG_MIN_BLOCKS,
                                     .maxBlockCount = stg_keep() ? STG_MIN_BLOCKS : 0};
             if (vmaFindMemoryTypeIndexForBufferInfo(c->vma, &bi, &aci, &type) == VK_SUCCESS) {
                 pi.memoryTypeIndex = stg_type = type;
                 if (vmaCreatePool(c->vma, &pi, &stg_pool) != VK_SUCCESS) stg_pool = NULL;
             }
             rt_log("vk: staging pool %s (%d blocks of %llu MiB kept; %s)", stg_pool ? "created" : "unavailable: default pool",
-                   STG_MIN_BLOCKS, (unsigned long long)(STG_BLOCK >> 20),
+                   STG_MIN_BLOCKS, (unsigned long long)(stg_block >> 20),
                    stg_keep() ? "blocks past them stay while used and for 30 s after" : "VMA makes and frees the others");
             __atomic_store_n(&stg_pool_tried, 1, __ATOMIC_RELEASE);
         }
@@ -10174,7 +10178,7 @@ static void *staging_get(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc,
     int starved = must == 2 && __atomic_load_n(&stg_starved_frame, __ATOMIC_RELAXED) ==
                                    __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
     VkResult r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-    int small = stg_pool && bi.size <= STG_BLOCK / 2;
+    int small = stg_pool && bi.size <= stg_block - (256u << 10);
     if (small && stg_keep()) {
         stg_kept_tick(c);
         r = stg_kept_alloc(c, &bi, &aci, !starved, &b, &a, &info);
