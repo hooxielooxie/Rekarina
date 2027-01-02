@@ -2828,7 +2828,8 @@ static const op_hdr *par_try(VkExec *ex, const op_hdr *h) {
     // it went out as two chunks the replay thread then waited for whole: in a field and Market run ~3 such waits a
     // frame at 0.24 ms, with 2.0 chunks still out. Cut for every thread instead (the replay thread records the one no
     // thread took at its wait), in chunks of at least PAR_TAIL_MIN draws; a few more pass restarts a frame for the GPU.
-    // REKARINA_PAR_TAIL=1 turns it on (off until measured).
+    // REKARINA_PAR_TAIL=1 turns it on (tested on the Z2 Go: PAR_RUN stayed 5.4-7.6 ms and the chunks the replay recorded
+    // at its waits stayed 11.8 %, so it stays off).
     static int tail = -1;
     if (tail < 0) tail = rt_knob("PAR_TAIL", "0");   // (ab: by turns)
     if (RT_KNOB_ON(tail) && e->op == OP_END && x_cur + 1 >= x_n && want < PAR.threads + 1) {
@@ -2911,7 +2912,7 @@ static const op_hdr *par_try(VkExec *ex, const op_hdr *h) {
     // the begins with the end of the replay's own command buffer, was 2.3 % of the thread's samples; in the field the
     // begins of the chunks' alone 3.4 % of its recording (2026-12-24, on by default since).
     static int pbegin_mode = -1;
-    if (pbegin_mode < 0) pbegin_mode = rt_knob("PAR_BEGIN", "0");
+    if (pbegin_mode < 0) pbegin_mode = rt_knob("PAR_BEGIN", "1");
     int pbegin = RT_KNOB_ON(pbegin_mode);
     volatile int32_t *csts[PAR_CHUNKS];   // their state words (vk_sync.c "Chunk command buffer states")
     VkCommandBuffer all[3 * PAR_CHUNKS], pres[PAR_CHUNKS][2] = {0};

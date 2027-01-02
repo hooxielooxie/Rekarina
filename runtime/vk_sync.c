@@ -1141,7 +1141,7 @@ static void ahead_fill(VkCtx *c, Ahead *a) {
 static int ahead_take(VkCtx *c, uint64_t fence) {
     static int mode = -1, g = -1;
     if (mode < 0) {
-        mode = rt_knob("CB_AHEAD", "0");
+        mode = rt_knob("CB_AHEAD", "1");
         if (mode && (!vk_batch_threads() || rt_knob("VK_RECORDER", "0"))) mode = 0;
         rt_log("vk: the replay thread's command buffers are begun %s (REKARINA_CB_AHEAD)", mode ? "ahead, by another thread" : "by itself");
     }
