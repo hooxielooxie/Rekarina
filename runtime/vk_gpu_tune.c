@@ -171,6 +171,45 @@ static int hold(unsigned mhz) {
     return ok;
 }
 
+// SteamOS has per-application profiles: a game starts under one profile and SteamOS changes it when it detects the
+// game (its manual GPU clock, its TDP). While the tuner compares clocks, a clock or level chosen outside (by SteamOS or
+// the owner) ends the tuning without writing back 'auto', so their setting stays.
+static volatile int outside_left;
+static int outside_clock_taken(void) {
+    if (ending || outside_left) return outside_left;
+    unsigned now = 0;
+    int taken;
+    if (held) {
+        taken = level_is("manual") == 0 || (get_uint(BUS_GPU, "ManualGpuClock", &now) && now != held);
+    } else {
+        taken = level_is("auto") == 0;
+    }
+    if (!taken) return 0;
+    rt_log("vk: GPU clock: changed outside the game: left alone from now on");
+    outside_left = 1, held = 0;
+    return 1;
+}
+
+// Wait for SteamOS to apply the application's own profile before tuning or holding a clock found earlier: its profile
+// must stand for a few seconds (a change restarts the wait). 0: a clock or level was chosen outside, leave it.
+static int settle_profile(void) {
+    tdp = limit_now();
+    for (int ms = 0, stable = 0; ms < 15000 && stable < 6000;) {
+        plat_sleep_ms(250), ms += 250;
+        if (outside_clock_taken()) return 0;
+        unsigned w = limit_now();
+        if (w && w != tdp) {
+            char a[64], b[64];
+            rt_log("vk: GPU clock: the power limit went from %s to %s while settling", limit_text(tdp, a, sizeof a),
+                   limit_text(w, b, sizeof b));
+            tdp = w, stable = 0;
+        } else {
+            stable += 250;
+        }
+    }
+    return !outside_clock_taken();
+}
+
 static void at_exit(void) {   // plat_exit, and a crash: the tuner's thread gives the lock back within a request
     __atomic_store_n(&ending, 1, __ATOMIC_SEQ_CST);
     for (int i = 0; i < 100; i++, plat_sleep_ms(10))
@@ -216,10 +255,11 @@ static double against(unsigned a, unsigned b) {
     double sa = 0, sb = 0;
     for (int k = 0; k < 4; k++) {
         const int is_a = k == 1 || k == 2;
+        if (outside_clock_taken()) return 0;
         if (k != 2 && !hold(is_a ? a : b)) return 0;   // the third turn is the second one's clock
         if (k != 2) plat_sleep_ms(750);
         Look l = look(12);
-        if (!l.ok) { hold(b); return 0; }
+        if (!l.ok) { if (!outside_clock_taken()) hold(b); return 0; }
         *(is_a ? &sa : &sb) += l.ms;
     }
     char na[24], nb[24];
@@ -241,7 +281,7 @@ static int climb(double mean, unsigned lo, unsigned hi) {
         if (c > hi) c = hi / 100 * 100;
         if (c == tried) continue;
         tried = c;
-        if (!(r = against(c, 0))) return -1;
+        if (!(r = against(c, 0))) return outside_left ? -3 : -1;
         if (r <= GAIN_FIRST) best = c;
     }
     if (!best) return 0;
@@ -249,9 +289,9 @@ static int climb(double mean, unsigned lo, unsigned hi) {
     for (int step = 200; step >= 100; step /= 2) {
         int moved = 0;
         while (best + step <= hi && (r = against(best + step, best)) > 0 && r < GAIN_STEP) best += step, moved = 1, hold(best);
-        if (!r) return -1;
+        if (!r) return outside_left ? -3 : -1;
         while (!moved && best >= lo + step && (r = against(best - step, best)) > 0 && r < GAIN_STEP) best -= step, hold(best);
-        if (!r) return -1;
+        if (!r) return outside_left ? -3 : -1;
     }
     return (int)best;
 }
@@ -298,9 +338,11 @@ static int whole_rate(double ms) {   // a frame rate a limit outside the game wo
 // another power limit meanwhile. known: the clock found before, only to be compared with the driver's own (0: from the start).
 static int tuned(unsigned known, unsigned lo, unsigned hi) {
     int said = 0;
+    if (outside_clock_taken()) return -3;
     if (known) hold(known);   // held until play allows the comparison
     for (int disturbed = 0; disturbed < 20;) {
         plat_sleep_ms(3000);
+        if (outside_clock_taken()) return -3;
         perf_gpu_timing_ask(1);
         Look l = look(16);
         double hz = frame_step_limit_hz();
@@ -329,12 +371,14 @@ static int tuned(unsigned known, unsigned lo, unsigned hi) {
                known ? "checking the last session's clock" : "comparing the clocks around");
         if (known) {
             double r = against(known, 0);
+            if (outside_left) return -3;
             if (r > 0 && r <= GAIN_FIRST) return (int)known;
             if (r > 0) known = 0;   // no longer: from the start
             else disturbed++;
             continue;
         }
         int best = climb(mean, lo, hi);
+        if (best == -3) return -3;
         if (best >= 0) return best;
         hold(0);
         disturbed++;
@@ -372,9 +416,11 @@ static void tune_main(void *arg) {
         while (watched()) hold(c);
         return;
     }
+    if (!settle_profile()) return;
     const int counts = oot_bench_value() != NULL;   // the benchmark: with what is known, no comparing in it
     char lt[64];
     do {
+        if (outside_clock_taken()) return;
         limit_text(tdp, lt, sizeof lt);
         struct Found *k = found_at(tdp, 0);
         unsigned known = k ? k->mhz : 0;
@@ -395,6 +441,7 @@ static void tune_main(void *arg) {
         rt_log("vk: GPU clock: tuned in play between %u and %u MHz at %s (REKARINA_GPU_CLOCK=tune)", lo, hi, lt);
         int best = -2;
         while (best == -2) best = tuned(known == OWN_IS_BEST ? 0 : known, lo, hi);
+        if (best == -3) return;
         if (best < 0) {
             rt_log("vk: GPU clock: never undisturbed for long enough: the driver's own");
             continue;
