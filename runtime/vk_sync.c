@@ -1141,7 +1141,7 @@ static void ahead_fill(VkCtx *c, Ahead *a) {
 static int ahead_take(VkCtx *c, uint64_t fence) {
     static int mode = -1, g = -1;
     if (mode < 0) {
-        mode = rt_knob("CB_AHEAD", "0");
+        mode = rt_knob("CB_AHEAD", "1");
         if (mode && (!vk_batch_threads() || rt_knob("VK_RECORDER", "0"))) mode = 0;
         rt_log("vk: the replay thread's command buffers are begun %s (REKARINA_CB_AHEAD)", mode ? "ahead, by another thread" : "by itself");
     }
@@ -2158,6 +2158,7 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
     uint64_t spk_t0 = plat_now_ns();   // DEBUG-SPIKE
     uint64_t cyc0 = __builtin_expect(sec_on, 0) ? plat_thread_cycles() : 0, tsc0 = cyc0 ? sec_clock() : 0;   // SUB_OFFCPU
     uint64_t st0[2] = {0, 0};   // why it was off: the long frame's line
+    uint64_t o_setup = 0, o_exec = 0, o_batch = 0, o_rec = 0, o_upl = 0, o_pro = 0, o_que = 0;   // this submit's outer parts
     const int stalls = cyc0 && plat_thread_stalls(&st0[0], &st0[1]);
     __atomic_store_n(&vk_spike_sub_t0, spk_t0, __ATOMIC_RELAXED);
     uint64_t ll_h0 = vk_listlog_hash();   // DEBUG-LISTLOG
@@ -2191,6 +2192,7 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
     // the GPU is past the first submission. That is an invalid read at a destroyed image's address (the device fault
     // behind a map change, 2026-11-14) or another texture's texels for a frame. An empty submission that records held
     // rests (vk_exec.c gfx_sync_fence) had no epoch of its own either.
+    uint64_t spk_s0 = plat_now_ns();
     if (!vk_sync_epoch_early()) vk_texture_new_submit();
     tail_part_begin();
     memset(&vk_spike, 0, sizeof vk_spike), spk_rec = spk_upl = spk_pro = spk_que = 0;
@@ -2216,9 +2218,12 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
         ts_begin(s->cb);
         rec_begin(s->cb, fence);
     }
+    o_setup = plat_now_ns() - spk_s0;
     tl_recording = 1;
+    uint64_t spk_x0 = plat_now_ns();
     int recorded = vk_exec_record(s->cb, handles, n, fence);
     tl_recording = 0;
+    o_exec = plat_now_ns() - spk_x0;
     FT(FT_NOTE, 8, fence, recorded);
     s = &slots[cur_slot];   // the last part (vk_sync_split)
     int last = recorded != 0;
@@ -2227,10 +2232,14 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
     // The recorder is done with the part: the end-of-submission crumb, then the end, by the recorder when it records.
     uint64_t spk_a = plat_now_ns();   // DEBUG-SPIKE
     if (!rec_end_cb(s->cb, VK_CRUMB_SUBMIT_END, fence)) vkEndCommandBuffer(s->cb);
-    spk_rec += plat_now_ns() - spk_a;
+    o_rec = plat_now_ns() - spk_a;
+    spk_rec += o_rec;
     perf_replay(t0);
     // After the recording: the uploads it asked for (and every earlier one) precede it in queue order.
+    uint64_t spk_u0 = plat_now_ns();
     vk_upload_flush(0);
+    o_upl = plat_now_ns() - spk_u0;
+    spk_upl += o_upl;
     if (vk_listlog_addr())   // DEBUG-LISTLOG
     {
         char g1[64];
@@ -2247,7 +2256,8 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
     }
     spk_a = plat_now_ns();
     VkCommandBuffer pro = prologue(c, fence);
-    spk_pro += plat_now_ns() - spk_a;
+    o_pro = plat_now_ns() - spk_a;
+    spk_pro += o_pro;
     FT(FT_NOTE, 10, fence, 0);
     s = &slots[cur_slot];
     VkCommandBufferSubmitInfo cbi[2] = {{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = pro},
@@ -2290,7 +2300,8 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
     handed++;
     tail_bind(fence);   // before the value can be signalled
     VkResult r = submit_batches(c, SQ_GFX, pro ? 2u : 1u, pro ? si : si + 1, fence, NULL);
-    spk_que += plat_now_ns() - spk_q0;
+    o_que = plat_now_ns() - spk_q0;
+    spk_que += o_que;
     FT(FT_PART, fence, 1 + (recorded ? 0 : 1), pro != VK_NULL_HANDLE);
     if (pro && pro_sem && r == VK_SUCCESS) vk_mem_prologue_submitted(++pro_val);
     if (r != VK_SUCCESS) {
@@ -2299,7 +2310,9 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
     }
     s->fence = last ? fence : 0;
     awb_submit(c, fence);   // its write-back, on the compute queue (async write-back)
+    uint64_t spk_b0 = plat_now_ns();
     vk_batch_wait_all(vk_batch_posted());   // the work beside it reads the game's memory, which the game may write once this returns
+    o_batch = plat_now_ns() - spk_b0;
     vk_mem_note_submit(fence);
     plat_mutex_lock(&st_lock);
     __atomic_store_n(&issued, fence, __ATOMIC_RELEASE);
@@ -2311,11 +2324,12 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
     __atomic_store_n(&vk_spike_sub_t0, 0, __ATOMIC_RELAXED);
     if (__builtin_expect(sec_on, 0)) {   // the submission's partition, and its ops by class when REKARINA_SPIKE_MS times them
         uint64_t tot = plat_now_ns() - spk_t0;
-        uint64_t k = spk_lock + vk_spike.ev + vk_spike.usnap + vk_spike.mirb + vk_spike.mire + vk_spike.gmem + vk_spike.tex + spk_rec + spk_upl + spk_pro + spk_que;
+        uint64_t k = spk_lock + o_setup + o_exec + o_batch + o_rec + o_upl + o_pro + o_que;
         sec_add_ns(SEC_SUB_TOTAL, tot), sec_add_ns(SEC_SUB_LOCK, spk_lock), sec_add_ns(SEC_SUB_EV, vk_spike.ev);
         sec_add_ns(SEC_SUB_USNAP, vk_spike.usnap), sec_add_ns(SEC_SUB_MIRB, vk_spike.mirb), sec_add_ns(SEC_SUB_MIRE, vk_spike.mire);
         sec_add_ns(SEC_SUB_GMEM, vk_spike.gmem), sec_add_ns(SEC_SUB_TEX, vk_spike.tex), sec_add_ns(SEC_SUB_REC, spk_rec);
         sec_add_ns(SEC_SUB_UPL, spk_upl), sec_add_ns(SEC_SUB_PRO, spk_pro), sec_add_ns(SEC_SUB_QUE, spk_que);
+        sec_add_ns(SEC_SUB_SETUP, o_setup), sec_add_ns(SEC_SUB_EXEC, o_exec), sec_add_ns(SEC_SUB_BATCH, o_batch);
         sec_add_ns(SEC_SUB_REST, tot > k ? tot - k : 0);
         if (cyc0) {   // wall ticks minus the thread's own: the time it did not run
             uint64_t cyc = plat_thread_cycles() - cyc0, tsc = sec_clock() - tsc0;
@@ -2365,11 +2379,12 @@ uint64_t vk_sync_submit(const uint64_t *handles, int n) {
         if (lim < 0) { const char *e = cfg_get("REKARINA_SPIKE_MS"); lim = e ? atoll(e) * 1000000ll : 0; }
         uint64_t tot = plat_now_ns() - spk_t0;
         if (lim && tot > (uint64_t)lim) {
-            uint64_t k = spk_lock + vk_spike.ev + vk_spike.usnap + vk_spike.mirb + vk_spike.mire + vk_spike.gmem + vk_spike.tex + spk_rec + spk_upl + spk_pro + spk_que;
-            rt_log("SPIKE frame %llu fence %llu handles %d: %.1f ms: lock %.1f cpu-event %.1f usnap %.1f mirror-begin %.1f mirror-end %.1f gmem %.1f shader/tex %.1f recorder-end %.1f uploads %.1f prologue %.1f queue %.1f rest %.1f",
+            uint64_t k = spk_lock + o_setup + o_exec + o_batch + o_rec + o_upl + o_pro + o_que;
+            rt_log("SPIKE frame %llu fence %llu handles %d: %.1f ms: lock %.1f cpu-event %.1f usnap %.1f mirror-begin %.1f mirror-end %.1f gmem %.1f shader/tex %.1f recorder-end %.1f uploads %.1f prologue %.1f queue %.1f rest %.1f setup %.1f exec %.1f batch %.1f",
                    (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), (unsigned long long)fence, spk_handles, tot / 1e6,
                    spk_lock / 1e6, vk_spike.ev / 1e6, vk_spike.usnap / 1e6, vk_spike.mirb / 1e6, vk_spike.mire / 1e6, vk_spike.gmem / 1e6, vk_spike.tex / 1e6,
-                   spk_rec / 1e6, spk_upl / 1e6, spk_pro / 1e6, spk_que / 1e6, tot > k ? (tot - k) / 1e6 : 0.0);
+                   spk_rec / 1e6, spk_upl / 1e6, spk_pro / 1e6, spk_que / 1e6, tot > k ? (tot - k) / 1e6 : 0.0,
+                   o_setup / 1e6, o_exec / 1e6, o_batch / 1e6);
             char ops[256] = "";
             size_t o = 0;
             for (int pass = 0; pass < 4; pass++) {
