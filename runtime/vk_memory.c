@@ -2289,11 +2289,13 @@ double vk_mem_room_gib_now(void) {
 // system has available, less UMA_LINUX_KEEP (or 6 % of the PC's memory if more) left to the system, never below 40 % of
 // heapBudget; read at most every 250 ms. Below it the textures no draw used lately go first, as on a card at its budget.
 // REKARINA_VRAM_UMA_RAM=0 turns it off (the same switch as the Windows rule). REKARINA_UMA_KEEP_MB names the keep in
-// MiB (default 1536; at least 256): on a 16 GB handheld the rule cut the budget to 2.9-3.3 GB of 5.2 GB and evicted
-// textures of the map the player was in at every dip of MemAvailable (a Ryzen Z2 Go, 2026-12-31). The room goes down
-// at once and rises by an eighth of the gap every 250 ms, as the Windows rule does in one-second steps: an instant rise
-// after a short dip gave the room back, the next allocation took it, and the dip came again.
-#define UMA_LINUX_KEEP (1536ull << 20)
+// MiB (default 1024; at least 256): on a 16 GB handheld the rule cut the budget to 2.9-3.3 GB of 5.2 GB with 1536
+// and evicted textures of the map the player was in at every dip of MemAvailable (a Ryzen Z2 Go, 2026-12-31); 1024
+// gave the budget another 512 MiB at the same available memory and improved the benchmark; 768 (tested) left only
+// 1.0 GB to the system (1.27 GB at 1024) without a clear gain, so 1024 stays. The room goes down at once and rises by
+// an eighth of the gap every 250 ms, as the Windows rule does in one-second steps: an instant rise after a short dip
+// gave the room back, the next allocation took it, and the dip came again.
+#define UMA_LINUX_KEEP (1024ull << 20)
 static uint64_t uma_linux_keep_bytes(void) {
     static int64_t kb = -1;
     if (kb < 0) {
