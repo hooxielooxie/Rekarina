@@ -21,7 +21,7 @@ def main():
         env['PATH'] = str(MSYS_BIN) + os.pathsep + env.get('PATH', '')
     for opt in ('-O0', '-O1'):
         subprocess.check_call([compiler(), opt, '-fno-strict-aliasing', '-I', str(ROOT / 'runtime'),
-                               str(ROOT / 'tests' / 'flags_check.c'), '-o', str(exe)], env=env)
+                               str(ROOT / 'tests' / 'flags_check.c'), '-o', str(exe), '-lm'], env=env)
         print(opt, end=': ', flush=True)
         if subprocess.run([str(exe)], env=env).returncode:
             return 1

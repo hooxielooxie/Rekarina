@@ -47,7 +47,7 @@ jobs:
           cache-dependency-path: tools/requirements-diff.txt
       - run: |
           sudo apt-get update -q
-          sudo apt-get install -q -y --no-install-recommends clang lld
+          sudo apt-get install -q -y --no-install-recommends clang lld llvm
           python -m pip install --disable-pip-version-check -q -r tools/requirements-diff.txt
       - name: The lifter in Rust
         run: cargo test --release --locked --manifest-path recomp-rs/Cargo.toml && cargo build --release --locked --manifest-path recomp-rs/Cargo.toml

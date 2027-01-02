@@ -53,7 +53,18 @@ VR = [A.UC_ARM64_REG_Q0 + i for i in range(32)]
 RECORD = 16 + 256 + 512       # struct Record below
 
 MAIN = '''%(parts)s
+#ifdef _WIN32
 #include <windows.h>
+#define AT(p, n) VirtualAlloc((void *)(p), n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#define ExitProcess _exit
+static void *AT(unsigned long long p, size_t n) {
+    void *m = mmap((void *)p, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return m == (void *)p ? m : 0;
+}
+#endif
 #include <stdio.h>
 #include <string.h>
 
@@ -86,7 +97,7 @@ int main(int argc, char **argv) {
     static char mem0[%(size)d];
     static struct Record r;
     static Cpu c;
-    char *mem = VirtualAlloc((void *)%(mem)dull, sizeof mem0, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    char *mem = AT(%(mem)dull, sizeof mem0);
     if (mem != (char *)%(mem)dull) return 7;
     FILE *f = fopen(argv[1], "rb");
     fread(mem0, 1, sizeof mem0, f);
@@ -117,7 +128,7 @@ class Module:
     """calls.s assembled: its code, the labels, and what each patched site holds while its patch is on."""
 
     def __init__(self, work):
-        tools = Path(compiler()).parent
+        tools = Path(compiler()).resolve().parent   # a distribution's /usr/bin/clang leads to LLVM's own folder
         elf, raw = work / 'calls.elf', work / 'calls.bin'
         subprocess.run([compiler(), '--target=aarch64-none-elf', '-c', str(Path(__file__).with_name('calls.s')), '-o',
                         str(elf)], check=True)
@@ -222,7 +233,7 @@ def lifted(m, work, lifter, slim, split, cflags):
     (out / 'calls.c').write_text(MAIN % {'parts': parts, 'other': m.sym['usual_b'], 'host': m.sym['host_fn'], 'roots': roots, 'mem': MEM, 'size': MEM_SIZE})
     exe = out / 'calls.exe'
     subprocess.run([compiler(), '-O2', '-w', '-fno-strict-aliasing', '-I', str(ROOT / 'runtime'), '-I', str(out),
-                    *cflags.split(), str(out / 'calls.c'), '-o', str(exe)], check=True)
+                    *cflags.split(), str(out / 'calls.c'), '-o', str(exe), '-lm'], check=True)
     subprocess.run([str(exe), str(work / 'mem.bin'), str(work / 'cases.bin'), str(out / 'out.bin')], check=True)
     return (out / 'out.bin').read_bytes()
 
