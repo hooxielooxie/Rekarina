@@ -185,24 +185,26 @@ class GateTest(unittest.TestCase):
     def test_holds_real_processes(self):
         # A stand-in for Ninja starts four stand-in compiles at once ("-c a.c" in their command lines); with memory for
         # one at a time the gate runs them one after another, with plenty all four together. Each notes when it ran
-        # (start and end), so the check is their overlap, not how fast Python starts on a busy PC.
+        # (start and end), so the check is their overlap, not how fast Python starts on a busy PC. Each into a file of
+        # its own: two that append to one file at the same moment overwrite each other's line on Windows.
         import time
         with tempfile.TemporaryDirectory() as tmp:
-            log, driver = Path(tmp) / 'log.txt', Path(tmp) / 'driver.py'
-            child = ("import sys, time; t = time.monotonic(); time.sleep(1.0); "
-                     "open(sys.argv[3], 'a').write(f'{t} {time.monotonic()}\\n')")
+            logs, driver = Path(tmp) / 'logs', Path(tmp) / 'driver.py'
+            child = ("import os, sys, time; t = time.monotonic(); time.sleep(1.0); "
+                     "open(os.path.join(sys.argv[3], str(os.getpid())), 'w').write(f'{t} {time.monotonic()}')")
             driver.write_text('import subprocess, sys\n'
-                              f'ps = [subprocess.Popen([sys.executable, "-c", {child!r}, "-c", "a.c", {str(log)!r}]) '
+                              f'ps = [subprocess.Popen([sys.executable, "-c", {child!r}, "-c", "a.c", sys.argv[1]]) '
                               'for _ in range(4)]\n'
                               'sys.exit(max(p.wait() for p in ps))\n')
             saved = bg.MemoryGate.free
             try:
                 for free, together in ((bg.GATE_RESERVE + GiB + GiB // 2, False), (64 * GiB, True)):
-                    log.write_text('')
+                    log = logs / ('together' if together else 'in turn')
+                    log.mkdir(parents=True)
                     bg.MemoryGate.free = lambda self, f=free: f
                     t0 = time.monotonic()
-                    code, dt, _, _ = bg.run_measured([sys.executable, str(driver)], dict(os.environ), {'a.c': GiB})
-                    runs = sorted(tuple(map(float, ln.split())) for ln in log.read_text().splitlines() if ln.strip())
+                    code, dt, _, _ = bg.run_measured([sys.executable, str(driver), str(log)], dict(os.environ), {'a.c': GiB})
+                    runs = sorted(tuple(map(float, ln.split())) for ln in (p.read_text() for p in log.iterdir()))
                     self.assertEqual((code, len(runs)), (0, 4))
                     if together:   # all four ran at the same moment
                         self.assertLess(max(r[0] for r in runs), min(r[1] for r in runs), runs)
