@@ -64,7 +64,11 @@ uint64_t vk_exec_recording_fence(void) { return x_here ? X.fence : par_fence; }
 // ---- Draw stretches on worker threads: the types (the comment and the code are at par_try)
 #define PAR_CHUNKS 12                    // chunks of one stretch, and chunk threads, at most
 #define PAR_JOBS 40                      // chunks out at once at most (vk_sync.c CHAIN_MAX holds them and the replay's own)
-#define PAR_MIN 12                       // draws: a shorter stretch is replayed as always
+// Draws a stretch must have to be cut: a shorter one is replayed as always. 24: stretches of 12-23 draws were mostly
+// cut into one chunk, paying a chunk thread's wake-up and the replay's wait at the join; on a Z2 Go (2027-01-02)
+// 12 -> 24 took the chunks the replay recorded itself at its waits from 11.0-13.7 % to 3.6-8.9 %, PAR_RUN from 4.8 to
+// 3.3 ms a frame in the long frames, and the frames over 25 ms from 725 to 648.
+#define PAR_MIN 24
 #define PAR_TAIL_MIN 16                  // draws: a submission's last stretch is cut no finer (par_try)
 typedef struct {
     uint8_t disabled, has_cond, dbg_zero;
