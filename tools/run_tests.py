@@ -44,8 +44,11 @@ def parts(path):
 def run(path, name, classes, timeout):
     module = f'installer.{path.stem}' if path.parent.name == 'installer' else path.stem
     t0 = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix='rk-test-', ignore_cleanup_errors=True) as home:
-        env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONDONTWRITEBYTECODE='1', APPDATA=home, XDG_CONFIG_HOME=home)
+    # the temp folder by its long name: GitHub's Windows machines give C:/Users/RUNNER~1, and paths are compared as text
+    temp = os.path.realpath(tempfile.gettempdir())
+    with tempfile.TemporaryDirectory(prefix='rk-test-', dir=temp, ignore_cleanup_errors=True) as home:
+        env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONDONTWRITEBYTECODE='1', APPDATA=home, XDG_CONFIG_HOME=home,
+                   TEMP=temp, TMP=temp, TMPDIR=temp)
         try:
             r = subprocess.run([sys.executable, '-c', RUN.format(module, ['x', *classes])], cwd=ROOT, env=env, capture_output=True, text=True,
                                encoding='utf-8', errors='replace', timeout=timeout, stdin=subprocess.DEVNULL)

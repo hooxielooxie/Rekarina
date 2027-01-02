@@ -75,6 +75,9 @@ class SingleUnpackTest(unittest.TestCase):
         clang = find_clang()
         if not clang:
             raise unittest.SkipTest('no clang (REKARINA_CLANG)')
+        machine = subprocess.run([clang, '-dumpmachine'], capture_output=True, text=True).stdout.strip()
+        if 'gnu' not in machine:   # Visual Studio's or LLVM's own: another linker and other options
+            raise unittest.SkipTest(f'the clang here builds for {machine}, not for mingw-w64 (REKARINA_CLANG)')
         cls.tmp = Path(tempfile.mkdtemp(prefix='rk-single-'))
         stub = cls.tmp / 'stub.exe'
         subprocess.run([clang, '-O2', '-mwindows', '-municode', str(ROOT / 'installer' / 'launcher' / 'rekarina_single.c'),

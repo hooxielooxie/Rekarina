@@ -125,7 +125,9 @@ def main():
     inc.append(ROOT / 'runtime' / 'third_party' / 'imgui')
     flags = ['-fsyntax-only', f'--target={TRIPLE[args.target]}', '-O1', '-Wall', '-fno-strict-aliasing', '-march=x86-64-v3',
              '-DRT_CPU_LEVEL=3', '-DGAME_NS2', '-DGAME_OOT', '-fno-caret-diagnostics', '-fno-color-diagnostics',
-             *(['-D_WIN32_WINNT=0x0A00'] if args.target == 'windows' else []), *args.flag]
+             # (_UCRT: the C library the releases link; Ubuntu's mingw-w64 takes the older one by itself)
+             *(['-D_WIN32_WINNT=0x0A00'] if args.target == 'windows' else []),
+             *(['-D_UCRT'] if args.target == 'windows' and os.name != 'nt' else []), *args.flag]
     for d in inc:
         flags += ['-I', str(d)]
 

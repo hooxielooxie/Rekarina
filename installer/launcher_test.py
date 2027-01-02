@@ -567,6 +567,7 @@ class CertEveryDownloadTest(Sandbox):
                 net.fetch_file(self.server.url + '/lib.dll', self.dir / 'lib.dll', len(data), sleep=lambda s: None)
         self.assertEqual(self.windows_asked, [])
 
+    @unittest.skipUnless(os.name == 'nt', 'the libraries are Windows ones (components.groups_for)')
     def test_both_ways_failing_says_it_was_the_certificate(self):
         def no_trust(url, timeout, headers=None):
             self.windows_asked.append((url, (headers or {}).get('Range')))
@@ -600,6 +601,7 @@ class CertEveryDownloadTest(Sandbox):
             self.assertIn('Could not establish trust relationship', text)
         self.assertIn('certificate', Catalog('en')(id, **params))
 
+    @unittest.skipUnless(os.name == 'nt', 'the libraries are Windows ones (components.groups_for)')
     def test_a_failure_of_another_kind_keeps_its_own_text(self):
         files = (components.File('lib.dll', 'fsr', 'fsr', self.server.url + '/lib.dll', 10, '0' * 64),)   # a 404
         with mock.patch.object(urllib.request, 'urlopen', self.real):
@@ -900,6 +902,7 @@ class SiteSandbox(Sandbox):
 
 
 class VersionsTest(SiteSandbox):
+    @unittest.skipUnless(os.name == 'nt', 'a release names the shader translator of the Windows program')
     def test_list_from_the_site(self):
         self.site(xlate={'1.0.0': 'id-1.0.0', '1.0.2': 'id-1.0.2'})
         root = self.root('1.0.2')
@@ -1228,6 +1231,7 @@ class GpuTest(unittest.TestCase):
         vendor = components.vendor_of(name)
         return components.Gpu(name, vendor, int(gb * GIB), components.is_integrated(name, vendor))
 
+    @unittest.skipUnless(os.name == 'nt', 'the libraries are Windows ones (components.groups_for)')
     def test_groups(self):
         self.assertEqual(components.groups_for(self.gpu('NVIDIA GeForce RTX 5070', 12)), ['fsr', 'dlss', 'dlssg'])
         self.assertEqual(components.groups_for(self.gpu('NVIDIA GeForce RTX 3060', 12)), ['fsr', 'dlss', 'dlssg'])
@@ -1353,6 +1357,7 @@ class GpuTest(unittest.TestCase):
         self.assertNotEqual(components.pins_digest(), components.pins_digest(components.FILES[:-1]))
 
 
+@unittest.skipUnless(os.name == 'nt', 'the libraries are Windows ones (components.groups_for)')
 class ComponentsInstallTest(Sandbox):
     ranges = True
 
@@ -1437,6 +1442,7 @@ class ComponentsInstallTest(Sandbox):
         self.assertEqual(components.usable(self.dir / 'game', dead), set())
 
 
+@unittest.skipUnless(os.name == 'nt', 'the libraries are Windows ones (components.groups_for)')
 class ComponentsNoRangeTest(Sandbox):
     """A server that answers a range request with the whole file: the archive is downloaded once instead."""
 
@@ -2015,6 +2021,7 @@ class WindowPartsTest(unittest.TestCase):
         self.assertEqual(amount(cat, 412, 681, 'objects'), '412 / 681 files')
 
 
+    @unittest.skipUnless(os.name == 'nt', "Windows' file manager")
     def test_file_in_its_folder(self):
         """A file is shown chosen in its folder; where the file manager does not take that, its folder opens."""
         from unittest import mock
