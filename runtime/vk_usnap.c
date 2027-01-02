@@ -244,7 +244,7 @@ static int copy_post(Arena *a, const Reg *reg, int nreg, uint64_t total, int hos
     if (mode < 0) {
         const char *e = cfg_get("REKARINA_SNAP_BESIDE");
         check = e && !strcmp(e, "check");
-        mode = check ? 1 : rt_knob("SNAP_BESIDE", "0");
+        mode = check ? 1 : rt_knob("SNAP_BESIDE", "1");
         if (mode && !vk_batch_threads()) mode = 0;
         rt_log("vk_usnap: a large submission's uniform copies are made %s (REKARINA_SNAP_BESIDE)",
                mode ? "beside its recording" : "before its recording");

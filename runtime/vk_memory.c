@@ -8226,7 +8226,7 @@ static void pro_piece(void *arg, int k) {
 int vk_mem_prologue_beside_on(void) {
     static int mode = -1;
     if (mode < 0) {
-        mode = rt_knob("PRO_BESIDE", "0");
+        mode = rt_knob("PRO_BESIDE", "1");
         if (mode && (!vk_batch_threads() || rt_knob("PRO_PARTS", "0"))) mode = 0;
         rt_log("mem: a prologue is recorded %s (REKARINA_PRO_BESIDE)", mode ? "beside its submission's recording" : "in place");
     }
