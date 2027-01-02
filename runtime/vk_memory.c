@@ -7689,10 +7689,13 @@ void vk_mem_wb_pending(uint64_t *plain, uint64_t *merge) {
 // The ring is host-visible memory the driver keeps resident whole, written or not (every page of it is in the
 // working set from its allocation on: the 512 MiB block in the process's memory map, 2026-11-14), while a frame
 // takes one to five megabytes of it and the largest burst seen, a save's first frames, 246. So its size follows the
-// machine: SNAP_RING_BIG with 20 GiB of memory and more, SNAP_RING_SMALL below, where a prologue over 64 MiB then
-// copies from guest memory as before the ring.
+// machine: SNAP_RING_BIG with 20 GiB of memory and more, SNAP_RING_SMALL below, where a prologue over 32 MiB then
+// copies from guest memory as before the ring. On a 16 GB handheld the small ring's 64 MiB are host memory the
+// unified-memory budget needs back: the 128 MiB one took a quarter of the 225 MiB VMA held in system memory at
+// frame 7200 of a tour; 32 MiB (tested) saved 32 MiB more but worsened the 0.1% low (23.5 against 26.3 fps), so
+// 64 MiB stays.
 #define SNAP_RING_BIG (512ull << 20)
-#define SNAP_RING_SMALL (128ull << 20)
+#define SNAP_RING_SMALL (64ull << 20)
 static uint64_t snap_ring = SNAP_RING_BIG;
 #define SNAP_RING snap_ring
 #define SNAP_PIECE (512u << 10)      // bytes a worker claims at a time
