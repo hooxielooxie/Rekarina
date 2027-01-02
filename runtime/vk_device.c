@@ -1670,7 +1670,9 @@ static int create_device(void) {
     // have taken over 100 ms, so discrete cards keep 16 MiB until one is measured. A unified-memory handheld's budget
     // counts every MiB of block room, and on a 5.7 GiB heap 16 MiB blocks held 450-560 MiB free at the end of a
     // five-place tour (a Ryzen Z2 Go, 2027-01-01), 14 % of the block bytes; halving the block halves the room that
-    // rounding alone keeps. Cards with more, or discrete cards, keep 16 MiB.
+    // rounding alone keeps. 4 MiB blocks (tested) freed only 34 MiB more and slightly worsened the tour (42.8
+    // against 43.1 fps, 789 against 718 frames over 25 ms), so 8 MiB stays. Cards with more, or discrete cards, keep
+    // 16 MiB.
     const char *bm = cfg_get("REKARINA_VMA_BLOCK_MB");
     uint64_t local = 0;
     for (uint32_t h = 0; h < g_vk.mem_props.memoryHeapCount && h < VK_MAX_MEMORY_HEAPS; h++)
