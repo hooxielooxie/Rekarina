@@ -1665,8 +1665,22 @@ static int create_device(void) {
     // blocks still held 0.7-1.2 GiB free late in a 4-map tour: a texture that stayed or a mirror pinned each one. With
     // 16 MiB the free space inside blocks after the tour was 495 MiB against 884 (the driver's count 8,910 against
     // 9,274), and 721-843 against 928-1,155 in another pair, with no more frames over 25 ms (2026-11-17).
+    // Only an integrated graphics part with a device-local heap of 8 GiB or less takes 8 MiB blocks unless the setting
+    // names a size (4 MiB at the least). Every block is a driver call, and on separate cards under Windows single ones
+    // have taken over 100 ms, so discrete cards keep 16 MiB until one is measured. A unified-memory handheld's budget
+    // counts every MiB of block room, and on a 5.7 GiB heap 16 MiB blocks held 450-560 MiB free at the end of a
+    // five-place tour (a Ryzen Z2 Go, 2027-01-01), 14 % of the block bytes; halving the block halves the room that
+    // rounding alone keeps. 4 MiB blocks (tested) freed only 34 MiB more and slightly worsened the tour (42.8
+    // against 43.1 fps, 789 against 718 frames over 25 ms), so 8 MiB stays. Cards with more, or discrete cards, keep
+    // 16 MiB.
     const char *bm = cfg_get("REKARINA_VMA_BLOCK_MB");
-    int block_mb = bm && atoi(bm) >= 16 ? atoi(bm) : 16;
+    uint64_t local = 0;
+    for (uint32_t h = 0; h < g_vk.mem_props.memoryHeapCount && h < VK_MAX_MEMORY_HEAPS; h++)
+        if ((g_vk.mem_props.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
+            g_vk.mem_props.memoryHeaps[h].size > local)
+            local = g_vk.mem_props.memoryHeaps[h].size;
+    int integrated = g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    int block_mb = bm && atoi(bm) >= 4 ? atoi(bm) : integrated && local > 0 && local <= (8ull << 30) ? 8 : 16;
     // DEBUG-HEAPLIMIT: REKARINA_VMA_HEAP_MB=<heap 0>[,<heap 1>...] (MiB, 0 = no limit): the allocator refuses what would
     // take a heap past that (VK_ERROR_OUT_OF_DEVICE_MEMORY), as the 4 GB cards' drivers did, so the paths that answer a
     // refused allocation (vk_memory.c "A refused allocation") run on a large card. With REKARINA_VRAM_BUDGET_MB the
