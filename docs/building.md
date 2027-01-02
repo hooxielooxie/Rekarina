@@ -309,8 +309,11 @@ shaders, package; Fedora packages in the script's header; `libstdc++-static` for
 - Not measured: a save, a map change, the Market, a long session, any frame-rate figure beside the title scene. The
   benchmark of `docs/performance.md` needs a save and an input script.
 
-CI (`.github/workflows/linux.yml`) runs the content guard, the platform audit, `tests/mem_backed_check.c`,
-`tests/hw_policy_check.c` and the installer's unit tests in a Fedora container. `.github/workflows/release-linux.yml` (manual) builds the setup folder, the
+On GitHub: `.github/workflows/content-guard.yml` runs the content guard and the platform audit on every change.
+`.github/workflows/checks.yml` compiles the whole runtime for Linux and for Windows without making an object
+(`tools/check_compile.py`, with stand-ins for what the lifter writes), runs `tests/mem_backed_check.c` and
+`tests/hw_policy_check.c`, and the launcher's, the setup's and the build tools' tests on Linux and on Windows
+(`tools/run_tests.py`); a change of the site or the docs alone does not start it. `.github/workflows/release-linux.yml` (manual) builds the setup folder, the
 AppImage and, with `tools/pack_linux_release.sh`, `Rekarina-Setup-<version>-linux-x86_64.tar.gz` and `SHA256SUMS`.
 
 ## Checks

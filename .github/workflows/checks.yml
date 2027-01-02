@@ -1,0 +1,78 @@
+name: Checks
+
+# What can be checked without a game's files. The same by hand: python tools/check_compile.py, python tools/run_tests.py.
+# The actions are pinned to a commit, as everything the build downloads is.
+on:
+  push:
+    branches: [main, dev, "ci/**"]
+    paths-ignore: &no_code ["website/public/**", "docs/**", "**.md", ".github/ISSUE_TEMPLATE/**"]
+  pull_request:
+    paths-ignore: *no_code
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compile:
+    name: Runtime compiles for ${{ matrix.target }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux
+            packages: ""
+          - target: windows
+            packages: g++-mingw-w64-x86-64-posix
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Headers and compiler
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -q -y --no-install-recommends clang libsdl3-dev libopus-dev libvpx-dev libzstd-dev libdav1d-dev ${{ matrix.packages }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: toolchain/release-dl
+          key: headers-${{ hashFiles('tools/make_release_linux.py', 'tools/build_game.py') }}
+      - name: Compile
+        run: python3 tools/check_compile.py --target ${{ matrix.target }} --headers
+      - name: The defaults by the PC (runtime/hw_policy.c) on made-up PCs
+        if: matrix.target == 'linux'
+        run: |
+          mkdir -p build
+          clang -O1 -Iruntime tests/hw_policy_check.c runtime/hw_policy.c -o build/hw_policy_check
+          build/hw_policy_check
+      - name: "Platform layer: driver-backed memory"
+        if: matrix.target == 'linux'
+        run: |
+          clang -O1 tests/mem_backed_check.c runtime/platform/linux.c runtime/platform/common.c -Iruntime/platform \
+              $(pkg-config --cflags --libs sdl3) -lpthread -ldl -lm -o build/mem_backed_check
+          build/mem_backed_check
+
+  tests:
+    name: Launcher and setup tests on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, windows-2025]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: tools/requirements-*.txt
+      - run: python -m pip install --disable-pip-version-check -q -r tools/requirements-tests.txt
+      - run: python tools/run_tests.py

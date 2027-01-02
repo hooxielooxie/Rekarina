@@ -6,22 +6,30 @@ name: Linux release
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   release:
     runs-on: ubuntu-latest
+    timeout-minutes: 180
     container:
       image: fedora:44
     steps:
       - run: dnf install -y git clang lld python3 python3-pip SDL3-devel make meson nasm pkgconf-pkg-config dotnet-sdk-10.0 libstdc++-static tar xz
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"   # the container's user does not own the checkout
       - run: python3 -m venv .venv && .venv/bin/pip install -r tools/requirements.txt
       - run: sh tools/fetch_refs.sh
       - run: .venv/bin/python tools/make_release_linux.py --oot --out build/release/Rekarina-toolchain-linux
       - run: .venv/bin/python tools/make_rekarina_release.py --from build/release/Rekarina-toolchain-linux --out build/release/Rekarina-Setup-linux --appimage build/release/Rekarina-x86_64.AppImage
       - run: sh tools/pack_linux_release.sh build/release/Rekarina-Setup-linux
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rekarina-linux
+          if-no-files-found: error
           path: |
             build/release/*.tar.gz
             build/release/*.AppImage

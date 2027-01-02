@@ -1,0 +1,3 @@
+# What tools/run_tests.py needs, on Python 3.14: the setup's own packages, and capstone for tests/spin_waits_test.py.
+-r requirements-installer.txt
+capstone==5.0.9

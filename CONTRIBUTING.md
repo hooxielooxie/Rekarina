@@ -37,9 +37,21 @@ time it starts: the logs of the last runs are in it.
 
 ## Pull requests
 
+- Branch off `dev` and open it against `dev`: that is the source of the newest test build. `main` is the newest stable release.
 - One topic per pull request.
 - Describe the problem, then what changed.
-- Say how you tested it: which version, which scene, how long.
+- Say how you tested it: which version, which scene, how long. For speed or memory: the benchmark (Esc, Menu, *Run the
+  benchmark*) before and after, two runs each. Two runs of the same build differ by 2 to 3 %.
+- What was measured on one machine stays a default for that kind of machine until somebody measures another.
+- These two run without a game's files and are what the checks on GitHub run:
+
+  ```sh
+  python tools/check_compile.py --headers     # the runtime compiles; --target windows for the other system
+  python tools/run_tests.py                   # the launcher's, the setup's and the build tools' tests (Python 3.14)
+  ```
+
+- Nobody presses the merge button: the commits are taken over with you as their author, tested on the machines here, and come
+  out with the next test build. GitHub marks the pull request as merged when that build's source reaches `dev`.
 - A change to the lifter (`recomp/`) or the CPU headers passes the differential tests in [docs/building.md](docs/building.md), "Checks".
 - Commit messages are plain sentences, without `feat:` or other prefixes.
 - AI-assisted code is welcome. You are responsible for having read and run it.
