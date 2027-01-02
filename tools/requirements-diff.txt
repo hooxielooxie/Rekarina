@@ -1,0 +1,4 @@
+# What tests/diff/*.py, tests/flags_check.py, tests/vnan_check.py and tests/excl_mt.py need: the emulated ARM processor and the disassembler.
+capstone==5.0.9
+keystone-engine==0.9.2
+unicorn==2.1.4

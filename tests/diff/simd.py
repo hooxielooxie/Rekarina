@@ -17,6 +17,7 @@ import os
 import platform
 import random
 import struct
+import subprocess
 import sys
 import time
 import zlib
@@ -120,6 +121,37 @@ def make_case(r, w):
     return fpcr, x, sp, nzcv, v
 
 
+# What runtime/simd_fp.h leaves to the host when RT_FP_NATIVE is 1, as in the game: the values are ARM's but for two things
+# its comment names, which NaN a NaN result is and a result rounded up to the smallest normal (ARM flushes it under FZ).
+NATIVE = {'fadd', 'faddp', 'fsub', 'fmul', 'fnmul', 'fdiv', 'fmadd', 'fmsub', 'fnmadd', 'fnmsub', 'fmla', 'fmls', 'fsqrt'}
+
+
+def native_same(w, fpcr, got, want):
+    """Whether a vector register of the native build differs from Unicorn's in those two things alone."""
+    size = 64 if w >> 22 & 1 else 32
+    frac = 52 if size == 64 else 23
+    sign, least = 1 << (size - 1), 1 << frac   # least: the smallest normal
+    for i in range(0, 128, size):
+        g, e = (x >> i & ((1 << size) - 1) for x in (got, want))
+        nan = all((x & ~sign) > ((sign - 1) ^ (least - 1)) for x in (g, e))
+        flushed = fpcr >> 24 & 1 and e & ~sign == 0 and g == e | least
+        if g != e and not nan and not flushed:
+            return False
+    return True
+
+
+def parts(n):
+    """--parts: the encodings in n shares, each in a process of its own. Returns the worst exit code."""
+    argv = [a for i, a in enumerate(sys.argv[1:], 1) if not a.startswith('--parts') and sys.argv[i - 1] != '--parts']
+    jobs = [subprocess.Popen([sys.executable, __file__, *argv, '--no-validity', '--part', f'{i}/{n}'], stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True) for i in range(n)]
+    worst = 0
+    for i, job in enumerate(jobs):
+        print(f'--- part {i}/{n}\n{job.communicate()[0]}', end='', flush=True)
+        worst = max(worst, abs(job.returncode))
+    return worst
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('--encodings', type=int, default=20000)
@@ -132,7 +164,11 @@ def main():
     ap.add_argument('--max', action='store_true',
                     help='Unicorn as its "max" CPU (ARMv8.2+ dot product, FP16): Switch 2 code; default Cortex-A57')
     ap.add_argument('--cflags', default='-march=x86-64-v3' if platform.machine().lower() in ('amd64', 'x86_64') else '')
+    ap.add_argument('--parts', type=int, help='N processes, each with its share of the encodings (no full validity enumeration)')
+    ap.add_argument('--part', help='I/N: one share of them')
     args = ap.parse_args()
+    if args.parts:
+        return parts(args.parts)
     r = random.Random(args.seed)
     t0 = time.time()
     lifter = Lifter(0, 'c')
@@ -172,6 +208,9 @@ def main():
             pick.append(w)
     picked = set(pick)
     pick = (pick + [w for w in valid if w not in picked])[:args.encodings]
+    if args.part:
+        i, n = map(int, args.part.split('/'))
+        pick = pick[i::n]
     # Placed at CODE + 4i; literal loads get an offset into the code region.
     for i, w in enumerate(pick):
         pc = CODE + 4 * i
@@ -180,11 +219,14 @@ def main():
             pick[i] = (w & ~(0x7FFFF << 5)) | ((((tgt - pc) >> 2) & 0x7FFFF) << 5)
     code_bytes = struct.pack(f'<{len(pick)}I', *pick) + bytes(0x1000 + 64)
     bodies = [lifter.lift(w, CODE + 4 * i).code for i, w in enumerate(pick)]
-    work = ROOT / 'build' / 'test' / 'simd'
+    work = ROOT / 'build' / 'test' / ('simd' + (f'-{args.part.replace("/", "of")}' if args.part else ''))
     work.mkdir(parents=True, exist_ok=True)
     t1 = time.time()
-    exe = build_harness(work, bodies, args.jobs, args.cflags)
-    print(f'compiled {len(bodies)} tests ({time.time() - t1:.0f}s)')
+    exes = []   # both paths of runtime/simd_fp.h: the exact one, and the host's own arithmetic that the game runs
+    for name, flag in (('exact', '-DRT_FP_NATIVE=0'), ('native', '-DRT_FP_NATIVE=1')):
+        (work / name).mkdir(exist_ok=True)
+        exes.append((name, build_harness(work / name, bodies, args.jobs, f'{args.cflags} {flag}')))
+    print(f'compiled {len(bodies)} tests, twice ({time.time() - t1:.0f}s)')
 
     mu = emu.mu
     mu.mem_write(CODE, code_bytes)
@@ -214,31 +256,40 @@ def main():
             expect.append((ox, osp, onz, opc, ov, mh))
     print(f'unicorn: {len(cases)} cases ({time.time() - t2:.0f}s)')
 
-    t3 = time.time()
-    recs, err = run_harness(exe, work, buf0, cases, [(CODE, code_path)])
-    print(f'harness: {len(recs)} of {len(cases)} cases ({time.time() - t3:.0f}s)')
-    if err:
-        k = cases[len(recs)][0] if len(recs) < len(cases) else None
-        print(f'harness failed: {err}' + (f', stopped at {pick[k]:08x} {dis(pick[k])}' if k is not None else ''))
+    bad = False
+    for name, exe in exes:
+        t3 = time.time()
+        recs, err = run_harness(exe, work / name, buf0, cases, [(CODE, code_path)])
+        print(f'{name}: harness: {len(recs)} of {len(cases)} cases ({time.time() - t3:.0f}s)')
+        if err:
+            k = cases[len(recs)][0] if len(recs) < len(cases) else None
+            print(f'harness failed: {err}' + (f', stopped at {pick[k]:08x} {dis(pick[k])}' if k is not None else ''))
 
-    fails, nfail = {}, 0
-    for case, want, got in zip(cases, expect, recs):
-        k, v, st = case[0], case[5], case[6]
-        d = diff_state(got, want, check_pc=False, check_mem=st)
-        if d:
-            nfail += 1
+        fails, nfail, allowed = {}, 0, 0
+        for case, want, got in zip(cases, expect, recs):
+            k, v, st = case[0], case[5], case[6]
+            d = diff_state(got, want, check_pc=False, check_mem=st)
+            if not d:
+                continue
             w = pick[k]
+            if name == 'native' and mnemonic(w) in NATIVE and all(s.startswith('v') for s in d) and \
+                    all(native_same(w, case[1], a, b) for a, b in zip(got[5], want[4])):
+                allowed += 1
+                continue
+            nfail += 1
             if w not in fails:
                 ins = [f'v{j}={v[j]:032x}' for j in sorted({(w >> 5) & 31, (w >> 16) & 31, w & 31})]
                 fails[w] = (case[1], d[:3], ins)
-    print(f'{len(pick)} encodings, {len(cases)} cases: {nfail} failing cases, {len(fails)} failing encodings '
-          f'({time.time() - t0:.0f}s total)')
-    if fails:
-        print('  failing by mnemonic:', dict(Counter(mnemonic(w) for w in fails).most_common(40)))
-    for w, (fpcr, d, ins) in list(fails.items())[:args.show]:
-        print(f'  {w:08x} {dis(w):40} fpcr={fpcr:x} {"; ".join(d)}')
-        print(f'      {" ".join(ins)}')
-    return 1 if fails or err else 0
+        print(f'{name}: {len(pick)} encodings, {len(cases)} cases: {nfail} failing cases, {len(fails)} failing encodings'
+              + (f', {allowed} with another NaN or the smallest normal (simd_fp.h)' if allowed else '')
+              + f' ({time.time() - t0:.0f}s total)')
+        if fails:
+            print('  failing by mnemonic:', dict(Counter(mnemonic(w) for w in fails).most_common(40)))
+        for w, (fpcr, d, ins) in list(fails.items())[:args.show]:
+            print(f'  {w:08x} {dis(w):40} fpcr={fpcr:x} {"; ".join(d)}')
+            print(f'      {" ".join(ins)}')
+        bad = bad or bool(fails or err)
+    return 1 if bad else 0
 
 
 if __name__ == '__main__':

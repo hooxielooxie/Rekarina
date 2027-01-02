@@ -211,7 +211,7 @@ bin/                  totk_xlate, hactool, ninja, libSDL3.so.0
   message on an older system.
 - The same setup folder is also packed as `Rekarina-Setup-<version>-linux-x86_64.tar.gz` (`tools/pack_linux_release.sh
   <setup folder>`, with `SHA256SUMS` for it and the AppImage): unpack it and run `./AppRun`; its setup keeps its temp
-  folder in `temp/` of the unpacked folder. `.github/workflows/release-linux.yml` makes both by hand from the Actions tab.
+  folder in `temp/` of the unpacked folder.
   Checked 2026-11-20 on Fedora 44, from the AppImage's own mount (`--appimage-mount`, with `--temp` inside the install
   folder as the window does): check, extract, lift, compile (10 minutes with the bundled LLVM and sysroot; the binary
   needs glibc 2.29, links Opus, libvpx, zstd and dav1d statically and passes `--selftest`), prompts, shader

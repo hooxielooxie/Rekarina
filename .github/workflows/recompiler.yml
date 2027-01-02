@@ -1,0 +1,80 @@
+name: Recompiler
+
+# What turns a game's code and shaders into this PC's, checked without a game: the lifter's C against an emulated ARM processor
+# (Unicorn), and the shader translator built from its patches. Only for a change that touches them.
+on:
+  push:
+    branches: [main, dev, "ci/**"]
+    paths: &parts
+      - "recomp/**"
+      - "recomp-rs/**"
+      - "runtime/cpu*.h"
+      - "runtime/simd*.h"
+      - "runtime/fma.*"
+      - "tests/diff/**"
+      - "tests/excl_mt.py"
+      - "tests/flags_check.*"
+      - "tests/vnan_check.*"
+      - "tools/xlate/**"
+      - "tools/build_xlate.py"
+      - "tools/xlate_smoke.py"
+      - "tools/vendor/ryujinx/**"
+      - ".github/workflows/recompiler.yml"
+  pull_request:
+    paths: *parts
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lifter:
+    name: Lifted code against an emulator
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: tools/requirements-diff.txt
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -q -y --no-install-recommends clang lld
+          python -m pip install --disable-pip-version-check -q -r tools/requirements-diff.txt
+      - name: The lifter in Rust
+        run: cargo test --release --locked --manifest-path recomp-rs/Cargo.toml && cargo build --release --locked --manifest-path recomp-rs/Cargo.toml
+      - name: Calls between functions
+        run: python tests/diff/calls.py --lifter recomp-rs/target/release/rekarina-lift
+      - name: Every FP and SIMD instruction
+        if: ${{ !cancelled() }}
+        run: python tests/diff/simd.py --parts 4 --jobs 2
+      - name: Exclusive loads and stores, atomics
+        if: ${{ !cancelled() }}
+        run: python tests/diff/atomic.py && python tests/excl_mt.py
+      - name: Flags and NaNs
+        if: ${{ !cancelled() }}
+        run: python tests/flags_check.py && python tests/vnan_check.py
+
+  translator:
+    name: Shader translator builds and answers
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -q -y --no-install-recommends clang lld spirv-tools
+      - run: python3 tools/build_xlate.py
+      - run: python3 tools/xlate_smoke.py

@@ -304,8 +304,8 @@ shaders, package; Fedora packages in the script's header; `libstdc++-static` for
   check takes the pool size from GetInfo. Probes that fail on this OoT build the same way with and without the
   driver-memory change: `--probe-loader`, `-ipc`, `-services` (written for the other game), `-nvn` (6 of 1,038 checks, among
   them the stub `nvnTextureGetNvRmSurfaceNVX`), `-vkmem` (one swizzle case) , `-shader`, `-vkexec`. `--probe-kernel`'s
-  virtual-cores check depends on the machine's load and failed once in seven runs. `tests/excl_mt.py` fails its ABA case on
-  any host: the exclusive monitor in `runtime/cpu.h` compares values.
+  virtual-cores check depends on the machine's load and failed once in seven runs. `tests/excl_mt.py` prints its ABA case as
+  known on any host: the exclusive monitor in `runtime/cpu.h` compares values.
 - Not measured: a save, a map change, the Market, a long session, any frame-rate figure beside the title scene. The
   benchmark of `docs/performance.md` needs a save and an input script.
 
@@ -313,8 +313,14 @@ On GitHub: `.github/workflows/content-guard.yml` runs the content guard and the 
 `.github/workflows/checks.yml` compiles the whole runtime for Linux and for Windows without making an object
 (`tools/check_compile.py`, with stand-ins for what the lifter writes), runs `tests/mem_backed_check.c` and
 `tests/hw_policy_check.c`, and the launcher's, the setup's and the build tools' tests on Linux and on Windows
-(`tools/run_tests.py`); a change of the site or the docs alone does not start it. `.github/workflows/release-linux.yml` (manual) builds the setup folder, the
-AppImage and, with `tools/pack_linux_release.sh`, `Rekarina-Setup-<version>-linux-x86_64.tar.gz` and `SHA256SUMS`.
+(`tools/run_tests.py`); a change of the site or the docs alone does not start it. `.github/dependabot.yml` asks once a
+month for newer versions of the actions, which are pinned to commits.
+
+`.github/workflows/recompiler.yml` runs for a change of the lifter, the CPU headers or the shader translator: the
+differential tests below that need no game files (packages: `tools/requirements-diff.txt`), and the translator built from
+its patches and asked for a shader (`tools/xlate_smoke.py`).
+
+The Linux release itself is not made there: the runtime library is compiled against a lifted game's `layout.h`.
 
 ## Checks
 
@@ -339,7 +345,8 @@ change passes these, all run with `.venv`:
 | Test | Checks | Game files |
 |---|---|---|
 | `tests\diff\lift.py` | instructions sampled from the extracted modules; `--coverage` lists every word the lifter rejects or traps | yes |
-| `tests\diff\simd.py` | the whole FP/SIMD encoding space | no |
+| `tests\diff\simd.py` | the whole FP/SIMD encoding space, with the exact arithmetic and with the host's own that the game runs (`RT_FP_NATIVE`, runtime/simd_fp.h); `--parts 6` shares it among processes | no |
+| `tests\diff\calls.py --lifter <rekarina-lift>` | call trees through the lifter's `--slim` mode | no |
 | `tests\diff\atomic.py` | exclusive load/store sequences and ARMv8.1 atomics | no |
 | `tests\diff\func.py` | whole functions as the generator emits them, loops, jump tables and calls included (calls go to a stub that checks the registers at the call) | yes |
 | `tests\flags_check.py` | the function-local flag helpers of `runtime\cpu.h` against its packed ones | no |
